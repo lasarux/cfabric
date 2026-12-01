@@ -32,6 +32,7 @@
                                      * past the end and corrupted the adjacent
                                      * basic block's row. */
 #define MAX_GLOBALS       1024       /* Up to 1024 global/static variables */
+#define MAX_GLOB_INITS    65536
 #define MAX_EXTERNS       1024       /* Up to 1024 external libc/host functions */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
 #define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
@@ -123,6 +124,9 @@
 #define CLI_EMIT_ONLY     (1u << 8)   /* native: emit but do not execute (tooling/triage) */
 #define CLI_LINK          (1u << 9)   /* multiple sources: separate compilation + link */
 #define CLI_HOSTED_EXE    (1u << 10)  /* write a native user-space executable */
+#define CLI_HOSTED_OBJ    (1u << 11)  /* write a native relocatable object */
+#define CLI_PIC           (1u << 12)  /* expose -fPIC preprocessor macros */
+#define CLI_HOSTED        (CLI_HOSTED_EXE | CLI_HOSTED_OBJ)
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -513,8 +517,18 @@ typedef struct {
     uint32_t byte_size;
     uint8_t  has_init;
     uint8_t  is_static;    /* file-scope `static`: not a link-visible symbol */
-    int64_t  init_val;
+    uint16_t replacement; /* object mode: canonical definition index + 1 */
 } GlobalVar;
+
+enum GlobalInitKind { INIT_VALUE, INIT_CORE, INIT_EXTERN, INIT_STRING, INIT_GLOBAL };
+
+typedef struct {
+    uint32_t data_off;
+    uint8_t  mem_kind;
+    uint8_t  sym_kind;
+    uint16_t sym_id;
+    int64_t  val;
+} GlobalInit;
 
 typedef struct {
     char     name[64];
@@ -655,6 +669,15 @@ typedef struct {
 
 extern CFState g_cf;
 
+static inline uint32_t cf_global_definition(uint32_t id) {
+    while (g_cf.globals[id].replacement) id = g_cf.globals[id].replacement - 1;
+    return id;
+}
+
+static inline bool cf_preemptible_function(const IPCore *core) {
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !core->is_static;
+}
+
 /* --- Cross-Module Pipeline Entry Points --- */
 int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);
@@ -761,7 +784,8 @@ void     cf_opt_netlist(void);
 void     cf_pnr_allocate(int target_arch);
 
 void     cf_bitstream_emit_arm64(void);
-void     cf_arm64_write_exe_asm(FILE *out);
+bool     cf_arm64_write_hosted_asm(FILE *out);
+const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_wasm(void);

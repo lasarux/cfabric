@@ -90,17 +90,13 @@ static UserLabel s_user_lbls[64];
 static uint32_t  s_user_lbl_count;
 static uint32_t  s_static_local_seq;
 
-/* Deferred global constant initializers (emitted into __cf_init_globals) */
-typedef struct {
-    uint32_t data_off;
-    uint8_t  mem_kind;
-    uint8_t  sym_kind;     /* 0 = const val, 1 = core addr, 2 = extern addr */
-    int16_t  sym_id;
-    int64_t  val;
-} GlobInit;
-#define MAX_GLOB_INITS 65536
-static GlobInit s_glob_inits[MAX_GLOB_INITS];
+static GlobalInit s_glob_inits[MAX_GLOB_INITS];
 static uint32_t s_glob_init_count;
+
+const GlobalInit *cf_global_initializers(uint32_t *count) {
+    *count = s_glob_init_count;
+    return s_glob_inits;
+}
 
 /* ============================================================================
  * Token & Type Utilities
@@ -351,6 +347,7 @@ static int find_symbol(SymKind kind, CfStr name) {
          e; e = ix->next[e - 1]) {
         if (cf_str_eq(ix->names[e - 1], name)) found = e - 1;
     }
+    if (kind == SYM_GLOBAL && found >= 0) return (int)cf_global_definition((uint32_t)found);
     return found;
 }
 
@@ -3004,6 +3001,7 @@ static void synth_local_decl(void) {
             int gi = (int)g_cf.global_count++;
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
+            gv->is_static = 1;
             snprintf(gv->name, sizeof(gv->name), "__sl_%u_%.*s",
                      s_static_local_seq++, CF_STR_FMT(name));
             sym_index_add(SYM_GLOBAL, gi, cf_str_cstr(gv->name));
@@ -4655,6 +4653,7 @@ static void synth_stmt(void) {
             tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
             g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
+            !cf_preemptible_function(s_cur_core) &&
             !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = s_pos + 2;
             int depth = 1;
@@ -6079,25 +6078,14 @@ static void register_builtin_typedefs(void) {
     add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));
 }
 
-static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
-    if (val == 0) return;
+static void record_global_initializer(GlobalInit init) {
     if (s_glob_init_count >= MAX_GLOB_INITS) cf_die((int)cur_line(), "too many global initializers");
-    s_glob_inits[s_glob_init_count].data_off = off;
-    s_glob_inits[s_glob_init_count].mem_kind = mk;
-    s_glob_inits[s_glob_init_count].sym_kind = 0;
-    s_glob_inits[s_glob_init_count].sym_id   = 0;
-    s_glob_inits[s_glob_init_count].val      = val;
-    s_glob_init_count++;
+    s_glob_inits[s_glob_init_count++] = init;
 }
 
-static void record_glob_sym_init(uint32_t off, uint8_t sym_kind, int16_t sym_id) {
-    if (s_glob_init_count >= MAX_GLOB_INITS) cf_die((int)cur_line(), "too many global initializers");
-    s_glob_inits[s_glob_init_count].data_off = off;
-    s_glob_inits[s_glob_init_count].mem_kind = MEM_I64;
-    s_glob_inits[s_glob_init_count].sym_kind = sym_kind;
-    s_glob_inits[s_glob_init_count].sym_id   = sym_id;
-    s_glob_inits[s_glob_init_count].val      = 0;
-    s_glob_init_count++;
+static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
+    if (val || (g_cf.cli_flags & CLI_HOSTED_OBJ))
+        record_global_initializer((GlobalInit){off, mk, INIT_VALUE, 0, val});
 }
 
 static int64_t parse_const_val_for_type(CType ty);
@@ -6123,8 +6111,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         if (peek_kind() == TOK_STR) {
             Token *st = cur_tok();
             s_pos++;
-            record_glob_sym_init(off, 3, 0);
-            s_glob_inits[s_glob_init_count - 1].val = st->val;
+            record_global_initializer((GlobalInit){off, MEM_I64, INIT_STRING, 0, st->val});
             return;
         }
         if (peek_kind() == TOK_AMP) s_pos++;
@@ -6134,12 +6121,9 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
              * `extern int t[];` + `int t[] = {...};` must resolve locally. */
             int gid = find_symbol(SYM_GLOBAL, fn);
             int cid = (gid < 0) ? find_symbol(SYM_CORE, fn) : -1;
-            if (cid >= 0) { s_pos++; record_glob_sym_init(off, 1, (int16_t)cid); return; }
+            if (cid >= 0) { s_pos++; record_global_initializer((GlobalInit){off, MEM_I64, INIT_CORE, (uint16_t)cid, 0}); return; }
             int xid = (gid < 0) ? find_symbol(SYM_EXTERN, fn) : -1;
-            if (xid >= 0) { s_pos++; record_glob_sym_init(off, 2, (int16_t)xid); return; }
-            /* Address of another global/static object (`&cfg` or `array`).
-             * Recorded as a data-arena offset; globals may exceed 32 KB, so
-             * the offset travels in `val`, not in the int16 sym_id. */
+            if (xid >= 0) { s_pos++; record_global_initializer((GlobalInit){off, MEM_I64, INIT_EXTERN, (uint16_t)xid, 0}); return; }
             if (gid >= 0) {
                 s_pos++;
                 int64_t extra = 0;
@@ -6150,9 +6134,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
                     expect_tok(TOK_RBRACK, "']' in global address initializer");
                     extra = idx * (int64_t)cf_type_size(deref_type(g_cf.globals[gid].type));
                 }
-                record_glob_sym_init(off, 4, 0);
-                s_glob_inits[s_glob_init_count - 1].val =
-                    (int64_t)g_cf.globals[gid].data_off + extra;
+                record_global_initializer((GlobalInit){off, MEM_I64, INIT_GLOBAL, (uint16_t)gid, extra});
                 return;
             }
         }
@@ -6544,9 +6526,13 @@ void cf_synth_program(void) {
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
             CfStr global_name = cf_str_clip(name, SHORT_NAME_MAX);
+            bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+            int prior = object ? find_symbol(SYM_GLOBAL, global_name) : -1;
             cf_str_terminate(gv->name, global_name);
             sym_index_add(SYM_GLOBAL, gi, global_name);
             gv->is_static = is_stat ? 1 : 0;
+            gv->has_init = peek_kind() == TOK_ASSIGN;
+            if (object && !gv->has_init && ty.is_array && !ty.array_len) ty.array_len = 1;
 
             /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
             uint32_t al = cf_type_align(ty);
@@ -6556,7 +6542,7 @@ void cf_synth_program(void) {
             /* Publish the type before the initializer: an initializer may
              * refer to the object being defined (`&S_sfx[i]` inside S_sfx[]). */
             gv->type = ty;
-            if (peek_kind() == TOK_ASSIGN) {
+            if (gv->has_init) {
                 s_pos++;
                 parse_glob_init_into(gv->data_off, &ty);
             }
@@ -6565,6 +6551,15 @@ void cf_synth_program(void) {
             if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
                 cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;
+
+            if (prior >= 0) {
+                GlobalVar *prev = &g_cf.globals[prior];
+                if (prev->has_init && gv->has_init)
+                    cf_die((int)cur_line(), "multiple definitions of '%s'", gv->name);
+                if (gv->has_init || (!prev->has_init && gv->byte_size > prev->byte_size))
+                    prev->replacement = (uint16_t)(gi + 1);
+                else gv->replacement = (uint16_t)(prior + 1);
+            }
 
             if (peek_kind() == TOK_COMMA) {
                 s_pos++;
@@ -6586,9 +6581,7 @@ void cf_synth_program(void) {
         expect_tok(TOK_SEMI, "';' after global declaration");
     }
 
-    /* Convert any forward-declared but undefined cores into externs, and
-     * REMAP their call sites: a call node still referencing an undefined core
-     * has no emitted body to branch to -- it silently branched to garbage. */
+    /* Register undefined function declarations as externs before Pass B. */
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (g_cf.cores[i].is_defined || find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, i)) >= 0)
             continue;
@@ -6604,22 +6597,6 @@ void cf_synth_program(void) {
             for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
         }
     }
-    if (g_cf.node_count > 0) {
-        for (uint32_t i = 0; i < g_cf.node_count; i++) {
-            Node *n = &g_cf.nodes[i];
-            if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
-            if (n->imm < 0 || (uint32_t)n->imm >= g_cf.core_count) continue;
-            if (g_cf.cores[n->imm].is_defined) continue;
-            {
-                int ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
-                if (ei >= 0) {
-                    n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
-                    n->imm = (uint16_t)ei;
-                }
-            }
-        }
-    }
-
     /* ---- Pass B: Synthesize every defined IP Core ---- */
     for (uint32_t f = 0; f < s_func_body_count; f++) {
         FuncBodyInfo *fb = &s_func_bodies[f];
@@ -6715,7 +6692,7 @@ void cf_synth_program(void) {
     if (s_par_site_count > 0) synth_parallel_sites();
 
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
-    if (s_glob_init_count > 0) {
+    if (s_glob_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
         if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
         IPCore *ic = &g_cf.cores[icid];
@@ -6727,31 +6704,27 @@ void cf_synth_program(void) {
         ic->is_defined = 1;
         ic->start_node = g_cf.node_count;
         for (uint32_t i = 0; i < s_glob_init_count; i++) {
+            const GlobalInit *init = &s_glob_inits[i];
             uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
-                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)s_glob_inits[i].data_off);
-            uint8_t mk = s_glob_inits[i].mem_kind;
+                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)init->data_off);
+            uint8_t mk = init->mem_kind;
             uint16_t vw;
-            if (s_glob_inits[i].sym_kind == 1) {
-                vw = emit_node(OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                               (int32_t)s_glob_inits[i].sym_id);
-            } else if (s_glob_inits[i].sym_kind == 2) {
-                vw = emit_node(OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                               (int32_t)s_glob_inits[i].sym_id);
-            } else if (s_glob_inits[i].sym_kind == 3) {
-                /* string literal: OP_STR_ADDR takes a str_pool offset */
+            if (init->sym_kind == INIT_CORE || init->sym_kind == INIT_EXTERN) {
+                vw = emit_node(OP_CORE_ADDR, FLAG_PURE, init->sym_kind == INIT_EXTERN,
+                               WIRE_NONE, WIRE_NONE, WIRE_NONE, init->sym_id);
+            } else if (init->sym_kind == INIT_STRING) {
                 vw = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                               (int32_t)s_glob_inits[i].val);
-            } else if (s_glob_inits[i].sym_kind == 4) {
-                /* address of another global: data-arena offset */
+                               (int32_t)init->val);
+            } else if (init->sym_kind == INIT_GLOBAL) {
                 vw = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                               (int32_t)s_glob_inits[i].val);
+                               (int32_t)(g_cf.globals[init->sym_id].data_off + init->val));
             } else if (mk == MEM_F64) {
-                vw = emit_const_f64(s_glob_inits[i].val);
+                vw = emit_const_f64(init->val);
             } else if (mk == MEM_F32) {
                 vw = emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0,
-                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(s_glob_inits[i].val));
+                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(init->val));
             } else {
-                vw = emit_const_int(s_glob_inits[i].val);
+                vw = emit_const_int(init->val);
             }
             uint8_t fl = (mk == MEM_F64) ? FLAG_FLOAT : ((mk == MEM_F32) ? (FLAG_FLOAT | FLAG_F32) : 0);
             emit_node(OP_MEM_ST, fl, MEM_AUX(mk, 0), ga, WIRE_NONE, vw, 0);

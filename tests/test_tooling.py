@@ -77,6 +77,74 @@ def test_native_executable(td):
     return True
 
 
+def test_native_object(td):
+    if sys.platform != "linux" or os.uname().machine != "aarch64":
+        print("  [SKIP] native object emission requires Linux ARM64")
+        return True
+
+    sources = {
+        "library.c": """
+            #if __PIC__ == 2 && __pic__ == 2
+            int exported = 9;
+            #endif
+            int exported;
+            extern int external;
+            int extra(void);
+            static int hidden = 4;
+            static int table[] = {6, 7};
+            static int *cell = &table[1];
+            int *remote = &external;
+            int values[] = {[2] = 5, [0] = 4, [2] = 0};
+            int public_fn(int x) { return x + hidden; }
+            int (*callback)(int) = public_fn;
+            int drive(int n) {
+                static int visits = 2;
+                return public_fn(n) + callback(n) + exported + *cell +
+                       *remote + extra() + values[0] + values[2] + visits++;
+            }
+        """,
+        "data.c": "int external = 5;\nint extra(void) { return external; }\n",
+        "host.c": """
+            int drive(int);
+            extern int exported;
+            #ifdef OVERRIDE
+            int public_fn(int x) { return x * 10; }
+            int exported = 20;
+            #endif
+            int main(void) {
+            #ifdef OVERRIDE
+                return exported != 20 || drive(3) != 103;
+            #else
+                return exported != 9 || drive(3) != 46;
+            #endif
+            }
+        """,
+    }
+    for path, source in sources.items():
+        with open(os.path.join(td, path), "w") as f:
+            f.write(source)
+
+    shared = ["-L.", "-lcfobject", "-Wl,-rpath,$ORIGIN"]
+    for cmd in (
+        [CF, "-c", "library.c", "-fPIC", "-o", "library part.o"],
+        [CF, "-c", "data.c"],
+        ["cc", "-shared", "-Wl,-z,defs,-z,text", "-o", "libcfobject.so", "library part.o", "data.o"],
+        ["cc", "-o", "shared-host", "host.c", *shared],
+        ["./shared-host"],
+        ["cc", "-DOVERRIDE", "-o", "override-host", "host.c", *shared],
+        ["./override-host"],
+        ["ar", "rcs", "libcfobject.a", "library part.o", "data.o"],
+        ["cc", "-o", "archive-host", "host.c", "libcfobject.a"],
+        ["./archive-host"],
+    ):
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] object output {cmd}: {r.returncode} {r.stderr}")
+            return False
+    print("  [PASS] -c and -fPIC objects link and run in archives and shared libraries")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -85,6 +153,8 @@ def main():
     fails = 0
     with tempfile.TemporaryDirectory() as td:
         if not test_native_executable(td):
+            fails += 1
+        if not test_native_object(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

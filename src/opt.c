@@ -1199,7 +1199,7 @@ static uint32_t count_core_loops(const IPCore *c) {
 static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
-    if (!cal->is_defined || cal->local_mem_bytes > 0) return false;
+    if (!cal->is_defined || cal->local_mem_bytes > 0 || cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;
     bool has_call = false;
@@ -3391,7 +3391,7 @@ static void pass_outline_cold_exits(IPCore *core) {
 static bool pass_tail_accum_loop(uint32_t cid) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     IPCore *core = &g_cf.cores[cid];
-    if (!core->is_defined || core->local_mem_bytes > 0) return false;
+    if (!core->is_defined || core->local_mem_bytes > 0 || cf_preemptible_function(core)) return false;
     if (ty_is_float(core->ret_type) || (core->ret_type.base == TY_VOID && core->ret_type.ptr_depth == 0)) return false;
     if (core->num_params == 0 || core->num_params > 6 || core->num_locals + 1 >= MAX_LOCALS) return false;
 

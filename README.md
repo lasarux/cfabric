@@ -200,6 +200,16 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./a.out
 ```
 
+On Linux ARM64, `-c` before the source writes a position-independent ELF
+object. `-fPIC` defines `__PIC__` and `__pic__`. Use the system linker or
+archiver with the resulting objects.
+
+```sh
+./cfabric -c -fPIC library.c -o library.o
+cc -shared -o libexample.so library.o
+ar rcs libexample.a library.o
+```
+
 ### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
 ```sh
 make demo-tigr          # 1,067 lines of unmodified tigr -> tigr_demo.ppm

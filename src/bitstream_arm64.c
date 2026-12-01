@@ -9,6 +9,7 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum ArmFixKind {
@@ -39,18 +40,21 @@ static uint32_t s_lbl_off[MAX_LABELS];
 static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
-enum ArmExeAddrKind { EXE_DATA, EXE_STRING, EXE_CORE, EXE_EXTERN, EXE_ERRNO };
+enum ArmRelocKind {
+    RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN, RELOC_ERRNO,
+    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL
+};
 
 typedef struct {
     uint32_t offset;
     uint32_t target;
     uint8_t reg;
     uint8_t kind;
-} ArmExeAddr;
+} ArmReloc;
 
 /* At most one relocatable address per IR node, recorded in code order. */
-static ArmExeAddr s_exe_addrs[MAX_NODES];
-static uint32_t s_exe_addr_count;
+static ArmReloc s_relocs[MAX_NODES];
+static uint32_t s_reloc_count;
 
 static uint32_t arm64_add_fp_pool(uint64_t val) {
     for (uint32_t i = 0; i < s_fp_pool_cnt; i++) {
@@ -185,21 +189,35 @@ static void a_mov64_placeholder(uint32_t rd) {
     emit32(0xF2E00000u | rd);   /* movk rd, #0, lsl 48 */
 }
 
-static void a_exe_addr(uint32_t rd, enum ArmExeAddrKind kind, uint32_t target) {
-    if (kind == EXE_EXTERN && g_cf.externs[target].is_var &&
-        strcmp(g_cf.externs[target].name, "errno") == 0) kind = EXE_ERRNO;
-    ArmExeAddr addr = {s_off, target, (uint8_t)rd, (uint8_t)kind};
-    s_exe_addrs[s_exe_addr_count++] = addr;
+static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
+    if (kind == RELOC_EXTERN && g_cf.externs[target].is_var &&
+        strcmp(g_cf.externs[target].name, "errno") == 0) kind = RELOC_ERRNO;
+    s_relocs[s_reloc_count++] = (ArmReloc){s_off, target, (uint8_t)rd, (uint8_t)kind};
 
     /* Reserve the same instruction widths as the linker expressions below.
      * Internal branch and literal-pool displacements stay valid as written. */
+    if (kind == RELOC_CALL) {
+        emit32(0x94000000u); /* bl */
+        return;
+    }
     emit32(0x90000000u | rd);       /* adrp */
-    emit32((kind == EXE_EXTERN || kind == EXE_ERRNO ? 0xF9400000u : 0x91000000u) |
-           (rd << 5) | rd);        /* ldr or add */
-    if (kind == EXE_ERRNO) {
+    emit32(0x91000000u | (rd << 5) | rd); /* replaced by add or ldr */
+    if (kind == RELOC_ERRNO) {
         emit32(0xD53BD051u);       /* mrs x17, tpidr_el0 */
         emit32(0x8B110000u | (rd << 5) | rd); /* add rd, rd, x17 */
     }
+}
+
+static uint32_t global_id_at_offset(uint32_t offset) {
+    uint32_t lo = 0, hi = g_cf.global_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (g_cf.globals[mid].data_off <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!lo || g_cf.globals[lo - 1].data_off != offset)
+        cf_die(0, "ARM64 object: no global at offset %u", offset);
+    return lo - 1;
 }
 
 /* Add/subtract an arbitrary immediate.
@@ -521,6 +539,7 @@ static void emit_one_core_arm64(IPCore *core) {
     /* Reserve an epilogue label for OP_RET */
     s_epi_lbl = g_cf.label_count++;
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
+    bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
 
     /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
     uint32_t vararg_stack = 0;
@@ -1029,8 +1048,10 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
-            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-                a_exe_addr(rd, EXE_DATA, (uint32_t)n->imm);
+            if (object) {
+                a_reloc(rd, RELOC_GLOBAL, global_id_at_offset((uint32_t)n->imm));
+            } else if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+                a_reloc(rd, RELOC_DATA, (uint32_t)n->imm);
             } else {
                 uint64_t base = is_bm ? 0x41000000ULL
                                       : (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base;
@@ -1047,8 +1068,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov_imm64(16, 0x41001008ULL);
                 emit32(0xF9400000u | (16u << 5) | rd); /* ldr rd, [x16] */
                 a_add_imm(rd, rd, (uint32_t)n->imm);
-            } else if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-                a_exe_addr(rd, EXE_STRING, (uint32_t)n->imm);
+            } else if (g_cf.cli_flags & CLI_HOSTED) {
+                a_reloc(rd, RELOC_STRING, (uint32_t)n->imm);
             } else if (cf_link_active()) {
                 uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena +
                                 (uint64_t)g_cf.data_base +
@@ -1064,8 +1085,11 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_CORE_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
-            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-                a_exe_addr(rd, n->aux == 1 ? EXE_EXTERN : EXE_CORE, (uint32_t)n->imm);
+            if (g_cf.cli_flags & CLI_HOSTED) {
+                enum ArmRelocKind kind = RELOC_CORE;
+                if (n->aux == 1) kind = RELOC_EXTERN;
+                else if (cf_preemptible_function(&g_cf.cores[n->imm])) kind = RELOC_PUBLIC_CORE;
+                a_reloc(rd, kind, (uint32_t)n->imm);
             } else if (n->aux == 1) {
                 ExternFn *ef = &g_cf.externs[n->imm];
                 bool link = cf_link_active();
@@ -1298,8 +1322,12 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         case OP_CORE_CALL: {
-            add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
-            emit32(0x94000000u); /* bl #0 */
+            if (cf_preemptible_function(&g_cf.cores[n->imm])) {
+                a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
+            } else {
+                add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
+                emit32(0x94000000u); /* bl #0 */
+            }
             if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
             if (is_fp) {
                 uint32_t dd = dst_fp_reg(n, 0);
@@ -1320,7 +1348,9 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_EXTERN_CALL: {
             ExternFn *ef = &g_cf.externs[n->imm];
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-            if (cf_link_active()) {
+            if (g_cf.cli_flags & CLI_HOSTED) {
+                a_reloc(16, RELOC_EXTERN, (uint32_t)n->imm);
+            } else if (cf_link_active()) {
                 if (!ef->resolved_addr) {
                     ef->resolved_addr = cf_link_lookup(ef->name);
                     if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
@@ -1331,14 +1361,6 @@ static void emit_one_core_arm64(IPCore *core) {
                     cf_link_record_reloc(s_off, ef->name);
                     a_mov64_placeholder(16);
                 }
-                emit32(0xD63F0200u); /* blr x16 */
-                if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
-                if (is_fp) { uint32_t dd = dst_fp_reg(n, 0); a_fmov_reg(dd, 0, is_f32); store_fp_dst(n, dd); }
-                else if (n->reg != REG_NONE) { uint32_t rd = dst_int_reg(n, 8); a_mov_reg(rd, 0); store_int_dst(n, rd); }
-                break;
-            }
-            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-                a_exe_addr(16, EXE_EXTERN, (uint32_t)n->imm);
             } else {
                 if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
                 if (!ef->resolved_addr) {
@@ -1574,7 +1596,7 @@ void cf_bitstream_emit_arm64(void) {
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
-    s_exe_addr_count = 0;
+    s_reloc_count = 0;
 
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     uint32_t bm_main_bl = 0, bm_str_patch = 0;
@@ -1651,39 +1673,153 @@ void cf_bitstream_emit_arm64(void) {
     g_cf.jit_len = s_off;
 }
 
-static uint32_t write_exe_addr(FILE *out, const ArmExeAddr *addr) {
+static const char *object_global_name(uint32_t id, char local[32]) {
+    if (!g_cf.globals[id].is_static) return g_cf.globals[id].name;
+    snprintf(local, 32, ".Lcf_var_%u", id);
+    return local;
+}
+
+static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     unsigned rd = addr->reg;
-    if (addr->kind == EXE_EXTERN) {
-        const char *name = g_cf.externs[addr->target].name;
-        fprintf(out, "\tadrp x%u, :got:%s\n\tldr x%u, [x%u, :got_lo12:%s]\n",
-                rd, name, rd, rd, name);
-    } else if (addr->kind == EXE_ERRNO) {
+    unsigned id = addr->target;
+    if (addr->kind == RELOC_CALL) {
+        fprintf(out, "\tbl %s\n", g_cf.cores[id].name);
+        return 4;
+    }
+    if (addr->kind == RELOC_ERRNO) {
         fprintf(out, "\tadrp x%u, :gottprel:errno\n"
                      "\tldr x%u, [x%u, :gottprel_lo12:errno]\n"
                      "\tmrs x17, tpidr_el0\n\tadd x%u, x%u, x17\n",
                 rd, rd, rd, rd, rd);
         return 16;
+    }
+
+    char local[32];
+    const char *label;
+    uint32_t offset = 0;
+    bool got = true;
+    switch (addr->kind) {
+    case RELOC_EXTERN: label = g_cf.externs[id].name; break;
+    case RELOC_PUBLIC_CORE: label = g_cf.cores[id].name; break;
+    case RELOC_GLOBAL:
+        label = object_global_name(id, local);
+        got = !g_cf.globals[id].is_static;
+        break;
+    default:
+        label = addr->kind == RELOC_DATA ? ".Lcf_data" :
+                addr->kind == RELOC_STRING ? ".Lcf_strings" : ".Lcf_code";
+        offset = addr->kind == RELOC_CORE ? g_cf.cores[id].jit_offset : id;
+        got = false;
+        break;
+    }
+    if (got) {
+        fprintf(out, "\tadrp x%u, :got:%s\n\tldr x%u, [x%u, :got_lo12:%s]\n",
+                rd, label, rd, rd, label);
     } else {
-        const char *label = addr->kind == EXE_DATA ? ".Lcf_data" :
-                            addr->kind == EXE_STRING ? ".Lcf_strings" : ".Lcf_code";
-        uint32_t offset = addr->kind == EXE_CORE ? g_cf.cores[addr->target].jit_offset
-                                                 : addr->target;
         fprintf(out, "\tadrp x%u, %s+%u\n\tadd x%u, x%u, :lo12:%s+%u\n",
                 rd, label, offset, rd, rd, label, offset);
     }
     return 8;
 }
 
-void cf_arm64_write_exe_asm(FILE *out) {
-    fprintf(out, "\t.text\n\t.p2align 3\n.Lcf_code:\n"
-                 "\t.globl main\n\t.type main, %%function\n"
-                 "\t.set main, .Lcf_code+%u\n",
-            g_cf.cores[g_cf.main_core_id].jit_offset);
+static void write_pointer_init(FILE *out, const GlobalInit *init) {
+    char local[32];
+    unsigned id = init->sym_id;
+    const char *label;
+    int64_t addend = init->val;
+    switch (init->sym_kind) {
+    case INIT_CORE:
+        label = g_cf.cores[id].name;
+        if (g_cf.cores[id].is_static && g_cf.cores[id].is_defined) {
+            label = ".Lcf_code";
+            addend = g_cf.cores[id].jit_offset;
+        }
+        break;
+    case INIT_GLOBAL: label = object_global_name(cf_global_definition(id), local); break;
+    case INIT_EXTERN: label = g_cf.externs[id].name; break;
+    default: label = ".Lcf_strings"; break;
+    }
+    fprintf(out, "\t.xword %s%+lld\n", label, (long long)addend);
+}
+
+/* Preserve source order for writes to the same aligned word, including
+ * repeated designators. Every supported scalar fits in a single word. */
+static int compare_init_word(const void *ap, const void *bp) {
+    const GlobalInit *a = *(const GlobalInit *const *)ap;
+    const GlobalInit *b = *(const GlobalInit *const *)bp;
+    uint32_t wa = a->data_off / 8, wb = b->data_off / 8;
+    if (wa != wb) return wa < wb ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
+static bool write_object_globals(FILE *out) {
+    static const GlobalInit *ordered[MAX_GLOB_INITS];
+    static const uint8_t sizes[] = {1, 1, 2, 2, 4, 4, 8, 4, 8};
+    uint32_t count, next = 0;
+    const GlobalInit *inits = cf_global_initializers(&count);
+    for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
+    qsort(ordered, count, sizeof(ordered[0]), compare_init_word);
+
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        const GlobalVar *var = &g_cf.globals[i];
+        if (var->replacement) continue;
+        uint32_t off = var->data_off, end = off + var->byte_size;
+        char local[32];
+        const char *name = object_global_name(i, local);
+        fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : "\t.bss\n", out);
+        if (!var->is_static) fprintf(out, "\t.globl %s\n", name);
+        fprintf(out, "\t.balign %u\n\t.type %s, %%object\n%s:\n",
+                (unsigned)cf_type_align(var->type), name, name);
+
+        while (next < count && ordered[next]->data_off < end) {
+            uint32_t word = ordered[next]->data_off & ~7u;
+            uint32_t stop = word + 8 < end ? word + 8 : end;
+            if (off < word) {
+                fprintf(out, "\t.zero %u\n", word - off);
+                off = word;
+            }
+            uint8_t bytes[8] = {0};
+            const GlobalInit *pointer = NULL;
+            do {
+                const GlobalInit *init = ordered[next++];
+                uint32_t width = sizes[init->mem_kind];
+                if (init->data_off < off || width > stop - init->data_off) {
+                    fprintf(stderr, "cfabric: invalid initializer layout for '%s'\n", var->name);
+                    return false;
+                }
+                if (init->sym_kind == INIT_VALUE) {
+                    for (uint32_t b = 0; b < width; b++)
+                        bytes[init->data_off - off + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
+                    pointer = NULL;
+                } else {
+                    memset(bytes, 0, sizeof(bytes));
+                    pointer = init;
+                }
+            } while (next < count && ordered[next]->data_off < stop);
+            if (pointer) write_pointer_init(out, pointer);
+            else for (uint32_t b = 0; b < stop - off; b++) fprintf(out, "\t.byte %u\n", bytes[b]);
+            off = stop;
+        }
+        if (off < end) fprintf(out, "\t.zero %u\n", end - off);
+        fprintf(out, "\t.size %s, %u\n", name, var->byte_size);
+    }
+    return true;
+}
+
+bool cf_arm64_write_hosted_asm(FILE *out) {
+    bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    fputs("\t.text\n\t.p2align 3\n.Lcf_code:\n", out);
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        if (object ? (!core->is_defined || core->is_static) : (i != (uint32_t)g_cf.main_core_id)) continue;
+        fprintf(out, "\t.globl %s\n\t.type %s, %%function\n\t.set %s, .Lcf_code+%u\n",
+                core->name, core->name, core->name, core->jit_offset);
+    }
 
     uint32_t next_addr = 0;
     for (uint32_t off = 0; off < g_cf.jit_len;) {
-        if (next_addr < s_exe_addr_count && s_exe_addrs[next_addr].offset == off) {
-            off += write_exe_addr(out, &s_exe_addrs[next_addr++]);
+        if (next_addr < s_reloc_count && s_relocs[next_addr].offset == off) {
+            off += write_reloc(out, &s_relocs[next_addr++]);
         } else {
             uint32_t word;
             memcpy(&word, g_cf.jit_buf + off, sizeof(word));
@@ -1698,12 +1834,16 @@ void cf_arm64_write_exe_asm(FILE *out) {
         fprintf(out, "%u", (unsigned)(unsigned char)g_cf.str_pool[i]);
         if (i % 16 == 15 || i + 1 == g_cf.str_used) fputc('\n', out);
     }
-    fputs("\t.bss\n\t.p2align 4\n.Lcf_data:\n", out);
-    if (g_cf.data_used) fprintf(out, "\t.zero %u\n", g_cf.data_used);
-
-    if (g_cf.init_core_id >= 0) {
-        fprintf(out, "\t.section .init_array,\"aw\",%%init_array\n\t.p2align 3\n"
-                     "\t.xword .Lcf_code+%u\n", g_cf.cores[g_cf.init_core_id].jit_offset);
+    if (object) {
+        if (!write_object_globals(out)) return false;
+    } else {
+        fputs("\t.bss\n\t.p2align 4\n.Lcf_data:\n", out);
+        if (g_cf.data_used) fprintf(out, "\t.zero %u\n", g_cf.data_used);
+        if (g_cf.init_core_id >= 0) {
+            fprintf(out, "\t.section .init_array,\"aw\",%%init_array\n\t.p2align 3\n"
+                         "\t.xword .Lcf_code+%u\n", g_cf.cores[g_cf.init_core_id].jit_offset);
+        }
     }
     fputs("\t.section .note.GNU-stack,\"\",%progbits\n", out);
+    return true;
 }

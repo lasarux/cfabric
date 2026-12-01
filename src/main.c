@@ -10,10 +10,6 @@
  *   --stats           Print synthesis, optimization, compile & execution telemetry
  *   --verilog         Emit synthesizable Verilog-2001 HLS RTL (-o out.v or stdout)
  *   --bare-metal      Emit bootable bare-metal kernel (-o kernel.bin / kernel.elf)
- *   --exe             Emit a hosted executable (Linux ARM64)
- *   -o <path>         Output file path
- *   -I <dir>          Add local #include search directory
- *   -D NAME[=VAL]     Define preprocessor macro
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "cfabric.h"
@@ -80,6 +76,8 @@ static void print_usage(void) {
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
+        "  -c                     Emit a Linux ARM64 ELF object (default: <source>.o)\n"
+        "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
@@ -119,13 +117,14 @@ static int load_source(const char *path) {
 }
 
 #if defined(__linux__) && defined(__aarch64__)
-static int link_hosted_exe(char *assembly, char *output) {
-    char *args[] = {"cc", "-pie", "-x", "assembler", assembly, "-o", output,
-                    "-lm", "-ldl", NULL};
+static int assemble_hosted(char *assembly, char *output, bool object) {
+    char *args[] = {"cc", object ? "-c" : "-pie", "-x", "assembler", assembly,
+                    "-o", output, object ? NULL : "-lm", object ? NULL : "-ldl", NULL};
+    const char *action = object ? "assemble object" : "link executable";
     pid_t pid;
     int err = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
     if (err) {
-        fprintf(stderr, "cfabric: cannot run cc to link executable: %s\n", strerror(err));
+        fprintf(stderr, "cfabric: cannot run cc to %s: %s\n", action, strerror(err));
         return 1;
     }
 
@@ -135,14 +134,14 @@ static int link_hosted_exe(char *assembly, char *output) {
         waited = waitpid(pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
     if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "cfabric: native executable link failed\n");
+        fprintf(stderr, "cfabric: could not %s\n", action);
         return 1;
     }
     return 0;
 }
 
-static int write_hosted_exe(const char *input, const char *output) {
-    if (g_cf.main_core_id < 0 || strcmp(g_cf.cores[g_cf.main_core_id].name, "main") != 0) {
+static int write_hosted(const char *input, const char *output, bool object) {
+    if (!object && (g_cf.main_core_id < 0 || strcmp(g_cf.cores[g_cf.main_core_id].name, "main") != 0)) {
         g_cf.main_core_id = -1;
         for (uint32_t i = 0; i < g_cf.core_count; i++) {
             if (g_cf.cores[i].is_defined && strcmp(g_cf.cores[i].name, "main") == 0) {
@@ -181,11 +180,10 @@ static int write_hosted_exe(const char *input, const char *output) {
     int rc = 1;
     FILE *out = fopen(assembly, "w");
     if (out) {
-        cf_arm64_write_exe_asm(out);
-        int write_error = ferror(out);
+        bool write_error = !cf_arm64_write_hosted_asm(out) || ferror(out);
         if (fclose(out) != 0) write_error = 1;
         if (!write_error) {
-            rc = link_hosted_exe(assembly, binary);
+            rc = assemble_hosted(assembly, binary, object);
             if (rc == 0 && rename(binary, output) != 0) {
                 fprintf(stderr, "cfabric: cannot write '%s': %s\n", output, strerror(errno));
                 rc = 1;
@@ -305,7 +303,7 @@ int main(int argc, char **argv) {
             link_inputs[link_count++] = argv[i];
             continue;
         }
-        if (input_arg != NULL) {
+        if (input_arg != NULL && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
             prog_arg_start = i;
             break;
         }
@@ -317,6 +315,8 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--verilog") == 0)    { g_cf.cli_flags |= CLI_VERILOG;      continue; }
         if (strcmp(a, "--bare-metal") == 0) { g_cf.cli_flags |= CLI_BARE_METAL;   continue; }
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
+        if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
+        if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
             g_cf.target_arch = ARCH_ARM64; continue;
         }
@@ -360,6 +360,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(a, "-e") == 0 && i + 1 < argc) {
+            if (input_arg) cf_die(0, "-c expects a single input");
             g_cf.cli_flags |= CLI_INLINE_CODE;
             input_arg = argv[++i];
             continue;
@@ -393,6 +394,8 @@ int main(int argc, char **argv) {
             print_usage();
             return 0;
         }
+        if ((g_cf.cli_flags & CLI_HOSTED_OBJ) && a[0] == '-') cf_die(0, "unsupported option '%s'", a);
+        if (input_arg) cf_die(0, "-c expects a single input");
         input_arg = a;
     }
 
@@ -404,19 +407,36 @@ int main(int argc, char **argv) {
         out_path = argv[prog_arg_start + 1];
         prog_arg_start = argc;
     }
-    if (link_mode && (out_path || (g_cf.cli_flags & CLI_HOSTED_EXE))) {
+    if (link_mode && (out_path || (g_cf.cli_flags & CLI_HOSTED))) {
         cf_die(0, "--link does not write an output file");
     }
-    if (out_path && !special_output) g_cf.cli_flags |= CLI_HOSTED_EXE;
-    if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-        if (special_output) cf_die(0, "--exe cannot be combined with --wasm, --verilog or --bare-metal");
+    if (out_path && !special_output && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) g_cf.cli_flags |= CLI_HOSTED_EXE;
+    if ((g_cf.cli_flags & CLI_PIC) && !(g_cf.cli_flags & CLI_HOSTED)) cf_die(0, "-fPIC requires -c or executable output");
+    bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    const char *hosted_mode = object ? "-c" : "--exe";
 #if defined(__linux__) && defined(__aarch64__)
-        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "--exe requires the native ARM64 target");
-        if (g_cf.par_threads > 0 && !g_cf.par_unroll) cf_die(0, "--exe does not support --parallel");
+    char default_object[PATH_MAX];
+#endif
+    if (g_cf.cli_flags & CLI_HOSTED) {
+        if ((g_cf.cli_flags & CLI_HOSTED) == CLI_HOSTED) cf_die(0, "-c and --exe are mutually exclusive");
+        if (special_output) cf_die(0, "%s cannot be combined with --wasm, --verilog or --bare-metal", hosted_mode);
+#if defined(__linux__) && defined(__aarch64__)
+        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
+        if (g_cf.par_threads > 0 && !g_cf.par_unroll) cf_die(0, "%s does not support --parallel", hosted_mode);
         if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
-        if (!out_path) out_path = "a.out";
+        if (!out_path && input_arg && object) {
+            const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
+            const char *slash = strrchr(source_name, '/');
+            const char *name = slash ? slash + 1 : source_name;
+            const char *suffix = strrchr(name, '.');
+            size_t len = suffix && suffix != name ? (size_t)(suffix - name) : strlen(name);
+            if (len + sizeof(".o") > sizeof(default_object)) cf_die(0, "output path is too long");
+            snprintf(default_object, sizeof(default_object), "%.*s.o", (int)len, name);
+            out_path = default_object;
+        }
+        if (!out_path && !object) out_path = "a.out";
 #else
-        cf_die(0, "--exe is available on Linux ARM64 hosts");
+        cf_die(0, "%s is available on Linux ARM64 hosts", hosted_mode);
 #endif
     }
 
@@ -429,6 +449,7 @@ int main(int argc, char **argv) {
                         prog_arg_start < argc ? prog_arg_start : argc);
     }
     if (!input_arg) {
+        if (object) cf_die(0, "-c requires a C input");
         print_usage();
         return 1;
     }
@@ -453,12 +474,11 @@ int main(int argc, char **argv) {
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 
 #if defined(__linux__) && defined(__aarch64__)
-    if (g_cf.cli_flags & CLI_HOSTED_EXE) {
-        int rc = write_hosted_exe(input_arg, out_path);
-        if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS)) {
-            fprintf(stderr, "[CFabric executable] compile=%.1f us | code=%u B | out=%s\n",
-                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
-        }
+    if (g_cf.cli_flags & CLI_HOSTED) {
+        int rc = write_hosted(input_arg, out_path, object);
+        if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
+            fprintf(stderr, "[CFabric %s] compile=%.1f us | code=%u B | out=%s\n",
+                    object ? "object" : "executable", (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
         return rc;
     }
 #endif
