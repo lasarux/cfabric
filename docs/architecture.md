@@ -181,12 +181,10 @@ Doom's largest TU is a fraction of that.
 
 ## 8. Virtual headers
 
-`<...>` includes are resolved by `inject_virtual_header()` in `c_lexer.c`, not by
-opening a file: an include that is not recognised is **ignored**, and the compiler
-then fails only when the code uses something it would have declared (`undeclared
-identifier`, or `implicit declaration … add its header or a prototype`). That is
-deliberate -- there is no implicit-`int` fallback, because an implicit return type
-is silently wrong on LP64 -- but it means a missing declaration is a hard wall.
+Angle-bracket includes search `-I` directories before the virtual header table in
+`c_lexer.c`. Unknown names are ignored. Quoted includes look beside the including
+file first, then in the translation unit directory, the working directory, and
+the `-I` directories.
 
 Declared today:
 

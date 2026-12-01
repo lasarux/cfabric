@@ -101,9 +101,10 @@ static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
  * files are just read the old way -- slower, never wrong. */
 #define INC_CACHE_FILES 192
 #define INC_CACHE_ARENA (2u * 1024u * 1024u)
+#define INC_PATH_CAP 512
 
 typedef struct {
-    char     path[512];
+    char     path[INC_PATH_CAP];
     int64_t  mtime_ns;
     int64_t  size;
     uint32_t off;
@@ -652,8 +653,7 @@ static bool is_ident_char(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-/* Forward declaration for recursive #include "file.h" */
-static void preprocess_text(const char *src, int depth);
+static void preprocess_text(const char *src, int depth, CfStr dir);
 
 static const char *skip_quoted(const char *p, const char *end) {
     char quote = *p++;
@@ -1003,29 +1003,32 @@ static bool eval_pp_if_cond(CfStr condition, int line) {
     return pe_expr() != 0;
 }
 
-static void include_local_file(const char *fname, int depth, int line) {
-    if (depth >= MAX_INC_DEPTH) {
-        cf_die(line, "#include nesting depth exceeded (%d)", MAX_INC_DEPTH);
-    }
-    char path[512];
-    struct stat st;
-    bool found = false;
+static bool include_candidate(char path[INC_PATH_CAP], CfStr dir, CfStr name, struct stat *st) {
+    const char *sep = dir.len && dir.ptr[dir.len - 1] != '/' ? "/" : "";
+    int len = snprintf(path, INC_PATH_CAP, "%.*s%s%.*s", CF_STR_FMT(dir), sep, CF_STR_FMT(name));
+    return len >= 0 && len < INC_PATH_CAP && stat(path, st) == 0 && S_ISREG(st->st_mode);
+}
 
-    if (g_cf.base_dir[0] != '\0') {
-        snprintf(path, sizeof(path), "%s/%s", g_cf.base_dir, fname);
-        found = (stat(path, &st) == 0);
+static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
+    char path[INC_PATH_CAP];
+    struct stat st;
+    bool absolute = name.ptr[0] == '/';
+    bool found = false;
+    if (quoted && !absolute) {
+        CfStr root = cf_str_cstr(g_cf.base_dir);
+        found = dir.len && include_candidate(path, dir, name, &st);
+        if (!found && root.len && !cf_str_eq(dir, root))
+            found = include_candidate(path, root, name, &st);
     }
-    if (!found && stat(fname, &st) == 0) {
-        snprintf(path, sizeof(path), "%s", fname);
-        found = true;
-    }
-    for (uint32_t i = 0; !found && i < g_cf.inc_dir_count; i++) {
-        snprintf(path, sizeof(path), "%s/%s", g_cf.inc_dirs[i], fname);
-        found = (stat(path, &st) == 0);
-    }
-    if (!found) {
-        cf_die(line, "cannot open included file \"%s\"", fname);
-    }
+    if (!found && (quoted || absolute))
+        found = include_candidate(path, CF_STR_LIT(""), name, &st);
+    for (uint32_t i = 0; !absolute && !found && i < g_cf.inc_dir_count; i++)
+        found = include_candidate(path, cf_str_cstr(g_cf.inc_dirs[i]), name, &st);
+    if (!found) return false;
+    if (depth >= MAX_INC_DEPTH)
+        cf_die(line, "#include nesting depth exceeded (%d)", MAX_INC_DEPTH);
+    const char *slash = strrchr(path, '/');
+    CfStr child_dir = slash ? cf_str_between(path, slash == path ? slash + 1 : slash) : CF_STR_LIT("");
 
     /* A cached file is only trusted at the (mtime, size) it was read at. */
     int64_t mt   = inc_mtime_ns(&st);
@@ -1033,14 +1036,14 @@ static void include_local_file(const char *fname, int depth, int line) {
     for (uint32_t i = 0; i < s_inc_cache_count; i++) {
         const IncCacheFile *e = &s_inc_cache[i];
         if (e->mtime_ns == mt && e->size == size && strcmp(e->path, path) == 0) {
-            preprocess_text(s_inc_cache_arena + e->off, depth + 1);
-            return;
+            preprocess_text(s_inc_cache_arena + e->off, depth + 1, child_dir);
+            return true;
         }
     }
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        cf_die(line, "cannot open included file \"%s\"", fname);
+        cf_die(line, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
     }
     char *dst = s_inc_bufs[depth];
     bool cached = size >= 0 && size < (int64_t)INC_BUF_SIZE &&
@@ -1055,7 +1058,7 @@ static void include_local_file(const char *fname, int depth, int line) {
         char extra;
         if (read(fd, &extra, 1) > 0) {
             close(fd);
-            cf_die(line, "included file \"%s\" exceeds %d bytes", fname, INC_BUF_SIZE - 1);
+            cf_die(line, "included file \"%.*s\" exceeds %d bytes", CF_STR_FMT(name), INC_BUF_SIZE - 1);
         }
     }
     close(fd);
@@ -1071,7 +1074,8 @@ static void include_local_file(const char *fname, int depth, int line) {
         e->off      = s_inc_cache_used;
         s_inc_cache_used += (uint32_t)n + 1u;
     }
-    preprocess_text(dst, depth + 1);
+    preprocess_text(dst, depth + 1, child_dir);
+    return true;
 }
 
 static void append_line_text(char *buf, size_t *len, CfStr text, int line) {
@@ -1166,7 +1170,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
     return text;
 }
 
-static void preprocess_text(const char *src, int depth) {
+static void preprocess_text(const char *src, int depth, CfStr dir) {
     const char *p = src;
     int line = 1;
     int cond_stack[32];
@@ -1308,21 +1312,18 @@ static void preprocess_text(const char *src, int depth) {
                 while (q < end && is_ident_char(*q)) q++;
                 undef_macro(cf_str_clip(cf_str_between(id, q), sizeof(s_macros[0].name)));
             } else if (active && cf_str_eq(directive, CF_STR_LIT("include"))) {
-                if (q < end && *q == '<') {
-                    q++;
-                    const char *st = q;
-                    while (q < end && *q != '>') q++;
-                    inject_virtual_header(cf_str_between(st, q));
-                } else if (q < end && *q == '"') {
-                    q++;
-                    const char *st = q;
-                    while (q < end && *q != '"') q++;
-                    char fname[256];
-                    cf_str_terminate(fname, cf_str_clip(cf_str_between(st, q), sizeof(fname) - 1));
-                    include_local_file(fname, depth, line - 1);
-                } else {
+                bool quoted = q < end && *q == '"';
+                if (!quoted && (q == end || *q != '<'))
                     cf_die(line, "#include expects \"file\" or <file> "
                                  "(computed includes are not supported)");
+                char delimiter = quoted ? '"' : '>';
+                const char *start = ++q;
+                while (q < end && *q != delimiter) q++;
+                if (q == start || q == end) cf_die(line - 1, "invalid #include header name");
+                CfStr name = cf_str_between(start, q);
+                if (!include_file(name, dir, quoted, depth, line - 1)) {
+                    if (quoted) cf_die(line - 1, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
+                    inject_virtual_header(name);
                 }
             } else if (active && cf_str_eq(directive, CF_STR_LIT("error"))) {
                 /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
@@ -1507,7 +1508,7 @@ void cf_lex_and_preprocess(const char *src) {
     }
 
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
-    preprocess_text(src, 0);
+    preprocess_text(src, 0, cf_str_cstr(g_cf.base_dir));
     if (getenv("CF_JIT_TRACE")) {
         fprintf(stderr, "[step] pp done, pp_len=%u\n", (unsigned)s_pp_out_pos);
     }

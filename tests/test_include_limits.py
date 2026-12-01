@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#include size limits: no silent truncation.
+"""#include lookup and size limits.
 
 CFabric reads included files into a fixed buffer (256 KB as of the 64 KB
 truncation fix). A header larger than the buffer must be rejected with a clear
@@ -38,13 +38,12 @@ def run(args, cwd=ROOT):
 
 
 def main():
-    print("\n=== Preprocessor include limits ===")
+    print("\n=== Preprocessor include lookup and limits ===")
     if not os.path.exists(CF):
         print("  [SKIP] cfabric binary not built")
         return 0
     fails = 0
     with tempfile.TemporaryDirectory() as td:
-        out = os.path.join(td, "prog")
         inc = os.path.join(td, "inc")
         os.makedirs(inc)
 
@@ -81,24 +80,25 @@ def main():
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
 
-        # 3. Nested includes still work (depth > 1).
-        a = os.path.join(inc, "a.h")
-        b = os.path.join(inc, "b.h")
-        open(a, "w").write('#include "b.h"\n#define A_VAL (B_VAL + 1)\n')
-        open(b, "w").write("#define B_VAL 41\n")
+        # 3. An angled project header finds its quoted sibling on both passes.
+        sub = os.path.join(inc, "sub")
+        os.mkdir(sub)
+        for directory, value in ((td, 1), (inc, 2), (sub, 41)):
+            with open(os.path.join(directory, "b.h"), "w") as f:
+                f.write(f"#define B_VAL {value}\n")
+        with open(os.path.join(sub, "a.h"), "w") as f:
+            f.write('#include "b.h"\n#define A_VAL (B_VAL + 1)\n')
         src3 = os.path.join(td, "main3.c")
         with open(src3, "w") as f:
-            f.write('#include "a.h"\n'
+            f.write("#include <sub/a.h>\n#undef B_VAL\n#include <sub/a.h>\n"
                     "#include <stdio.h>\n"
                     'int main(void) { printf("%d\\n", A_VAL); return 0; }\n')
         r = run([CF, "-I", inc, src3])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
-        print(f"  [{'PASS' if ok else 'FAIL'}] nested include still resolves")
+        print(f"  [{'PASS' if ok else 'FAIL'}] angled include resolves its quoted sibling")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
-
-        _ = out
     if fails:
         print(f"\n{fails} include-limit test(s) FAILED")
         return 1
