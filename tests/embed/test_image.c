@@ -1047,6 +1047,98 @@ static void test_narrow(void) {
     unload(&m);
 }
 
+/* ---- Arguments on the stack ------------------------------------------------------- */
+
+#define STACKED_PARAMS \
+    int a, int b, int c, int d, int e, int f, int g, int h, double p, double q, double r, double s, double t, \
+    double u, double v, double w, signed char sc, unsigned short us, float fl, short ss, unsigned char uc, int i
+#define STACKED_ARGS 1, 2, 3, 4, 5, 6, 7, 8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, -3, 500, 2.5f, -12, 200, 11
+#define STACKED_SUM \
+    long long sum = a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h; \
+    sum = sum * 31 + (long long)(p + 2 * q + 3 * r + 4 * s + 5 * t + 6 * u + 7 * v + 8 * w); \
+    sum = sum * 31 + sc; \
+    sum = sum * 31 + us; \
+    sum = sum * 31 + (long long)(fl * 2); \
+    sum = sum * 31 + ss; \
+    sum = sum * 31 + uc; \
+    sum = sum * 31 + i;
+#define STRINGIFY_STACKED(...) #__VA_ARGS__
+#define STACKED_SOURCE(...) STRINGIFY_STACKED(__VA_ARGS__)
+
+static long long host_stacked(STACKED_PARAMS) {
+    STACKED_SUM
+    return sum;
+}
+
+static long long host_stacked_va(STACKED_PARAMS, ...) {
+    va_list ap;
+    va_start(ap, i);
+    STACKED_SUM
+    sum = sum * 31 + va_arg(ap, int);
+    sum = sum * 31 + (long long)(va_arg(ap, double) * 4);
+    sum = sum * 31 + va_arg(ap, long long);
+    va_end(ap);
+    return sum;
+}
+
+static const HostSymbol s_stacked_symbols[] = {
+    { "host_stacked", (void *)host_stacked },
+    { "host_stacked_va", (void *)host_stacked_va },
+};
+
+static void *resolve_stacked(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_stacked_symbols) / sizeof(s_stacked_symbols[0]); i++)
+        if (!strcmp(s_stacked_symbols[i].name, name)) return s_stacked_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+static const char s_stacked[] =
+    "#include <stdarg.h>\n"
+    "extern long long host_stacked(" STACKED_SOURCE(STACKED_PARAMS) ");\n"
+    "extern long long host_stacked_va(" STACKED_SOURCE(STACKED_PARAMS) ", ...);\n"
+    "long long stacked(" STACKED_SOURCE(STACKED_PARAMS) ") { " STACKED_SOURCE(STACKED_SUM) " return sum; }\n"
+    "long long stacked_va(" STACKED_SOURCE(STACKED_PARAMS) ", ...) {\n"
+    "    va_list ap;\n"
+    "    va_start(ap, i);\n"
+    "    " STACKED_SOURCE(STACKED_SUM) "\n"
+    "    sum = sum * 31 + va_arg(ap, int);\n"
+    "    sum = sum * 31 + (long long)(va_arg(ap, double) * 4);\n"
+    "    sum = sum * 31 + va_arg(ap, long long);\n"
+    "    va_end(ap);\n"
+    "    return sum;\n"
+    "}\n"
+    "long long call_stacked(void) { return host_stacked(" STACKED_SOURCE(STACKED_ARGS) "); }\n"
+    "long long call_stacked_va(void) { return host_stacked_va(" STACKED_SOURCE(STACKED_ARGS) ", -7, 0.75, 1LL << 40); }\n";
+
+/* Scalars past the argument registers, which Darwin arm64 packs by size. */
+static void test_stacked(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_stacked, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"stacked image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_stacked;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"stacked image maps");
+        cf_image_free(image);
+        return;
+    }
+    long long expected = host_stacked(STACKED_ARGS);
+    long long expected_va = host_stacked_va(STACKED_ARGS, -7, 0.75, 1LL << 40);
+    CHECK_EQ_INT(SYM(&m, long long (*)(STACKED_PARAMS), "stacked")(STACKED_ARGS), expected);
+    CHECK_EQ_INT(SYM(&m, long long (*)(STACKED_PARAMS, ...), "stacked_va")(STACKED_ARGS, -7, 0.75, 1LL << 40),
+                 expected_va);
+    CHECK_EQ_INT(SYM(&m, long long (*)(void), "call_stacked")(), expected);
+    CHECK_EQ_INT(SYM(&m, long long (*)(void), "call_stacked_va")(), expected_va);
+    unload(&m);
+}
+
 /* ---- Implementation-defined types (types.h) ---------------------------------------- */
 
 #define TYPES_SYMBOL(name) { "host_" #name, (void *)host_##name },
@@ -3690,6 +3782,8 @@ int main(int argc, char **argv) {
     test_shapes();
     printf("narrow\n");
     test_narrow();
+    printf("stacked\n");
+    test_stacked();
     printf("types\n");
     test_types();
     printf("wide\n");
