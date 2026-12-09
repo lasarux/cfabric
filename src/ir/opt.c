@@ -656,6 +656,8 @@ typedef struct {
     uint16_t vn_wire[48];
 } DomSnap;
 
+static CF_SCRATCH(uint32_t, s_flop_epoch, MAX_LOCALS);
+
 static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) {
     uint32_t bb_start = start;
 
@@ -769,9 +771,9 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
      * epoch does not match cur_epoch is empty.  The old per-label 512-entry
      * clear was O(labels * MAX_LOCALS) and dominated this pass on programs
      * with many basic blocks. */
-    uint32_t flop_epoch[MAX_LOCALS];
+    uint32_t *flop_epoch = s_flop_epoch;
     uint32_t cur_epoch = 1;
-    memset(flop_epoch, 0, sizeof(flop_epoch));
+    memset(flop_epoch, 0, MAX_LOCALS * sizeof(*flop_epoch));
 
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
@@ -8306,6 +8308,7 @@ const CfScratch cf_scratch_opt[] = {
     CF_SCRATCH_ENTRY(s_opt_lbl_pos),
     CF_SCRATCH_ENTRY(s_min_branch_pos),
     CF_SCRATCH_ENTRY(s_val_width),
+    CF_SCRATCH_ENTRY(s_flop_epoch),
     CF_SCRATCH_ENTRY(s_dsp_uses),
     CF_SCRATCH_ENTRY(s_dce_wr_next),
     CF_SCRATCH_ENTRY(s_dce_stack),
