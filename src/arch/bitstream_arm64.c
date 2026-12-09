@@ -493,6 +493,42 @@ static void store_int_dst(const Node *n, uint32_t r) {
     }
 }
 
+/* Works in x16, with the modifier in x17.  An authentication checks its
+ * result as arm64e code without FEAT_FPAC does: a failed one leaves bits
+ * that stripping clears, and traps with BRK #0xc470 + key. */
+static void emit_arm64_ptrauth(const Node *n) {
+    uint32_t operation = (uint32_t)n->imm & 15u, key = ((uint32_t)n->imm >> 4) & 3u;
+    uint32_t strip = (key < 2 ? 0xDAC143E0u : 0xDAC147E0u); /* xpaci / xpacd */
+    if (n->in1 != WIRE_NONE) {
+        uint32_t modifier = load_int_op(n->in1, 17);
+        if (modifier != 17) a_mov_reg(17, modifier);
+    }
+    uint32_t value = load_int_op(n->in0, 16);
+    if (value != 16) a_mov_reg(16, value);
+    switch (operation) {
+    case PTRAUTH_SIGN:
+        emit32(0xDAC10000u | (key << 10) | (17u << 5) | 16u); /* pac{ia,ib,da,db} x16, x17 */
+        break;
+    case PTRAUTH_AUTH:
+        emit32(0xDAC11000u | (key << 10) | (17u << 5) | 16u); /* aut{ia,ib,da,db} x16, x17 */
+        emit32(0xAA1003F1u);                                  /* mov x17, x16 */
+        emit32(strip | 17u);                                  /* xpac x17 */
+        emit32(0xEB11021Fu);                                  /* cmp x16, x17 */
+        emit32(0x54000040u);                                  /* b.eq 1f */
+        emit32(0xD4200000u | ((0xC470u + key) << 5));         /* brk #0xc470 + key */
+        break;                                                /* 1: */
+    case PTRAUTH_STRIP:
+        emit32(strip | 16u);
+        break;
+    case PTRAUTH_SIGN_GENERIC:
+        emit32(0x9AC03000u | (17u << 16) | (16u << 5) | 16u); /* pacga x16, x16, x17 */
+        break;
+    }
+    uint32_t rd = dst_int_reg(n, 16);
+    if (rd != 16) a_mov_reg(rd, 16);
+    store_int_dst(n, rd);
+}
+
 static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
     return (n->reg == REG_SPILLED) ? scratch_d : (uint32_t)REG_FP_NUM(n->reg);
 }
@@ -1727,7 +1763,7 @@ static void emit_one_core_arm64(IPCore *core) {
         if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
             op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
             op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_RET ||
-            op == OP_ATOMIC_CAS || op == OP_TLS_ADDR ||
+            op == OP_ATOMIC_CAS || op == OP_TLS_ADDR || op == OP_ARM64_PTRAUTH ||
             op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
             op == OP_MUX_CMP_IMM || op == OP_MUX_TST1) {
             s_flag_wire = -1;
@@ -3273,6 +3309,9 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_ARM64_PTRAUTH:
+            emit_arm64_ptrauth(n);
+            break;
         case OP_COMPILER_BARRIER:
             break;
         case OP_BREAKPOINT:

@@ -2184,6 +2184,24 @@ static const char *lex_wide_strings(const char *p, uint32_t *line_io, Encoding e
     return p;
 }
 
+/* Clang's __has_feature, true for pointer authentication where images
+ * have it, with the macros arm64e code tests. */
+static void define_features(void) {
+    static const CfStr feature[] = { CF_STR_INIT("x") };
+    cf_pp_define_macro(CF_STR_LIT("__has_feature"), CF_STR_LIT("__cf_feature_ ## x"), feature, 1, false, true);
+#ifdef CF_EMBED
+    if (g_cf.target_arch == ARCH_ARM64 && cf_embed_arm64_ptrauth()) {
+        DEFINE_MACRO("__cf_feature_ptrauth_intrinsics", "1");
+        DEFINE_MACRO("__cf_feature_ptrauth_calls", "1");
+        DEFINE_MACRO("__cf_feature_ptrauth_returns", "1");
+        DEFINE_MACRO("__arm64e__", "1");
+        DEFINE_MACRO("__PTRAUTH__", "1");
+        DEFINE_MACRO("__PTRAUTH_INTRINSICS__", "1");
+        DEFINE_MACRO("__ptrauth_abi_version__", "0");
+    }
+#endif
+}
+
 /* GCC's generic atomic builtins, which pass values through pointers, in
  * terms of the _n ones. */
 static void define_generic_atomics(void) {
@@ -2315,6 +2333,7 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
     DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
     DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
     define_generic_atomics();
+    define_features();
     if (g_cf.target_arch == ARCH_ARM64) {
         DEFINE_MACRO("__aarch64__", "1");
     } else if (g_cf.target_arch == ARCH_RV64) {

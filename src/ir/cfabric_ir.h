@@ -548,6 +548,7 @@ enum NetOp {
                        * Arithmetic/conversions write a 16-byte result slot in
                        * in2; comparisons/truth/conversions to scalars produce
                        * the node's own result wire. */
+    OP_ARM64_PTRAUTH, /* in0 = value, in1 = modifier, imm = PtrauthOperation | key << 4 */
     OP_COUNT
 };
 
@@ -573,8 +574,11 @@ enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
     return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT ||
-           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG;
+           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG || op == OP_ARM64_PTRAUTH;
 }
+
+/* Pointer authentication; an authentication failure traps as arm64e's does. */
+enum PtrauthOperation { PTRAUTH_SIGN, PTRAUTH_AUTH, PTRAUTH_STRIP, PTRAUTH_SIGN_GENERIC };
 
 static inline bool cf_mem_is_volatile(const Node *node) {
     return (node->op == OP_MEM_LD || node->op == OP_MEM_ST) && (node->aux & MEM_AUX_VOLATILE);

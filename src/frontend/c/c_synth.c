@@ -878,6 +878,8 @@ static CType usual_arith_type(CType a, CType b) {
 
 static uint32_t parse_sizeof(void);
 static int binop_prec(uint16_t kind);
+static bool ptrauth_enabled(void);
+static uint64_t ptrauth_string_discriminator(uint32_t line);
 
 static long double token_float_value(const Token *token) {
     if (token->len == TOKEN_FLOAT128) {
@@ -1012,6 +1014,14 @@ static ConstInt parse_const_primary(bool evaluate) {
     }
     case TOK_IDENT: {
         CfStr name = tok_name(t);
+        if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_string_discriminator"))) {
+            cf_token_pos++;
+            if (!ptrauth_enabled()) cf_die((int)cur_line(), "'%.*s' requires pointer authentication", CF_STR_FMT(name));
+            expect_tok(TOK_LPAREN, "'(' after the string discriminator builtin");
+            uint64_t discriminator = ptrauth_string_discriminator(cur_line());
+            expect_tok(TOK_RPAREN, "')' after the string discriminator");
+            return int_constant((int64_t)discriminator, make_type(TY_U64));
+        }
         if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof"))) {
             cf_token_pos++;
             expect_tok(TOK_LPAREN, "'(' after offsetof");
@@ -2477,6 +2487,148 @@ typedef struct {
     uint8_t form;
 } AtomicBuiltin;
 
+/* ---- Pointer authentication builtins (arm64e) ---------------------------- */
+
+static bool ptrauth_enabled(void) {
+#ifdef CF_EMBED
+    return g_cf.target_arch == ARCH_ARM64 && cf_embed_arm64_ptrauth();
+#else
+    return false;
+#endif
+}
+
+static uint64_t siphash_rotate(uint64_t x, unsigned bits) {
+    return (x << bits) | (x >> (64 - bits));
+}
+
+static void siphash_round(uint64_t v[4]) {
+    v[0] += v[1]; v[1] = siphash_rotate(v[1], 13); v[1] ^= v[0]; v[0] = siphash_rotate(v[0], 32);
+    v[2] += v[3]; v[3] = siphash_rotate(v[3], 16); v[3] ^= v[2];
+    v[0] += v[3]; v[3] = siphash_rotate(v[3], 21); v[3] ^= v[0];
+    v[2] += v[1]; v[1] = siphash_rotate(v[1], 17); v[1] ^= v[2]; v[2] = siphash_rotate(v[2], 32);
+}
+
+/* SipHash-2-4 of `bytes`, under the key LLVM uses for its stable
+ * discriminators. */
+static uint64_t ptrauth_siphash(const uint8_t *bytes, size_t length) {
+    static const uint8_t key[16] = { 0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79,
+                                     0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4 };
+    uint64_t k0 = 0, k1 = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        k0 |= (uint64_t)key[i] << (8 * i);
+        k1 |= (uint64_t)key[8 + i] << (8 * i);
+    }
+    uint64_t v[4] = { k0 ^ UINT64_C(0x736f6d6570736575), k1 ^ UINT64_C(0x646f72616e646f6d),
+                      k0 ^ UINT64_C(0x6c7967656e657261), k1 ^ UINT64_C(0x7465646279746573) };
+    size_t whole = length & ~(size_t)7;
+    for (size_t i = 0; i <= whole; i += 8) {
+        uint64_t m = 0;
+        if (i < whole) {
+            for (unsigned j = 0; j < 8; j++) m |= (uint64_t)bytes[i + j] << (8 * j);
+        } else {
+            m = (uint64_t)(length & 0xFF) << 56;
+            for (size_t j = 0; j < (length & 7); j++) m |= (uint64_t)bytes[i + j] << (8 * j);
+        }
+        v[3] ^= m;
+        siphash_round(v);
+        siphash_round(v);
+        v[0] ^= m;
+    }
+    v[2] ^= 0xFF;
+    for (unsigned i = 0; i < 4; i++) siphash_round(v);
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
+/* As clang's __builtin_ptrauth_string_discriminator: never zero, and fits
+ * a blend. */
+static uint64_t ptrauth_string_discriminator(uint32_t line) {
+    const Token *string = cur_tok();
+    if (string->kind != TOK_STR) cf_die((int)line, "string discriminator requires a string literal");
+    cf_token_pos++;
+    uint64_t hash = ptrauth_siphash((const uint8_t *)g_cf.str_pool + string_pool_offset(string), string->len);
+    return hash % 0xFFFF + 1;
+}
+
+static int ptrauth_key_argument(uint32_t line) {
+    int64_t key = cf_parse_const_expr();
+    if (key < 0 || key > 3) cf_die((int)line, "invalid pointer authentication key");
+    return (int)key;
+}
+
+static ExprVal ptrauth_pointer(uint32_t line) {
+    ExprVal value = synth_assign();
+    if (!value.type.ptr_depth && !value.type.fn_sig)
+        cf_die((int)line, "pointer authentication requires a pointer");
+    return value;
+}
+
+/* A discriminator or other extra data: a pointer or an integer. */
+static uint16_t ptrauth_extra_data(uint32_t line) {
+    ExprVal value = synth_assign();
+    if (value.type.is_array || ty_is_struct(value.type) || ty_is_float(value.type) || ty_is_quad(value.type))
+        cf_die((int)line, "pointer authentication data must be a pointer or an integer");
+    return coerce_wire(value.wire, value.type, make_type(TY_U64));
+}
+
+static uint16_t emit_ptrauth(enum PtrauthOperation operation, int key, uint16_t value, uint16_t modifier) {
+    return emit_node(OP_ARM64_PTRAUTH, 0, 0, value, modifier, WIRE_NONE, (int32_t)operation | key << 4);
+}
+
+static ExprVal synth_ptrauth_builtin(CfStr name, uint32_t line) {
+    if (!ptrauth_enabled()) cf_die((int)line, "'%.*s' requires pointer authentication", CF_STR_FMT(name));
+    ExprVal result;
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_strip"))) {
+        result = ptrauth_pointer(line);
+        expect_tok(TOK_COMMA, "',' before the key");
+        result.wire = emit_ptrauth(PTRAUTH_STRIP, ptrauth_key_argument(line), result.wire, WIRE_NONE);
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_sign_unauthenticated")) ||
+               cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_sign_constant"))) {
+        result = ptrauth_pointer(line);
+        expect_tok(TOK_COMMA, "',' before the key");
+        int key = ptrauth_key_argument(line);
+        expect_tok(TOK_COMMA, "',' before the discriminator");
+        result.wire = emit_ptrauth(PTRAUTH_SIGN, key, result.wire, ptrauth_extra_data(line));
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_auth"))) {
+        result = ptrauth_pointer(line);
+        expect_tok(TOK_COMMA, "',' before the key");
+        int key = ptrauth_key_argument(line);
+        expect_tok(TOK_COMMA, "',' before the discriminator");
+        result.wire = emit_ptrauth(PTRAUTH_AUTH, key, result.wire, ptrauth_extra_data(line));
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_auth_and_resign"))) {
+        result = ptrauth_pointer(line);
+        expect_tok(TOK_COMMA, "',' before the old key");
+        int old_key = ptrauth_key_argument(line);
+        expect_tok(TOK_COMMA, "',' before the old discriminator");
+        uint16_t old_data = ptrauth_extra_data(line);
+        expect_tok(TOK_COMMA, "',' before the new key");
+        int new_key = ptrauth_key_argument(line);
+        expect_tok(TOK_COMMA, "',' before the new discriminator");
+        uint16_t new_data = ptrauth_extra_data(line);
+        uint16_t authenticated = emit_ptrauth(PTRAUTH_AUTH, old_key, result.wire, old_data);
+        result.wire = emit_ptrauth(PTRAUTH_SIGN, new_key, authenticated, new_data);
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_blend_discriminator"))) {
+        uint16_t pointer = ptrauth_extra_data(line);
+        expect_tok(TOK_COMMA, "',' before the integer");
+        uint16_t integer = ptrauth_extra_data(line);
+        uint16_t low = emit_node(OP_AND, FLAG_PURE, 0, pointer, emit_const_int(INT64_C(0x0000FFFFFFFFFFFF)),
+                                 WIRE_NONE, 0);
+        uint16_t high = emit_node(OP_AND, FLAG_PURE, 0, integer, emit_const_int(0xFFFF), WIRE_NONE, 0);
+        high = emit_node(OP_SHL, FLAG_PURE, 0, high, emit_const_int(48), WIRE_NONE, 0);
+        result = (ExprVal){emit_node(OP_OR, FLAG_PURE, 0, low, high, WIRE_NONE, 0), make_type(TY_U64)};
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_sign_generic_data"))) {
+        uint16_t value = ptrauth_extra_data(line);
+        expect_tok(TOK_COMMA, "',' before the data");
+        uint16_t data = ptrauth_extra_data(line);
+        result = (ExprVal){emit_ptrauth(PTRAUTH_SIGN_GENERIC, 0, value, data), make_type(TY_U64)};
+    } else if (cf_str_eq(name, CF_STR_LIT("__builtin_ptrauth_string_discriminator"))) {
+        result = (ExprVal){emit_const_int((int64_t)ptrauth_string_discriminator(line)), make_type(TY_U64)};
+    } else {
+        cf_die((int)line, "unsupported pointer authentication builtin '%.*s'", CF_STR_FMT(name));
+    }
+    expect_tok(TOK_RPAREN, "')' after pointer authentication builtin");
+    return result;
+}
+
 static const AtomicBuiltin s_atomic_builtins[] = {
     { "__atomic_add_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_ADD, ATOMIC_FORM_NEW },
     { "__atomic_sub_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_SUB, ATOMIC_FORM_NEW },
@@ -2684,6 +2836,8 @@ static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_
         uint16_t address = emit_node(OP_ALLOCA, 0, 0, size, WIRE_NONE, WIRE_NONE, 0);
         return (ExprVal){address, addr_of_type(make_type(TY_VOID))};
     }
+
+    if (name.len > 18 && !memcmp(name.ptr, "__builtin_ptrauth_", 18)) return synth_ptrauth_builtin(name, line);
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))

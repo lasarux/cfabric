@@ -1659,6 +1659,220 @@ static void test_implicit_imports(void) {
     unload(&m);
 }
 
+/* ---- <ptrauth.h> ---------------------------------------------------------------- */
+
+static const char s_ptrauth[] =
+    "#include <ptrauth.h>\n"
+    "#include <stddef.h>\n"
+    "#define KEYED(name, key) \\\n"
+    "    void *sign_##name(void *p, size_t d) { return ptrauth_sign_unauthenticated(p, key, d); }\\\n"
+    "    void *auth_##name(void *p, size_t d) { return ptrauth_auth_data(p, key, d); }\\\n"
+    "    void *strip_##name(void *p) { return ptrauth_strip(p, key); }\n"
+    "KEYED(ia, ptrauth_key_asia)\n"
+    "KEYED(ib, ptrauth_key_process_dependent_code)\n"
+    "KEYED(da, ptrauth_key_asda)\n"
+    "KEYED(db, ptrauth_key_process_dependent_data)\n"
+    "size_t blend(void *p, unsigned v) { return ptrauth_blend_discriminator(p, v); }\n"
+    "size_t string_discriminator(void) { return ptrauth_string_discriminator(\"frida\"); }\n"
+    "#if __has_feature(ptrauth_intrinsics)\n"
+    "static const size_t s_constant = ptrauth_string_discriminator(\"cmodule\");\n"
+    "#else\n"
+    "static const size_t s_constant = 0;\n"
+    "#endif\n"
+    "size_t constant_discriminator(void) { return s_constant; }\n"
+    "size_t generic(size_t a, size_t b) { return ptrauth_sign_generic_data(a, b); }\n"
+    "void *resign(void *p, size_t d) { return ptrauth_auth_and_resign(p, ptrauth_key_asia, d, ptrauth_key_asib, d + 1); }\n"
+    "typedef int (*binary_fn)(int, int);\n"
+    "static int add(int a, int b) { return a + b; }\n"
+    "binary_fn signed_add(void) {\n"
+    "    void *plain = ptrauth_strip((void *)add, ptrauth_key_function_pointer);\n"
+    "    return (binary_fn)ptrauth_sign_unauthenticated(plain, ptrauth_key_function_pointer, 0);\n"
+    "}\n"
+    "binary_fn plain_add(void) { return (binary_fn)ptrauth_strip((void *)add, ptrauth_key_function_pointer); }\n"
+    "int call_signed(binary_fn f) { return f(20, 22); }\n"
+    "binary_fn authenticate_function(binary_fn f, size_t d) { return ptrauth_auth_function(f, ptrauth_key_asia, d); }\n"
+    "int features(void) {\n"
+    "    int r = 0;\n"
+    "#if __has_feature(ptrauth_intrinsics)\n"
+    "    r |= 1;\n"
+    "#endif\n"
+    "#if __has_feature(ptrauth_calls)\n"
+    "    r |= 2;\n"
+    "#endif\n"
+    "#ifdef __arm64e__\n"
+    "    r |= 4;\n"
+    "#endif\n"
+    "#if defined(__PTRAUTH__) && defined(__PTRAUTH_INTRINSICS__)\n"
+    "    r |= 8;\n"
+    "#endif\n"
+    "    return r;\n"
+    "}\n";
+
+typedef void *(*PtrauthKeyed)(void *, size_t);
+typedef int (*PtrauthBinary)(int, int);
+
+static int load_ptrauth(Mapped *m, unsigned flags) {
+    char *error = NULL;
+    CfImage *image = compile_with_flags(s_ptrauth, flags, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        return -1;
+    }
+    s_imports[0] = '\0';
+    s_resolve = resolve_recording;
+    int mapped = map_image(image, m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        cf_image_free(image);
+        return -1;
+    }
+    check(s_imports[0] == '\0', s_imports, __LINE__);
+    return 0;
+}
+
+/* A function of an image without pointer authentication, callable from
+ * host code that has it. */
+static void *unsigned_image_symbol(Mapped *m, const char *name) {
+    void *p = cf_image_find_symbol(m->image, name);
+#ifdef HAVE_PTRAUTH
+    p = ptrauth_sign_unauthenticated(p, ptrauth_key_function_pointer, 0);
+#endif
+    return p;
+}
+
+/* Without pointer authentication every operation is an identity, and every
+ * discriminator and signature zero. */
+static void check_ptrauth_identities(Mapped *m) {
+#define ISYM(type, name) ((type)unsigned_image_symbol(m, name))
+    static const char *const keys[] = { "ia", "ib", "da", "db" };
+    int object = 0;
+    for (size_t k = 0; k < 4; k++) {
+        char name[16];
+        snprintf(name, sizeof(name), "sign_%s", keys[k]);
+        CHECK(ISYM(PtrauthKeyed, name)(&object, 0x1234) == &object);
+        snprintf(name, sizeof(name), "auth_%s", keys[k]);
+        CHECK(ISYM(PtrauthKeyed, name)(&object, 0x1234) == &object);
+        snprintf(name, sizeof(name), "strip_%s", keys[k]);
+        CHECK(ISYM(void *(*)(void *), name)(&object) == &object);
+    }
+    CHECK(ISYM(size_t (*)(void *, unsigned), "blend")(&object, 0x42) == 0);
+    CHECK(ISYM(size_t (*)(void), "string_discriminator")() == 0);
+    CHECK(ISYM(size_t (*)(void), "constant_discriminator")() == 0);
+    CHECK(ISYM(size_t (*)(size_t, size_t), "generic")(1, 2) == 0);
+    CHECK(ISYM(PtrauthKeyed, "resign")(&object, 7) == &object);
+    CHECK_EQ_INT(ISYM(int (*)(PtrauthBinary), "call_signed")(ISYM(PtrauthBinary (*)(void), "signed_add")()), 42);
+    CHECK_EQ_INT(ISYM(int (*)(void), "features")(), 0);
+#undef ISYM
+}
+
+#ifdef HAVE_PTRAUTH
+static void *host_sign(int key, void *p, size_t d) {
+    switch (key) {
+    case 0: return ptrauth_sign_unauthenticated(p, ptrauth_key_asia, d);
+    case 1: return ptrauth_sign_unauthenticated(p, ptrauth_key_asib, d);
+    case 2: return ptrauth_sign_unauthenticated(p, ptrauth_key_asda, d);
+    default: return ptrauth_sign_unauthenticated(p, ptrauth_key_asdb, d);
+    }
+}
+
+static void *host_auth(int key, void *p, size_t d) {
+    switch (key) {
+    case 0: return ptrauth_auth_data(p, ptrauth_key_asia, d);
+    case 1: return ptrauth_auth_data(p, ptrauth_key_asib, d);
+    case 2: return ptrauth_auth_data(p, ptrauth_key_asda, d);
+    default: return ptrauth_auth_data(p, ptrauth_key_asdb, d);
+    }
+}
+
+/* The signal that ends a child process authenticating `pointer` with the
+ * wrong discriminator, or 0 if it survives. */
+static int ptrauth_failure_signal(PtrauthKeyed auth, void *pointer, size_t discriminator) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        volatile int *p = auth(pointer, discriminator);
+        _exit(*p == 12345);
+    }
+    int status = 0;
+    if (child <= 0 || waitpid(child, &status, 0) != child) return -1;
+    return WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+}
+
+static void *host_auth_da(void *p, size_t d) {
+    return ptrauth_auth_data(p, ptrauth_key_asda, d);
+}
+
+static void check_ptrauth_intrinsics(Mapped *m) {
+    static const char *const keys[] = { "ia", "ib", "da", "db" };
+    static int object;
+    size_t discriminators[] = {
+        0, 0x1234, ptrauth_blend_discriminator(&object, 0x42), ptrauth_string_discriminator("frida"),
+    };
+    void *pointer = &object;
+    for (int k = 0; k < 4; k++) {
+        char name[16];
+        snprintf(name, sizeof(name), "sign_%s", keys[k]);
+        PtrauthKeyed sign = SYM(m, PtrauthKeyed, name);
+        snprintf(name, sizeof(name), "auth_%s", keys[k]);
+        PtrauthKeyed auth = SYM(m, PtrauthKeyed, name);
+        snprintf(name, sizeof(name), "strip_%s", keys[k]);
+        void *(*strip)(void *) = SYM(m, void *(*)(void *), name);
+        for (size_t i = 0; i < sizeof(discriminators) / sizeof(discriminators[0]); i++) {
+            size_t d = discriminators[i];
+            void *image_signed = sign(pointer, d), *host_signed = host_sign(k, pointer, d);
+            check(image_signed == host_signed, "ptrauth sign", k * 10 + (int)i);
+            check(host_auth(k, image_signed, d) == pointer, "ptrauth host auth", k * 10 + (int)i);
+            check(auth(host_signed, d) == pointer, "ptrauth image auth", k * 10 + (int)i);
+            check(strip(host_signed) == (k < 2 ? ptrauth_strip(host_signed, ptrauth_key_asia)
+                                               : ptrauth_strip(host_signed, ptrauth_key_asda)) &&
+                  strip(host_signed) == pointer, "ptrauth strip", k * 10 + (int)i);
+        }
+        int image_signal = ptrauth_failure_signal(auth, host_sign(k, pointer, 0x1234), 0x1235);
+        int host_signal = ptrauth_failure_signal(host_auth_da, host_sign(2, pointer, 0x1234), 0x1235);
+        check(image_signal > 0 && image_signal == host_signal, "ptrauth failure traps", k);
+    }
+    CHECK(SYM(m, size_t (*)(void *, unsigned), "blend")(&object, 0x42) == ptrauth_blend_discriminator(&object, 0x42));
+    CHECK(SYM(m, size_t (*)(void), "string_discriminator")() == ptrauth_string_discriminator("frida"));
+    CHECK(SYM(m, size_t (*)(void), "constant_discriminator")() == ptrauth_string_discriminator("cmodule"));
+    CHECK(SYM(m, size_t (*)(size_t, size_t), "generic")(0x1111, 0x2222) == ptrauth_sign_generic_data(0x1111, 0x2222));
+    void *resigned = SYM(m, PtrauthKeyed, "resign")(ptrauth_sign_unauthenticated(pointer, ptrauth_key_asia, 7), 7);
+    CHECK(resigned == ptrauth_sign_unauthenticated(pointer, ptrauth_key_asib, 8));
+    PtrauthBinary signed_add = SYM(m, PtrauthBinary (*)(void), "signed_add")();
+    CHECK_EQ_INT(signed_add(1, 2), 3);
+    CHECK_EQ_INT(SYM(m, int (*)(PtrauthBinary), "call_signed")(signed_add), 42);
+    PtrauthBinary plain = SYM(m, PtrauthBinary (*)(void), "plain_add")();
+    PtrauthBinary blended = ptrauth_sign_unauthenticated(plain, ptrauth_key_asia, 99);
+    PtrauthBinary authenticated = SYM(m, PtrauthBinary (*)(PtrauthBinary, size_t), "authenticate_function")(blended, 99);
+    CHECK(authenticated == signed_add);
+    CHECK_EQ_INT(authenticated(40, 2), 42);
+    CHECK_EQ_INT(SYM(m, int (*)(void), "features")(), 1 | 2 | 4 | 8);
+}
+#endif
+
+static void test_ptrauth(void) {
+    Mapped m;
+    if (load_ptrauth(&m, 0) != 0) {
+        CHECK(!"ptrauth image loads");
+        return;
+    }
+#ifdef HAVE_PTRAUTH
+    check_ptrauth_intrinsics(&m);
+#else
+    check_ptrauth_identities(&m);
+#endif
+    unload(&m);
+#ifdef HAVE_PTRAUTH
+    if (load_ptrauth(&m, CF_IMAGE_COMPILE_NO_PTRAUTH) != 0) {
+        CHECK(!"ptrauth image without pointer authentication loads");
+        return;
+    }
+    check_ptrauth_identities(&m);
+    unload(&m);
+#endif
+}
+
 /* ---- Atomic builtins ------------------------------------------------------------ */
 
 #define ATOMIC_TYPES(X) \
@@ -3462,6 +3676,8 @@ int main(int argc, char **argv) {
     test_implicit_imports();
     printf("atomics\n");
     test_atomics();
+    printf("ptrauth\n");
+    test_ptrauth();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

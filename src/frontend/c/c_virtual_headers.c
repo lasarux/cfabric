@@ -61,7 +61,7 @@ enum {
     VH_FLOAT = 17,
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
-    VH_ATOMICS, VH_ARM64_PTRACE, VH_SPAWN, VH_WIN_TIME_T, VH_COUNT
+    VH_ATOMICS, VH_PTRAUTH, VH_ARM64_PTRACE, VH_SPAWN, VH_WIN_TIME_T, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -324,6 +324,151 @@ static void inject_sigaction(void) {
 }
 
 #endif
+
+/* ---- <ptrauth.h> ----------------------------------------------------------------
+ * Clang's: the pointer authentication builtins where images sign pointers,
+ * and elsewhere the same names as macros that check their arguments and
+ * change nothing, so that one source builds for every target. */
+
+typedef struct {
+    CfStr name;
+    CfStr body;
+    int count;
+    CfStr params[5];
+} PtrauthMacro;
+
+#define PTRAUTH_P(name) CF_STR_INIT(name)
+#define PTRAUTH_VALUE_KEY_DATA { PTRAUTH_P("__value"), PTRAUTH_P("__key"), PTRAUTH_P("__data") }
+#define PTRAUTH_RESIGN \
+    { PTRAUTH_P("__value"), PTRAUTH_P("__old_key"), PTRAUTH_P("__old_data"), PTRAUTH_P("__new_key"), \
+      PTRAUTH_P("__new_data") }
+#define PTRAUTH_AUTH { PTRAUTH_P("__value"), PTRAUTH_P("__old_key"), PTRAUTH_P("__old_data") }
+
+#ifdef CF_EMBED
+static const PtrauthMacro s_ptrauth_intrinsics[] = {
+    { CF_STR_INIT("ptrauth_strip"), CF_STR_INIT("__builtin_ptrauth_strip(__value, __key)"), 2,
+      { PTRAUTH_P("__value"), PTRAUTH_P("__key") } },
+    { CF_STR_INIT("ptrauth_blend_discriminator"),
+      CF_STR_INIT("__builtin_ptrauth_blend_discriminator(__pointer, __integer)"), 2,
+      { PTRAUTH_P("__pointer"), PTRAUTH_P("__integer") } },
+    { CF_STR_INIT("ptrauth_sign_constant"), CF_STR_INIT("__builtin_ptrauth_sign_constant(__value, __key, __data)"), 3,
+      PTRAUTH_VALUE_KEY_DATA },
+    { CF_STR_INIT("ptrauth_sign_unauthenticated"),
+      CF_STR_INIT("__builtin_ptrauth_sign_unauthenticated(__value, __key, __data)"), 3, PTRAUTH_VALUE_KEY_DATA },
+    { CF_STR_INIT("ptrauth_auth_and_resign"),
+      CF_STR_INIT("__builtin_ptrauth_auth_and_resign(__value, __old_key, __old_data, __new_key, __new_data)"), 5,
+      PTRAUTH_RESIGN },
+    { CF_STR_INIT("ptrauth_auth_function"),
+      CF_STR_INIT("ptrauth_auth_and_resign(__value, __old_key, __old_data, ptrauth_key_function_pointer, 0)"), 3,
+      PTRAUTH_AUTH },
+    { CF_STR_INIT("ptrauth_auth_data"), CF_STR_INIT("__builtin_ptrauth_auth(__value, __old_key, __old_data)"), 3,
+      PTRAUTH_AUTH },
+    { CF_STR_INIT("ptrauth_string_discriminator"), CF_STR_INIT("__builtin_ptrauth_string_discriminator(__string)"), 1,
+      { PTRAUTH_P("__string") } },
+    { CF_STR_INIT("ptrauth_sign_generic_data"), CF_STR_INIT("__builtin_ptrauth_sign_generic_data(__value, __data)"), 2,
+      { PTRAUTH_P("__value"), PTRAUTH_P("__data") } },
+};
+#endif
+
+static const PtrauthMacro s_ptrauth_identities[] = {
+    { CF_STR_INIT("ptrauth_strip"), CF_STR_INIT("({ (void)__key; __value; })"), 2,
+      { PTRAUTH_P("__value"), PTRAUTH_P("__key") } },
+    { CF_STR_INIT("ptrauth_blend_discriminator"),
+      CF_STR_INIT("({ (void)__pointer; (void)__integer; ((ptrauth_extra_data_t)0); })"), 2,
+      { PTRAUTH_P("__pointer"), PTRAUTH_P("__integer") } },
+    { CF_STR_INIT("ptrauth_sign_constant"), CF_STR_INIT("({ (void)__key; (void)__data; __value; })"), 3,
+      PTRAUTH_VALUE_KEY_DATA },
+    { CF_STR_INIT("ptrauth_sign_unauthenticated"), CF_STR_INIT("({ (void)__key; (void)__data; __value; })"), 3,
+      PTRAUTH_VALUE_KEY_DATA },
+    { CF_STR_INIT("ptrauth_auth_and_resign"),
+      CF_STR_INIT("({ (void)__old_key; (void)__old_data; (void)__new_key; (void)__new_data; __value; })"), 5,
+      PTRAUTH_RESIGN },
+    { CF_STR_INIT("ptrauth_auth_function"), CF_STR_INIT("({ (void)__old_key; (void)__old_data; __value; })"), 3,
+      PTRAUTH_AUTH },
+    { CF_STR_INIT("ptrauth_auth_data"), CF_STR_INIT("({ (void)__old_key; (void)__old_data; __value; })"), 3,
+      PTRAUTH_AUTH },
+    { CF_STR_INIT("ptrauth_string_discriminator"), CF_STR_INIT("({ (void)__string; ((ptrauth_extra_data_t)0); })"), 1,
+      { PTRAUTH_P("__string") } },
+    { CF_STR_INIT("ptrauth_sign_generic_data"),
+      CF_STR_INIT("({ (void)__value; (void)__data; ((ptrauth_generic_signature_t)0); })"), 2,
+      { PTRAUTH_P("__value"), PTRAUTH_P("__data") } },
+    { CF_STR_INIT("ptrauth_type_discriminator"), CF_STR_INIT("((ptrauth_extra_data_t)0)"), 1,
+      { PTRAUTH_P("__type") } },
+};
+
+/* The __ptrauth qualifiers of clang's ABI macros, which images without
+ * pointer authentication drop. */
+static const char *const s_ptrauth_qualifiers[] = {
+    "__ptrauth_return_address", "__ptrauth_block_invocation_pointer", "__ptrauth_block_copy_helper",
+    "__ptrauth_block_destroy_helper", "__ptrauth_block_byref_copy_helper", "__ptrauth_block_byref_destroy_helper",
+    "__ptrauth_block_descriptor_pointer", "__ptrauth_objc_method_list_imp", "__ptrauth_objc_method_list_pointer",
+    "__ptrauth_objc_isa_pointer", "__ptrauth_objc_isa_uintptr", "__ptrauth_objc_super_pointer",
+    "__ptrauth_cxx_vtable_pointer", "__ptrauth_cxx_vtt_vtable_pointer", "__ptrauth_swift_heap_object_destructor",
+    "__ptrauth_objc_sel", "__ptrauth_objc_sel_abi", "__ptrauth_objc_class_ro",
+};
+
+static const char *const s_ptrauth_keyed_qualifiers[] = {
+    "__ptrauth_function_pointer", "__ptrauth_cxx_virtual_function_pointer", "__ptrauth_swift_function_pointer",
+    "__ptrauth_swift_class_method_pointer", "__ptrauth_swift_protocol_witness_function_pointer",
+    "__ptrauth_swift_value_witness_function_pointer",
+};
+
+static void define_ptrauth_macros(const PtrauthMacro *macros, size_t count) {
+    for (size_t i = 0; i < count; i++)
+        cf_pp_define_macro(macros[i].name, macros[i].body, macros[i].params, macros[i].count, false, true);
+}
+
+static void inject_ptrauth(void) {
+    if (s_vhdr_seen[VH_PTRAUTH]) return;
+    s_vhdr_seen[VH_PTRAUTH] = 1;
+    EMIT_DECLS(vdecl_ptrauth_types,
+        "typedef enum {\n"
+        "    ptrauth_key_none = -1,\n"
+        "    ptrauth_key_asia = 0,\n"
+        "    ptrauth_key_asib = 1,\n"
+        "    ptrauth_key_asda = 2,\n"
+        "    ptrauth_key_asdb = 3,\n"
+        "    ptrauth_key_process_independent_code = 0,\n"
+        "    ptrauth_key_process_dependent_code = 1,\n"
+        "    ptrauth_key_process_independent_data = 2,\n"
+        "    ptrauth_key_process_dependent_data = 3,\n"
+        "    ptrauth_key_return_address = 1,\n"
+        "    ptrauth_key_frame_pointer = 3,\n"
+        "    ptrauth_key_function_pointer = 0,\n"
+        "    ptrauth_key_block_function = 0,\n"
+        "    ptrauth_key_cxx_vtable_pointer = 2,\n"
+        "    ptrauth_key_method_list_pointer = 2,\n"
+        "    ptrauth_key_objc_isa_pointer = 2,\n"
+        "    ptrauth_key_objc_super_pointer = 2,\n"
+        "    ptrauth_key_objc_sel_pointer = 3,\n"
+        "    ptrauth_key_objc_class_ro_pointer = 2,\n"
+        "    ptrauth_key_block_descriptor_pointer = 2,\n"
+        "    ptrauth_key_init_fini_pointer = 0\n"
+        "} ptrauth_key;\n"
+        "typedef size_t ptrauth_extra_data_t;\n"
+        "typedef size_t ptrauth_generic_signature_t;\n"
+    );
+    static const CfStr type[] = { CF_STR_INIT("__type") };
+    static const CfStr nop_cast[] = { CF_STR_INIT("__type"), CF_STR_INIT("__value") };
+    cf_pp_define_macro(CF_STR_LIT("ptrauth_function_pointer_type_discriminator"),
+                       CF_STR_LIT("((ptrauth_extra_data_t)0)"), type, 1, false, true);
+    cf_pp_define_macro(CF_STR_LIT("ptrauth_nop_cast"), CF_STR_LIT("((__type)(__value))"), nop_cast, 2, false, true);
+    DEFINE_MACRO("__ptrauth_objc_sel_discriminator", "0x57c2");
+    DEFINE_MACRO("__ptrauth_objc_class_ro_discriminator", "0x61f8");
+    DEFINE_MACRO("__ptrauth_init_fini_discriminator", "0xd9d4");
+#ifdef CF_EMBED
+    if (g_cf.target_arch == ARCH_ARM64 && cf_embed_arm64_ptrauth()) {
+        define_ptrauth_macros(s_ptrauth_intrinsics, sizeof(s_ptrauth_intrinsics) / sizeof(s_ptrauth_intrinsics[0]));
+        return;
+    }
+#endif
+    define_ptrauth_macros(s_ptrauth_identities, sizeof(s_ptrauth_identities) / sizeof(s_ptrauth_identities[0]));
+    for (size_t i = 0; i < sizeof(s_ptrauth_qualifiers) / sizeof(s_ptrauth_qualifiers[0]); i++)
+        cf_pp_define_macro(cf_str_cstr(s_ptrauth_qualifiers[i]), CF_STR_LIT(""), NULL, -1, false, true);
+    static const CfStr key[] = { CF_STR_INIT("__key") };
+    for (size_t i = 0; i < sizeof(s_ptrauth_keyed_qualifiers) / sizeof(s_ptrauth_keyed_qualifiers[0]); i++)
+        cf_pp_define_macro(cf_str_cstr(s_ptrauth_keyed_qualifiers[i]), CF_STR_LIT(""), key, 1, false, true);
+}
 
 static bool stdatomic_available(void) {
     return (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64) && !(g_cf.cli_flags & CLI_VERILOG);
@@ -726,6 +871,10 @@ static void inject_integer_literals(void) {
  * CRT's stdio streams and errno.  Only the standard hosted subset is here;
  * POSIX headers are rejected explicitly instead of injecting a host layout. */
 static bool cf_pp_inject_windows_header(CfStr hdr) {
+    if (cf_str_eq(hdr, CF_STR_LIT("ptrauth.h"))) {
+        inject_ptrauth();
+        return true;
+    }
     if (cf_str_eq(hdr, CF_STR_LIT("stdatomic.h"))) {
         if (!stdatomic_available()) return false;
         inject_stdatomic();
@@ -1280,6 +1429,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdatomic.h"))) {
         if (stdatomic_available()) inject_stdatomic();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("ptrauth.h"))) {
+        inject_ptrauth();
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
         if (!s_vhdr_seen[18]) {
             s_vhdr_seen[18] = 1;

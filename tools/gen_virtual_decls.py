@@ -20,9 +20,9 @@ IDENT = r'[A-Za-z_]\w*'
 PUNCT = {
     "(": "LPAREN", ")": "RPAREN", "[": "LBRACK", "]": "RBRACK",
     "{": "LBRACE", "}": "RBRACE", "*": "STAR", ",": "COMMA",
-    ";": "SEMI", "=": "ASSIGN", "...": "ELLIPSIS",
+    ";": "SEMI", "=": "ASSIGN", "...": "ELLIPSIS", "-": "MINUS",
 }
-TOKENS = re.compile(rf'{IDENT}|[0-9][A-Za-z0-9_.]*|\.\.\.|[()\[\]{{}}*,;=]|\s+|.', re.S)
+TOKENS = re.compile(rf'{IDENT}|[0-9][A-Za-z0-9_.]*|\.\.\.|[()\[\]{{}}*,;=-]|\s+|.', re.S)
 KEYWORDS = dict(re.findall(
     r'memcmp\(s, "(\w+)", \d+\) == 0\) return (TOK_KW_\w+);',
     (ROOT / "src/frontend/c/c_lexer.c").read_text(),
