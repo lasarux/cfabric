@@ -282,39 +282,76 @@ bool cf_elf32_x86_write(FILE *out) {
     CfObjectGlobals writer = { g_begin, g_zeros, g_bytes, g_pointer, g_end, g_static_bss };
     if (!cf_object_write_globals(NULL, &writer)) return false;
 
-    /* 2. Section symbols (locals come first). */
-    buf_bytes(&s_strtab, "", 1);
-    int sec_sym[SEC_COUNT] = {0};
-    static const struct { int sec; const char *name; } sec_syms[] = {
-        { SEC_TEXT, ".text" }, { SEC_DATA, ".data" }, { SEC_BSS, ".bss" }, { SEC_RODATA, ".rodata" },
-    };
-    for (unsigned i = 0; i < sizeof(sec_syms) / sizeof(sec_syms[0]); i++)
-        sec_sym[sec_syms[i].sec] = sym_add(str_intern(&s_strtab, sec_syms[i].name),
-                                          (uint16_t)sec_syms[i].sec, 0, 0, STB_LOCAL_, STT_SECTION_, 0);
+    /* 2. One executable section per function, so the linker's --gc-sections
+     * can drop unreferenced code.  Sections are slices of the single text
+     * blob: they are contiguous and therefore never overlap. */
+    typedef struct {
+        uint32_t name, offset, size, sym;
+        Elf32Rel *rels;
+        uint32_t nrel, cap;
+    } FSec;
+    uint32_t *fidx = malloc((core_count ? core_count : 1) * sizeof(*fidx));
+    uint16_t *sec_of_core = calloc(core_count ? core_count : 1, sizeof(*sec_of_core));
+    FSec *fsec = calloc(core_count ? core_count : 1, sizeof(*fsec));
+    if (!fidx || !sec_of_core || !fsec) cf_die(0, "ELF32 object: out of memory");
+    uint32_t nfunc = 0;
+    for (uint32_t c = 0; c < core_count; c++)
+        if (cf_core_has_body(&g_cf.cores[c])) fidx[nfunc++] = c;
+    /* Sort by code offset so each section slice is contiguous. */
+    for (uint32_t a = 1; a < nfunc; a++) {
+        uint32_t v = fidx[a], b = a;
+        while (b && g_cf.cores[fidx[b - 1]].jit_offset > g_cf.cores[v].jit_offset) {
+            fidx[b] = fidx[b - 1];
+            b--;
+        }
+        fidx[b] = v;
+    }
+    const uint16_t sec_func0 = 1;
+    const uint16_t sec_data  = (uint16_t)(sec_func0 + nfunc);
+    const uint16_t sec_bss   = (uint16_t)(sec_data + 1);
+    const uint16_t sec_ro    = (uint16_t)(sec_data + 2);
+    uint16_t next_sec = (uint16_t)(sec_ro + 1);
 
-    /* 3. Symbols, all locals before any global: static functions, static
+    Buf shstr = {0};
+    buf_bytes(&shstr, "", 1);
+    for (uint32_t i = 0; i < nfunc; i++) {
+        IPCore *core = &g_cf.cores[fidx[i]];
+        const IPCore *next = NULL;
+        for (uint32_t j = 0; j < nfunc; j++)
+            if (g_cf.cores[fidx[j]].jit_offset > core->jit_offset &&
+                (!next || g_cf.cores[fidx[j]].jit_offset < next->jit_offset))
+                next = &g_cf.cores[fidx[j]];
+        fsec[i].offset = core->jit_offset;
+        fsec[i].size   = (next ? next->jit_offset : g_cf.jit_len) - core->jit_offset;
+        core_symbol_name(fidx[i], s_cur_name, sizeof(s_cur_name));
+        char secname[CF_IDENT_SIZE + 16];
+        snprintf(secname, sizeof(secname), ".text.%s", s_cur_name);
+        fsec[i].name = str_intern(&shstr, secname);
+        fsec[i].sym  = -1;
+        sec_of_core[fidx[i]] = (uint16_t)(sec_func0 + i);
+    }
+
+    /* 3. Section symbols (locals come first). */
+    buf_bytes(&s_strtab, "", 1);
+    int sec_sym_ro = sym_add(str_intern(&s_strtab, ".rodata"), sec_ro, 0, 0,
+                             STB_LOCAL_, STT_SECTION_, 0);
+    int sec_sym_data = sym_add(str_intern(&s_strtab, ".data"), sec_data, 0, 0,
+                               STB_LOCAL_, STT_SECTION_, 0);
+
+    /* 4. Symbols, all locals before any global: static functions, static
      * objects, then global functions, global objects. */
     for (int pass = 0; pass < 2; pass++) {
-        for (uint32_t c = 0; c < core_count; c++) {
-            IPCore *core = &g_cf.cores[c];
-            if (!cf_core_has_body(core)) continue;
+        for (uint32_t i = 0; i < nfunc; i++) {
+            IPCore *core = &g_cf.cores[fidx[i]];
             bool local = core->is_static || core->is_asm;
             if ((pass == 0) != local) continue;
-            uint32_t end = g_cf.jit_len;
-            for (uint32_t o = 0; o < core_count; o++) {
-                IPCore *other = &g_cf.cores[o];
-                if (!cf_core_has_body(other)) continue;
-                if (other->jit_offset > core->jit_offset && other->jit_offset < end)
-                    end = other->jit_offset;
-            }
-            core_symbol_name(c, s_cur_name, sizeof(s_cur_name));
+            core_symbol_name(fidx[i], s_cur_name, sizeof(s_cur_name));
             uint32_t name = str_intern(&s_strtab, s_cur_name);
             uint8_t bind = core->weak ? STB_WEAK_ : (local ? STB_LOCAL_ : STB_GLOBAL_);
-            s_core_sym[c] = sym_add(name, SEC_TEXT, core->jit_offset,
-                                    end > core->jit_offset ? end - core->jit_offset : 0,
-                                    bind, STT_FUNC, (uint8_t)core->visibility);
+            s_core_sym[fidx[i]] = sym_add(name, sec_of_core[fidx[i]], 0, fsec[i].size,
+                                          bind, STT_FUNC, (uint8_t)core->visibility);
+            fsec[i].sym = s_core_sym[fidx[i]];
         }
-        /* All locals (functions and objects) must precede the first global. */
         for (uint32_t i = 0; i < global_count; i++) {
             GlobalVar *var = &g_cf.globals[i];
             if (var->replacement) continue;
@@ -324,7 +361,7 @@ bool cf_elf32_x86_write(FILE *out) {
             for (uint32_t r = 0; r < s_grec_count; r++)
                 if (s_grecs[r].data_off == var->data_off && s_grecs[r].size == var->byte_size)
                     rec = &s_grecs[r];
-            if (!rec) continue; /* not emitted (replacement / empty) */
+            if (!rec) continue;
             if (var->thread_local)
                 cf_die(0, "IA-32 ELF32 object: thread-local '%s' is not implemented yet", var->name);
             global_symbol_name(var, s_cur_name, sizeof(s_cur_name));
@@ -339,8 +376,9 @@ bool cf_elf32_x86_write(FILE *out) {
     for (uint32_t i = 0; i < s_sym_count; i++)
         if ((s_syms[i].info >> 4) != STB_LOCAL_) { first_global = i; break; }
 
-    /* 5. Text relocations from the backend fixups.  The JIT slab is already
-     * execute-only here, so REL addends go into a private copy of .text. */
+    /* 5. Text relocations, grouped into one `.rel.text.<name>` per function.
+     * The JIT slab is already execute-only here, so REL addends go into a
+     * private copy of the text blob. */
     uint8_t *text = malloc(g_cf.jit_len ? g_cf.jit_len : 1u);
     if (!text) cf_die(0, "ELF32 object: out of memory");
     memcpy(text, g_cf.jit_buf, g_cf.jit_len);
@@ -367,7 +405,7 @@ bool cf_elf32_x86_write(FILE *out) {
             break;
         }
         case CF_X86_FIX_ABS_STRING:
-            sym = sec_sym[SEC_RODATA]; addend = target;
+            sym = sec_sym_ro; addend = target;
             break;
         case CF_X86_FIX_ABS_CORE:
             sym = core_symbol(target);
@@ -375,15 +413,34 @@ bool cf_elf32_x86_write(FILE *out) {
         case CF_X86_FIX_ABS_EXTERN:
             sym = extern_sym(target);
             break;
-        case CF_X86_FIX_LBL_ABS32:
-            sym = sec_sym[SEC_TEXT]; addend = cf_x86_label_offset(target);
+        case CF_X86_FIX_LBL_ABS32: {
+            /* A label address is a text address; attribute it to its owner. */
+            uint32_t label = cf_x86_label_offset(target);
+            uint32_t owner = UINT32_MAX;
+            for (uint32_t c = 0; c < core_count; c++)
+                if (g_cf.cores[c].is_defined && g_cf.cores[c].jit_offset <= label) owner = c;
+            if (owner == UINT32_MAX) cf_die(0, "ELF32 object: label outside a function");
+            sym = core_symbol(owner);
+            addend = (int32_t)label - (int32_t)g_cf.cores[owner].jit_offset;
             break;
+        }
         default:
             cf_die(0, "ELF32 object: unknown IA-32 fixup %u", kind);
         }
         if (off + 4u > g_cf.jit_len) cf_die(0, "ELF32 object: fixup at %u outside text (%u)", off, g_cf.jit_len);
         put_addend(text + off, addend);
-        rel_add(&s_text_rels, &s_text_rel_count, &s_text_rel_cap, off, (uint32_t)sym, type);
+        /* Find the section that owns this instruction. */
+        uint32_t owner_idx = 0;
+        for (uint32_t i = 0; i < nfunc; i++)
+            if (off >= fsec[i].offset && off < fsec[i].offset + fsec[i].size) { owner_idx = i; break; }
+        FSec *fs = &fsec[owner_idx];
+        if (fs->nrel == fs->cap) {
+            uint32_t cap = fs->cap ? fs->cap * 2 : 16;
+            Elf32Rel *p = realloc(fs->rels, (size_t)cap * sizeof(*p));
+            if (!p) cf_die(0, "ELF32 object: out of memory");
+            fs->rels = p; fs->cap = cap;
+        }
+        fs->rels[fs->nrel++] = (Elf32Rel){off - fs->offset, ((uint32_t)sym << 8) | type};
     }
 
     /* 6. Data relocations from symbolic initializers. */
@@ -402,7 +459,7 @@ bool cf_elf32_x86_write(FILE *out) {
             sym = extern_sym(d->id);
             break;
         case INIT_STRING:
-            sym = sec_sym[SEC_RODATA];
+            sym = sec_sym_ro;
             break;
         case INIT_LABEL: {
             uint32_t label = cf_x86_label_offset(d->id);
@@ -424,80 +481,132 @@ bool cf_elf32_x86_write(FILE *out) {
         rel_add(&s_data_rels, &s_data_rel_count, &s_data_rel_cap, d->offset, (uint32_t)sym, R_386_32_);
     }
 
-    /* 7. Section name table. */
-    Buf shstr = {0};
-    buf_bytes(&shstr, "", 1);
-    uint32_t sn_text  = str_intern(&shstr, ".text");
-    uint32_t sn_data  = str_intern(&shstr, ".data");
-    uint32_t sn_bss   = str_intern(&shstr, ".bss");
-    uint32_t sn_ro    = str_intern(&shstr, ".rodata");
-    uint32_t sn_rt    = str_intern(&shstr, ".rel.text");
-    uint32_t sn_rd    = str_intern(&shstr, ".rel.data");
-    uint32_t sn_sym   = str_intern(&shstr, ".symtab");
-    uint32_t sn_str   = str_intern(&shstr, ".strtab");
+    /* 7. Section headers. */
+    uint32_t sn_data = str_intern(&shstr, ".data");
+    uint32_t sn_bss  = str_intern(&shstr, ".bss");
+    uint32_t sn_ro   = str_intern(&shstr, ".rodata");
+    uint32_t sn_sym  = str_intern(&shstr, ".symtab");
+    uint32_t sn_str  = str_intern(&shstr, ".strtab");
     uint32_t sn_shstr = str_intern(&shstr, ".shstrtab");
-    uint32_t sn_note  = str_intern(&shstr, ".note.GNU-stack");
+    uint32_t sn_note = str_intern(&shstr, ".note.GNU-stack");
+    uint32_t *rel_name = calloc(nfunc ? nfunc : 1, sizeof(uint32_t));
+    uint16_t *rel_sec  = calloc(nfunc ? nfunc : 1, sizeof(uint16_t));
+    if (!rel_name || !rel_sec) cf_die(0, "ELF32 object: out of memory");
+    for (uint32_t i = 0; i < nfunc; i++) {
+        rel_sec[i] = 0;
+        if (!fsec[i].nrel) continue;
+        IPCore *core = &g_cf.cores[fidx[i]];
+        core_symbol_name(fidx[i], s_cur_name, sizeof(s_cur_name));
+        char secname[CF_IDENT_SIZE + 16];
+        snprintf(secname, sizeof(secname), ".rel.text.%s", s_cur_name);
+        rel_name[i] = str_intern(&shstr, secname);
+        rel_sec[i] = next_sec++;
+        (void)core;
+    }
+    uint16_t sn_symtab_sec = next_sec++;
+    uint16_t sn_strtab_sec = next_sec++;
+    uint16_t sn_shstr_sec  = next_sec++;
+    uint32_t sn_reldata = str_intern(&shstr, ".rel.data");
+    uint16_t reldata_sec = next_sec++;
+    uint16_t sn_note_sec   = next_sec++;
+    uint32_t nsec = next_sec;
 
-    /* 8. Lay out file contents. */
+    /* 8. Lay out file contents: text blob, per-function rels, data, data
+     * rels, rodata, symtab, strtab, shstrtab, section headers. */
     uint32_t off = sizeof(Elf32Ehdr);
-    uint32_t o_text = off;      off += (uint32_t)g_cf.jit_len; off = (off + 3) & ~3u;
-    uint32_t o_reltext = off;   off += s_text_rel_count * (uint32_t)sizeof(Elf32Rel);
-    uint32_t o_data = off;      off += s_data.len; off = (off + 3) & ~3u;
-    uint32_t o_reldata = off;   off += s_data_rel_count * (uint32_t)sizeof(Elf32Rel);
-    uint32_t o_rodata = off;    off += g_cf.str_used;
+    uint32_t o_text = off;    off += (uint32_t)g_cf.jit_len; off = (off + 3) & ~3u;
+    uint32_t *o_rel = calloc(nfunc ? nfunc : 1, sizeof(uint32_t));
+    if (!o_rel) cf_die(0, "ELF32 object: out of memory");
+    for (uint32_t i = 0; i < nfunc; i++) {
+        o_rel[i] = 0;
+        if (!fsec[i].nrel) continue;
+        o_rel[i] = off;
+        off += fsec[i].nrel * (uint32_t)sizeof(Elf32Rel);
+    }
+    uint32_t o_data = off;    off += s_data.len; off = (off + 3) & ~3u;
+    uint32_t o_reldata = off; off += s_data_rel_count * (uint32_t)sizeof(Elf32Rel);
+    uint32_t o_rodata = off;  off += g_cf.str_used;
     uint32_t o_bss = off;
-    uint32_t o_symtab = off;    off += s_sym_count * (uint32_t)sizeof(Elf32Sym); off = (off + 3) & ~3u;
-    uint32_t o_strtab = off;    off += s_strtab.len;
-    uint32_t o_shstrtab = off;  off += shstr.len;
+    uint32_t o_symtab = off;  off += s_sym_count * (uint32_t)sizeof(Elf32Sym); off = (off + 3) & ~3u;
+    uint32_t o_strtab = off;  off += s_strtab.len;
+    uint32_t o_shstr = off;   off += shstr.len;
     uint32_t o_note = off;
-
-    Elf32Shdr sh[SEC_COUNT];
-    memset(sh, 0, sizeof(sh));
-    sh[SEC_TEXT] = (Elf32Shdr){sn_text, SHT_PROGBITS, SHF_ALLOC_WX, 0, o_text, (uint32_t)g_cf.jit_len, 0, 0, 16, 0};
-    sh[SEC_DATA] = (Elf32Shdr){sn_data, SHT_PROGBITS, SHF_ALLOC_W, 0, o_data, s_data.len, 0, 0, 16, 0};
-    sh[SEC_BSS]  = (Elf32Shdr){sn_bss, SHT_NOBITS, SHF_ALLOC_W, 0, o_bss, s_bss_len, 0, 0, 16, 0};
-    sh[SEC_RODATA] = (Elf32Shdr){sn_ro, SHT_PROGBITS, SHF_ALLOC, 0, o_rodata, g_cf.str_used, 0, 0, 1, 0};
-    sh[SEC_RELTEXT] = (Elf32Shdr){sn_rt, SHT_REL_, 0, 0, o_reltext, s_text_rel_count * (uint32_t)sizeof(Elf32Rel),
-                                  SEC_SYMTAB, SEC_TEXT, 4, (uint32_t)sizeof(Elf32Rel)};
-    sh[SEC_RELDATA] = (Elf32Shdr){sn_rd, SHT_REL_, 0, 0, o_reldata, s_data_rel_count * (uint32_t)sizeof(Elf32Rel),
-                                  SEC_SYMTAB, SEC_DATA, 4, (uint32_t)sizeof(Elf32Rel)};
-    sh[SEC_SYMTAB] = (Elf32Shdr){sn_sym, 2 /*SHT_SYMTAB*/, 0, 0, o_symtab,
-                                 s_sym_count * (uint32_t)sizeof(Elf32Sym), SEC_STRTAB, first_global,
-                                 4, (uint32_t)sizeof(Elf32Sym)};
-    sh[SEC_STRTAB] = (Elf32Shdr){sn_str, 3 /*SHT_STRTAB*/, 0, 0, o_strtab, s_strtab.len, 0, 0, 1, 0};
-    sh[SEC_SHSTRTAB] = (Elf32Shdr){sn_shstr, 3, 0, 0, o_shstrtab, shstr.len, 0, 0, 1, 0};
-    sh[SEC_GNU_STACK] = (Elf32Shdr){sn_note, SHT_PROGBITS, 0, 0, o_note, 0, 0, 0, 1, 0};
-
     uint32_t shoff = (off + 3) & ~3u;
+
+    Elf32Shdr *sh = calloc(nsec, sizeof(*sh));
+    if (!sh) cf_die(0, "ELF32 object: out of memory");
+    for (uint32_t i = 0; i < nfunc; i++) {
+        sh[sec_func0 + i] = (Elf32Shdr){ fsec[i].name, SHT_PROGBITS, SHF_ALLOC_WX, 0,
+                                         o_text + fsec[i].offset, fsec[i].size, 0, 0, 16, 0 };
+    }
+    sh[sec_data] = (Elf32Shdr){ sn_data, SHT_PROGBITS, SHF_ALLOC_W, 0, o_data, s_data.len, 0, 0, 16, 0 };
+    sh[sec_bss]  = (Elf32Shdr){ sn_bss, SHT_NOBITS, SHF_ALLOC_W, 0, o_bss, s_bss_len, 0, 0, 16, 0 };
+    sh[sec_ro]   = (Elf32Shdr){ sn_ro, SHT_PROGBITS, SHF_ALLOC, 0, o_rodata, g_cf.str_used, 0, 0, 1, 0 };
+    for (uint32_t i = 0; i < nfunc; i++) {
+        if (!rel_sec[i]) continue;
+        sh[rel_sec[i]] = (Elf32Shdr){ rel_name[i], SHT_REL_, 0, 0, o_rel[i],
+                                      fsec[i].nrel * (uint32_t)sizeof(Elf32Rel),
+                                      sn_symtab_sec, (uint32_t)(sec_func0 + i), 4,
+                                      (uint32_t)sizeof(Elf32Rel) };
+    }
+    sh[sn_symtab_sec] = (Elf32Shdr){ sn_sym, 2 /*SHT_SYMTAB*/, 0, 0, o_symtab,
+                                     s_sym_count * (uint32_t)sizeof(Elf32Sym),
+                                     sn_strtab_sec, first_global, 4,
+                                     (uint32_t)sizeof(Elf32Sym) };
+    sh[sn_strtab_sec] = (Elf32Shdr){ sn_str, 3, 0, 0, o_strtab, s_strtab.len, 0, 0, 1, 0 };
+    sh[sn_shstr_sec]  = (Elf32Shdr){ sn_shstr, 3, 0, 0, o_shstr, shstr.len, 0, 0, 1, 0 };
+    sh[reldata_sec]   = (Elf32Shdr){ sn_reldata, SHT_REL_, 0, 0, o_reldata,
+                                     s_data_rel_count * (uint32_t)sizeof(Elf32Rel),
+                                     sn_symtab_sec, sec_data, 4, (uint32_t)sizeof(Elf32Rel) };
+    sh[sn_note_sec]   = (Elf32Shdr){ sn_note, SHT_PROGBITS, 0, 0, o_note, 0, 0, 0, 1, 0 };
 
     Elf32Ehdr eh;
     memset(&eh, 0, sizeof(eh));
     eh.e_ident[0] = 0x7F; eh.e_ident[1] = 'E'; eh.e_ident[2] = 'L'; eh.e_ident[3] = 'F';
-    eh.e_ident[4] = 1; /* ELFCLASS32 */
-    eh.e_ident[5] = 1; /* ELFDATA2LSB */
-    eh.e_ident[6] = 1; /* EV_CURRENT */
-    eh.e_type = 1;    /* ET_REL */
-    eh.e_machine = 3; /* EM_386 */
+    eh.e_ident[4] = 1;
+    eh.e_ident[5] = 1;
+    eh.e_ident[6] = 1;
+    eh.e_type = 1;
+    eh.e_machine = 3;
     eh.e_version = 1;
     eh.e_shoff = shoff;
     eh.e_ehsize = sizeof(Elf32Ehdr);
     eh.e_shentsize = sizeof(Elf32Shdr);
-    eh.e_shnum = SEC_COUNT;
-    eh.e_shstrndx = SEC_SHSTRTAB;
+    eh.e_shnum = (uint16_t)nsec;
+    eh.e_shstrndx = sn_shstr_sec;
 
     if (fwrite(&eh, 1, sizeof(eh), out) != sizeof(eh)) return false;
     if (fwrite(text, 1, g_cf.jit_len, out) != g_cf.jit_len) return false;
-    cf_write_zeros(out, o_reltext - (o_text + g_cf.jit_len));
-    fwrite(s_text_rels, sizeof(Elf32Rel), s_text_rel_count, out);
-    fwrite(s_data.p, 1, s_data.len, out);
-    cf_write_zeros(out, o_reldata - (o_data + s_data.len));
-    fwrite(s_data_rels, sizeof(Elf32Rel), s_data_rel_count, out);
-    fwrite(g_cf.str_pool, 1, g_cf.str_used, out);
-    fwrite(s_syms, sizeof(Elf32Sym), s_sym_count, out);
-    cf_write_zeros(out, o_strtab - (o_symtab + s_sym_count * sizeof(Elf32Sym)));
-    fwrite(s_strtab.p, 1, s_strtab.len, out);
-    fwrite(shstr.p, 1, shstr.len, out);
-    cf_write_zeros(out, shoff - (o_shstrtab + shstr.len));
-    fwrite(sh, sizeof(Elf32Shdr), SEC_COUNT, out);
+    cf_write_zeros(out, o_text + g_cf.jit_len < o_rel[0] ? 0 : 0);
+    {
+        /* Pad to the first relocation block, then write each in order. */
+        uint32_t pos = o_text + g_cf.jit_len;
+        for (uint32_t i = 0; i < nfunc; i++) {
+            if (!fsec[i].nrel) continue;
+            if (o_rel[i] > pos) { cf_write_zeros(out, o_rel[i] - pos); pos = o_rel[i]; }
+            fwrite(fsec[i].rels, sizeof(Elf32Rel), fsec[i].nrel, out);
+            pos += fsec[i].nrel * (uint32_t)sizeof(Elf32Rel);
+        }
+        if (o_data > pos) { cf_write_zeros(out, o_data - pos); pos = o_data; }
+        fwrite(s_data.p, 1, s_data.len, out);
+        pos += s_data.len;
+        if (o_reldata > pos) { cf_write_zeros(out, o_reldata - pos); pos = o_reldata; }
+        fwrite(s_data_rels, sizeof(Elf32Rel), s_data_rel_count, out);
+        pos += s_data_rel_count * (uint32_t)sizeof(Elf32Rel);
+        if (o_rodata > pos) { cf_write_zeros(out, o_rodata - pos); pos = o_rodata; }
+        fwrite(g_cf.str_pool, 1, g_cf.str_used, out);
+        pos += g_cf.str_used;
+        if (o_symtab > pos) { cf_write_zeros(out, o_symtab - pos); pos = o_symtab; }
+        fwrite(s_syms, sizeof(Elf32Sym), s_sym_count, out);
+        pos += s_sym_count * (uint32_t)sizeof(Elf32Sym);
+        if (o_strtab > pos) { cf_write_zeros(out, o_strtab - pos); pos = o_strtab; }
+        fwrite(s_strtab.p, 1, s_strtab.len, out);
+        pos += s_strtab.len;
+        if (o_shstr > pos) { cf_write_zeros(out, o_shstr - pos); pos = o_shstr; }
+        fwrite(shstr.p, 1, shstr.len, out);
+        pos += shstr.len;
+        if (shoff > pos) cf_write_zeros(out, shoff - pos);
+    }
+    fwrite(sh, sizeof(Elf32Shdr), nsec, out);
     return !ferror(out);
 }
