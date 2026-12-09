@@ -920,6 +920,7 @@ static uint32_t parse_alignof(void) {
 typedef struct {
     uint64_t bits;
     CType type;
+    long double fp;   /* the value, when `type` is floating point */
 } ConstInt;
 
 static CType int_literal_type(const Token *t) {
@@ -942,7 +943,7 @@ static ConstInt int_constant(uint64_t bits, CType type) {
         default: break;
         }
     }
-    return (ConstInt){bits, type};
+    return (ConstInt){bits, type, 0};
 }
 
 static ConstInt parse_const_cond(bool evaluate);
@@ -961,6 +962,92 @@ static uint64_t convert_const_int(ConstInt value, CType to, bool evaluate, int l
             check_const_signed_range(value, dest, line);
     }
     return value.bits;
+}
+
+static bool const_is_fp(CType type) {
+    return ty_is_float(type) || ty_is_quad(type);
+}
+
+/* Rounds to the precision of `type`, from a value that is either exact or
+ * already of that precision. */
+static ConstInt fp_constant(long double value, CType type) {
+    if (ty_is_f32(type)) value = (float)value;
+    else if (!ty_is_quad(type)) value = (double)value;
+    return (ConstInt){0, type, value};
+}
+
+static bool const_truth(ConstInt value) {
+    return const_is_fp(value.type) ? value.fp != 0 : value.bits != 0;
+}
+
+/* Converts straight to the destination's precision: through a wider type,
+ * an integer would be rounded twice. */
+static long double int_to_fp(ConstInt value, CType to) {
+    bool u = ty_is_unsigned(value.type);
+    int64_t s = (int64_t)value.bits;
+    if (ty_is_f32(to)) return u ? (float)value.bits : (float)s;
+    if (!ty_is_quad(to)) return u ? (double)value.bits : (double)s;
+    return u ? (long double)value.bits : (long double)s;
+}
+
+static uint64_t fp_to_int(long double value, CType to, bool evaluate, int line) {
+    if (to.base == TY_BOOL) return value != 0;
+    unsigned width = integer_width(to);
+    if (!width) cf_die(line, "invalid floating-point conversion in constant expression");
+    bool u = ty_is_unsigned(to);
+    long double limit = (long double)(UINT64_C(1) << (width - 1)) * (u ? 2 : 1);
+    /* -limit - 1 rounds to -limit where long double is double. */
+    bool above = u ? value > -1 : value >= -limit || value > -limit - 1;
+    if (!(above && value < limit)) {
+        if (evaluate) cf_die(line, "floating-point conversion out of range");
+        return 0;
+    }
+    if (u && value >= 0x1p63L) return (uint64_t)value;
+    return (uint64_t)(int64_t)value;
+}
+
+static ConstInt convert_const(ConstInt value, CType to, bool evaluate, int line) {
+    if (const_is_fp(to)) {
+        if (const_is_fp(value.type)) return fp_constant(value.fp, to);
+        return fp_constant(int_to_fp(value, to), to);
+    }
+    if (const_is_fp(value.type)) return int_constant(fp_to_int(value.fp, to, evaluate, line), to);
+    return int_constant(convert_const_int(value, to, evaluate, line), to);
+}
+
+/* In the precision of `type`, which both operands already have. */
+static long double fp_arithmetic(uint16_t op, long double l, long double r, CType type) {
+    if (ty_is_f32(type)) {
+        float a = (float)l, b = (float)r;
+        return op == TOK_PLUS ? a + b : op == TOK_MINUS ? a - b : op == TOK_STAR ? a * b : a / b;
+    }
+    if (!ty_is_quad(type)) {
+        double a = (double)l, b = (double)r;
+        return op == TOK_PLUS ? a + b : op == TOK_MINUS ? a - b : op == TOK_STAR ? a * b : a / b;
+    }
+    return op == TOK_PLUS ? l + r : op == TOK_MINUS ? l - r : op == TOK_STAR ? l * r : l / r;
+}
+
+static ConstInt const_fp_binary(uint16_t op, ConstInt lhs, ConstInt rhs, int line) {
+    CType int_type = make_type(TY_I32);
+    if (op == TOK_LAND) return int_constant(const_truth(lhs) && const_truth(rhs), int_type);
+    if (op == TOK_LOR) return int_constant(const_truth(lhs) || const_truth(rhs), int_type);
+    CType type = usual_arith_type(lhs.type, rhs.type);
+    long double l = convert_const(lhs, type, false, line).fp;
+    long double r = convert_const(rhs, type, false, line).fp;
+    switch (op) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH:
+        return fp_constant(fp_arithmetic(op, l, r, type), type);
+    case TOK_LT: return int_constant(l < r, int_type);
+    case TOK_LE: return int_constant(l <= r, int_type);
+    case TOK_GT: return int_constant(l > r, int_type);
+    case TOK_GE: return int_constant(l >= r, int_type);
+    case TOK_EQ: return int_constant(l == r, int_type);
+    case TOK_NE: return int_constant(l != r, int_type);
+    default:
+        cf_die(line, "invalid floating-point operand in constant expression");
+        return int_constant(0, int_type);
+    }
 }
 
 static bool s_const_expr_in_array_bound;
@@ -989,7 +1076,10 @@ static ConstInt parse_const_primary(bool evaluate) {
     case TOK_KW_SIZEOF: return int_constant(parse_sizeof(), make_type(TY_U64));
     case TOK_FLOAT: {
         cf_token_pos++;
-        return int_constant(evaluate ? (int64_t)token_float_value(t) : 0, make_type(TY_I64));
+        CType type = t->len == TOKEN_FLOAT128 ? make_type(TY_F128) :
+                     t->len == 1 ? make_type(TY_F32) :
+                     t->len == TOKEN_FLOAT_X87 ? long_double_type() : make_type(TY_F64);
+        return fp_constant(token_float_value(t), type);
     }
     case TOK_IDENT: {
         CfStr name = tok_name(t);
@@ -1009,7 +1099,7 @@ static ConstInt parse_const_primary(bool evaluate) {
         int e = cf_synth_find_symbol(SYM_ENUM, name);
         if (e >= 0) {
             cf_token_pos++;
-            return (ConstInt){(uint64_t)s_enum_values[e], int_type};
+            return (ConstInt){(uint64_t)s_enum_values[e], int_type, 0};
         }
         if (s_const_expr_in_array_bound)
             cf_die((int)t->line, "variable-length arrays are not supported "
@@ -1023,7 +1113,7 @@ static ConstInt parse_const_primary(bool evaluate) {
             CType type = cf_parse_type_name();
             expect_tok(TOK_RPAREN, "')'");
             ConstInt operand = parse_const_primary(evaluate);
-            return int_constant(convert_const_int(operand, type, evaluate, (int)t->line), type);
+            return convert_const(operand, type, evaluate, (int)t->line);
         }
         ConstInt value = parse_const_cond(evaluate);
         expect_tok(TOK_RPAREN, "')'");
@@ -1033,7 +1123,11 @@ static ConstInt parse_const_primary(bool evaluate) {
         cf_token_pos++;
         ConstInt value = parse_const_primary(evaluate);
         CType type = usual_arith_type(value.type, int_type);
-        if (t->kind == TOK_BANG) return int_constant(!value.bits, int_type);
+        if (t->kind == TOK_BANG) return int_constant(!const_truth(value), int_type);
+        if (const_is_fp(type)) {
+            if (t->kind == TOK_TILDE) cf_die((int)t->line, "invalid floating-point operand in constant expression");
+            return fp_constant(t->kind == TOK_MINUS ? -value.fp : value.fp, type);
+        }
         if (t->kind == TOK_MINUS) {
             if (evaluate && s_check_overflow && !ty_is_unsigned(type)) {
                 unsigned width = integer_width(type);
@@ -1081,6 +1175,7 @@ static void check_const_arithmetic(uint16_t op, uint64_t lhs, uint64_t rhs, CTyp
 }
 
 static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evaluate, int line) {
+    if (const_is_fp(lhs.type) || const_is_fp(rhs.type)) return const_fp_binary(op, lhs, rhs, line);
     bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
     CType int_type = make_type(TY_I32);
     CType type = usual_arith_type(lhs.type, shift ? int_type : rhs.type);
@@ -1128,7 +1223,7 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
         if (prec < min_prec) return lhs;
         int line = (int)cur_line();
         cf_token_pos++;
-        bool eval_rhs = evaluate && (op != TOK_LAND || lhs.bits) && (op != TOK_LOR || !lhs.bits);
+        bool eval_rhs = evaluate && (op != TOK_LAND || const_truth(lhs)) && (op != TOK_LOR || !const_truth(lhs));
         lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate, line);
     }
 }
@@ -1138,14 +1233,21 @@ static ConstInt parse_const_cond(bool evaluate) {
     ConstInt condition = parse_const_prec(1, evaluate);
     if (peek_kind() != TOK_QUEST) return condition;
     cf_token_pos++;
-    ConstInt yes = parse_const_cond(evaluate && condition.bits);
+    bool take_yes = const_truth(condition);
+    int line = (int)cur_line();
+    ConstInt yes = parse_const_cond(evaluate && take_yes);
     expect_tok(TOK_COLON, "':' in constant conditional expression");
-    ConstInt no = parse_const_cond(evaluate && !condition.bits);
-    return int_constant(condition.bits ? yes.bits : no.bits, usual_arith_type(yes.type, no.type));
+    ConstInt no = parse_const_cond(evaluate && !take_yes);
+    CType type = usual_arith_type(yes.type, no.type);
+    if (const_is_fp(type)) return convert_const(take_yes ? yes : no, type, evaluate, line);
+    return int_constant(take_yes ? yes.bits : no.bits, type);
 }
 
 int64_t cf_parse_const_expr(void) {
-    return (int64_t)parse_const_cond(true).bits;
+    int line = (int)cur_line();
+    ConstInt value = parse_const_cond(true);
+    if (const_is_fp(value.type)) value = convert_const(value, make_type(TY_I64), true, line);
+    return (int64_t)value.bits;
 }
 
 /* ============================================================================
@@ -9141,6 +9243,7 @@ static int64_t parse_const_val_for_type(CType ty);
 static void parse_global_bitfield(uint32_t off, const StructField *field) {
     int line = (int)cur_line();
     ConstInt value = parse_const_cond(true);
+    if (const_is_fp(value.type)) value = convert_const(value, field->type, true, line);
     unsigned width = field->bit_size - 1, shift = field->bit_shift;
     if (s_check_overflow && width && field->type.base != TY_BOOL && !ty_is_unsigned(field->type))
         check_const_signed_range(value, width, line);
@@ -9203,7 +9306,7 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
     CF_CHECK_STACK();
     uint32_t start = cf_token_pos;
     if (!unary && !addressed && has_static_conditional()) {
-        bool take_yes = parse_const_prec(1, true).bits != 0;
+        bool take_yes = const_truth(parse_const_prec(1, true));
         expect_tok(TOK_QUEST, "'?' in constant conditional expression");
         GlobalInit yes = *init, no = *init;
         CType yes_type = {0}, no_type = {0};
@@ -9303,16 +9406,8 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         return;
     }
     if (ty_is_quad(ty)) {
-        bool negative = peek_kind() == TOK_MINUS;
-        if (negative || peek_kind() == TOK_PLUS) cf_token_pos++;
-        long double value;
-        if (peek_kind() == TOK_FLOAT) {
-            value = token_float_value(cur_tok());
-            cf_token_pos++;
-        } else {
-            value = (long double)cf_parse_const_expr();
-        }
-        if (negative) value = -value;
+        int line = (int)cur_line();
+        long double value = convert_const(parse_const_cond(true), ty, true, line).fp;
         int64_t bits[2] = {0, 0};
         memcpy(bits, &value, sizeof(value));
         if (cf_uses_x87_quad()) bits[1] &= 0xFFFF;   /* exponent+sign; zero padding */
@@ -9400,30 +9495,21 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
 }
 
 static int64_t parse_const_val_for_type(CType ty) {
+    int line = (int)cur_line();
+    ConstInt value = convert_const(parse_const_cond(true), ty, true, line);
+    if (ty_is_f32(ty)) {
+        float fv = (float)value.fp;
+        uint32_t bits = 0;
+        memcpy(&bits, &fv, 4);
+        return (int64_t)(uint64_t)bits;
+    }
     if (ty_is_float(ty)) {
-        bool neg = false;
-        if (peek_kind() == TOK_MINUS) { neg = true; cf_token_pos++; }
-        else if (peek_kind() == TOK_PLUS) { cf_token_pos++; }
-        double dv = 0.0;
-        if (peek_kind() == TOK_FLOAT) {
-            dv = (double)token_float_value(cur_tok());
-            cf_token_pos++;
-        } else {
-            dv = (double)cf_parse_const_expr();
-        }
-        if (neg) dv = -dv;
-        if (ty_is_f32(ty)) {
-            float fv = (float)dv;
-            uint32_t bits = 0;
-            memcpy(&bits, &fv, 4);
-            return (int64_t)(uint64_t)bits;
-        }
+        double dv = (double)value.fp;
         int64_t bits = 0;
         memcpy(&bits, &dv, 8);
         return bits;
     }
-    int line = (int)cur_line();
-    return (int64_t)convert_const_int(parse_const_cond(true), ty, true, line);
+    return (int64_t)value.bits;
 }
 
 static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {
