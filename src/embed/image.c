@@ -121,6 +121,8 @@ static struct {
 
     CfEmbedX64Frame *x64_frames;
     uint64_t x64_frame_count, x64_frame_capacity;
+    struct Arm64Frame *arm64_frames;
+    uint64_t arm64_frame_count, arm64_frame_capacity;
 
     uint64_t text_offset, strings_offset, got_offset, data_offset;
 } s_build;
@@ -185,6 +187,7 @@ static void build_reset(void) {
     free(s_build.adapters);
     free(s_build.adapter_code.code);
     free(s_build.x64_frames);
+    free(s_build.arm64_frames);
     memset(&s_build, 0, sizeof(s_build));
     cf_embed_abi_reset();
 }
@@ -834,6 +837,153 @@ static void write_x64_unwind_data(void) {
     }
 }
 
+/* ---- Windows arm64 unwind data ---------------------------------------------------
+ * One RUNTIME_FUNCTION (start, .xdata offset) per function, adapter and import
+ * veneer, in rodata at offsets from the image base.  The unwind codes are
+ * those of the prolog's instructions, decoded from the code itself, in
+ * reverse.  A function with a frame ends its prolog with mov x29, sp, x29
+ * then pointing at its {x29, x30} record as fast stack walks need, so the
+ * first code resets sp from x29 and the rest are relative to it, whatever
+ * alloca or outgoing arguments did to sp.  There are no epilog scopes: an
+ * unwind that starts inside an epilog, which only an asynchronous one can,
+ * is not exact. */
+
+typedef struct Arm64Frame {
+    uint32_t start, prolog_end, end;  /* text offsets */
+} Arm64Frame;
+
+void cf_embed_arm64_frames_reset(void) {
+    s_build.arm64_frame_count = 0;
+}
+
+void cf_embed_arm64_frame(uint32_t start, uint32_t prolog_end, uint32_t end) {
+    s_build.arm64_frames = build_grow(s_build.arm64_frames, &s_build.arm64_frame_capacity,
+                                      s_build.arm64_frame_count + 1u, sizeof(Arm64Frame));
+    s_build.arm64_frames[s_build.arm64_frame_count++] = (Arm64Frame){start, prolog_end, end};
+}
+
+static bool has_arm64_unwind_data(void) {
+    return g_cf.target_arch == ARCH_ARM64 && cf_target_windows();
+}
+
+static uint32_t text_word(uint32_t offset) {
+    const CfAbiEmitter *adapters = &s_build.adapter_code;
+    if (offset < g_cf.jit_len) return read32(s_build.code + offset);
+    return read32(adapters->code + (offset - adapters->text_offset));
+}
+
+/* Stores the code that undoes `insn` and returns its length. */
+static uint32_t arm64_unwind_code(uint32_t insn, uint8_t code[4]) {
+    if ((insn & 0xFFC07FFFu) == 0xA9807BFDu) {          /* stp x29, x30, [sp, #-n]! */
+        uint32_t n = (0x80u - ((insn >> 15) & 0x7Fu)) * 8u;
+        code[0] = (uint8_t)(0x80u | (n / 8u - 1u));      /* save_fplr_x */
+        return 1;
+    }
+    if (insn == 0xA9007BFDu) {                          /* stp x29, x30, [sp] */
+        code[0] = 0x40;                                 /* save_fplr */
+        return 1;
+    }
+    if (insn == 0x910003FDu) {                          /* mov x29, sp */
+        code[0] = 0xE1;                                 /* set_fp */
+        return 1;
+    }
+    if ((insn & 0xFF8003FFu) == 0xD10003FFu) {          /* sub sp, sp, #imm{, lsl #12} */
+        uint32_t size = ((insn >> 10) & 0xFFFu) << ((insn >> 22) & 1u ? 12 : 0);
+        uint32_t x = size / 16u;
+        if (size % 16u) cf_die(0, "internal error: unaligned stack allocation");
+        if (size < 512u) {
+            code[0] = (uint8_t)x;                       /* alloc_s */
+            return 1;
+        }
+        if (size < 32768u) {
+            code[0] = (uint8_t)(0xC0u | x >> 8);        /* alloc_m */
+            code[1] = (uint8_t)x;
+            return 2;
+        }
+        code[0] = 0xE0;                                 /* alloc_l */
+        code[1] = (uint8_t)(x >> 16);
+        code[2] = (uint8_t)(x >> 8);
+        code[3] = (uint8_t)x;
+        return 4;
+    }
+    uint32_t rt = insn & 31u, rt2 = (insn >> 10) & 31u, z = (insn >> 15) & 0x7Fu;
+    if ((insn & 0xFFC003E0u) == 0xA90003E0u && rt >= 19 && rt <= 27 && rt2 == rt + 1 && z < 64) {
+        code[0] = (uint8_t)(0xC8u | (rt - 19u) >> 2);   /* save_regp: stp x(19+X), x(20+X), [sp, #8z] */
+        code[1] = (uint8_t)(((rt - 19u) & 3u) << 6 | z);
+        return 2;
+    }
+    if ((insn & 0xFFC003E0u) == 0x6D0003E0u && rt >= 8 && rt <= 14 && rt2 == rt + 1 && z < 64) {
+        code[0] = (uint8_t)(0xD8u | (rt - 8u) >> 2);    /* save_fregp: stp d(8+X), d(9+X), [sp, #8z] */
+        code[1] = (uint8_t)(((rt - 8u) & 3u) << 6 | z);
+        return 2;
+    }
+    code[0] = 0xE3;                                     /* nop: argument homing, stack probes */
+    return 1;
+}
+
+/* Writes the .xdata record of `frame` to `out` (if not NULL) and returns
+ * its size. */
+static uint32_t arm64_xdata(const Arm64Frame *frame, uint8_t *out) {
+    uint8_t codes[128];
+    uint32_t size = 0;
+    for (uint32_t at = frame->prolog_end; at > frame->start;) {
+        at -= 4;
+        if (size + 5u > sizeof(codes)) cf_die(0, "function prolog too long for its unwind data");
+        size += arm64_unwind_code(text_word(at), codes + size);
+    }
+    codes[size++] = 0xE4;                               /* end */
+    uint32_t words = (size + 3u) / 4u;
+    while (size < 4u * words) codes[size++] = 0xE4;
+    uint32_t length = (frame->end - frame->start) / 4u;
+    if (length >= (1u << 18) || words > 31u) cf_die(0, "function too large for its unwind data");
+    if (out) {
+        write32(out, length | words << 27);
+        memcpy(out + 4, codes, size);
+    }
+    return 4u + size;
+}
+
+static Arm64Frame adapter_arm64_frame(const Adapter *a) {
+    return (Arm64Frame){a->offset, a->prologue_end, a->end};
+}
+
+static Arm64Frame veneer_frame(const ImageImport *import) {
+    return (Arm64Frame){import->veneer, import->veneer, import->veneer + ARM64_VENEER_SIZE};
+}
+
+/* Visits functions, adapters and veneers in address order, as the table
+ * must be sorted, writing their entries and .xdata records if `bytes` is not
+ * NULL.  Returns the end of the records. */
+static uint64_t arm64_unwind_walk(uint8_t *bytes, uint64_t table, uint64_t info) {
+    CfImage *image = s_build.image;
+    uint64_t count = 0;
+    for (uint64_t i = 0, n = s_build.arm64_frame_count + s_build.adapter_count + image->import_count; i < n; i++) {
+        Arm64Frame frame;
+        if (i < s_build.arm64_frame_count) {
+            frame = s_build.arm64_frames[i];
+        } else if (i < s_build.arm64_frame_count + s_build.adapter_count) {
+            frame = adapter_arm64_frame(&s_build.adapters[i - s_build.arm64_frame_count]);
+        } else {
+            const ImageImport *import = &image->imports[i - s_build.arm64_frame_count - s_build.adapter_count];
+            if (!import->called) continue;
+            frame = veneer_frame(import);
+        }
+        if (bytes) {
+            write32(bytes + table + 8u * count, frame.start);
+            write32(bytes + table + 8u * count + 4u, (uint32_t)info);
+        }
+        info += arm64_xdata(&frame, bytes ? bytes + info : NULL);
+        count++;
+    }
+    return info;
+}
+
+static uint64_t arm64_unwind_count(void) {
+    uint64_t count = s_build.arm64_frame_count + s_build.adapter_count;
+    for (uint32_t i = 0; i < s_build.image->import_count; i++) count += s_build.image->imports[i].called;
+    return count;
+}
+
 static void write_veneer(uint8_t *bytes, uint64_t place, uint64_t got_slot) {
     write32(bytes + place, 0x90000010u);                 /* adrp x16, slot */
     patch_adrp(bytes, place, got_slot);
@@ -927,6 +1077,11 @@ static void build_image(void) {
         image->function_table_offset = (size_t)align_up(rodata_end, 4);
         image->function_table_count = (size_t)count;
         rodata_end = image->function_table_offset + size;
+    } else if (has_arm64_unwind_data()) {
+        image->function_table_offset = (size_t)align_up(rodata_end, 4);
+        image->function_table_count = (size_t)arm64_unwind_count();
+        uint64_t info = image->function_table_offset + 8u * image->function_table_count;
+        rodata_end = arm64_unwind_walk(NULL, image->function_table_offset, info);
     }
     s_build.data_offset = align_up(rodata_end, page);
 
@@ -965,6 +1120,9 @@ static void build_image(void) {
     }
     for (uint32_t i = 0; i < s_build.ref_count; i++) apply_ref(image->bytes, &s_build.refs[i]);
     if (has_x64_unwind_data()) write_x64_unwind_data();
+    if (has_arm64_unwind_data())
+        arm64_unwind_walk(image->bytes, image->function_table_offset,
+                          image->function_table_offset + 8u * image->function_table_count);
 
     uint32_t symbol_capacity = 0;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {

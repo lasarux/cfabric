@@ -9,6 +9,9 @@
  * ============================================================================ */
 
 #include "cfabric_ir.h"
+#ifdef CF_EMBED
+#include "embed/embed.h"
+#endif
 #include "object.h"
 #include "frontend/assembly.h"
 #include "util.h"
@@ -124,6 +127,9 @@ static uint32_t s_vararg_stack;   /* bytes sp is lowered for Darwin variadic arg
 /* Windows: the core calls va_start, so its prologue homes x0-x7 in the 64
  * bytes just below the stack arguments, for va_arg to walk on into them. */
 static bool     s_win_va_home;
+/* Windows frames too large for one stp: allocated by sub, laid out as merged
+ * frames are, with the {x29, x30} record at the bottom. */
+static bool     s_win_split;
 static uint32_t s_frame_size;
 static bool     s_dynamic_stack;
 static int      s_gpr_pairs;
@@ -371,8 +377,11 @@ static uint32_t a_frame_base(void) {
     return s_dynamic_stack ? 29u : 31u;
 }
 
+/* With a dynamic stack x29 is the frame's top, or on Windows its bottom,
+ * where the {x29, x30} record is. */
 static int32_t a_frame_offset(uint32_t offset, uint32_t outgoing) {
-    return s_dynamic_stack ? (int32_t)offset - (int32_t)s_frame_size : (int32_t)(offset + outgoing);
+    if (s_dynamic_stack) return (int32_t)offset - (cf_target_windows() ? 0 : (int32_t)s_frame_size);
+    return (int32_t)(offset + outgoing);
 }
 
 static void a_stack_mem(uint32_t op, uint32_t reg, uint32_t base, int32_t off) {
@@ -905,7 +914,7 @@ static void arm64_emit_pgo_cond_br(uint32_t inv_insn, bool is_tbz,
 }
 
 static void emit_arm64_epilogue_restore(bool arm_merged) {
-    if (s_dynamic_stack) a_sub_imm(31, 29, s_frame_size);
+    if (s_dynamic_stack) a_sub_imm(31, 29, cf_target_windows() ? 0 : s_frame_size);
     for (int p = 0; p < s_fp_pairs; p++) {
         uint32_t d1 = ARM_FP_PIN[p * 2];
         uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
@@ -921,6 +930,9 @@ static void emit_arm64_epilogue_restore(bool arm_merged) {
     if (arm_merged) {
         uint32_t pos_imm7 = (s_frame_size >> 3) & 0x7Fu;
         emit32(0xA8C07BFDu | (pos_imm7 << 15)); /* ldp x29, x30, [sp], #total */
+    } else if (s_win_split) {
+        emit32(0xA9407BFDu); /* ldp x29, x30, [sp] */
+        a_add_imm(31, 31, s_frame_size);
     } else {
         if (s_frame_size > 0) a_add_imm(31, 31, s_frame_size);
         emit32(0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
@@ -995,7 +1007,8 @@ static bool sw_resolve_ret_expr(const IPCore *core, uint16_t w, const uint8_t pa
 
 static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core, uint32_t *out_skip_end) {
     if (out_skip_end) *out_skip_end = 0;
-    if (s_dynamic_stack || core->uses_va_start ||
+    /* On Windows the prolog must start the function, for its unwind data. */
+    if (s_dynamic_stack || core->uses_va_start || cf_target_windows() ||
         core->local_mem_bytes != 0 || core->is_variadic ||
         core->num_params == 0 || core->num_params > 8 ||
         cf_core_has_quad_abi(core) || ty_is_float(core->ret_type)) {
@@ -1211,8 +1224,9 @@ static void emit_one_core_arm64(IPCore *core) {
     bool arm_frameless = !s_dynamic_stack && !core->has_calls && !core->has_tail_call && !body_frame &&
                          !s_win_va_home;
     bool arm_merged    = !s_dynamic_stack && !arm_frameless && body_frame + 16u <= 496u;
+    s_win_split = cf_target_windows() && !arm_frameless && !arm_merged;
 
-    s_gpr_save_base  = arm_merged ? 16u : 0u;
+    s_gpr_save_base  = arm_merged || s_win_split ? 16u : 0u;
     s_fp_save_base   = s_gpr_save_base + (uint32_t)s_gpr_pairs * 16u;
     s_extra_int_base = s_fp_save_base + (uint32_t)s_fp_pairs * 16u;
     s_extra_fp_base  = s_extra_int_base;
@@ -1285,10 +1299,17 @@ static void emit_one_core_arm64(IPCore *core) {
                 emit32(0xA90003E0u | (r << 15) | ((r + 1u) << 10) | r); /* stp xr, xr+1, [sp, #8r] */
         }
         if (ARM_PTRAUTH()) emit32(0xD503237Fu); /* pacibsp */
+        /* Windows unwinds frames from x29, so the prolog ends by setting it:
+         * the saves before it are then found relative to it, wherever sp is. */
+        bool fp_last = cf_target_windows();
         if (arm_merged) {
             uint32_t neg_imm7 = (uint32_t)(-(int32_t)(s_frame_size >> 3)) & 0x7Fu;
             emit32(0xA9807BFDu | (neg_imm7 << 15)); /* stp x29, x30, [sp, #-total]! */
-            emit32(0x910003FDu);                    /* mov x29, sp */
+            if (!fp_last) emit32(0x910003FDu);      /* mov x29, sp */
+        } else if (s_win_split) {
+            a_probe_stack(s_frame_size);
+            a_sub_imm(31, 31, s_frame_size);
+            emit32(0xA9007BFDu); /* stp x29, x30, [sp] */
         } else {
             emit32(0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
             emit32(0x910003FDu); /* mov x29, sp */
@@ -1307,7 +1328,11 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
             emit32(0x6D0003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1); /* stp d1, d2, [sp, #off] */
         }
+        if (fp_last) emit32(0x910003FDu); /* mov x29, sp */
     }
+#ifdef CF_EMBED
+    uint32_t prolog_end = s_off;
+#endif
 
     /* Tail-call re-entry lands right here (before parameter-to-Flip-Flop moves!) */
     core->body_offset = s_off;
@@ -1323,7 +1348,7 @@ static void emit_one_core_arm64(IPCore *core) {
      * entry frame, i.e. at [sp + args_off] once our own frame is allocated.
      * Pure leaf cores may pin caller-saved x1..x5 / d3..d7, so register-to-register
      * moves are ordered topologically (breaking cycles with x16 / d31). */
-    uint32_t args_off = arm_frameless ? 0u : (arm_merged ? s_frame_size : s_frame_size + 16u);
+    uint32_t args_off = arm_frameless ? 0u : (arm_merged || s_win_split ? s_frame_size : s_frame_size + 16u);
     uint32_t va_home = args_off;
     if (s_win_va_home) args_off += 64u;
     typedef struct { uint8_t dst, src; bool done; } ArmParMv;
@@ -3299,6 +3324,9 @@ static void emit_one_core_arm64(IPCore *core) {
         s_fix_cnt = out_fix;
         s_fp_pool_cnt = core_fp_start;
     }
+#ifdef CF_EMBED
+    if (cf_target_windows()) cf_embed_arm64_frame(core->jit_offset, prolog_end, s_off);
+#endif
 }
 
 static uint32_t s_bm_str_patch;
@@ -3312,6 +3340,9 @@ void cf_arm64_emit_start(void) {
     s_relocs = s_static_relocs;
     s_reloc_capacity = ARM_STATIC_RELOCS;
     s_reloc_count = 0;
+#ifdef CF_EMBED
+    cf_embed_arm64_frames_reset();
+#endif
 
     if (g_cf.cli_flags & CLI_BARE_METAL) {
         uint32_t bm_main_bl, bm_init_bl;

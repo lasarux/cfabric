@@ -1341,12 +1341,30 @@ static void *stack_main(void *arg) {
     return NULL;
 }
 
-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
-/* Calls fn with known values in every Win64 non-volatile register (xmm6-15
- * in both lanes) and stores what they hold afterwards in out[0..28). */
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__))
+#define HAVE_PRESERVE_THUNK 1
+
+/* Calls fn with known values in every non-volatile register and stores what
+ * they hold afterwards in out[0..PRESERVED_WORDS). */
 typedef void (*PreserveThunk)(void (*fn)(void), uint64_t *out);
 
 #define SENTINEL UINT64_C(0x5A5A5A5A00000000)
+
+static PreserveThunk finish_thunk(uint8_t *code, size_t size) {
+    DWORD old;
+    VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), code, size);
+    return (PreserveThunk)(void *)code;
+}
+#endif
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+/* x86-64: rbx, rbp, rsi, rdi, r12-r15, then xmm6-15 in both lanes. */
+#define PRESERVED_WORDS 28
+
+static uint64_t preserved_expected(int i) {
+    return i < 8 ? SENTINEL + 1 + (uint64_t)i : SENTINEL + 22 + (uint64_t)(i - 8) / 2;
+}
 
 static size_t put_bytes(uint8_t *code, size_t at, const char *bytes, size_t n) {
     memcpy(code + at, bytes, n);
@@ -1422,20 +1440,58 @@ static PreserveThunk make_preserve_thunk(void) {
         code[n++] = (uint8_t)(0x58 + (gprs[i] & 7));
     }
     code[n++] = 0xC3;
-    DWORD old;
-    VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), code, n);
-    return (PreserveThunk)(void *)code;
+    return finish_thunk(code, n);
+}
+#elif defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+/* arm64: x19-x28, then d8-d15. */
+#define PRESERVED_WORDS 18
+
+static uint64_t preserved_expected(int i) {
+    return SENTINEL + 1 + (uint64_t)i;
 }
 
+static PreserveThunk make_preserve_thunk(void) {
+    uint32_t *code = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    size_t n = 0;
+    code[n++] = 0xA9807BFDu | (0x6Au << 15);                          /* stp x29, x30, [sp, #-176]! */
+    code[n++] = 0x910003FDu;                                          /* mov x29, sp */
+    for (uint32_t r = 19; r < 29; r += 2)                             /* stp x19..x28, [sp, #16..] */
+        code[n++] = 0xA90003E0u | ((16u + 8u * (r - 19u)) / 8u << 15) | (r + 1u) << 10 | r;
+    for (uint32_t d = 8; d < 16; d += 2)                              /* stp d8..d15, [sp, #96..] */
+        code[n++] = 0x6D0003E0u | ((96u + 8u * (d - 8u)) / 8u << 15) | (d + 1u) << 10 | d;
+    code[n++] = 0xF9000000u | (160u / 8u) << 10 | 31u << 5 | 1u;       /* str x1, [sp, #160] */
+    code[n++] = 0xAA0003F0u;                                          /* mov x16, x0 */
+    code[n++] = 0xD2E00000u | 0x5A5Au << 5 | 17u;                     /* movz x17, #0x5a5a, lsl #48 */
+    code[n++] = 0xF2C00000u | 0x5A5Au << 5 | 17u;                     /* movk x17, #0x5a5a, lsl #32 */
+    for (uint32_t r = 19; r < 29; r++)                                /* add xr, x17, #(r - 18) */
+        code[n++] = 0x91000000u | (r - 18u) << 10 | 17u << 5 | r;
+    for (uint32_t d = 8; d < 16; d++) {
+        code[n++] = 0x91000000u | (d + 3u) << 10 | 17u << 5 | 9u;     /* add x9, x17, #(d + 3) */
+        code[n++] = 0x9E670000u | 9u << 5 | d;                        /* fmov dd, x9 */
+    }
+    code[n++] = 0xD63F0200u;                                          /* blr x16 */
+    code[n++] = 0xF9400000u | (160u / 8u) << 10 | 31u << 5 | 1u;       /* ldr x1, [sp, #160] */
+    for (uint32_t r = 19; r < 29; r++)                                /* str xr, [x1, #8(r - 19)] */
+        code[n++] = 0xF9000000u | (r - 19u) << 10 | 1u << 5 | r;
+    for (uint32_t d = 8; d < 16; d++)                                 /* str dd, [x1, #80 + 8(d - 8)] */
+        code[n++] = 0xFD000000u | (10u + d - 8u) << 10 | 1u << 5 | d;
+    for (uint32_t r = 19; r < 29; r += 2)
+        code[n++] = 0xA94003E0u | ((16u + 8u * (r - 19u)) / 8u << 15) | (r + 1u) << 10 | r;
+    for (uint32_t d = 8; d < 16; d += 2)
+        code[n++] = 0x6D4003E0u | ((96u + 8u * (d - 8u)) / 8u << 15) | (d + 1u) << 10 | d;
+    code[n++] = 0xA8C07BFDu | (22u << 15);                            /* ldp x29, x30, [sp], #176 */
+    code[n++] = 0xD65F03C0u;                                          /* ret */
+    return finish_thunk((uint8_t *)code, n * 4);
+}
+#endif
+
+#ifdef HAVE_PRESERVE_THUNK
 static void check_preserved(PreserveThunk thunk, const Mapped *m, const char *name) {
-    uint64_t out[28];
+    uint64_t out[PRESERVED_WORDS];
     memset(out, 0, sizeof(out));
     thunk(SYM(m, void (*)(void), name), out);
     int bad = 0;
-    for (int i = 0; i < 8; i++) bad += out[i] != SENTINEL + 1 + (uint64_t)i;
-    for (int i = 0; i < 10; i++)
-        bad += out[8 + 2 * i] != SENTINEL + 22 + (uint64_t)i || out[9 + 2 * i] != SENTINEL + 22 + (uint64_t)i;
+    for (int i = 0; i < PRESERVED_WORDS; i++) bad += out[i] != preserved_expected(i);
     if (bad) fprintf(stderr, "  %s clobbered %d non-volatile registers\n", name, bad);
     CHECK_EQ_INT(bad, 0);
 }
@@ -1531,7 +1587,7 @@ static void test_platform_abi(void) {
 #ifdef _WIN32
     CHECK_EQ_INT(SYM(&m, int (*)(void), "long_double_size")(), 8); /* as MSVC has it, unlike MinGW */
 #endif
-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#ifdef HAVE_PRESERVE_THUNK
     PreserveThunk thunk = make_preserve_thunk();
     *SYM(&m, long long *, "g_gp") = 41;
     check_preserved(thunk, &m, "fp_pressure");
@@ -1582,6 +1638,26 @@ static long long catch_jump(struct big3 v) {
     return -1;
 }
 
+static uintptr_t s_chain_text_start, s_chain_text_end;
+
+/* The number of frame records, from the caller's on, whose return address
+ * is in the image: fast stack walks follow x29 from record to record. */
+static int host_chain(void) {
+#if defined(_MSC_VER) && defined(_M_ARM64)
+    uintptr_t *record = (uintptr_t *)__getReg(29);
+    int count = 0;
+    for (int i = 0; i < 8 && record != NULL && ((uintptr_t)record & 15) == 0; i++) {
+        int in_image = record[1] >= s_chain_text_start && record[1] < s_chain_text_end;
+        if (!in_image && count) break;
+        count += in_image;
+        record = (uintptr_t *)record[0];
+    }
+    return count;
+#else
+    return 2;
+#endif
+}
+
 static long long host_catch(int how, int n) {
     struct big3 v = { 1, n, 3 };
 #ifdef _MSC_VER
@@ -1594,6 +1670,7 @@ static const HostSymbol s_unwind_symbols[] = {
     { "host_raise", (void *)host_raise },
     { "host_jump", (void *)host_jump },
     { "host_catch", (void *)host_catch },
+    { "host_chain", (void *)host_chain },
 };
 
 static void *resolve_unwind(const char *name, void *user_data) {
@@ -1608,6 +1685,15 @@ static const char s_unwind[] =
     "extern void host_raise(struct big3 v);\n"
     "extern void host_jump(struct big3 v);\n"
     "extern long long host_catch(int how, int n);\n"
+    "extern int host_chain(void);\n"
+    "__attribute__((noinline)) int chain_big(int n) {\n"
+    "    volatile char big[9000];\n"
+    "    char *p = __builtin_alloca(32 + n);\n"
+    "    big[n] = 1; p[0] = 2;\n"
+    "    return host_chain() * 100 + big[n] + p[0];\n"
+    "}\n"
+    "__attribute__((noinline)) int chain_mid(int n) { return chain_big(n) + 1000; }\n"
+    "int chain_top(int n) { return chain_mid(n) + 1000; }\n"
     "long long g_sink, g_result;\n"
     "int g_how, g_n;\n"
     "static long long deep(struct big3 v, int how, int depth) {\n"
@@ -1640,11 +1726,16 @@ static void test_unwind(void) {
     }
     size_t table_offset;
     CHECK(cf_image_get_function_table(m.image, &table_offset) >= 4);
+    CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
+    cf_image_get_segments(m.image, segments);
+    s_chain_text_start = (uintptr_t)m.exec + segments[CF_IMAGE_SEGMENT_TEXT].offset;
+    s_chain_text_end = s_chain_text_start + segments[CF_IMAGE_SEGMENT_TEXT].size;
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "chain_top")(5), 2000 + 200 + 3);
     s_unwind_outer = SYM(&m, long long (*)(struct big3, int), "outer");
     void (*enter)(void) = SYM(&m, void (*)(void), "enter");
     int *how = SYM(&m, int *, "g_how"), *n = SYM(&m, int *, "g_n");
     long long *result = SYM(&m, long long *, "g_result");
-#if defined(_M_X64) || defined(__x86_64__)
+#ifdef HAVE_PRESERVE_THUNK
     PreserveThunk thunk = make_preserve_thunk();
 #endif
     for (int i = 0; i < 2; i++) {
@@ -1659,14 +1750,14 @@ static void test_unwind(void) {
             *result = 0;
             enter();
             CHECK(*result == want);
-#if defined(_M_X64) || defined(__x86_64__)
+#ifdef HAVE_PRESERVE_THUNK
             *result = 0;
             check_preserved(thunk, &m, "enter");
             CHECK(*result == want);
 #endif
         }
     }
-#if defined(_M_X64) || defined(__x86_64__)
+#ifdef HAVE_PRESERVE_THUNK
     VirtualFree((void *)thunk, 0, MEM_RELEASE);
 #endif
     unload(&m);

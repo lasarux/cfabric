@@ -90,6 +90,11 @@ typedef struct {
 void     cf_embed_x64_frames_reset(void);
 void     cf_embed_x64_frame(const CfEmbedX64Frame *frame);
 
+/* Windows arm64: each function's extent and the end of its prolog, whose
+ * instructions the image builder turns into unwind codes. */
+void     cf_embed_arm64_frames_reset(void);
+void     cf_embed_arm64_frame(uint32_t start, uint32_t prolog_end, uint32_t end);
+
 /* Call adapters the C frontend asked for (c_abi.inc, abi.h). */
 void     cf_embed_abi_reset(void);
 uint32_t cf_embed_abi_call_count(void);

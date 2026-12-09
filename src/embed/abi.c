@@ -736,6 +736,7 @@ static void prologue(CfAbiEmitter *e, uint32_t frame) {
         }
         if (frame >> 12) emit32(e, 0xD14003FFu | ((frame >> 12) << 10));
         if (frame & 0xFFFu) emit32(e, 0xD10003FFu | ((frame & 0xFFFu) << 10));
+        e->prologue_end = e->text_offset + e->size;
         return;
     }
     emit_byte(e, 0x55);                            /* push rbp */
