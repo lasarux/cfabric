@@ -5,6 +5,7 @@
  * the same pages, as an embedder on a W^X system would do. */
 #define _GNU_SOURCE
 #include "cf_image.h"
+#include "conversions.h"
 #include "narrow.h"
 #include "types.h"
 
@@ -327,7 +328,8 @@ typedef struct {
     char *text;
 } SharedHeader;
 
-static SharedHeader s_shared_headers[] = { { "abi_shapes.h", NULL }, { "narrow.h", NULL }, { "types.h", NULL } };
+static SharedHeader s_shared_headers[] = { { "abi_shapes.h", NULL }, { "narrow.h", NULL }, { "types.h", NULL },
+                                             { "conversions.h", NULL } };
 
 static const char *shared_header(SharedHeader *h, size_t *length) {
     if (!h->text) {
@@ -1671,6 +1673,107 @@ static void test_long_double(void) {
 }
 
 #endif
+
+/* ---- Conversions --------------------------------------------------------------- */
+
+CONV_PAIRS(CONV_DECLARE_TABLES, host_)
+
+static const char s_conversions[] =
+    "#include \"conversions.h\"\n"
+    "CONV_PAIRS(CONV_TABLES, img_)\n"
+    "CONV_PAIRS(CONV_FUNCTIONS, img_)\n";
+
+static int same_value(const uint8_t *a, const uint8_t *b, size_t size, int is_ld) {
+    if (is_ld) {
+        CONV_LD x, y;
+        memcpy(&x, a, sizeof(x));
+        memcpy(&y, b, sizeof(y));
+        return x == y && !signbit(x) == !signbit(y);
+    }
+    return memcmp(a, b, size) == 0;
+}
+
+static void show_value(const char *label, const uint8_t *v, size_t size) {
+    fprintf(stderr, " %s ", label);
+    for (size_t i = size; i-- > 0;) fprintf(stderr, "%02x", v[i]);
+}
+
+/* Compares `count` results with the host's; `got` is one result at a time
+ * when `run` is set. */
+static void check_results(const char *name, const char *variant, const uint8_t *src, size_t from_size,
+                          const uint8_t *want, const uint8_t *got, size_t count, size_t to_size, int to_ld,
+                          void (*run)(const void *, void *)) {
+    int ok = 1;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t one[16];
+        const uint8_t *g = got + i * to_size;
+        if (run) {
+            run(src + i * from_size, one);
+            g = one;
+        }
+        if (!same_value(g, want + i * to_size, to_size, to_ld)) {
+            ok = 0;
+            fprintf(stderr, "conversion %s (%s) of value %zu:", name, variant, i);
+            show_value("from", src + i * from_size, from_size);
+            show_value("got", g, to_size);
+            show_value("want", want + i * to_size, to_size);
+            fprintf(stderr, "\n");
+        }
+    }
+    check(ok, name, __LINE__);
+}
+
+static void check_conversion(const Mapped *m, const char *name, const void *src, size_t from_size,
+                             const void *want, size_t count, size_t to_size, int to_ld) {
+    char symbol[64];
+    snprintf(symbol, sizeof(symbol), "img_run_%s", name);
+    void (*run)(const void *, void *) = SYM(m, void (*)(const void *, void *), symbol);
+    snprintf(symbol, sizeof(symbol), "img_fold_%s", name);
+    void (*fold)(void *) = SYM(m, void (*)(void *), symbol);
+    snprintf(symbol, sizeof(symbol), "img_tab_%s", name);
+    const uint8_t *table = SYM(m, const uint8_t *, symbol);
+    if (!run || !fold || !table) {
+        check(0, name, __LINE__);
+        return;
+    }
+    uint8_t folded[64 * 16];
+    fold(folded);
+    check_results(name, "run time", src, from_size, want, NULL, count, to_size, to_ld, run);
+    check_results(name, "folded", src, from_size, want, folded, count, to_size, to_ld, NULL);
+    check_results(name, "static", src, from_size, want, table, count, to_size, to_ld, NULL);
+}
+
+#define CONV_IS_LD_b 0
+#define CONV_IS_LD_i8 0
+#define CONV_IS_LD_u8 0
+#define CONV_IS_LD_i16 0
+#define CONV_IS_LD_u16 0
+#define CONV_IS_LD_i32 0
+#define CONV_IS_LD_u32 0
+#define CONV_IS_LD_i64 0
+#define CONV_IS_LD_u64 0
+#define CONV_IS_LD_f32 0
+#define CONV_IS_LD_f64 0
+#define CONV_IS_LD_ld 1
+#define CONV_COUNT(v, F, T) +1
+#define CONV_CHECK(p, FN, F, TN, T, LIST)                                                       \
+    check_conversion(&m, #FN "_" #TN, host_src_##FN##_##TN, sizeof(F), host_tab_##FN##_##TN, \
+                     0 LIST(CONV_COUNT, F, T), sizeof(T), CONV_IS_LD_##TN);
+
+static void test_conversions(void) {
+    Mapped m;
+#if LDBL_MANT_DIG == 113
+    s_resolve = resolve_long_double;
+#endif
+    int loaded = load(s_conversions, &m);
+    s_resolve = resolve;
+    if (loaded != 0) {
+        CHECK(!"conversions image loads");
+        return;
+    }
+    CONV_PAIRS(CONV_CHECK, img_)
+    unload(&m);
+}
 
 /* ---- Implicit imports ---------------------------------------------------------- */
 
@@ -3790,6 +3893,8 @@ int main(int argc, char **argv) {
     test_wide();
     printf("long double\n");
     test_long_double();
+    printf("conversions\n");
+    test_conversions();
     printf("implicit imports\n");
     test_implicit_imports();
     printf("atomics\n");

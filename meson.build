@@ -122,6 +122,7 @@ meson.override_dependency('libcfabric', cfabric_dep)
 
 if get_option('tests').allowed() and not meson.is_subproject()
   narrow_host = static_library('narrow-host', 'tests/embed/narrow_host.c', 'tests/embed/types_host.c',
+    'tests/embed/conversions_host.c',
     override_options: ['optimization=2'],
   )
   test_image = executable('test-image', 'tests/embed/test_image.c',
