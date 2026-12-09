@@ -309,6 +309,35 @@ static void assign_arm64(const Val *vals, uint32_t count, uint32_t fixed, Val re
     a->fprs = nsrn;
 }
 
+/* Windows arm64, a variadic callee: every argument takes the next 8-byte
+ * units of an imaginary stack whose first 64 bytes are x0-x7, floating
+ * point too.  A composite of up to 16 bytes may straddle x7 and the stack,
+ * HFAs get no special treatment, and larger composites go by reference.
+ * The result is returned as for any other function. */
+static void assign_win_arm64_variadic(const Val *vals, uint32_t count, Assignment *a) {
+    uint32_t unit = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const Val *v = &vals[i];
+        Place *p = &a->args[i];
+        memset(p, 0, sizeof(*p));
+        p->is_signed = v->is_signed;
+        uint32_t size = v->size;
+        if (v->kind == VAL_AGG) {
+            p->kind = size > 16 ? ARG_AGG_REF : ARG_AGG;
+            if (p->kind == ARG_AGG_REF) size = 8;
+        } else {
+            p->kind = ARG_SCALAR;
+        }
+        for (uint32_t k = 0; k * 8 < size; k++, unit++) {
+            uint32_t part = p->kind == ARG_AGG && size - 8 * k < 8 ? size - 8 * k : 8;
+            if (unit < 8) p->pieces[p->count++] = piece(LOC_GPR, (uint8_t)unit, p->kind == ARG_SCALAR ? size : 8, 8 * k, 0);
+            else p->pieces[p->count++] = piece(LOC_STACK, 0, p->kind == ARG_SCALAR ? size : part, 8 * k, 8 * (unit - 8));
+        }
+    }
+    a->stack_size = align_to(unit > 8 ? 8 * (unit - 8) : 0, 16);
+    a->fprs = 0;
+}
+
 static void assign_x64(const Val *vals, uint32_t count, Val ret, Assignment *a) {
     uint32_t gp = 0, sse = 0, st = 0;
     memset(&a->ret, 0, sizeof(a->ret));
@@ -441,7 +470,10 @@ static void assign(const CfAbiSig *sig, bool scalarize, bool hidden_target, Assi
         ret = describe(sig->ret, scalarize);
         a->ret_kind = RET_SCALAR;
     }
-    if (g_cf.target_arch == ARCH_ARM64) assign_arm64(s_vals, count, fixed, ret, a);
+    if (g_cf.target_arch == ARCH_ARM64) {
+        assign_arm64(s_vals, count, fixed, ret, a);
+        if (!scalarize && sig->variadic && cf_target_windows()) assign_win_arm64_variadic(s_vals, count, a);
+    }
     else if (win64_abi()) assign_win64(s_vals, count, fixed, ret, a);
     else assign_x64(s_vals, count, ret, a);
 }
@@ -455,14 +487,14 @@ void cf_abi_va_layout(CType t, CfAbiVaLayout *l) {
     l->stack_align = cf_type_align(t) > 8 ? 16u : 8u;
     uint32_t n, es;
     if (g_cf.target_arch == ARCH_ARM64) {
-        bool hfa = arm_hfa(t, &n, &es);
+        bool hfa = arm_hfa(t, &n, &es) && !cf_target_windows(); /* Windows variadics have no HFAs */
         if (l->size > 16 && !hfa) {
             l->kind = CF_ABI_VA_REF;
             l->stack_size = 8;
             l->stack_align = 8;
             return;
         }
-        if (CF_ABI_DARWIN) {
+        if (CF_ABI_DARWIN || cf_target_windows()) {
             l->kind = CF_ABI_VA_STACK;
             l->stack_align = 8;
             return;
@@ -692,6 +724,16 @@ static void prologue(CfAbiEmitter *e, uint32_t frame) {
         emit32(e, 0xA9BF7BFDu);                    /* stp x29, x30, [sp, #-16]! */
         emit32(e, 0x910003FDu);                    /* mov x29, sp */
         if (frame >= (1u << 24)) cf_die(0, "adapter frame too large");
+        if (cf_target_windows() && frame >= 4096u) {
+            /* Windows grows the stack through a guard page: touch each page
+             * below sp, top down, as __chkstk does. */
+            emit32(e, 0x910003F0u);                         /* mov x16, sp */
+            emit32(e, 0x52800011u | ((frame / 4096u) << 5)); /* mov w17, #pages */
+            emit32(e, 0xD1400610u);                         /* 1: sub x16, x16, #4096 */
+            emit32(e, 0xF940021Fu);                         /* ldr xzr, [x16] */
+            emit32(e, 0x71000631u);                         /* subs w17, w17, #1 */
+            emit32(e, 0x54FFFFA1u);                         /* b.ne 1b */
+        }
         if (frame >> 12) emit32(e, 0xD14003FFu | ((frame >> 12) << 10));
         if (frame & 0xFFFu) emit32(e, 0xD10003FFu | ((frame & 0xFFFu) << 10));
         return;
@@ -756,6 +798,7 @@ static void move_scalar(CfAbiEmitter *e, const Place *from, const Place *to, boo
     uint32_t size = src->loc == LOC_STACK ? src->size : 8u;
     if (fp) {
         if (dst->loc == LOC_FPR) load_fpr(e, dst->reg, base, off, dst->size);
+        else if (dst->loc == LOC_GPR) load_gpr(e, arg_gpr(dst->reg), base, off, 8, false);
         else copy_bytes(e, B_SP, dst->stack_off, base, off, dst->size < size ? dst->size : size);
         if (to->count > 1 && to->pieces[1].loc == LOC_GPR)
             load_gpr(e, arg_gpr(to->pieces[1].reg), base, off, 8, false);

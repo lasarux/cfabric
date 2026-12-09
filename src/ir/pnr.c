@@ -299,7 +299,7 @@ static bool pnr_abi_interval_safe(const IPCore *core, int target_arch, uint32_t 
                 if (target_arch == ARCH_ARM64) {
                     if (kn->aux & ARG_QUAD) return false;
                     uint8_t reg_idx = (uint8_t)(kn->aux & ~ARG_QUAD);
-                    bool afp = (kn->flags & FLAG_FLOAT) != 0;
+                    bool afp = (kn->flags & FLAG_FLOAT) != 0 && !(cf_target_windows() && kn->next != 0xffffu);
                     uint8_t acand = afp ? (uint8_t)(32u + reg_idx) : reg_idx;
                     if (acand == cand) return false;
                 } else if (target_arch == ARCH_X64) {

@@ -76,6 +76,10 @@
 
 #define TOKEN_FLOAT128 2
 #define ARG_QUAD 0x80u
+/* OP_ARG.next: a named argument that goes in the integer registers even if
+ * it is floating point (a variadic callee on Windows arm64).  Variadic
+ * arguments carry their position among the variadic ones instead. */
+#define ARG_NAMED_IN_GPR 0xFFFEu
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
 #define BM_RV64_BASE        0x80000000ULL  /* 512-byte M-mode boot stub */
 #define BM_RV64_DISPATCH    0x80000200ULL  /* SMP dispatcher window (512 B) */

@@ -121,6 +121,9 @@ static uint32_t s_extra_fp_base;
 static uint32_t s_spill_base;
 static uint32_t s_local_mem_base;
 static uint32_t s_vararg_stack;   /* bytes sp is lowered for Darwin variadic args */
+/* Windows: the core calls va_start, so its prologue homes x0-x7 in the 64
+ * bytes just below the stack arguments, for va_arg to walk on into them. */
+static bool     s_win_va_home;
 static uint32_t s_frame_size;
 static bool     s_dynamic_stack;
 static int      s_gpr_pairs;
@@ -731,6 +734,25 @@ static bool a_arg_stacked(const Node *arg) {
     return (arg->aux & ~ARG_QUAD) >= 8u || (CF_ABI_DARWIN && arg->next != 0xffffu);
 }
 
+/* Windows grows the stack through a guard page: before a frame of a page or
+ * more is allocated, touch each page below sp, top down, as __chkstk does. */
+static void a_probe_stack(uint32_t size) {
+    if (!cf_target_windows() || size < 4096u) return;
+    if (size / 4096u > 0xFFFFu) cf_die(0, "stack frame too large");
+    emit32(0x910003F0u);                             /* mov x16, sp */
+    emit32(0x52800011u | ((size / 4096u) << 5));     /* mov w17, #pages */
+    emit32(0xD1400610u);                             /* 1: sub x16, x16, #4096 */
+    emit32(0xF940021Fu);                             /* ldr xzr, [x16] */
+    emit32(0x71000631u);                             /* subs w17, w17, #1 */
+    emit32(0x54FFFFA1u);                             /* b.ne 1b */
+}
+
+/* Windows: an argument of a variadic callee, which takes floating point in
+ * the integer registers too. */
+static bool a_arg_in_gpr(const Node *arg) {
+    return cf_target_windows() && arg->next != 0xffffu;
+}
+
 static uint32_t a_arg_stack_size(const Node *arg) {
     if (arg->aux & ARG_QUAD) return 16;
     /* Darwin packs fixed scalars and starts the unnamed arguments on an eight-byte boundary. */
@@ -903,6 +925,7 @@ static void emit_arm64_epilogue_restore(bool arm_merged) {
         if (s_frame_size > 0) a_add_imm(31, 31, s_frame_size);
         emit32(0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
     }
+    if (s_win_va_home) a_add_imm(31, 31, 64);
 }
 
 static bool sw_param_gp(const IPCore *core, uint16_t w, const uint8_t param_gp[8], uint8_t *out_gp) {
@@ -1165,6 +1188,8 @@ static void emit_one_core_arm64(IPCore *core) {
         va_gprs = gp < 8 ? 8 - gp : 0;
         va_fprs = fp < 8 ? 8 - fp : 0;
     }
+    s_win_va_home = core->uses_va_start && cf_target_windows();
+    if (s_win_va_home) va_gprs = va_fprs = 0;
 
     int int_pins = (core->num_int_flops < 10) ? core->num_int_flops : 10;
     int fp_pins  = (core->num_fp_flops  < 8)  ? core->num_fp_flops  : 8;
@@ -1183,7 +1208,8 @@ static void emit_one_core_arm64(IPCore *core) {
      * needs a real frame; the flag is per-core (it used to be the global
      * tail-call counter, which forced a frame on every leaf in the program
      * the moment one function anywhere became tail-recursive). */
-    bool arm_frameless = !s_dynamic_stack && !core->has_calls && !core->has_tail_call && !body_frame;
+    bool arm_frameless = !s_dynamic_stack && !core->has_calls && !core->has_tail_call && !body_frame &&
+                         !s_win_va_home;
     bool arm_merged    = !s_dynamic_stack && !arm_frameless && body_frame + 16u <= 496u;
 
     s_gpr_save_base  = arm_merged ? 16u : 0u;
@@ -1253,6 +1279,11 @@ static void emit_one_core_arm64(IPCore *core) {
     if (!arm_frameless) {
         uint32_t shrink_lbl = try_emit_arm64_shrink_wrap(core, &shrink_skip_end);
         if (shrink_lbl != UINT32_MAX) s_lbl_off[shrink_lbl] = s_off;
+        if (s_win_va_home) {
+            a_sub_imm(31, 31, 64);
+            for (uint32_t r = 0; r < 8; r += 2)
+                emit32(0xA90003E0u | (r << 15) | ((r + 1u) << 10) | r); /* stp xr, xr+1, [sp, #8r] */
+        }
         if (ARM_PTRAUTH()) emit32(0xD503237Fu); /* pacibsp */
         if (arm_merged) {
             uint32_t neg_imm7 = (uint32_t)(-(int32_t)(s_frame_size >> 3)) & 0x7Fu;
@@ -1261,6 +1292,7 @@ static void emit_one_core_arm64(IPCore *core) {
         } else {
             emit32(0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
             emit32(0x910003FDu); /* mov x29, sp */
+            a_probe_stack(s_frame_size);
             if (s_frame_size > 0) a_sub_imm(31, 31, s_frame_size);
         }
         for (int p = 0; p < s_gpr_pairs; p++) {
@@ -1292,6 +1324,8 @@ static void emit_one_core_arm64(IPCore *core) {
      * Pure leaf cores may pin caller-saved x1..x5 / d3..d7, so register-to-register
      * moves are ordered topologically (breaking cycles with x16 / d31). */
     uint32_t args_off = arm_frameless ? 0u : (arm_merged ? s_frame_size : s_frame_size + 16u);
+    uint32_t va_home = args_off;
+    if (s_win_va_home) args_off += 64u;
     typedef struct { uint8_t dst, src; bool done; } ArmParMv;
     typedef struct {
         uint8_t kind, phys;
@@ -1311,7 +1345,9 @@ static void emit_one_core_arm64(IPCore *core) {
         CType type = g_cf.param_types[core->param_offset + p];
         bool quad = ty_is_quad(type);
         bool fp = slot->is_fp;
-        uint32_t sreg = quad || fp ? fp_arg++ : int_arg++;
+        /* Windows: a variadic function takes floating point in x0-x7 too. */
+        bool fp_in_gpr = fp && core->is_variadic && cf_target_windows();
+        uint32_t sreg = quad || (fp && !fp_in_gpr) ? fp_arg++ : int_arg++;
         uint32_t quad_off = quad ? g_cf.body_params[core->body_param_offset + p].quad_offset : 0;
         uint8_t phys = slot->phys;
         if (sreg >= 8u) {
@@ -1325,6 +1361,12 @@ static void emit_one_core_arm64(IPCore *core) {
             };
         } else if (quad) {
             a_vmem_op(true, sreg, 31, WIRE_NONE, (int32_t)(s_local_mem_base + quad_off));
+        } else if (fp_in_gpr) {
+            if (phys != REG_SPILLED && phys != REG_NONE) {
+                emit32((slot->is_f32 ? 0x1E270000u : 0x9E670000u) | (sreg << 5) | (uint32_t)REG_FP_NUM(phys)); /* fmov s/d, w/x */
+            } else if (phys == REG_SPILLED) {
+                a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)slot->spill_idx * 8u));
+            }
         } else if (fp) {
             if (phys != REG_SPILLED && phys != REG_NONE) {
                 uint8_t dst = (uint8_t)REG_FP_NUM(phys);
@@ -2214,14 +2256,23 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t rd = dst_int_reg(n, 8);
             a_add_imm(8, count, 15);
             emit32(0x927CED08u); /* and x8, x8, #-16 */
-            emit32(0xCB2863FFu); /* sub sp, sp, x8 */
+            if (cf_target_windows()) {
+                /* Step down through the guard page one page at a time. */
+                emit32(0xF140051Fu); /* 1: cmp x8, #4096 */
+                emit32(0x540000A3u); /* b.lo 2f */
+                emit32(0xD14007FFu); /* sub sp, sp, #4096 */
+                emit32(0xF94003FFu); /* ldr xzr, [sp] */
+                emit32(0xD1400508u); /* sub x8, x8, #4096 */
+                emit32(0x17FFFFFBu); /* b 1b */
+            }
+            emit32(0xCB2863FFu); /* 2: sub sp, sp, x8 */
             a_add_imm(rd, 31, 0);
             store_int_dst(n, rd);
             break;
         }
         case OP_VA_BASE: {
             uint32_t base = n->aux == VA_GR_TOP ? va_gr_top :
-                            n->aux == VA_VR_TOP ? va_vr_top : va_stack_base;
+                            n->aux == VA_VR_TOP ? va_vr_top : s_win_va_home ? va_home : va_stack_base;
             uint32_t rd = dst_int_reg(n, 8);
             uint32_t offset = base + (uint32_t)n->imm;
             /* Address incoming stack arguments from the saved frame pointer,
@@ -2829,6 +2880,12 @@ static void emit_one_core_arm64(IPCore *core) {
             }
             if (quad) {
                 a_vmem_op(false, ridx, a_arg_address(n, s_vararg_stack), WIRE_NONE, 0);
+            } else if (is_fp && a_arg_in_gpr(n)) {
+                const Node *src = &g_cf.nodes[n->in0];
+                if (src->reg == REG_SPILLED)
+                    a_frame_mem(A_LDR_X, ridx, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
+                else
+                    emit32((is_f32 ? 0x1E260000u : 0x9E660000u) | ((uint32_t)REG_FP_NUM(src->reg) << 5) | ridx); /* fmov w/x, s/d */
             } else if (is_fp) {
                 const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {

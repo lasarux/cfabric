@@ -1487,6 +1487,12 @@ static uint16_t external_arg(ExprVal arg, CType type) {
     return wire;
 }
 
+/* Windows arm64 passes every argument of a variadic function, floating point
+ * included, in x0-x7 and then in 8-byte stack slots. */
+static bool variadic_args_in_gprs(bool variadic) {
+    return variadic && g_cf.target_arch == ARCH_ARM64 && cf_target_windows();
+}
+
 static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *fp) {
     bool quad = ty_is_quad(type);
     uint8_t flags = type_wire_flags(type);
@@ -1754,14 +1760,15 @@ static CF_NOINLINE ExprVal finish_indirect_call(ExprVal fn_ev, uint32_t line, co
 #ifdef CF_EMBED
     if (embed_abi_wanted(sig->ret_type, ptys, (uint8_t)nargs))
         return embed_abi_call(CF_ABI_TARGET_INDIRECT, 0, fn_ev.wire, sig->ret_type, ptys, coerced, (uint8_t)nargs,
-                              sig->is_variadic ? sig->num_params : (uint8_t)nargs, line);
+                              sig->is_variadic ? sig->num_params : (uint8_t)nargs, sig->is_variadic, line);
 #endif
     uint16_t quad = quad_result_slot(sig->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
+    bool in_gprs = variadic_args_in_gprs(sig->is_variadic);
     for (uint8_t i = 0; i < nargs; i++) {
-        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
-        g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
+        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, in_gprs ? &int_idx : &fp_idx);
+        g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : in_gprs ? ARG_NAMED_IN_GPR : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(sig->ret_type);
     uint16_t call_w = emit_node(OP_CALL_IND, rfl, (uint8_t)nargs,
@@ -2691,10 +2698,11 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
         uint16_t quad = quad_result_slot(cal->ret_type);
         uint8_t int_idx = 0, fp_idx = 0;
         uint16_t vararg_cnt = 0;
+        bool in_gprs = variadic_args_in_gprs(cal->is_variadic);
         for (uint8_t i = 0; i < nargs; i++) {
             bool is_va = cal->is_variadic && (i >= cal->num_params);
-            uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
-            g_cf.nodes[an].next = is_va ? vararg_cnt++ : 0xFFFFu;
+            uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, in_gprs ? &int_idx : &fp_idx);
+            g_cf.nodes[an].next = is_va ? vararg_cnt++ : in_gprs ? ARG_NAMED_IN_GPR : 0xFFFFu;
         }
         uint8_t rfl = type_wire_flags(cal->ret_type);
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)nargs,
@@ -2747,14 +2755,15 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
 #ifdef CF_EMBED
     if (embed_abi_wanted(ef->ret_type, ptys, nargs))
         return embed_abi_call(CF_ABI_TARGET_IMPORT, (uint32_t)eid, WIRE_NONE, ef->ret_type, ptys, coerced, nargs,
-                              ef->is_variadic ? ef->num_params : nargs, line);
+                              ef->is_variadic ? ef->num_params : nargs, ef->is_variadic, line);
 #endif
     uint16_t quad = quad_result_slot(ef->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
+    bool in_gprs = variadic_args_in_gprs(ef->is_variadic);
     for (uint8_t i = 0; i < nargs; i++) {
-        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
-        g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
+        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, in_gprs ? &int_idx : &fp_idx);
+        g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : in_gprs ? ARG_NAMED_IN_GPR : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(ef->ret_type);
     uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)nargs,
@@ -7223,7 +7232,8 @@ static void synth_stmt_value(ExprVal *value) {
             tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
             g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
-            !(CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64 && s_cur_core->is_variadic) &&
+            !((CF_ABI_DARWIN || cf_target_windows()) && g_cf.target_arch == ARCH_ARM64 &&
+              s_cur_core->is_variadic) &&
             !cf_preemptible_function(s_cur_core) && !cf_core_has_quad_abi(s_cur_core) &&
             !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = cf_token_pos + 2;

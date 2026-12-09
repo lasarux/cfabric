@@ -23,6 +23,7 @@ typedef struct {
     const CType *params;
     uint8_t      count;
     uint8_t      fixed;       /* params[fixed..count) are variadic arguments */
+    bool         variadic;    /* the callee is variadic, even if fixed == count */
 } CfAbiSig;
 
 /* A struct or union that crosses the boundary by value (va_list is not one). */

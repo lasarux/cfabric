@@ -230,6 +230,31 @@ static int host_aligned(void) {
 #endif
 }
 
+struct pair16 { long long a, b; };
+
+/* n pairs of (int, double) after a named double. */
+static double host_vmix(double first, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double total = first;
+    for (int i = 0; i < n; i++) {
+        total += va_arg(ap, int) * 10;
+        total += va_arg(ap, double);
+    }
+    va_end(ap);
+    return total;
+}
+
+/* Seven named ints, then a struct that starts in the last register. */
+static long long host_vstraddle(int a, int b, int c, int d, int e, int f, int g, ...) {
+    va_list ap;
+    va_start(ap, g);
+    struct pair16 p = va_arg(ap, struct pair16);
+    int tail = va_arg(ap, int);
+    va_end(ap);
+    return a + b + c + d + e + f + g + p.a * 1000 + p.b * 100000 + tail;
+}
+
 typedef struct {
     const char *name;
     void *address;
@@ -250,6 +275,8 @@ static const HostSymbol s_host_symbols[] = {
     { "free", (void *)free },
     { "qsort", (void *)qsort },
     { "host_aligned", (void *)host_aligned },
+    { "host_vmix", (void *)host_vmix },
+    { "host_vstraddle", (void *)host_vstraddle },
 #ifndef _WIN32
     { "setjmp", (void *)setjmp },
     { "longjmp", (void *)longjmp },
@@ -1256,6 +1283,19 @@ static int cpu_has_popcnt_and_sse41(void) {
 
 static const char s_platform[] =
     "#include <stddef.h>\n"
+    "#include <stdarg.h>\n"
+    "struct pair16 { long long a, b; };\n"
+    "extern double host_vmix(double first, int n, ...);\n"
+    "extern long long host_vstraddle(int a, int b, int c, int d, int e, int f, int g, ...);\n"
+    "double img_vmix(double first, int n, ...) { va_list ap; va_start(ap, n); double t = first;\n"
+    "    for (int i = 0; i < n; i++) { t += va_arg(ap, int) * 10; t += va_arg(ap, double); } va_end(ap); return t; }\n"
+    "long long img_vstraddle(int a, int b, int c, int d, int e, int f, int g, ...) { va_list ap; va_start(ap, g);\n"
+    "    struct pair16 p = va_arg(ap, struct pair16); int tail = va_arg(ap, int); va_end(ap);\n"
+    "    return a + b + c + d + e + f + g + p.a * 1000 + p.b * 100000 + tail; }\n"
+    "double call_vmix(int which) { double (*f)(double, int, ...) = which ? img_vmix : host_vmix;\n"
+    "    return f(0.5, 5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.25); }\n"
+    "long long call_vstraddle(int which) { struct pair16 p = { 7, 9 };\n"
+    "    return which ? img_vstraddle(1, 2, 3, 4, 5, 6, 7, p, 11) : host_vstraddle(1, 2, 3, 4, 5, 6, 7, p, 11); }\n"
     "extern int host_aligned(void);\n"
     "extern double host_dsum(int n, ...);\n"
     "extern int host_mul(int a, int b);\n"
@@ -1277,7 +1317,17 @@ static const char s_platform[] =
     "    long long s = 0; for (int i = 0; i < 50; i++) s += i * i;\n"
     "    g_fp = a + b * c + (double)s + host_dsum(2, a, b); }\n"
     "void gp_pressure(void) { long long a = g_gp + 1, b = a * 3, c = b ^ 5, d = c + a, e = d * b, f = e - c;\n"
-    "    int t = host_mul((int)a, (int)b); g_gp = a + b + c + d + e + f + t; }\n";
+    "    int t = host_mul((int)a, (int)b); g_gp = a + b + c + d + e + f + t; }\n"
+    "long long gp_storm(long long s) {\n"
+    "    long long v[24];\n"
+    "    long long a0 = s + 1, a1 = s * 3, a2 = s ^ 5, a3 = s - 7, a4 = s * s, a5 = s + 11, a6 = s * 13, a7 = s ^ 17,\n"
+    "              a8 = s + 19, a9 = s * 23, a10 = s ^ 29, a11 = s - 31, a12 = s + 37, a13 = s * 41, a14 = s ^ 43,\n"
+    "              a15 = s - 47, a16 = s + 53, a17 = s * 59, a18 = s ^ 61, a19 = s - 67, a20 = s + 71, a21 = s * 73,\n"
+    "              a22 = s ^ 79, a23 = s - 83;\n"
+    "    for (int i = 0; i < 24; i++) v[i] = host_mul((int)s, i);\n"
+    "    return a0 * a1 + a2 * a3 + a4 * a5 + a6 * a7 + a8 * a9 + a10 * a11 + a12 * a13 + a14 * a15 + a16 * a17 +\n"
+    "           a18 * a19 + a20 * a21 + a22 * a23 + v[s & 15];\n"
+    "}\n";
 
 typedef struct {
     const Mapped *m;
@@ -1391,14 +1441,81 @@ static void check_preserved(PreserveThunk thunk, const Mapped *m, const char *na
 }
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+/* Whether `insn` names x18 (or w18) as a general-purpose register. */
+static int uses_x18(uint32_t insn) {
+    uint32_t rd = insn & 31u, rn = (insn >> 5) & 31u, ra = (insn >> 10) & 31u, rm = (insn >> 16) & 31u;
+    if ((insn & 0x1C000000u) == 0x10000000u) {                      /* data processing, immediate */
+        if ((insn & 0x1F000000u) == 0x10000000u || (insn & 0x1F800000u) == 0x12800000u) return rd == 18;
+        return rd == 18 || rn == 18;
+    }
+    if ((insn & 0x0E000000u) == 0x0A000000u) {                      /* data processing, register */
+        if ((insn & 0x1F000000u) == 0x1B000000u && ra == 18) return 1;
+        return rd == 18 || rn == 18 || rm == 18;
+    }
+    if ((insn & 0x0A000000u) == 0x08000000u) {                      /* loads and stores */
+        int vector = (insn >> 26) & 1u, pair = (insn & 0x38000000u) == 0x28000000u;
+        int reg_offset = (insn & 0x3B200C00u) == 0x38200800u;
+        if (rn == 18 || (reg_offset && rm == 18)) return 1;
+        return !vector && (rd == 18 || (pair && ra == 18));
+    }
+    if ((insn & 0x5F20FC00u) == 0x1E200000u) {                      /* FP <-> integer conversions */
+        uint32_t opcode = (insn >> 16) & 7u;
+        return (opcode == 2 || opcode == 3 || opcode == 7) ? rn == 18 : rd == 18;
+    }
+    if ((insn & 0xFE1FFC1Fu) == 0xD61F0000u) return rn == 18;       /* br, blr, ret */
+    if ((insn & 0x7E000000u) == 0x34000000u || (insn & 0x7E000000u) == 0x36000000u) return rd == 18;
+    if ((insn & 0xFFD00000u) == 0xD5100000u) return rd == 18;       /* msr, mrs */
+    return 0;
+}
+
+/* x18 is the platform register on Windows and Apple platforms: generated
+ * code must leave it alone. */
+static void check_no_x18(const Mapped *m) {
+    CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
+    cf_image_get_segments(m->image, segments);
+    const CfImageSegment *text = &segments[CF_IMAGE_SEGMENT_TEXT];
+    int uses = 0;
+    for (size_t at = 0; at + 4 <= text->size; at += 4) {
+        uint32_t insn;
+        memcpy(&insn, m->exec + text->offset + at, 4);
+        if (uses_x18(insn)) {
+            if (uses++ < 4) fprintf(stderr, "  x18 at text+0x%zx: %08x\n", at, insn);
+        }
+    }
+    CHECK_EQ_INT(uses, 0);
+    CHECK_EQ_INT(uses_x18(0xAA1203E0u) + uses_x18(0xF9400252u) + uses_x18(0xD63F0240u), 3);
+}
+#endif
+
 static void test_platform_abi(void) {
     Mapped m;
     if (load(s_platform, &m) != 0) {
         CHECK(!"platform image loads");
         return;
     }
+    double vmix = 0.5 + 150 + 1.5 + 2.5 + 3.5 + 4.5 + 5.25;
+    long long vstraddle = 28 + 7000 + 900000 + 11;
+    CHECK(SYM(&m, double (*)(int), "call_vmix")(0) == vmix);
+    CHECK(SYM(&m, double (*)(int), "call_vmix")(1) == vmix);
+    CHECK(SYM(&m, double (*)(double, int, ...), "img_vmix")(0.5, 5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.25) == vmix);
+    CHECK(SYM(&m, long long (*)(int), "call_vstraddle")(0) == vstraddle);
+    CHECK(SYM(&m, long long (*)(int), "call_vstraddle")(1) == vstraddle);
+    struct pair16 pair = { 7, 9 };
+    CHECK(SYM(&m, long long (*)(int, int, int, int, int, int, int, ...), "img_vstraddle")(1, 2, 3, 4, 5, 6, 7, pair,
+                                                                                         11) == vstraddle);
     CHECK_EQ_INT(SYM(&m, int (*)(void), "aligned_plain")(), 1);
     CHECK_EQ_INT(SYM(&m, int (*)(int, int), "aligned_live")(3, 4), 2);
+    {
+        long long s = 5, v = 5 * (5 & 15);
+        long long want = (s + 1) * (s * 3) + (s ^ 5) * (s - 7) + (s * s) * (s + 11) + (s * 13) * (s ^ 17) +
+                         (s + 19) * (s * 23) + (s ^ 29) * (s - 31) + (s + 37) * (s * 41) + (s ^ 43) * (s - 47) +
+                         (s + 53) * (s * 59) + (s ^ 61) * (s - 67) + (s + 71) * (s * 73) + (s ^ 79) * (s - 83) + v;
+        CHECK(SYM(&m, long long (*)(long long), "gp_storm")(5) == want);
+    }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    check_no_x18(&m);
+#endif
     CHECK_EQ_INT(SYM(&m, int (*)(int), "aligned_alloca")(24), 2);
     CHECK_EQ_INT(SYM(&m, int (*)(void), "aligned_va")(), 7);
     int n = 100, want = 0;

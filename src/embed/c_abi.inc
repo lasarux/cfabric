@@ -7,6 +7,7 @@ typedef struct {
     CType   *params;
     CType    ret;
     uint8_t  count, fixed;
+    bool     variadic;
     uint8_t  target_kind;
     uint32_t target;
     uint32_t extern_id;
@@ -32,6 +33,7 @@ uint32_t cf_embed_abi_call(uint32_t index, CfAbiSig *sig, uint8_t *target_kind, 
     sig->params = call->params;
     sig->count = call->count;
     sig->fixed = call->fixed;
+    sig->variadic = call->variadic;
     *target_kind = call->target_kind;
     *target = call->target;
     return call->extern_id;
@@ -48,8 +50,8 @@ static bool embed_abi_wanted(CType ret, const CType *ptys, uint8_t nargs) {
  * adapter's copy, which is copied out right away. */
 static ExprVal embed_abi_call(uint8_t target_kind, uint32_t target, uint16_t fn_wire, CType ret,
                               const CType *ptys, const uint16_t *wires, uint8_t nargs, uint8_t fixed,
-                              uint32_t line) {
-    CfAbiSig sig = {ret, ptys, nargs, fixed};
+                              bool variadic, uint32_t line) {
+    CfAbiSig sig = {ret, ptys, nargs, fixed, variadic};
     cf_abi_validate(&sig, (int)line, "call");
     bool indirect = target_kind == CF_ABI_TARGET_INDIRECT;
     if (nargs + (indirect ? 1u : 0u) > MAX_CALL_ARGS) cf_die((int)line, "too many call arguments");
@@ -69,6 +71,7 @@ static ExprVal embed_abi_call(uint8_t target_kind, uint32_t target, uint16_t fn_
     call->ret = ret;
     call->count = nargs;
     call->fixed = fixed;
+    call->variadic = variadic;
     call->target_kind = target_kind;
     call->target = target;
     uint32_t index = s_abi_call_count++;
@@ -122,7 +125,7 @@ static ExprVal embed_abi_variadic_core_call(uint32_t cid, const CType *ptys, con
                           "union parameter or result are not supported", core->name);
     uint16_t fn = emit_node(OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cid);
     return embed_abi_call(CF_ABI_TARGET_INDIRECT, 0, fn, core->ret_type, ptys, wires, nargs, core->num_params,
-                          line);
+                          true, line);
 }
 
 /* ---- va_arg of a struct or union -------------------------------------------- */
