@@ -2,10 +2,12 @@
 
 ## Current baseline
 
-TForth checks declared stack effects and ownership before lowering to C.
-It prevents copying an `owned-slice` and rejects writes, drops, and transfers
-while any shared view of the owner is live. Each normal path must consume or
-transfer its owners. Slice allocation and indexing have runtime guards.
+TForth checks declared stack effects and ownership before generated-C or
+direct lowering. Owners and exclusive views are noncopyable. Each normal
+path consumes or transfers its owners. Shared slices block writes while a
+view can still be used. Releasing or transferring an owner requires
+discarding its views. Slice allocation, indexing, and dynamic subslices
+have runtime guards.
 Compiled `S"` pushes a bounded, read-only character address and a byte count.
 `TYPE` accepts that pair, `."` prints a literal, and `CR` starts a new line.
 [Typed Forth guide](../../../docs/tforth/ownership.md) ·
@@ -105,6 +107,9 @@ preserve the lifetime of passed values. [C interop contract](../../../docs/tfort
 
 - [x] Require host opt-in and an `unsafe :` caller for raw imports. Propagate
   the unsafe requirement through word calls, including forward references.
+- [x] Compare the shared slice ABI across generated-C and direct AOT and JIT
+  with optimization enabled and disabled. Include empty and overlapping
+  read-only views, descriptor failures, bounds, and guarded reads.
 - [ ] Add host-approved, typed imports and checked foreign export interfaces.
 - [ ] Use runtime-issued buffer handles or trusted adapters for checked
   foreign buffers. Define who owns the allocation, which allocator releases
@@ -433,33 +438,29 @@ before it can expose mutable state across threads.
 | Polonius Alpha | Propagate possible loans through origins at individual program points. This can admit a conditional borrowed return while allowing a mutation on the other branch. Rust enabled Alpha on nightly in August 2026. A November preprint verifies a forward formulation on a core subset. Add this precision when TForth has concrete false rejections that need it. [Rust tracking issue](https://github.com/rust-lang/rust/issues/160456) · [Verified Polonius preprint](https://arxiv.org/abs/2611.06319) |
 | RustBelt and Tree Borrows | Use RustBelt as a model for stating what trusted adapters owe safe callers. Tree Borrows models unsafe pointer accesses and helps explain when optimizations can rely on alias rules. The TForth static checker can start with ordinary shared and exclusive loans. [RustBelt](https://people.mpi-sws.org/~dreyer/papers/rustbelt/paper.pdf) · [Tree Borrows](https://plf.inf.ethz.ch/research/pldi25-tree-borrows.html) |
 
-- [ ] Reuse the shared checked IR's initialization, move, loan, and liveness
-  machinery where the semantics match. It already has a CFG worklist and an
-  option for last-use loan endings. Its current type set, call and result
-  shapes, and hosted ARM64 restriction for checked heap lowering leave gaps
-  for TForth. Check the adapter on a scalar and `owned-slice` subset before
-  committing to an IR expansion. [Checked IR](../../ir/checked.h) · [Verifier](../../ir/checked.c)
-- [ ] Model a loan with its source place or allocation, access kind, and
-  lifetime. Keep owners and exclusive references noncopyable. Verify moves,
-  initialization, and ownership consumed or transferred exactly once on each
-  normal return. Check conflicts on moves, writes, releases, and resize.
-  Shared aliases can read together. Exclusive loans suspend conflicting
-  access. Count references held on the data stack, the return stack, and in
-  locals or aggregates as those features become available. On a conflict,
-  report where the loan started and which later use keeps it live.
-- [ ] Verify owner transfers on each incoming edge and compute loan state to
-  a fixed point across loops. Initialization must hold on every incoming edge.
-  A reference at a join may name any origin permitted by its incoming values.
-  Keep the incoming owner/view relationship where it can be proved. Reject
-  a conflicting access if any feasible origin may still be borrowed. A new
-  allocation at the same loop site must never revive an old reference.
-- [ ] Add owner results and lifetime-parameterized stack effects before storing
-  borrowed views in variables or closures. Verify how each result's origin
-  relates to its inputs or static storage, including across module interfaces.
-  Then infer last-use loan ends with backward liveness and forward loan flow.
-  Add reborrows with parent suspension and a checked split operation that
-  proves the child ranges are disjoint. Defer general alias reasoning over
-  arbitrary indices until the core rules are specified and tested.
+- [x] Share the backward liveness solver with checked IR. TForth uses its
+  own stack transfers and checks last use of shared slice views before a
+  write through the owner. Its call, owner cleanup, and result rules need
+  different operations from the current shared checked IR.
+  [TForth loans](borrow.c) · [Checked IR types](../../ir/checked.h)
+- [x] Support a single private owner result or a shared slice result bound
+  to a declared input. Check each return and propagate the caller's origin
+  through calls and bounded subslices.
+  [Ownership guide](../../../docs/tforth/ownership.md#return-a-view-tied-to-an-input)
+- [ ] Track sets of possible view origins at joins and through loops.
+  Preserve the relationship between each incoming owner and its view when
+  possible. Reject a conflict on any feasible origin. Define when creating
+  a new owner at a repeated loop site invalidates old loans.
+- [ ] Extend last-use checking to moves, releases, and other view types.
+  Preserve source locations for the loan and its next use so diagnostics
+  can explain why a conflict occurs. Keep the explicit drop rules until
+  each operation is represented in the analysis.
+- [ ] Add reborrows with parent suspension and a checked split operation
+  that proves child ranges are disjoint. Verify any richer lifetime
+  relationships before letting views escape into variables or closures.
+- [x] Compare descriptor guards, dynamic bounds, and conditional loads on
+  generated-C and direct native paths with and without optimization.
+  [TForth regression suite](../../../tests/test_tforth.py)
 - [ ] Specify the meanings of copy, move, loan creation, invalidation, and
   cleanup in an executable reference model for the checked subset. Compare
   accepted programs against optimized and unoptimized builds. Include
@@ -518,9 +519,10 @@ runtime for scalar kernels, `sum_slice`, and a multiword fixture. Use a C
 baseline with the same overflow and bounds semantics. Start with hosted
 ARM64, repeat on x86-64, and use WebAssembly to check portable scalar behavior.
 
-Add paired ownership cases for a valid borrow ending on one branch and an
+The shared slice tests cover a borrow ending on one branch and an
 overlapping access while a copy remains live, including a copy on the return
-stack. Exercise nested exclusive reborrows, overlapping versus disjoint
+stack and a use in a later loop iteration. Extend the cases to nested exclusive
+reborrows, overlapping versus disjoint
 splits, stale views after release or resize, and cleanup on every normal exit
 including recoverable error returns. Test that safe imports reject mismatched
 signatures and invalid handles. Runtime tests should also cover valid inputs

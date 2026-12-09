@@ -617,6 +617,13 @@ def test_library():
     use_factory = ctypes.CFUNCTYPE(I64, I64)(lib.cf_get_fn(b"use_factory"))
     assert use_factory(42) == 42
 
+    source = b": internal_tail ( slice@src -- slice@src ) 1 1 slice-sub ; " \
+             b": read_tail ( slice -- i64 ) internal_tail 0 slice@ swap drop ;"
+    assert lib.cf_compile_typed_forth(source) == 0, lib.cf_last_error()
+    assert not lib.cf_get_fn(b"internal_tail")
+    read_tail = ctypes.CFUNCTYPE(I64, ctypes.POINTER(I64), I64)(lib.cf_get_fn(b"read_tail"))
+    assert read_tail((I64 * 2)(0, 42), 2) == 42
+
     assert lib.cf_compile(b"long long ordinary_add(long long n) { return n + 1; }") == 0, lib.cf_last_error()
     address = lib.cf_get_fn(b"ordinary_add")
     assert address
@@ -1362,6 +1369,54 @@ def test_borrowed_slice_result():
         expected=1, error="extern declarations cannot return a borrowed slice")
 
 
+def test_native_slice_safety_parity():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        words = root / "views.tforth"
+        caller = root / "caller.c"
+        obj, binary = root / "views.o", root / "caller"
+        words.write_text(
+            ": interior ( slice@src i64 i64 -- slice@src ) slice-sub ; "
+            ": inspect_view ( slice i64 i64 bool -- i64 ) "
+            ">r interior r> if 0 slice@ swap drop exit then slice-len swap drop ; "
+            ": inspect_overlap ( slice slice -- i64 ) 0 slice@ swap drop >r "
+            "0 slice@ swap drop r> + ;"
+        )
+        caller.write_text(r'''
+            #include <stdint.h>
+
+            extern long long inspect_view(const long long *, long long, long long, long long, _Bool);
+            extern long long inspect_overlap(const long long *, long long, const long long *, long long);
+
+            int main(int argc, char **argv) {
+                long long data[] = {7, 35, 18};
+                if (argc > 1) {
+                    switch (argv[1][0]) {
+                    case 'n': return inspect_view(0, 1, 0, 0, 0);
+                    case 'l': return inspect_view(data, -1, 0, 0, 0);
+                    case 'e': return inspect_view(data, INT64_MAX, 0, 0, 0);
+                    case 'm': return inspect_view((const long long *)((const char *)data + 1), 0, 0, 0, 0);
+                    case 'w': return inspect_view((const long long *)(uintptr_t)~7ULL, 1, 0, 0, 0);
+                    case 's': return inspect_view(data, 3, 4, 0, 0);
+                    case 'c': return inspect_view(data, 3, 1, 3, 0);
+                    case 'i': return inspect_view(0, 0, 0, 0, 1);
+                    }
+                }
+                return inspect_view(data, 3, 1, 1, 1) != 35 || inspect_overlap(data, 3, data + 1, 2) != 42 ||
+                       inspect_view(data, 3, 3, 0, 0) != 0 || inspect_view(0, 0, 0, 0, 0) != 0;
+            }
+        ''')
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                run(*flags, "-c", "-o", obj, words, no_opt=no_opt)
+                run("-o", binary, caller, obj)
+                run(program=binary)
+                run(*flags, "--link", caller, words, no_opt=no_opt)
+                for mode in "nlemwsci":
+                    run(mode, program=binary, expected=-signal.SIGABRT)
+                    run(*flags, "--link", caller, words, "--", mode, expected=-signal.SIGABRT, no_opt=no_opt)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1383,4 +1438,5 @@ if __name__ == "__main__":
     test_direct_slice_writes()
     test_shared_slice_last_use()
     test_borrowed_slice_result()
+    test_native_slice_safety_parity()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

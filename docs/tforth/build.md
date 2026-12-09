@@ -68,8 +68,9 @@ The default compiler path supports the full language described in this manual.
 
 ## Direct slice bounds checks
 
-The direct path validates native slice arguments at entry. An indexed read
-or write checks its index against the descriptor's length. The optimizer can
+Both native paths validate shared slice descriptors at entry and guard
+dynamic indexed reads, writes, and subslices. A subslice checks its start
+and count against the source length before adjusting the pointer. The direct optimizer can
 remove a read guard for a countdown loop that starts at the slice length,
 reads at `counter - 1` only while the counter is positive, and carries the
 decremented counter and unchanged length back to the header. The sum still

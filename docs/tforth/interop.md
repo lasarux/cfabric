@@ -26,8 +26,10 @@ the call. A `c-addr` argument passes a read-only pointer and a byte extent
 as two C parameters. `extern` is a trusted declaration. The callee must honor the ABI,
 return normally, and preserve the lifetime of TForth values.
 
-Words that return `owned-slice` or `slice@name` use a private TForth ABI and are available
-to words in the same compilation, including through `INCLUDE`.
+Words that return `owned-slice` or `slice@name` use a private TForth ABI
+available to words in the same compilation, including through `INCLUDE`.
+Expose public scalar-result words to C and use the slice-returning helpers
+inside TForth.
 
 ```forth
 extern puts ( cstr -- i32 ) ;
@@ -48,25 +50,31 @@ native target.
 
 ## Calling TForth from C
 
-A `slice` parameter in a TForth word expands to `const long long *` followed
-by a `long long` element count.
-An `owned-slice` parameter uses `long long *` and the same count.
-An `owned-bytes` parameter uses `unsigned char *` and a byte count. C callers
-must supply a valid, initialized array for the duration of the call. A null
+Both native paths expose a shared `slice` parameter as
+`const long long *` followed by a `long long` element count. A null
 pointer can represent an empty slice. Entry guards reject negative or
 oversized lengths, null pointers for nonempty slices, misaligned addresses,
-and ranges whose end wraps. A `c-addr` parameter expands to `const char *`
+and ranges whose end wraps. Two shared views can overlap.
+
+Generated-C exports also support `owned-slice` as `long long *` with
+the same count, and `owned-bytes` as `unsigned char *` with a byte count. A `c-addr` parameter expands to `const char *`
 followed by a `long long` byte extent. For example, `( c-addr i64 -- )`
 takes three C parameters, with the requested byte count last. The extent
 must be nonnegative and may be zero with a null pointer. The bytes must
 be readable for the duration of the call and the address range must not
-wrap. Two shared views can overlap. A range that overlaps an owned
-argument, or shares its nonnull base address, aborts before the word runs.
+wrap. A range that overlaps an owned argument, or shares its nonnull base
+address, aborts before the word runs.
 `cstr` entries also reject null. A `str` entry uses the same representation
 as `c-addr` and also checks that the bytes are valid UTF-8.
 
-C callers must establish the actual allocation extent, lifetime, and aliases
-outside the argument list. Ownership transfers require a uniquely owned,
-`free`-compatible allocation with the stated extent. C string callers must
-provide readable, NUL-terminated storage. Runtime traps terminate without
-unwinding. Normal ownership cleanup follows the word's stack effect.
+C callers must supply readable, initialized storage covering the stated
+extent for the entire call. Keep shared storage stable and free of
+conflicting access, including through aliases outside the argument list.
+Ownership transfers require a uniquely owned, `free`-compatible allocation
+and grant TForth permission to write or release it. C string callers must
+provide readable, NUL-terminated storage.
+
+Invalid slice descriptors and out-of-bounds accesses abort. The same
+shared-slice tests run through both native paths with optimization enabled
+and disabled. Bounds traps terminate the process without unwinding.
+Normal ownership cleanup follows the word's stack effect.

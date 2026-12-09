@@ -28,6 +28,7 @@ tests. Keep it stable if the title or delivery order changes.
 | --- | --- | --- |
 | Checked C and typed IR | Opt-in CLI, a typed control-flow graph, definite initialization, whole-local moves, and conditional heap cleanup on normal returns. Checked C exposes slice allocation, resize, move, release, and bounds-checked entry borrows on hosted ARM64. | Qualify more exits and backends. Verify the shared bounded-memory RTL fixture and its request protocol. [SAF-001](#saf-001), [SAF-004–006](#saf-004), [SAF-008](#saf-008), [SAF-012](#saf-012), [SAF-018](#saf-018), [SAF-022](#saf-022). |
 | Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields and strong handles to immutable heap cells. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked foreign reference-counted objects. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
+| TForth ownership and views | Both compilation paths verify owner transfers and local exclusive loans. A control-flow analysis checks shared slice last use before writes, and one shared result can borrow from a named input. Hosted AOT and JIT cases compare read-only C slice entries with optimization on and off. | Track views with different origins at joins, extend last-use checks to other operations, and add reborrows and checked foreign handles. [SAF-009–012](#saf-009), [SAF-015](#saf-015). |
 | Nullability and provenance | C and Vala can eliminate some redundant null checks, and checked slices emit bounds guards. | Qualify checked nullable access end to end and track allocation identity, extent, alignment, and permissions for any admitted raw-pointer conversion. [SAF-007](#saf-007), [SAF-017](#saf-017), [SAF-023](#saf-023). |
 | Integer safety | The ordinary C path checks signed arithmetic and left shifts, division faults, full-width shift counts, and integer conversions to signed destinations. Unsupported frontend combinations are rejected. | Qualify the remaining targets and cover floating-point conversions and unchecked length and offset arithmetic. [SAF-025](#saf-025). |
 | Thread safety | Hosted ARM64 C checks builtin atomic alignment and orderings. Checked C can transfer an owned slice to a joinable worker and recover it after join. | Check scoped borrowed captures and shared mutation through verified primitives. Qualify atomics on additional targets. [SAF-013](#saf-013), [SAF-014](#saf-014). |
@@ -61,15 +62,27 @@ value, so a caller needs a separate proof before relying on that clause.
 [Vala error handling](../vala.md#errors) ·
 [Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
 
-TForth verifies stack types, owner moves, and live shared borrows in its own
-frontend before lowering to C. Its joins preserve ownership and borrow
-origins and its scalar results prevent views from escaping through returns.
-It uses the ordinary C lowering for integer traps. C-ABI entry guards check
-slice lengths, alignment, address overflow, conflicting argument ranges, and
-null string arguments. The trusted caller still supplies valid storage and
-preserves alias and lifetime contracts beyond the stated arguments.
-[TForth safety and C ABI](../tforth/ownership.md) ·
-[TForth regression tests](../../tests/test_tforth.py)
+TForth checks stack types, owner transfers, and local shared and exclusive
+loans in its frontend before generated C or direct lowering. Both paths use
+the same TForth checks. The frontend shares the backward liveness solver
+with checked IR. Its transfers account for copies and moves on two stacks,
+including parallel assignments on loop back-edges. A write through an
+owner is allowed when all shared slice views have reached their last use.
+Owner release and transfer still require the views to be discarded.
+Private words can return one owner or one shared slice tied to an input
+with `slice@name`. Each return checks the declared input origin, and callers
+propagate that origin from the argument to the result.
+
+Both native paths guard read-only slice descriptors and dynamic indexed
+accesses and subslices. Generated C also guards byte and string descriptors
+and checks for overlap involving owned arguments. C callers still establish
+the real allocation extent, initialization, lifetime, and aliases beyond
+the supplied descriptors. Raw imports require the host opt-in and an
+unsafe word. TForth retains its own ownership transfers while the shared
+checked IR has different call, cleanup, and result rules.
+[TForth ownership](../tforth/ownership.md) · [TForth C ABI](../tforth/interop.md) ·
+[TForth roadmap](../../src/frontend/tforth/ROADMAP.md#13-verify-ownership-and-borrowing-on-the-same-graph)
+
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
@@ -783,6 +796,15 @@ and off. Inspect optimized netlist and emitted code for the safety-critical
 cases. Compare the linear fast path with the general solver on generated
 straight-line bodies, and test the worklist on small graphs with joins and
 back edges.
+
+TForth's paired native cases build generated-C and direct objects and
+run the same C caller through AOT and JIT with optimization on and off.
+They cover valid empty and overlapping shared slices, malformed descriptors,
+dynamic subslice bounds, and a load guarded by a branch. Separate ownership
+cases cover conflicts through either stack, loop back-edges, private borrowed
+results, and exact cleanup of transferred owners on normal exits. Extend
+the matrix when new view types, checked foreign handles, or targets are
+admitted. [TForth regression suite](../../tests/test_tforth.py)
 
 Simulate the first shared bounded-access fixture on Verilog. Check that the
 success path accesses the expected address and returns the expected value.
