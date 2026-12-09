@@ -2944,7 +2944,12 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_COMPILER_BARRIER:
             break;
         case OP_BREAKPOINT:
+#ifdef CF_EMBED
+            eb(0x0F); /* ud2: images trap, not stop at a debugger breakpoint */
+            eb(0x0B);
+#else
             eb(0xCC);
+#endif
             break;
         case OP_WFI:
             eb(0xF4); /* hlt */

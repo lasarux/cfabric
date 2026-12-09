@@ -800,7 +800,7 @@ __attribute__((unused)) static void a_store_fp_call_reg(const Node *call, uint32
     store_fp_dst(call, dest);
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(CF_EMBED)
 static uint32_t arm64_intern_extern(const char *name) {
     for (uint32_t e = 0; e < g_cf.extern_count; e++) {
         if (strcmp(g_cf.externs[e].name, name) == 0) return e;
@@ -2984,7 +2984,7 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_EXTERN_CALL: {
             ExternFn *ef = &g_cf.externs[n->imm];
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(CF_EMBED)
             uint32_t sc_arg2 = 0, sc_call2 = 0;
             if (s_vararg_stack == 0 && !ef->weak &&
                 arm64_find_sincos_pair(core, i, s_arm_skip_emit, &sc_arg2, &sc_call2)) {

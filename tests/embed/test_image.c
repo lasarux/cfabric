@@ -26,8 +26,10 @@
 #include <psapi.h>
 #else
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -1567,6 +1569,96 @@ static void test_long_double(void) {
 
 #endif
 
+/* ---- Implicit imports ---------------------------------------------------------- */
+
+/* The symbols an image asked its resolver for, space-separated. */
+static char s_imports[256];
+
+static void *resolve_recording(const char *name, void *user_data) {
+    size_t used = strlen(s_imports);
+    snprintf(s_imports + used, sizeof(s_imports) - used, "%s ", name);
+    if (!strcmp(name, "sin")) return (void *)sin;
+    if (!strcmp(name, "cos")) return (void *)cos;
+    return resolve(name, user_data);
+}
+
+#ifndef _WIN32
+/* A misaligned atomic access kills the process with the trap instruction,
+ * BRK or UD2, writing nothing. */
+static void check_misaligned_trap(int (*misaligned)(void *)) {
+    int output[2];
+    if (pipe(output) != 0) {
+        CHECK(!"pipe");
+        return;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(output[1], 1);
+        dup2(output[1], 2);
+        static int word[2];
+        misaligned(word);
+        _exit(0);
+    }
+    close(output[1]);
+    char text[64];
+    ssize_t length = read(output[0], text, sizeof(text));
+    close(output[0]);
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child);
+#if defined(__x86_64__)
+    const int trap = SIGILL;
+#else
+    const int trap = SIGTRAP;
+#endif
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == trap);
+    CHECK(length == 0);
+}
+#endif
+
+/* Generated code imports only what the source names: checks trap bare, and
+ * sin and cos of one value stay two calls. */
+static const char s_implicit_imports[] =
+    "extern double sin(double);\n"
+    "extern double cos(double);\n"
+    "double both(double x) { return sin(x) * 10 + cos(x); }\n"
+    "int misaligned(void *p) { return __atomic_load_n((int *)((char *)p + 1), 5); }\n"
+    "long long checked(long long *p, short *q) {\n"
+    "    __atomic_store_n(q, 3, 5);\n"
+    "    return __atomic_fetch_add(p, 2, 5) + __atomic_exchange_n(p, 7, 5) + __atomic_load_n(q, 5);\n"
+    "}\n";
+
+static void test_implicit_imports(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_implicit_imports, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"implicit imports image compiles");
+        return;
+    }
+    Mapped m;
+    s_imports[0] = '\0';
+    s_resolve = resolve_recording;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"implicit imports image maps");
+        cf_image_free(image);
+        return;
+    }
+    check(!strcmp(s_imports, "sin cos ") || !strcmp(s_imports, "cos sin "), s_imports, __LINE__);
+    CHECK(SYM(&m, double (*)(double), "both")(0.5) == sin(0.5) * 10 + cos(0.5));
+    long long value = 40;
+    short narrow = 0;
+    CHECK(SYM(&m, long long (*)(long long *, short *), "checked")(&value, &narrow) == 40 + 42 + 3 && value == 7);
+#ifndef _WIN32
+    check_misaligned_trap(SYM(&m, int (*)(void *), "misaligned"));
+#endif
+    unload(&m);
+}
+
 /* ---- Instruction set baseline ------------------------------------------------------ */
 
 static const char s_isa[] =
@@ -3103,6 +3195,8 @@ int main(int argc, char **argv) {
     test_wide();
     printf("long double\n");
     test_long_double();
+    printf("implicit imports\n");
+    test_implicit_imports();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

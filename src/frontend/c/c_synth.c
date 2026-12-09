@@ -693,7 +693,10 @@ static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
  * op the checked frontend uses, so it needs no runtime and works bare-metal.
  * On hosted targets the trap first writes a diagnostic to fd 2, so a failed
  * run says which function and line overflowed instead of dying silently.
+ * Embedded images trap bare, importing nothing and writing nothing: they run
+ * inside processes that are not theirs.
  */
+#ifndef CF_EMBED
 static int overflow_write_extern(void) {
     /* write(2) is POSIX; Windows' UCRT spells it _write. */
     CfStr name = (g_cf.target_os == CF_OS_WINDOWS) ? CF_STR_LIT("_write") : CF_STR_LIT("write");
@@ -713,8 +716,12 @@ static int overflow_write_extern(void) {
     params[2] = make_type(TY_I64);                 /* size_t count */
     return id;
 }
+#endif
 
 static void emit_trap(const char *what) {
+#ifdef CF_EMBED
+    (void)what;
+#else
     if (g_cf.target_arch != ARCH_WASM && !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG))) {
         char msg[160];
         int n = snprintf(msg, sizeof msg,
@@ -734,6 +741,7 @@ static void emit_trap(const char *what) {
             emit_node(OP_EXTERN_CALL, 0, 3, WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
         }
     }
+#endif
     emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
 }
 
