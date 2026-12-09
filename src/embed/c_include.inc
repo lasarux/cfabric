@@ -33,6 +33,8 @@ static bool embed_include_file(CfStr name, CfStr dir, bool quoted, int depth, in
     input->data[input->len] = '\0';
     if (strlen(input->data) != length)
         cf_die(line, "included file \"%.*s\" contains a NUL byte", CF_STR_FMT(name));
+    uint16_t parent = cf_embed_enter_file(path);
     preprocess_text(input->data, depth + 1, child_dir, false);
+    cf_embed_leave_file(parent);
     return true;
 }

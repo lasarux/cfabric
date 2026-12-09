@@ -92,6 +92,12 @@ typedef struct {
 
     /* CfImageCompileFlags. */
     unsigned             flags;
+
+    /* Names the source in diagnostics, as in "module.c:12: ...", where the
+     * line is that of the source text given.  NULL gives "line 12: ...".
+     * Diagnostics in an included header name it by the path load_header was
+     * given for it. */
+    const char          *source_name;
 } CfImageOptions;
 
 typedef enum {

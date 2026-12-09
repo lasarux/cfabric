@@ -230,7 +230,13 @@ static void macro_index_insert(uint32_t idx) {
  * If the table fills we stop recording and diagnostics fall back to the old
  * pp-relative number rather than truncating the map. */
 #define LINE_MAP_MAX 65536
-static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
+static struct { uint32_t pp_line; int32_t delta; uint16_t file; } s_line_map[LINE_MAP_MAX];
+#ifdef CF_EMBED
+#include "embed/embed.h"
+#define PP_CURRENT_FILE() cf_embed_current_file()
+#else
+#define PP_CURRENT_FILE() 0
+#endif
 static uint32_t s_line_map_n;
 static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
 static int s_source_line;
@@ -1226,7 +1232,6 @@ static IncludeGuard scan_include_guard(const char *s, size_t n) {
 }
 
 #ifdef CF_EMBED
-#include "embed/embed.h"
 #include "embed/c_include.inc"
 #endif
 
@@ -1500,10 +1505,13 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
          * linear: src = pp_line + delta. */
         {
             int32_t d = (int32_t)line - (int32_t)s_pp_line;
-            if (s_line_map_n == 0 || s_line_map[s_line_map_n - 1].delta != d) {
+            uint16_t file = PP_CURRENT_FILE();
+            if (s_line_map_n == 0 || s_line_map[s_line_map_n - 1].delta != d ||
+                s_line_map[s_line_map_n - 1].file != file) {
                 if (s_line_map_n < LINE_MAP_MAX) {
                     s_line_map[s_line_map_n].pp_line = s_pp_line;
                     s_line_map[s_line_map_n].delta   = d;
+                    s_line_map[s_line_map_n].file    = file;
                     s_line_map_n++;
                 }
             }
@@ -1789,6 +1797,9 @@ static void emit_virtual_tokens(const VirtualDeclSpan *span, uint32_t line) {
 static inline uint32_t pp_source_line(uint32_t nl, uint32_t *map_index) {
     while (*map_index + 1 < s_line_map_n && s_line_map[*map_index + 1].pp_line <= nl)
         (*map_index)++;
+#ifdef CF_EMBED
+    if (s_line_map_n) cf_embed_note_token_file(g_cf.tok_count, s_line_map[*map_index].file);
+#endif
     return s_line_map_n ? (uint32_t)((int32_t)nl + s_line_map[*map_index].delta) : nl + 1u;
 }
 
@@ -2407,6 +2418,10 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
 
 void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     preprocess_source(src, use_cli_defines);
+#ifdef CF_EMBED
+    uint32_t first_map_index = 0;
+    (void)pp_source_line(0, &first_map_index);
+#endif
     const char *base = g_cf.pp_buf;
     size_t start = 0;
     LexerCursor cursor = {.line = s_line_map_n ? (uint32_t)s_line_map[0].delta : 1u};
@@ -2423,4 +2438,7 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     }
     cursor = tokenize_text(base, base + start, base + s_pp_output.len, cursor);
     emit_tok(TOK_EOF, 0, cursor.line, 0);
+#ifdef CF_EMBED
+    cf_embed_lexed();
+#endif
 }

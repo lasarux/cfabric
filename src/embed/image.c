@@ -191,6 +191,108 @@ const char *cf_embed_load_header(const char *path, size_t *length) {
     return text;
 }
 
+/* ---- Diagnostics -------------------------------------------------------------- */
+
+extern uint32_t cf_token_pos;
+
+typedef struct {
+    uint32_t token;
+    uint16_t file;
+} TokenFile;
+
+static struct {
+    char     **files;          /* [0] unused: the source */
+    uint32_t   file_count, file_capacity;
+    uint16_t   current;
+    TokenFile *marks;          /* where each run of tokens from one file starts */
+    uint32_t   mark_count, mark_capacity;
+    bool       lexing, lexed;
+} s_diag;
+
+static void diag_reset(void) {
+    for (uint32_t i = 1; i < s_diag.file_count; i++) free(s_diag.files[i]);
+    free(s_diag.files);
+    free(s_diag.marks);
+    memset(&s_diag, 0, sizeof(s_diag));
+}
+
+uint16_t cf_embed_enter_file(const char *path) {
+    uint16_t parent = s_diag.current;
+    uint32_t id = 0;
+    for (uint32_t i = 1; i < s_diag.file_count && !id; i++)
+        if (!strcmp(s_diag.files[i], path)) id = i;
+    if (!id) {
+        if (s_diag.file_count >= UINT16_MAX) cf_die(0, "too many included files");
+        if (!s_diag.file_count) s_diag.file_count = 1;
+        if (s_diag.file_count >= s_diag.file_capacity) {
+            uint32_t next = s_diag.file_capacity ? s_diag.file_capacity * 2u : 16u;
+            char **grown = realloc(s_diag.files, next * sizeof(*grown));
+            if (!grown) cf_die(0, "out of memory");
+            grown[0] = NULL;
+            s_diag.files = grown;
+            s_diag.file_capacity = next;
+        }
+        char *copy = malloc(strlen(path) + 1);
+        if (!copy) cf_die(0, "out of memory");
+        strcpy(copy, path);
+        id = s_diag.file_count++;
+        s_diag.files[id] = copy;
+    }
+    s_diag.current = (uint16_t)id;
+    return parent;
+}
+
+void cf_embed_leave_file(uint16_t file) {
+    s_diag.current = file;
+}
+
+uint16_t cf_embed_current_file(void) {
+    return s_diag.current;
+}
+
+void cf_embed_note_token_file(uint32_t token, uint16_t file) {
+    s_diag.lexing = true;
+    if (s_diag.mark_count && s_diag.marks[s_diag.mark_count - 1].file == file) return;
+    if (s_diag.mark_count && s_diag.marks[s_diag.mark_count - 1].token == token) {
+        s_diag.marks[s_diag.mark_count - 1].file = file;
+        return;
+    }
+    if (s_diag.mark_count == s_diag.mark_capacity) {
+        uint32_t next = s_diag.mark_capacity ? s_diag.mark_capacity * 2u : 64u;
+        TokenFile *grown = realloc(s_diag.marks, next * sizeof(*grown));
+        if (!grown) cf_die(0, "out of memory");
+        s_diag.marks = grown;
+        s_diag.mark_capacity = next;
+    }
+    s_diag.marks[s_diag.mark_count++] = (TokenFile){token, file};
+}
+
+void cf_embed_lexed(void) {
+    s_diag.lexed = true;
+}
+
+static uint16_t token_file(uint32_t token) {
+    uint32_t lo = 0, hi = s_diag.mark_count;
+    while (hi - lo > 1) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s_diag.marks[mid].token <= token) lo = mid;
+        else hi = mid;
+    }
+    return s_diag.mark_count ? s_diag.marks[lo].file : 0;
+}
+
+void cf_embed_format_location(char *buf, size_t size, int line) {
+    buf[0] = '\0';
+    if (line <= 0) return;
+    uint16_t file = s_diag.current;
+    if (s_diag.lexed) file = token_file(cf_token_pos);
+    else if (s_diag.lexing && s_diag.mark_count) file = s_diag.marks[s_diag.mark_count - 1].file;
+    const char *source = s_build.options ? s_build.options->source_name : NULL;
+    const char *name = file && file < s_diag.file_count ? s_diag.files[file] : source;
+    if (name) snprintf(buf, size, "%s:%d: ", name, line);
+    else snprintf(buf, size, "line %d: ", line);
+}
+
 /* ---- Imports ---------------------------------------------------------------- */
 
 static uint32_t add_import(const char *name, bool weak) {
@@ -825,6 +927,7 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
 
     s_x64_features = options && (options->flags & CF_IMAGE_COMPILE_BASELINE_ISA) ? 0 : detect_x64_features();
     build_reset();
+    diag_reset();
     s_build.options = options;
     g_cf.last_err[0] = '\0';
     g_cf.diagnostic_file = NULL;

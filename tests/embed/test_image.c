@@ -125,6 +125,9 @@ static const Header s_headers[] = {
     { "sys/thing.h", "#define THING 5\n" },
     { "broken.h", "int broken(void) { return }\n" },
     { "self.h", "#include \"self.h\"\n" },
+    { "three.h", "#define ONE 1\n#define TWO 2\nint three(void);\n" },
+    { "sub/bad_line2.h", "int fine(void);\nint broken(void) { return }\n" },
+    { "sub/bad_pp.h", "\n\n#if 1 +\n#endif\n" },
 };
 
 /* Headers shared with the test program are read from its source tree. */
@@ -1032,6 +1035,31 @@ static void test_errors(void) {
     free(value);
 }
 
+static void expect_error_at(const char *source, const char *where) {
+    CfImageOptions options = { .include_dirs = (const char *const[]){ "" }, .include_dir_count = 1,
+                               .load_header = load_header, .page_size = 16384, .source_name = "module.c" };
+    char *error = NULL;
+    CfImage *image = cf_image_compile(source, &options, &error);
+    check(image == NULL && error != NULL && !strncmp(error, where, strlen(where)), where, __LINE__);
+    printf("  %s\n", error ? error : "ACCEPTED");
+    cf_image_free(image);
+    cf_image_free_error(error);
+}
+
+static void test_source_name(void) {
+    expect_error_at("#include \"three.h\"\n#include <stdio.h>\nint ok(void) { return ONE; }\n"
+                    "int bad(void) { return undeclared_thing; }\n",
+                    "module.c:4: ");
+    expect_error_at("#include <stdio.h>\n#include <string.h>\n\n#include \"sub/bad_line2.h\"\nint ok(void);\n",
+                    "sub/bad_line2.h:2: ");
+    expect_error_at("#include \"three.h\"\n#include \"sub/bad_pp.h\"\n", "sub/bad_pp.h:3: ");
+    expect_error_at("#include \"three.h\"\n\n#if TWO +\n#endif\n", "module.c:3: ");
+    expect_error_at("#include \"sub/bad_line2.h\"\n", "sub/bad_line2.h:2: ");
+    expect_error_at("int a;\n#include \"three.h\"\nint b = three(;\n", "module.c:3: ");
+    expect_error_at("#include \"three.h\"\nint f(void) {\n  return 1;\n}\nint g(void) {\n  int x = ;\n}\n",
+                    "module.c:6: ");
+}
+
 static void test_limits(void) {
     /* Many functions: past the static function table. */
     size_t cap = 10000 * 48;
@@ -1262,6 +1290,8 @@ int main(int argc, char **argv) {
     test_isa();
     printf("errors\n");
     test_errors();
+    printf("source name\n");
+    test_source_name();
     printf("limits\n");
     test_limits();
     printf("deep nesting\n");

@@ -8,6 +8,7 @@
  * cf_image_compile() call through g_cf.err_jmpbuf.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "embed/embed.h"
 #include "util.h"
 
 #include <stdarg.h>
@@ -71,10 +72,10 @@ void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
 void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int n = line > 0 ? snprintf(g_cf.last_err, sizeof(g_cf.last_err), "line %d: ", line) : 0;
-    if (n < 0) n = 0;
-    if ((size_t)n < sizeof(g_cf.last_err))
-        vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - (size_t)n, fmt, ap);
+    cf_embed_format_location(g_cf.last_err, sizeof(g_cf.last_err), line);
+    size_t n = strlen(g_cf.last_err);
+    if (n < sizeof(g_cf.last_err))
+        vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - n, fmt, ap);
     va_end(ap);
     g_cf.diagnostic_file = NULL;
     longjmp(g_cf.err_jmpbuf, 1);

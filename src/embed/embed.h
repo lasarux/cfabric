@@ -12,6 +12,15 @@ uint32_t    cf_embed_include_dir_count(void);
 const char *cf_embed_include_dir(uint32_t index);
 const char *cf_embed_load_header(const char *path, size_t *length);
 
+/* Diagnostics: the file each line comes from.  File 0 is the source. */
+uint16_t cf_embed_enter_file(const char *path);   /* returns the file left */
+void     cf_embed_leave_file(uint16_t file);
+uint16_t cf_embed_current_file(void);
+void     cf_embed_note_token_file(uint32_t token, uint16_t file);
+void     cf_embed_lexed(void);
+/* Writes "<file>:<line>: " for a diagnostic at `line` of the current file. */
+void     cf_embed_format_location(char *buf, size_t size, int line);
+
 /* Native code and relocation targets of the last emit, in the neutral form
  * the image builder consumes. */
 enum CfEmbedRefKind {
