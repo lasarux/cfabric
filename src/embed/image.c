@@ -300,6 +300,10 @@ static uint16_t token_file(uint32_t token) {
     return s_diag.mark_count ? s_diag.marks[lo].file : 0;
 }
 
+void cf_embed_note_eof_file(void) {
+    if (g_cf.tok_count && s_diag.mark_count) cf_embed_note_token_file(g_cf.tok_count, token_file(g_cf.tok_count - 1u));
+}
+
 void cf_embed_format_location(char *buf, size_t size, int line) {
     buf[0] = '\0';
     if (line <= 0) return;

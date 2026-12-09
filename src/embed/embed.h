@@ -30,6 +30,7 @@ void     cf_embed_leave_file(uint16_t file);
 uint16_t cf_embed_current_file(void);
 void     cf_embed_note_token_file(uint32_t token, uint16_t file);
 void     cf_embed_lexed(void);
+void     cf_embed_note_eof_file(void);                /* the end of input is in the last token's file */
 /* Writes "<file>:<line>: " for a diagnostic at `line` of the current file. */
 void     cf_embed_format_location(char *buf, size_t size, int line);
 

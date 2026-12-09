@@ -282,6 +282,7 @@ static const Header s_headers[] = {
     { "three.h", "#define ONE 1\n#define TWO 2\nint three(void);\n" },
     { "sub/bad_line2.h", "int fine(void);\nint broken(void) { return }\n" },
     { "sub/bad_pp.h", "\n\n#if 1 +\n#endif\n" },
+    { "sub/bad_end.h", "int a;\nint unfinished = 1 +" },
 };
 
 /* Headers shared with the test program are read from its source tree. */
@@ -1736,6 +1737,15 @@ static void test_source_name(void) {
     expect_error_at("int a;\n#include \"three.h\"\nint b = three(;\n", "module.c:3: ");
     expect_error_at("#include \"three.h\"\nint f(void) {\n  return 1;\n}\nint g(void) {\n  int x = ;\n}\n",
                     "module.c:6: ");
+    /* Errors found at the end of input: the line of the last token. */
+    expect_error_at("void foo (int a", "module.c:1: ");
+    expect_error_at("void foo (int a\n", "module.c:1: ");
+    expect_error_at("int x = 1;\nvoid foo (int a", "module.c:2: ");
+    expect_error_at("int x = 1;\nvoid foo (int a\n\n\n", "module.c:2: ");
+    expect_error_at("int x = 1 +", "module.c:1: ");
+    expect_error_at("int x = 1 +\n", "module.c:1: ");
+    expect_error_at("int f(void) {\n  return 1;\n", "module.c:2: ");
+    expect_error_at("int y;\n#include \"sub/bad_end.h\"\n\n", "sub/bad_end.h:2: ");
 }
 
 static void test_limits(void) {

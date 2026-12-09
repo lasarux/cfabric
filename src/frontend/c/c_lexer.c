@@ -2484,7 +2484,13 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
             try_reserve_tokens(estimated_tokens);
     }
     cursor = tokenize_text(base, base + start, base + s_pp_output.len, cursor);
-    emit_tok(TOK_EOF, 0, cursor.line, 0);
+    /* Errors found at the end of input belong to the last token's line, not
+     * to the one after the final newline. */
+    uint32_t eof_line = g_cf.tok_count ? g_cf.tokens[g_cf.tok_count - 1].line : cursor.line;
+#ifdef CF_EMBED
+    cf_embed_note_eof_file();
+#endif
+    emit_tok(TOK_EOF, 0, eof_line, 0);
 #ifdef CF_EMBED
     cf_embed_lexed();
 #endif
