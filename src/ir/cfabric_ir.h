@@ -1321,6 +1321,8 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
 uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
 /* Test the signed 64-bit overflow of an already emitted ADD, SUB, or MUL. */
 uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t result);
+/* Test the signed MIN / -1 and MIN % -1 cases before executing the operation. */
+uint16_t cf_ir_div_overflow(uint16_t left, uint16_t right, int64_t minimum);
 bool cf_ir_uses_arm_va_record(void);
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line);
 uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line);

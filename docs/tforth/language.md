@@ -110,7 +110,8 @@ explicit arithmetic modulo 2⁶⁴.
 `NEGATE` and `ABS` also trap on signed overflow. `MIN` and `MAX` compare
 signed integers. `/MOD` leaves the remainder under the quotient.
 `LSHIFT` and `RSHIFT` shift bits with zero fill and require a count from
-0 through 63. Runtime shift counts require a hosted target. `U<` and `U.`
+0 through 63. Runtime shift counts are checked on hosted native targets and
+WebAssembly. `U<` and `U.`
 compare and print the unsigned interpretation of an `i64` cell.
 `0=` and `0<` test an `i64` for zero or a negative value and return `bool`.
 `AND`, `OR`, and `XOR` act as logical operations on two `bool` values and

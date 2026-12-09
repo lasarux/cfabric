@@ -1080,7 +1080,7 @@ static void emit_operator(ForthBody *body, ForthToken token, ForthPrimitive prim
     ForthValue result = new_value(body, primitive >= FORTH_EQ ? FORTH_BOOL : FORTH_I64, token);
     if (primitive <= FORTH_MOD) require_checked_arithmetic(token);
     if (body->direct) {
-        static const uint8_t arithmetic[] = {OP_ADD, OP_SUB, OP_MUL};
+        static const uint8_t arithmetic[] = {OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_SMOD};
         static const uint8_t comparisons[] = {CC_EQ, CC_NE, CC_LT, CC_LE, CC_GT, CC_GE};
         bool compare = primitive >= FORTH_EQ;
         direct_value(result, compare ? OP_CMP : arithmetic[primitive - FORTH_ADD],
@@ -1182,10 +1182,15 @@ static void emit_extra_arithmetic(ForthBody *body, ForthToken token, ForthPrimit
     ForthValue left = pop_type(stack, FORTH_I64, token);
     if (primitive == FORTH_LSHIFT || primitive == FORTH_RSHIFT) {
         ForthValue bits = new_value(body, FORTH_I64, token);
-        if (right.literal) {
-            if (right.integer < 0 || right.integer >= 64)
-                cf_die(token.line, "tforth: shift count out of range");
-        } else {
+        if (right.literal && (right.integer < 0 || right.integer >= 64))
+            cf_die(token.line, "tforth: shift count out of range");
+        if (body->direct) {
+            direct_value(bits, primitive == FORTH_LSHIFT ? OP_SHL : OP_LSR, 0, left.id, right.id,
+                         0, !right.literal, token);
+            push(stack, bits, token);
+            return;
+        }
+        if (!right.literal && g_cf.target_arch != ARCH_WASM) {
             require_hosted(token);
             emit("if ((unsigned long long)__tf_v%u >= 64ULL) abort();\n", right.id);
         }
@@ -1196,8 +1201,13 @@ static void emit_extra_arithmetic(ForthBody *body, ForthToken token, ForthPrimit
         require_checked_arithmetic(token);
         ForthValue remainder = new_value(body, FORTH_I64, token);
         ForthValue quotient = new_value(body, FORTH_I64, token);
-        emit("long long __tf_v%u = __tf_v%u %% __tf_v%u;\n", remainder.id, left.id, right.id);
-        emit("long long __tf_v%u = __tf_v%u / __tf_v%u;\n", quotient.id, left.id, right.id);
+        if (body->direct) {
+            direct_value(remainder, OP_SMOD, 0, left.id, right.id, 0, true, token);
+            direct_value(quotient, OP_SDIV, 0, left.id, right.id, 0, false, token);
+        } else {
+            emit("long long __tf_v%u = __tf_v%u %% __tf_v%u;\n", remainder.id, left.id, right.id);
+            emit("long long __tf_v%u = __tf_v%u / __tf_v%u;\n", quotient.id, left.id, right.id);
+        }
         push(stack, remainder, token);
         push(stack, quotient, token);
     } else if (primitive == FORTH_UNSIGNED_LT) {
@@ -1962,11 +1972,12 @@ static void emit_character_name(ForthBody *body, ForthToken token) {
 }
 
 static bool direct_primitive(ForthPrimitive primitive) {
-    return primitive <= FORTH_MUL || (primitive >= FORTH_EQ && primitive <= FORTH_XOR) ||
+    return primitive <= FORTH_XOR ||
            (primitive >= FORTH_INC && primitive <= FORTH_ZERO_LT) ||
            (primitive >= FORTH_WRAP_ADD && primitive <= FORTH_WRAP_MUL) ||
            primitive == FORTH_NARROW || primitive == FORTH_WIDEN || primitive == FORTH_TRUE ||
            primitive == FORTH_FALSE || primitive == FORTH_CHAR_LITERAL ||
+           (primitive >= FORTH_DIVMOD && primitive <= FORTH_RSHIFT) ||
            primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_LEN ||
            primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }

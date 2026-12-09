@@ -58,8 +58,8 @@ Save the example as `rotate.tforth`. It returns exit status 42.
 ```
 
 Direct mode supports explicit scalar definitions, scalar constants, stack
-operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked `+`, `-`
-and `*`, wrapping arithmetic, and `i32` conversions. Hosted direct compilation
+operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked arithmetic,
+logical shifts, wrapping arithmetic, and `i32` conversions. Hosted direct compilation
 also supports local `slice-new`, shared `borrow`, `slice-len`, and `DROP`.
 An operation outside
 this subset produces a diagnostic. The default compiler path supports the

@@ -160,14 +160,13 @@ static uint16_t runtime_call(const char *name, CType result, const CType *params
     return node(OP_EXTERN_CALL, 0, count, WIRE_NONE, WIRE_NONE, symbol);
 }
 
-static void lower_guard(uint16_t condition, const TfOperation *op) {
-    uint32_t ok = cf_new_label(op->line);
+static void lower_guard(uint16_t condition, int line, const char *reason) {
+    uint32_t ok = cf_new_label(line);
     node(OP_BRZ, 0, 0, condition, WIRE_NONE, ok);
     if (g_cf.target_arch != ARCH_WASM) {
         char message[CF_IDENT_SIZE + 96];
-        const char *reason = op->op == OP_SXTW ? "integer conversion out of range" : "signed integer overflow";
         int length = snprintf(message, sizeof(message), "cfabric: %s in %s at line %d\n",
-                              reason, graph.core->name, op->line);
+                              reason, graph.core->name, line);
         uint16_t fd = constant(2);
         uint16_t text = node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
                              cf_store_literal(message, (size_t)length));
@@ -218,6 +217,7 @@ static void lower_operation(const TfOperation *op, uint16_t *wires) {
     uint16_t left = wire_for(wires, op->left), right = wire_for(wires, op->right);
     uint8_t flags = value_flags(op->result);
     uint16_t wire;
+    bool check_result = op->checked;
     switch (op->op) {
     case TF_ALIAS:
         wire = left;
@@ -242,15 +242,37 @@ static void lower_operation(const TfOperation *op, uint16_t *wires) {
         if (op->result != WIRE_NONE && graph.types[op->result] == TY_I32)
             wire = node(OP_SXTW, FLAG_PURE, 0, wire, WIRE_NONE, 0);
         break;
+    case OP_SDIV:
+    case OP_SMOD:
+        /* Hardware division can fault before a result is available. */
+        if (op->checked) {
+            lower_guard(cf_ir_div_overflow(left, right, INT64_MIN), op->line, "signed integer overflow");
+            uint16_t zero = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, right, constant(0), 0);
+            lower_guard(zero, op->line, "division by zero");
+        }
+        wire = node(op->op, FLAG_PURE, 0, left, right, 0);
+        check_result = false;
+        break;
+    case OP_SHL:
+    case OP_LSR:
+        if (op->checked) {
+            uint16_t bad = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, right, constant(64), 0);
+            if (g_cf.target_arch == ARCH_WASM) lower_guard(bad, op->line, "shift count out of range");
+            else abort_if(bad, op->line);
+        }
+        wire = node(op->op, FLAG_PURE, 0, left, right, 0);
+        check_result = false;
+        break;
     default:
         wire = node(op->op, FLAG_PURE | flags, op->aux, left, right, (int32_t)op->immediate);
         break;
     }
-    if (op->checked) {
+    if (check_result) {
         uint16_t overflow = op->op == OP_SXTW ?
             node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, left, wire, 0) :
             cf_ir_i64_overflow(op->op, left, right, wire);
-        lower_guard(overflow, op);
+        const char *reason = op->op == OP_SXTW ? "integer conversion out of range" : "signed integer overflow";
+        lower_guard(overflow, op->line, reason);
     }
     if (op->result != WIRE_NONE) wires[op->result] = wire;
 }

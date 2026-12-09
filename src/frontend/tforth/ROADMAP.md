@@ -378,7 +378,8 @@ maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.p
   subtract, and multiply, comparisons, branches, loop back-edges, narrowing,
   and direct calls. Report the TForth source line on native arithmetic traps.
   [Direct scalar compilation](../../../docs/tforth/build.md#direct-scalar-compilation)
-- [ ] Add direct division, remainder, and shifts with explicit fault checks.
+- [x] Add direct division, remainder, and logical shifts with explicit fault
+  checks. Compare native and WebAssembly results with the generated-C path.
 - [ ] Keep internal calls typed. Use the existing scalar ABI initially and
   represent multiple results in the graph before choosing their machine ABI.
   Use the platform ABI for foreign adapters. Validate descriptors at foreign

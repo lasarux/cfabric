@@ -33,6 +33,15 @@ uint16_t cf_ir_i64_overflow(uint8_t op, uint16_t left, uint16_t right, uint16_t 
     return cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, signs, zero, WIRE_NONE, 0);
 }
 
+uint16_t cf_ir_div_overflow(uint16_t left, uint16_t right, int64_t minimum) {
+    if (g_cf.node_count > MAX_NODES - 5u) cf_die(0, "netlist node limit exceeded");
+    uint16_t min = cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(minimum));
+    uint16_t neg1 = cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(-1));
+    uint16_t is_min = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, left, min, WIRE_NONE, 0);
+    uint16_t is_neg1 = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, right, neg1, WIRE_NONE, 0);
+    return cf_ir_append(OP_AND, FLAG_PURE | FLAG_BOOL, 0, is_min, is_neg1, WIRE_NONE, 0);
+}
+
 bool cf_ir_uses_arm_va_record(void) {
     return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN && !cf_target_windows();
 }

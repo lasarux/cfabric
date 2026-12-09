@@ -1045,6 +1045,56 @@ def test_loop_owner_replacement():
                         expected=-signal.SIGABRT, no_opt=no_opt)
 
 
+def test_direct_integer():
+    words = """
+        : quo ( i64 i64 -- i64 ) / ;
+        : rem ( i64 i64 -- i64 ) mod ;
+        : divrem ( i64 i64 -- i64 ) /mod swap 10 * + ;
+        : shift_left ( i64 i64 -- i64 ) lshift ;
+        : shift_right ( i64 i64 -- i64 ) rshift ;
+    """
+    success = """
+        -17 5 quo -3 = -17 5 rem -2 = and -17 5 divrem -23 = and
+        1 63 shift_left -9223372036854775808 = and
+        -1 63 shift_right 1 = and -1 0 shift_right -1 = and
+        if 42 else 1 then
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        module = Path(directory) / "integer.wasm"
+        node = shutil.which("node")
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                args = (*flags, "--lang=tforth", "-e")
+                run(*args, words + f": main ( -- i64 ) {success} ;", expected=42, no_opt=no_opt)
+                for operation in ("quo", "rem", "divrem"):
+                    run(*args, words + f": main ( -- i64 ) 7 0 {operation} ;",
+                        expected=-signal.SIGTRAP, error="division by zero", no_opt=no_opt)
+                    run(*args, words + f": main ( -- i64 ) -9223372036854775808 -1 {operation} ;",
+                        expected=-signal.SIGTRAP, error="signed integer overflow", no_opt=no_opt)
+                for operation in ("shift_left", "shift_right"):
+                    for count in (-1, 64, 4294967296):
+                        run(*args, words + f": main ( -- i64 ) 1 {count} {operation} ;",
+                            expected=-signal.SIGABRT, no_opt=no_opt)
+                run(*args, ": main ( -- i64 ) 1 64 lshift ;", expected=1, error="shift count out of range")
+                if node:
+                    run(*flags, "--wasm", "-o", module, "--lang=tforth", "-e", words, no_opt=no_opt)
+                    run("-e", """
+                        const bytes = require('fs').readFileSync(process.argv[1]);
+                        const f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+                        if (f.quo(-17n, 5n) !== -3n || f.rem(-17n, 5n) !== -2n || f.divrem(-17n, 5n) !== -23n ||
+                            f.shift_left(1n, 63n) !== -(1n << 63n) || f.shift_right(-1n, 63n) !== 1n)
+                            throw new Error('wrong integer result');
+                        for (const fail of [() => f.quo(1n, 0n), () => f.rem(-(1n << 63n), -1n),
+                                            () => f.shift_left(1n, -1n), () => f.shift_right(1n, 64n)]) {
+                            try { fail(); } catch (error) {
+                                if (error instanceof WebAssembly.RuntimeError) continue;
+                                throw error;
+                            }
+                            throw new Error('integer operation did not trap');
+                        }
+                    """, module, program=node)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1059,4 +1109,5 @@ if __name__ == "__main__":
     test_wasm_arithmetic()
     test_direct_scalar()
     test_loop_owner_replacement()
+    test_direct_integer()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

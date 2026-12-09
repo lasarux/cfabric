@@ -799,14 +799,8 @@ static void emit_div_overflow_check(uint16_t a, uint16_t b, CType ct) {
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
     if (ct.base != TY_I32 && ct.base != TY_I64) return;
 
-    int64_t minv = (ct.base == TY_I32) ? -2147483647LL - 1
-                                      : (int64_t)((uint64_t)1 << 63);
-    uint16_t is_neg1 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, b,
-                                 emit_const_int(-1), WIRE_NONE, 0);
-    uint16_t is_min  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a,
-                                 emit_const_int(minv), WIRE_NONE, 0);
-    uint16_t ovf     = emit_node(OP_AND, FLAG_PURE, 0, is_neg1, is_min, WIRE_NONE, 0);
-    emit_trap_guard(ovf, "signed integer overflow");
+    int64_t minimum = ct.base == TY_I32 ? INT32_MIN : INT64_MIN;
+    emit_trap_guard(cf_ir_div_overflow(a, b, minimum), "signed integer overflow");
 }
 
 /* Division or remainder by zero is undefined for both signedness classes, and
