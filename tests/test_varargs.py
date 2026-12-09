@@ -180,10 +180,16 @@ def main():
         # x86-64 has a varargs ABI in the JIT: it must match clang, not reject.
         x64 = os.path.join(ROOT, "cfabric-x64")
         if os.path.exists(x64):
+            ref_x64 = os.path.join(td, "ref-x64")
+            built = run([clang, "-arch", "x86_64", "-w", "-o", ref_x64, src])
+            if built.returncode != 0:
+                print("  [FAIL] clang could not build the x64 reference")
+                return 1
+            want_x64 = run([ref_x64])
             r = run([x64, src])
-            if r.returncode != 0 or r.stdout != want.stdout:
+            if r.returncode != 0 or r.stdout != want_x64.stdout:
                 print("  [FAIL] x64 varargs output: %r vs %r"
-                      % (r.stdout, want.stdout))
+                      % (r.stdout, want_x64.stdout))
                 return 1
             print("  [PASS] x64 matches clang byte for byte")
 
