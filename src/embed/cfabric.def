@@ -7,5 +7,6 @@ EXPORTS
     cf_image_relocate
     cf_image_enumerate_symbols
     cf_image_find_symbol
+    cf_image_get_function_table
     cf_image_drop_metadata
     cf_image_free

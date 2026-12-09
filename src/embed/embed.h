@@ -74,6 +74,21 @@ void     cf_embed_arm64_refs(CfEmbedRefFunc func, void *user_data);
 uint32_t cf_embed_arm64_label_offset(uint32_t label);
 void     cf_embed_x64_refs(CfEmbedRefFunc func, void *user_data);
 
+/* Windows x86-64: how each function's prologue saved the caller's registers,
+ * for its unwind data.  With a frame the prologue is push rbp; mov rbp, rsp;
+ * the pushes of `saved`, which then lie just below rbp; and the allocation,
+ * which ends at prologue_end.  Without one it is the pushes alone. */
+typedef struct {
+    uint32_t start, end, prologue_end;  /* text offsets */
+    bool     frame;
+    uint8_t  saved_count;
+    uint8_t  saved[7];                  /* register numbers, in push order */
+    uint32_t saved_end[7];              /* text offset after each push */
+} CfEmbedX64Frame;
+
+void     cf_embed_x64_frames_reset(void);
+void     cf_embed_x64_frame(const CfEmbedX64Frame *frame);
+
 /* Call adapters the C frontend asked for (c_abi.inc, abi.h). */
 void     cf_embed_abi_reset(void);
 uint32_t cf_embed_abi_call_count(void);

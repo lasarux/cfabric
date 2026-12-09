@@ -9,6 +9,9 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "object.h"
+#ifdef CF_EMBED
+#include "embed/embed.h"
+#endif
 
 #include <string.h>
 #include <stdio.h>
@@ -97,7 +100,7 @@ static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after push
 static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
                                     * area sits above it so the two can never overlap */
 static uint32_t s_indirect_off;    /* slot for the indirect-call target, above staging */
-static uint8_t  s_saved_gprs[5];
+static uint8_t  s_saved_gprs[7];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
 static bool     s_win64;
@@ -227,15 +230,17 @@ static void modrm_mem(int reg, int base, int idx, int scale, int32_t disp) {
 }
 
 /* Allocate a frame.  Windows grows the user stack through a guard page, so a
- * single large `sub rsp` would jump over it; touch one page at a time. */
+ * single large `sub rsp` would jump over it: touch each page below rsp first,
+ * top down, as __chkstk does, so that the prologue stays short enough for
+ * its unwind data to describe. */
 static void x64_sub_rsp(uint32_t n) {
-    if (s_win64 && n > 4096) {
-        while (n > 4096) {
-            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(4096);
-            eb(0xC6); eb(0x04); eb(0x24); eb(0x00); /* mov byte ptr [rsp], 0 */
-            n -= 4096;
-        }
-        if (!n) return;
+    if (s_win64 && n >= 4096) {
+        eb(0x49); eb(0x89); eb(0xE3);                      /* mov r11, rsp */
+        eb(0xB8); e32(n / 4096);                           /* mov eax, pages */
+        eb(0x49); eb(0x81); eb(0xEB); e32(4096);           /* 1: sub r11, 4096 */
+        eb(0x41); eb(0x84); eb(0x03);                      /* test [r11], al */
+        eb(0xFF); eb(0xC8);                                /* dec eax */
+        eb(0x75); eb(0xF2);                                /* jnz 1b */
     }
     if (n <= 127) {
         rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(5, X_RSP); eb((uint8_t)n);
@@ -1352,6 +1357,17 @@ static void emit_one_core_x64(IPCore *core) {
             s_saved_gprs[s_n_int_saved++] = r;
         }
     }
+    /* rsi and rdi are non-volatile on Windows: save them where the unwind
+     * data can restore them from, rather than around each block copy. */
+    bool win64_block_regs = false;
+    for (uint32_t ni = core->start_node; s_win64 && ni < core->end_node; ni++) {
+        const Node *bn = &g_cf.nodes[ni];
+        if (!(bn->flags & FLAG_DEAD) && bn->op == OP_MEM_BLOCK && (uint32_t)bn->imm > 64) win64_block_regs = true;
+    }
+    if (win64_block_regs) {
+        s_saved_gprs[s_n_int_saved++] = X_RSI;
+        s_saved_gprs[s_n_int_saved++] = X_RDI;
+    }
 
     int32_t cur = s_n_int_saved * 8;
     if (s_win64) {
@@ -1453,6 +1469,9 @@ static void emit_one_core_x64(IPCore *core) {
     s_cur_x64_frameless = frameless;
 
     /* ---- Prologue ---- */
+#ifdef CF_EMBED
+    CfEmbedX64Frame unwind = { .start = s_off, .frame = !frameless, .saved_count = (uint8_t)s_n_int_saved };
+#endif
     if (!frameless) {
         eb(0x55);                     /* push rbp */
         x_mov_rr(X_RBP, X_RSP);       /* mov rbp, rsp */
@@ -1460,10 +1479,17 @@ static void emit_one_core_x64(IPCore *core) {
     for (int i = 0; i < s_n_int_saved; i++) {
         int r = s_saved_gprs[i];
         rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
+#ifdef CF_EMBED
+        unwind.saved[i] = (uint8_t)r;
+        unwind.saved_end[i] = s_off;
+#endif
     }
     if (!frameless && s_sub_rsp > 0) {
         x64_sub_rsp(s_sub_rsp);
     }
+#ifdef CF_EMBED
+    unwind.prologue_end = s_off;
+#endif
     /* Save incoming argument registers for va_start before any parameter is
      * moved into its PnR destination. */
     if (core->uses_va_start && !s_win64) {
@@ -2562,8 +2588,10 @@ static void emit_one_core_x64(IPCore *core) {
              * would overwrite data still being copied from a callee's frame
              * when the source is an aggregate returned by value. PnR keeps
              * rax and rcx free of values that live across OP_MEM_BLOCK. */
-            x_str_rbp(X_RDI, block_save_off + 8);
-            if (copy) x_str_rbp(X_RSI, block_save_off + 16);
+            if (!s_win64) {
+                x_str_rbp(X_RDI, block_save_off + 8);
+                if (copy) x_str_rbp(X_RSI, block_save_off + 16);
+            }
             int dreg = load_xint(n->in0, X_RAX);
             int sreg = copy ? load_xint(n->in1, X_RDX) : -1;
             if (sreg == X_RDI) {
@@ -2586,8 +2614,10 @@ static void emit_one_core_x64(IPCore *core) {
                 eb(0xB9); e32(tail);                     /* mov ecx, tail */
                 eb(0xF3); eb(copy ? 0xA4 : 0xAA);        /* rep movsb / stosb */
             }
-            if (copy) x_ldr_rbp(X_RSI, block_save_off + 16);
-            x_ldr_rbp(X_RDI, block_save_off + 8);
+            if (!s_win64) {
+                if (copy) x_ldr_rbp(X_RSI, block_save_off + 16);
+                x_ldr_rbp(X_RDI, block_save_off + 8);
+            }
             break;
         }
 
@@ -2963,6 +2993,10 @@ static void emit_one_core_x64(IPCore *core) {
     }
     if (!frameless) eb(0x5D); /* pop rbp */
     eb(0xC3); /* ret */
+#ifdef CF_EMBED
+    unwind.end = s_off;
+    if (s_win64) cf_embed_x64_frame(&unwind);
+#endif
 }
 
 /* Begin an emit run.  Batched object output calls batch() once per IR batch
@@ -2976,6 +3010,9 @@ void cf_x64_emit_start(void) {
     if (!link) s_fix_cnt = 0;
     s_fp_pool_cnt = 0;
     s_win64       = cf_target_windows();
+#ifdef CF_EMBED
+    cf_embed_x64_frames_reset();
+#endif
     memset(s_lbl_seen, 0, MAX_LABELS * sizeof(*s_lbl_seen));
     cf_object_reset_refs();
     /* Batches are emitted in body order, which need not match core-id order.

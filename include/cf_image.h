@@ -176,6 +176,17 @@ int cf_image_relocate(CfImage *image, void *writable, uintptr_t executable,
 void  cf_image_enumerate_symbols(const CfImage *image, CfImageSymbolFunc func, void *user_data);
 void *cf_image_find_symbol(const CfImage *image, const char *name);
 
+/* Windows: the image's function table, which RtlAddFunctionTable() and
+ * RtlDeleteFunctionTable() take to let exceptions and longjmp() unwind
+ * through the image's code.  Returns the number of RUNTIME_FUNCTION entries
+ * and stores their offset from the image base in `offset`; the caller
+ * registers `count` entries at base + offset with BaseAddress = base, once
+ * the image is relocated to execute at base.  The table and the unwind data
+ * it refers to lie in rodata and hold only offsets from the image base, so
+ * relocation does not change them.  Returns 0 on other platforms.  Still
+ * available after cf_image_drop_metadata(). */
+size_t cf_image_get_function_table(const CfImage *image, size_t *offset);
+
 /* Releases the code bytes, relocations and symbol table.  The relocated
  * memory is not affected; size and segments stay available, symbol lookups
  * then find nothing and relocation fails. */

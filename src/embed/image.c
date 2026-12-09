@@ -69,6 +69,8 @@ struct CfImage {
     ImageSymbol *symbols;
     uint32_t symbol_count;
     bool ptrauth;             /* arm64e: code pointers are signed */
+    size_t function_table_offset;
+    size_t function_table_count;
 };
 
 /* ---- Compile-time state -------------------------------------------------
@@ -88,6 +90,7 @@ typedef struct {
     uint8_t  kind;
     uint32_t target;
     uint32_t offset;          /* text offset */
+    uint32_t prologue_end, end;
 } Adapter;
 
 static struct {
@@ -115,6 +118,9 @@ static struct {
     Adapter *adapters;
     uint64_t adapter_count, adapter_capacity;
     CfAbiEmitter adapter_code;
+
+    CfEmbedX64Frame *x64_frames;
+    uint64_t x64_frame_count, x64_frame_capacity;
 
     uint64_t text_offset, strings_offset, got_offset, data_offset;
 } s_build;
@@ -178,6 +184,7 @@ static void build_reset(void) {
     free(s_build.core_adapter);
     free(s_build.adapters);
     free(s_build.adapter_code.code);
+    free(s_build.x64_frames);
     memset(&s_build, 0, sizeof(s_build));
     cf_embed_abi_reset();
 }
@@ -706,6 +713,123 @@ static void apply_ref(uint8_t *bytes, const CfEmbedRef *ref) {
     }
 }
 
+/* ---- Windows x64 unwind data ----------------------------------------------------
+ * One RUNTIME_FUNCTION per function and adapter, each pointing at an
+ * UNWIND_INFO, all in rodata at offsets from the image base.  A function
+ * with a frame is unwound from rbp: the codes reset rsp to just below the
+ * registers pushed after rbp, restore those, and pop rbp; so alloca and
+ * other dynamic stack use in the body need no description.  The
+ * instructions between the push of rbp and the end of the prologue are
+ * described as if all at its end. */
+
+enum {
+    UWOP_PUSH_NONVOL = 0,
+    UWOP_ALLOC_SMALL = 2,
+    UWOP_SET_FPREG = 3,
+    UWOP_SAVE_NONVOL = 4,
+};
+
+#define X64_RBP 5u
+
+void cf_embed_x64_frames_reset(void) {
+    s_build.x64_frame_count = 0;
+}
+
+void cf_embed_x64_frame(const CfEmbedX64Frame *frame) {
+    s_build.x64_frames = build_grow(s_build.x64_frames, &s_build.x64_frame_capacity, s_build.x64_frame_count + 1u,
+                                    sizeof(CfEmbedX64Frame));
+    s_build.x64_frames[s_build.x64_frame_count++] = *frame;
+}
+
+static uint32_t x64_saved_area(const CfEmbedX64Frame *frame) {
+    return (uint32_t)align_up(8u * frame->saved_count, 16);
+}
+
+static uint32_t x64_unwind_slots(const CfEmbedX64Frame *frame) {
+    if (!frame->frame) return frame->saved_count;
+    return 2u + 2u * frame->saved_count + (x64_saved_area(frame) ? 1u : 0u);
+}
+
+static uint32_t x64_unwind_info_size(const CfEmbedX64Frame *frame) {
+    return 4u + 2u * (uint32_t)align_up(x64_unwind_slots(frame), 2);
+}
+
+static uint32_t x64_prologue_offset(const CfEmbedX64Frame *frame, uint32_t end) {
+    uint32_t offset = end - frame->start;
+    if (offset > 255u) cf_die(0, "function prologue too long for its unwind data");
+    return offset;
+}
+
+static void write_x64_unwind_info(uint8_t *info, const CfEmbedX64Frame *frame) {
+    uint8_t *code = info + 4;
+    uint32_t prologue = 0;
+    if (frame->frame) {
+        prologue = x64_prologue_offset(frame, frame->prologue_end);
+        uint32_t area = x64_saved_area(frame);
+        *code++ = (uint8_t)prologue; *code++ = UWOP_SET_FPREG;
+        for (uint32_t i = 0; i < frame->saved_count; i++) {
+            uint32_t below = area - 8u * (i + 1u);
+            *code++ = (uint8_t)prologue; *code++ = (uint8_t)(UWOP_SAVE_NONVOL | frame->saved[i] << 4);
+            *code++ = (uint8_t)(below / 8u); *code++ = (uint8_t)((below / 8u) >> 8);
+        }
+        if (area) { *code++ = (uint8_t)prologue; *code++ = (uint8_t)(UWOP_ALLOC_SMALL | ((area - 8u) / 8u) << 4); }
+        *code++ = 1; *code++ = (uint8_t)(UWOP_PUSH_NONVOL | X64_RBP << 4);
+        info[3] = (uint8_t)(X64_RBP | (area / 16u) << 4);
+    } else if (frame->saved_count) {
+        prologue = x64_prologue_offset(frame, frame->saved_end[frame->saved_count - 1u]);
+        for (uint32_t i = frame->saved_count; i-- > 0;) {
+            *code++ = (uint8_t)x64_prologue_offset(frame, frame->saved_end[i]);
+            *code++ = (uint8_t)(UWOP_PUSH_NONVOL | frame->saved[i] << 4);
+        }
+    }
+    info[0] = 1;  /* version 1, no handler */
+    info[1] = (uint8_t)prologue;
+    info[2] = (uint8_t)x64_unwind_slots(frame);
+}
+
+static bool has_x64_unwind_data(void) {
+    return g_cf.target_arch == ARCH_X64 && cf_target_windows();
+}
+
+/* Adapters are framed like functions without saved registers. */
+static CfEmbedX64Frame adapter_frame(const Adapter *a) {
+    return (CfEmbedX64Frame){ .start = a->offset, .end = a->end, .prologue_end = a->prologue_end, .frame = true };
+}
+
+static uint64_t x64_unwind_size(uint64_t *count) {
+    uint64_t size = 0;
+    for (uint64_t i = 0; i < s_build.x64_frame_count; i++) size += x64_unwind_info_size(&s_build.x64_frames[i]);
+    for (uint64_t i = 0; i < s_build.adapter_count; i++) {
+        CfEmbedX64Frame frame = adapter_frame(&s_build.adapters[i]);
+        size += x64_unwind_info_size(&frame);
+    }
+    *count = s_build.x64_frame_count + s_build.adapter_count;
+    return 12u * *count + size;
+}
+
+static void write_x64_function_entry(uint8_t *table, uint64_t *info_at, const CfEmbedX64Frame *frame) {
+    CfImage *image = s_build.image;
+    write32(table, frame->start);
+    write32(table + 4, frame->end);
+    write32(table + 8, (uint32_t)*info_at);
+    write_x64_unwind_info(image->bytes + *info_at, frame);
+    *info_at += x64_unwind_info_size(frame);
+}
+
+/* Functions come first in text and adapters after them, each in order, so
+ * the table is sorted by address as RtlAddFunctionTable requires. */
+static void write_x64_unwind_data(void) {
+    CfImage *image = s_build.image;
+    uint8_t *table = image->bytes + image->function_table_offset;
+    uint64_t info_at = image->function_table_offset + 12u * image->function_table_count;
+    for (uint64_t i = 0; i < s_build.x64_frame_count; i++, table += 12)
+        write_x64_function_entry(table, &info_at, &s_build.x64_frames[i]);
+    for (uint64_t i = 0; i < s_build.adapter_count; i++, table += 12) {
+        CfEmbedX64Frame frame = adapter_frame(&s_build.adapters[i]);
+        write_x64_function_entry(table, &info_at, &frame);
+    }
+}
+
 static void write_veneer(uint8_t *bytes, uint64_t place, uint64_t got_slot) {
     write32(bytes + place, 0x90000010u);                 /* adrp x16, slot */
     patch_adrp(bytes, place, got_slot);
@@ -777,6 +901,8 @@ static void build_image(void) {
         Adapter *a = &s_build.adapters[i];
         a->offset = a->entry ? cf_abi_emit_entry_adapter(emitter, &a->sig, a->target)
                              : cf_abi_emit_call_adapter(emitter, &a->sig, (enum CfAbiTarget)a->kind, a->target);
+        a->prologue_end = emitter->prologue_end;
+        a->end = emitter->text_offset + emitter->size;
     }
     text += emitter->size;
     text = align_up(text, 4);
@@ -791,6 +917,13 @@ static void build_image(void) {
     s_build.strings_offset = align_up(text, page);
     s_build.got_offset = align_up(s_build.strings_offset + g_cf.str_used, 8);
     uint64_t rodata_end = s_build.got_offset + 8u * (uint64_t)image->import_count;
+    if (has_x64_unwind_data()) {
+        uint64_t count;
+        uint64_t size = x64_unwind_size(&count);
+        image->function_table_offset = (size_t)align_up(rodata_end, 4);
+        image->function_table_count = (size_t)count;
+        rodata_end = image->function_table_offset + size;
+    }
     s_build.data_offset = align_up(rodata_end, page);
 
     s_build.global_offset = build_alloc(g_cf.global_count, sizeof(uint64_t));
@@ -827,6 +960,7 @@ static void build_image(void) {
         if (image->imports[i].called) write_veneer(image->bytes, image->imports[i].veneer, slot);
     }
     for (uint32_t i = 0; i < s_build.ref_count; i++) apply_ref(image->bytes, &s_build.refs[i]);
+    if (has_x64_unwind_data()) write_x64_unwind_data();
 
     uint32_t symbol_capacity = 0;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
@@ -1135,6 +1269,11 @@ void *cf_image_find_symbol(const CfImage *image, const char *name) {
         if (!strcmp(image->symbols[i].name, name))
             return symbol_address(image, &image->symbols[i]);
     return NULL;
+}
+
+size_t cf_image_get_function_table(const CfImage *image, size_t *offset) {
+    *offset = image->function_table_offset;
+    return image->function_table_count;
 }
 
 void cf_image_drop_metadata(CfImage *image) {

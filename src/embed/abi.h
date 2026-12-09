@@ -44,6 +44,7 @@ typedef struct {
     uint32_t       text_offset;   /* text offset of code[0] */
     CfEmbedRefFunc ref;           /* references, at text offsets */
     void          *ref_data;
+    uint32_t       prologue_end;  /* text offset: the end of the last adapter's prologue */
 } CfAbiEmitter;
 
 /* Both return the text offset of the adapter. */

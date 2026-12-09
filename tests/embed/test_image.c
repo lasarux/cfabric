@@ -482,6 +482,11 @@ static int map_image(CfImage *image, Mapped *out) {
         if (protect(exec, &segments[i]) != 0) return -1;
 #if defined(_WIN32)
     FlushInstructionCache(GetCurrentProcess(), exec, segments[CF_IMAGE_SEGMENT_TEXT].size);
+    size_t table_offset;
+    size_t table_count = cf_image_get_function_table(image, &table_offset);
+    if (table_count && !RtlAddFunctionTable((PRUNTIME_FUNCTION)(void *)(exec + table_offset), (DWORD)table_count,
+                                            (DWORD64)(uintptr_t)exec))
+        return -1;
 #elif defined(__APPLE__)
     sys_icache_invalidate(exec, segments[CF_IMAGE_SEGMENT_TEXT].size);
 #else
@@ -531,6 +536,11 @@ static int load(const char *source, Mapped *out) {
 }
 
 static void unload(Mapped *m) {
+#ifdef _WIN32
+    size_t table_offset;
+    if (cf_image_get_function_table(m->image, &table_offset))
+        RtlDeleteFunctionTable((PRUNTIME_FUNCTION)(void *)(m->exec + table_offset));
+#endif
     unmap_pages(m->exec, NULL, m->size);
     cf_image_free(m->image);
     m->image = NULL;
@@ -1414,6 +1424,137 @@ static void test_platform_abi(void) {
     unload(&m);
 }
 
+/* ---- Unwinding through image code (Windows) ------------------------------------
+ * A host function catches an exception, or takes a longjmp, raised by a host
+ * function that image code calls, through image frames of every kind: entry
+ * and call adapters, saved registers, block copies, alloca, a probed frame. */
+
+#ifdef _WIN32
+struct big3 { long long a, b, c; };
+
+#define UNWIND_CODE 0xE0000001u
+
+static jmp_buf s_unwind_jump;
+static long long (*s_unwind_outer)(struct big3 v, int how);
+
+static void host_raise(struct big3 v) {
+    RaiseException(UNWIND_CODE + (DWORD)v.b, 0, 0, NULL);
+}
+
+static void host_jump(struct big3 v) {
+    longjmp(s_unwind_jump, (int)v.b);
+}
+
+#ifdef _MSC_VER
+static long long catch_raise(struct big3 v) {
+    __try {
+        s_unwind_outer(v, 0);
+    } __except (GetExceptionCode() == UNWIND_CODE + (DWORD)v.b ? EXCEPTION_EXECUTE_HANDLER
+                                                                : EXCEPTION_CONTINUE_SEARCH) {
+        return 100 + v.b;
+    }
+    return -1;
+}
+#endif
+
+static long long catch_jump(struct big3 v) {
+    volatile int jumped = setjmp(s_unwind_jump);
+    if (jumped) return 200 + jumped;
+    s_unwind_outer(v, 1);
+    return -1;
+}
+
+static long long host_catch(int how, int n) {
+    struct big3 v = { 1, n, 3 };
+#ifdef _MSC_VER
+    if (how == 0) return catch_raise(v);
+#endif
+    return catch_jump(v);
+}
+
+static const HostSymbol s_unwind_symbols[] = {
+    { "host_raise", (void *)host_raise },
+    { "host_jump", (void *)host_jump },
+    { "host_catch", (void *)host_catch },
+};
+
+static void *resolve_unwind(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_unwind_symbols) / sizeof(s_unwind_symbols[0]); i++)
+        if (!strcmp(s_unwind_symbols[i].name, name)) return s_unwind_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+static const char s_unwind[] =
+    "struct big3 { long long a, b, c; };\n"
+    "struct blob { long long v[20]; };\n"
+    "extern void host_raise(struct big3 v);\n"
+    "extern void host_jump(struct big3 v);\n"
+    "extern long long host_catch(int how, int n);\n"
+    "long long g_sink, g_result;\n"
+    "int g_how, g_n;\n"
+    "static long long deep(struct big3 v, int how, int depth) {\n"
+    "    struct blob x = {0}, y;\n"
+    "    char *p = __builtin_alloca(64 + depth * 16);\n"
+    "    volatile char big[9000];\n"
+    "    big[depth * 100] = (char)depth;\n"
+    "    long long a = v.a * 3 + depth, b = v.b ^ 7, c = a + b, d = c * a, e = d - b, f = e + c;\n"
+    "    x.v[depth] = a; y = x; p[0] = 1;\n"
+    "    if (depth > 0) g_sink += deep(v, how, depth - 1);\n"
+    "    else if (how == 0) host_raise(v);\n"
+    "    else host_jump(v);\n"
+    "    return a + b + c + d + e + f + y.v[depth] + p[0] + big[depth * 100];\n"
+    "}\n"
+    "long long outer(struct big3 v, int how) { return deep(v, how, 3); }\n"
+    "void enter(void) {\n"
+    "    long long a = g_n * 3, b = a ^ 5, c = a + b, d = c * 7, e = d - a;\n"
+    "    long long r = host_catch(g_how, g_n);\n"
+    "    g_result = r * 1000000 + (a + b + c + d + e) % 1000;\n"
+    "}\n";
+
+static void test_unwind(void) {
+    Mapped m;
+    s_resolve = resolve_unwind;
+    int loaded = load(s_unwind, &m);
+    s_resolve = resolve;
+    if (loaded != 0) {
+        CHECK(!"unwind image loads");
+        return;
+    }
+    size_t table_offset;
+    CHECK(cf_image_get_function_table(m.image, &table_offset) >= 4);
+    s_unwind_outer = SYM(&m, long long (*)(struct big3, int), "outer");
+    void (*enter)(void) = SYM(&m, void (*)(void), "enter");
+    int *how = SYM(&m, int *, "g_how"), *n = SYM(&m, int *, "g_n");
+    long long *result = SYM(&m, long long *, "g_result");
+#if defined(_M_X64) || defined(__x86_64__)
+    PreserveThunk thunk = make_preserve_thunk();
+#endif
+    for (int i = 0; i < 2; i++) {
+#ifndef _MSC_VER
+        if (i == 0) continue;
+#endif
+        for (int k = 1; k <= 3; k++) {
+            *how = i;
+            *n = k;
+            long long a = k * 3, b = a ^ 5, c = a + b, d = c * 7, e = d - a;
+            long long want = (i == 0 ? 100 + k : 200 + k) * 1000000 + (a + b + c + d + e) % 1000;
+            *result = 0;
+            enter();
+            CHECK(*result == want);
+#if defined(_M_X64) || defined(__x86_64__)
+            *result = 0;
+            check_preserved(thunk, &m, "enter");
+            CHECK(*result == want);
+#endif
+        }
+    }
+#if defined(_M_X64) || defined(__x86_64__)
+    VirtualFree((void *)thunk, 0, MEM_RELEASE);
+#endif
+    unload(&m);
+}
+#endif
+
 static void test_isa(void) {
     Mapped native, baseline;
     if (load_with_flags(s_isa, 0, &native) != 0 ||
@@ -2065,6 +2206,10 @@ int main(int argc, char **argv) {
     test_code_pointers();
     printf("platform ABI\n");
     test_platform_abi();
+#ifdef _WIN32
+    printf("unwind\n");
+    test_unwind();
+#endif
     printf("isa\n");
     test_isa();
     printf("errors\n");

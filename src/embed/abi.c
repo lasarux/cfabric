@@ -698,14 +698,19 @@ static void prologue(CfAbiEmitter *e, uint32_t frame) {
     }
     emit_byte(e, 0x55);                            /* push rbp */
     emit_byte(e, 0x48); emit_byte(e, 0x89); emit_byte(e, 0xE5);   /* mov rbp, rsp */
-    /* Windows grows the stack through a guard page: touch every page. */
-    while (s_win64 && frame > 4096u) {
-        emit_byte(e, 0x48); emit_byte(e, 0x81); emit_byte(e, 0xEC); emit32(e, 4096u);   /* sub rsp, 4096 */
-        emit_byte(e, 0xC6); emit_byte(e, 0x04); emit_byte(e, 0x24); emit_byte(e, 0x00); /* mov byte [rsp], 0 */
-        frame -= 4096u;
+    /* Windows grows the stack through a guard page: touch each page below
+     * rsp, top down, as __chkstk does. */
+    if (s_win64 && frame >= 4096u) {
+        emit_byte(e, 0x49); emit_byte(e, 0x89); emit_byte(e, 0xE3);                     /* mov r11, rsp */
+        emit_byte(e, 0xB8); emit32(e, frame / 4096u);                                   /* mov eax, pages */
+        emit_byte(e, 0x49); emit_byte(e, 0x81); emit_byte(e, 0xEB); emit32(e, 4096u);   /* 1: sub r11, 4096 */
+        emit_byte(e, 0x41); emit_byte(e, 0x84); emit_byte(e, 0x03);                     /* test [r11], al */
+        emit_byte(e, 0xFF); emit_byte(e, 0xC8);                                         /* dec eax */
+        emit_byte(e, 0x75); emit_byte(e, 0xF2);                                         /* jnz 1b */
     }
     emit_byte(e, 0x48); emit_byte(e, 0x81); emit_byte(e, 0xEC);   /* sub rsp, imm32 */
     emit32(e, frame);
+    e->prologue_end = e->text_offset + e->size;
 }
 
 static void epilogue(CfAbiEmitter *e) {
