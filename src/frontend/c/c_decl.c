@@ -510,7 +510,8 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
     CF_CHECK_STACK();
     if (is_function_type(ret_ty)) {
         if (peek_kind() != TOK_SEMI)
-            cf_die((int)cur_line(), "function type alias is only allowed in a function declaration");
+            cf_die((int)cur_line(), "%s", peek_kind() == TOK_ASSIGN ? "a function cannot be initialized"
+                                                                    : "function type alias is only allowed in a function declaration");
         return g_cf.fn_sigs[ret_ty.fn_sig - 1];
     }
     expect_tok(TOK_LPAREN, "'(' before parameters");

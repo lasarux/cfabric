@@ -2007,6 +2007,8 @@ static void test_declarators(void) {
     expect_declarator_error("int (*(*f)(void);", "expected ')'");
     expect_declarator_error("struct S { int (*f(void))(int); };", "field declared as a function");
     expect_declarator_error("int a, (*g(int))(int);", "declaration of its own");
+    expect_declarator_error("int f(void) { int (*q(void))(int) = 0; return 0; }", "a function cannot be initialized");
+    expect_declarator_error("typedef int F(int);\nint f(void) { F g = 0; return 0; }", "a function cannot be initialized");
 }
 
 /* ---- MSVC declaration syntax ---------------------------------------------------- */
