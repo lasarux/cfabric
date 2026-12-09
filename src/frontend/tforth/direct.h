@@ -5,6 +5,7 @@
 
 enum {
     TF_ALIAS = 256,
+    TF_RESULT_SLOT,
     TF_SLICE_NEW,
     TF_SLICE_DROP,
     TF_SLICE_GET /* left is the pointer, right is the index, immediate is the length value ID. */

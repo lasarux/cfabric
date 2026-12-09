@@ -26,6 +26,9 @@ the call. A `c-addr` argument passes a read-only pointer and a byte extent
 as two C parameters. `extern` is a trusted declaration. The callee must honor the ABI,
 return normally, and preserve the lifetime of TForth values.
 
+Words that return `owned-slice` use a private TForth ABI and are available
+to words in the same compilation, including through `INCLUDE`.
+
 ```forth
 extern puts ( cstr -- i32 ) ;
 

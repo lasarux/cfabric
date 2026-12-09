@@ -61,7 +61,9 @@ Direct mode supports explicit scalar definitions, scalar constants, stack
 operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked arithmetic,
 logical shifts, wrapping arithmetic, and `i32` conversions. Hosted direct
 compilation also supports local `slice-new`, shared `borrow`, `slice-len`,
-`slice@`, and `DROP`, as well as read-only slice parameters. Operations outside
+`slice@`, `DROP`, read-only slice parameters, and private `owned-slice`
+results. A private word with an owned result can also take an `owned-slice`
+input. Operations outside
 this subset produce a diagnostic. The default compiler path supports the
 full language described in this manual.
 

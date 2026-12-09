@@ -38,9 +38,23 @@ r> drop
 
 The second example fails at `drop`. The view on the return stack still
 borrows the allocation. A return must account for every owner and empty the
-return stack. The current signature types allow a word to take ownership or
-read a view supplied by its caller. Word results are scalars, so a word
-cannot return a view into an allocation it created.
+return stack. A word can read a view supplied by its caller, consume an
+owned input, or return an owner to its caller. Borrowed results require
+lifetime parameters and are currently rejected.
+
+## Return an allocation
+
+```forth
+: make_slice ( i64 -- owned-slice ) slice-new ;
+
+42 make_slice borrow slice-len . drop drop
+```
+
+This prints `42`. The call transfers the allocation to the caller. The caller
+ends the borrow and releases the owner with the two `drop` words. The compiler
+checks the same transfer on each `EXIT` and at the end of the definition.
+Words returning `owned-slice` are private to the compiled TForth source,
+including files loaded with `INCLUDE`.
 
 ## What the checks cover
 

@@ -141,6 +141,11 @@ static uint16_t constant(int64_t value) {
                 WIRE_NONE, WIRE_NONE, cf_add_const(value));
 }
 
+static void store_i64(uint16_t base, uint16_t index, uint16_t value, uint8_t scale) {
+    uint16_t store = node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, scale), base, index, 0);
+    g_cf.nodes[store].in2 = value;
+}
+
 static uint8_t value_flags(uint16_t value) {
     return value != WIRE_NONE && graph.types[value] == TY_BOOL ? FLAG_BOOL | FLAG_NONNEG : 0;
 }
@@ -253,6 +258,10 @@ static void lower_operation(const TfOperation *op, uint16_t *wires, bool bounds_
     case TF_ALIAS:
         wire = left;
         break;
+    case TF_RESULT_SLOT:
+        wire = node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, graph.core->local_mem_bytes);
+        graph.core->local_mem_bytes += 8;
+        break;
     case TF_SLICE_NEW:
         wire = lower_slice_new(op, left);
         break;
@@ -273,6 +282,9 @@ static void lower_operation(const TfOperation *op, uint16_t *wires, bool bounds_
         wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
                     WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));
         break;
+    case OP_MEM_ST:
+        store_i64(left, WIRE_NONE, right, 0);
+        return;
     case OP_ARG:
         wire = node(OP_ARG, 0, op->aux, left, WIRE_NONE, (int32_t)op->immediate);
         g_cf.nodes[wire].next = UINT16_MAX;
@@ -401,7 +413,7 @@ void cf_tf_lower(void) {
         }
         wires[i] = wire;
     }
-    for (unsigned i = 0; i < graph.core->num_params; i++) {
+    for (unsigned i = graph.core->private_abi; i < graph.core->num_params; i++) {
         if (g_cf.param_types[graph.core->param_offset + i].ptr_depth)
             check_slice_parameter(wires[i], wires[i + 1]);
     }

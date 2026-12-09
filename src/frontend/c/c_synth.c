@@ -10247,6 +10247,8 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
                 c->is_static  = internal;
+                c->private_abi = s_generated_source && internal && nparams &&
+                                 cf_str_eq(pnames[0], CF_STR_LIT(CF_TFORTH_RESULT_LENGTH));
                 c->visibility = visibility;
                 c->no_inline = no_inline;
                 c->weak = attrs.weak || (eid >= 0 && g_cf.externs[eid].weak);

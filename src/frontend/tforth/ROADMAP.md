@@ -115,14 +115,14 @@ preserve the lifetime of passed values. [C interop contract](../../../docs/tfort
 
 ## 4. Carry ownership and lifetimes through stack effects
 
-Words accept owner and shared slice inputs. Outputs are limited to an empty
-stack effect or a single scalar. Returning an allocation from a factory, an
-owner alongside a result, or a view tied to an input requires richer output
-effects.
+Words accept owner and shared slice inputs. A private word can return one
+`owned-slice`. Returning an owner alongside a scalar or a view tied to an
+input requires richer output effects.
 
-- [ ] Support multiple outputs and owned results in internal TForth calls.
-  Verify that each returned owner transfers once and that owners absent from
-  the outputs are consumed on every normal return path.
+- [x] Support one `owned-slice` result in internal TForth calls. Verify the
+  transfer on every return and keep the result ABI private.
+- [ ] Support multiple outputs. Verify that each returned owner transfers
+  once and each remaining owner is consumed on every normal return path.
 - [ ] Add lifetime parameters to stack effects. Check borrowed results against
   their declared input origins and instantiate those relationships at each
   call site. Reject a result that borrows storage local to the callee.

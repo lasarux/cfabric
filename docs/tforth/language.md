@@ -22,7 +22,8 @@ A source file uses either top-level code or an explicit `main`.
 
 A word definition has the form `: name ( inputs -- result ) body ;`. The
 rightmost input is on top of the stack. A word can take up to 16 inputs and
-return one scalar (`i32`, `i64`, or `bool`) or leave the output side empty.
+leave an empty output stack or return one value (`i32`, `i64`, `bool`, or
+an `owned-slice` for internal callers).
 Inputs also accept the buffer and view types listed below. Define names as
 lowercase C identifiers starting with a letter. Calls and built-in words are
 case-insensitive.

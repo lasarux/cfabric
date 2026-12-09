@@ -99,9 +99,9 @@ int cf_compile_vala_with_profile(const char *vala_src, CfValaProfile profile) {
 void *cf_get_fn(const char *name) {
     if (!name || !g_cf.jit_buf) return NULL;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (g_cf.cores[i].is_defined && strcmp(g_cf.cores[i].name, name) == 0) {
-            return (void *)(g_cf.jit_buf + g_cf.cores[i].jit_offset);
-        }
+        const IPCore *core = &g_cf.cores[i];
+        if (core->is_defined && !core->private_abi && strcmp(core->name, name) == 0)
+            return (void *)(g_cf.jit_buf + core->jit_offset);
     }
     return NULL;
 }

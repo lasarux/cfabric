@@ -686,8 +686,11 @@ static bool read_words(ForthLexer lexer) {
             word->result = parse_type(token);
             if (word->result == FORTH_SLICE)
                 cf_die(token.line, "tforth: a borrowed slice cannot be returned");
-            if (has_extent(word->result) || word->result == FORTH_CSTR)
+            if (word->result == FORTH_OWNED_SLICE) {
+                if (is_extern) cf_die(token.line, "tforth: extern declarations cannot return an owned-slice");
+            } else if (has_extent(word->result) || word->result == FORTH_CSTR) {
                 cf_die(token.line, "tforth: word results must be i32, i64 or bool");
+            }
             expect_token(&lexer, ")");
         }
         if (is_token(name, "main") && (is_extern || word->input_count || word->result != FORTH_I64))
@@ -752,11 +755,14 @@ static void direct_value(ForthValue result, uint16_t op, uint8_t aux, unsigned l
 }
 
 static void signature(const ForthWord *word) {
+    bool owned = word->result == FORTH_OWNED_SLICE;
+    if (owned) emit("static ");
     emit("%s %.*s(", is_token(word->name, "main") ? "int" : value_ctype(word->result),
          CF_STR_FMT(word->name.text));
-    if (!word->input_count) emit("void");
+    if (owned) emit("long long *" CF_TFORTH_RESULT_LENGTH);
+    else if (!word->input_count) emit("void");
     for (unsigned i = 0; i < word->input_count; i++) {
-        if (i) emit(", ");
+        if (i || owned) emit(", ");
         if (has_extent(word->inputs[i]))
             emit("%s __tf_p%u, long long __tf_n%u", value_ctype(word->inputs[i]), i, i);
         else
@@ -922,32 +928,43 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
         if (is_owner(value.type)) check_owner_access(body, value, token, true);
     }
     body->stack.count -= word->input_count;
+    bool owned = word->result == FORTH_OWNED_SLICE;
+    ForthValue result = {.id = WIRE_NONE, .type = FORTH_VOID};
+    if (word->result != FORTH_VOID) {
+        result = new_value(body, word->result, token);
+        push(&body->stack, result, token);
+    }
     if (body->direct) {
         unsigned abi_count = 0;
+        unsigned length_slot = WIRE_NONE;
+        if (owned) {
+            ForthValue slot = new_value(body, FORTH_I64, token);
+            length_slot = slot.id;
+            cf_tf_value(length_slot, TY_U64, TF_RESULT_SLOT, 0, WIRE_NONE, WIRE_NONE, 0, false, token.line);
+            cf_tf_value(WIRE_NONE, TY_VOID, OP_ARG, abi_count++, length_slot, WIRE_NONE, 8, false, token.line);
+        }
         for (unsigned i = 0; i < word->input_count; i++) {
             CType type = {.base = scalar_type(args[i].type)};
             cf_tf_value(WIRE_NONE, TY_VOID, OP_ARG, abi_count++, args[i].id, WIRE_NONE,
                         cf_type_size(type), false, token.line);
-            if (args[i].type == FORTH_SLICE)
+            if (is_slice(args[i].type))
                 cf_tf_value(WIRE_NONE, TY_VOID, OP_ARG, abi_count++, args[i].extent, WIRE_NONE, 8, false, token.line);
-        }
-        ForthValue result = {.id = WIRE_NONE, .type = FORTH_VOID};
-        if (word->result != FORTH_VOID) {
-            result = new_value(body, word->result, token);
-            push(&body->stack, result, token);
         }
         direct_value(result, OP_CORE_CALL, abi_count, WIRE_NONE, WIRE_NONE,
                      word->core, false, token);
+        if (owned)
+            cf_tf_value(result.extent, TY_I64, OP_MEM_LD, MEM_I64, length_slot, WIRE_NONE, 0, false, token.line);
         return;
     }
-    if (word->result != FORTH_VOID) {
-        ForthValue result = new_value(body, word->result, token);
-        push(&body->stack, result, token);
+    if (owned) {
+        emit("long long __tf_n%u;\nlong long *__tf_p%u = ", result.id, result.id);
+    } else if (word->result != FORTH_VOID) {
         emit("%s __tf_v%u = ", value_ctype(result.type), result.id);
     }
     emit("%.*s(", CF_STR_FMT(word->name.text));
+    if (owned) emit("&__tf_n%u", result.id);
     for (unsigned i = 0; i < word->input_count; i++) {
-        if (i) emit(", ");
+        if (i || owned) emit(", ");
         if (has_extent(args[i].type)) emit("__tf_p%u, __tf_n%u", args[i].id, args[i].id);
         else emit("__tf_v%u", args[i].id);
     }
@@ -2465,7 +2482,11 @@ static void emit_return(ForthBody *body, ForthToken token) {
                 direct_value(status, OP_SXTW, 0, result.id, WIRE_NONE, 0, true, token);
                 result = status;
             }
+            if (type == FORTH_OWNED_SLICE)
+                cf_tf_value(WIRE_NONE, TY_VOID, OP_MEM_ST, MEM_I64, 0, result.extent, 0, false, token.line);
             cf_tf_return(result.id);
+        } else if (type == FORTH_OWNED_SLICE) {
+            emit("*" CF_TFORTH_RESULT_LENGTH " = __tf_n%u;\nreturn __tf_p%u;\n", result.id, result.id);
         } else {
             emit("return __tf_v%u;\n", result.id);
         }
@@ -2757,6 +2778,11 @@ static void emit_word(const ForthWord *word, bool direct) {
         .lexer = word->body, .word = word, .next_value = direct ? 0 : word->input_count,
         .reachable = true, .direct = direct,
     };
+    if (word->result == FORTH_OWNED_SLICE) {
+        require_hosted(word->name);
+        body.locals++;
+        if (direct) body.next_value++;
+    }
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthType type = word->inputs[i];
         if (direct) {
@@ -2949,19 +2975,22 @@ static void emit_direct_words(void) {
             if (word->result > FORTH_BOOL) direct_unsupported(word->name);
             continue;
         }
-        if (word->kind != FORTH_DEFINITION || word->result > FORTH_BOOL) direct_unsupported(word->name);
+        bool owned = word->result == FORTH_OWNED_SLICE;
+        if (word->kind != FORTH_DEFINITION || (word->result > FORTH_BOOL && !owned)) direct_unsupported(word->name);
         word->core = g_cf.core_count++;
         IPCore *core = &g_cf.cores[word->core];
         cf_reset_core(core);
         cf_str_terminate(core->name, word->name.text);
         core->is_defined = true;
+        core->is_static = core->private_abi = owned;
         bool main = is_token(word->name, "main");
         if (main) g_cf.main_core_id = word->core;
-        core->ret_type = (CType){.base = main ? TY_I32 : scalar_type(word->result)};
-        CType params[2 * FORTH_MAX_INPUTS];
+        core->ret_type = (CType){.base = owned ? TY_I64 : main ? TY_I32 : scalar_type(word->result), .ptr_depth = owned};
+        CType params[1 + 2 * FORTH_MAX_INPUTS];
+        if (owned) params[core->num_params++] = (CType){.base = TY_I64, .ptr_depth = 1};
         for (unsigned param = 0; param < word->input_count; param++) {
             ForthType type = word->inputs[param];
-            if (type == FORTH_SLICE) {
+            if (type == FORTH_SLICE || (owned && type == FORTH_OWNED_SLICE)) {
                 require_hosted(word->name);
                 params[core->num_params++] = (CType){.base = TY_I64, .ptr_depth = 1};
                 params[core->num_params++] = (CType){.base = TY_I64};

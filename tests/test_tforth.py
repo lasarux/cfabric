@@ -610,6 +610,13 @@ def test_library():
     assert invoke_host(-12) == 42
     assert lib.cf_compile_typed_forth(source) == -1
 
+    source = b": factory_for_host ( i64 -- owned-slice ) slice-new ; " \
+             b": use_factory ( i64 -- i64 ) factory_for_host slice-len swap drop ;"
+    assert lib.cf_compile_typed_forth(source) == 0, lib.cf_last_error()
+    assert not lib.cf_get_fn(b"factory_for_host")
+    use_factory = ctypes.CFUNCTYPE(I64, I64)(lib.cf_get_fn(b"use_factory"))
+    assert use_factory(42) == 42
+
     assert lib.cf_compile(b"long long ordinary_add(long long n) { return n + 1; }") == 0, lib.cf_last_error()
     address = lib.cf_get_fn(b"ordinary_add")
     assert address
@@ -1077,6 +1084,79 @@ def test_branch_owner_join():
                         error="ownership differs at 'then'", no_opt=no_opt)
 
 
+def test_owned_slice_result():
+    words = """
+        : measure ( i64 -- i64 )
+            make_slice transfer borrow slice-len swap drop swap drop
+        ;
+        : make_slice ( i64 -- owned-slice )
+            dup 0 < if drop 0 slice-new exit then slice-new
+        ;
+        : transfer ( owned-slice -- owned-slice ) ;
+        : descend ( i64 -- owned-slice )
+            dup 0 > if 1- recurse exit then drop 42 slice-new
+        ;
+    """
+    main = """
+        : main ( -- i64 )
+            1 make_slice borrow >r 2 make_slice drop r> 2drop
+            -1 measure 0 = 5 measure 5 = and
+            2 descend slice-len swap drop 42 = and if 42 else 1 then
+        ;
+    """
+    rejected = (
+        (": lost ( -- owned-slice ) 1 slice-new 2 slice-new ;", "leaves 2 stack values, expected 1"),
+        (": lost ( -- owned-slice ) 1 slice-new 2 slice-new exit ;", "leaves 2 stack values, expected 1"),
+        (": escapes ( -- owned-slice ) 1 slice-new borrow >r exit ;", "return stack must be empty"),
+        (": escapes ( -- owned-slice ) 1 slice-new borrow swap drop ;", "with a live borrow"),
+    )
+    # The in-process linker lets these counters stand in for the allocator
+    # for the compiled unit, independently of the compiler's own allocations.
+    allocator = """
+        static long long buffers[4][64];
+        static int created, freed, invalid, released[4];
+        void *calloc(unsigned long long length, unsigned long long size) {
+            if (created >= 4 || length > 64 || size != 8) { invalid = 1; return 0; }
+            return buffers[created++];
+        }
+        void free(void *value) {
+            if (!value) return;
+            for (int i = 0; i < created; i++) {
+                if (value == buffers[i]) {
+                    if (released[i]) invalid = 1;
+                    released[i] = 1;
+                    freed++;
+                    return;
+                }
+            }
+            invalid = 1;
+        }
+        extern long long measure(long long);
+        int main(void) {
+            if (measure(5) != 5 || measure(7) != 7 || measure(-2) != 0) return 1;
+            return invalid || created != 2 || freed != 2;
+        }
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        binary = root / "owned-result"
+        library = root / "owned.tforth"
+        caller = root / "allocator.c"
+        library.write_text(words)
+        caller.write_text(allocator)
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                args = (*flags, "--lang=tforth")
+                run(*args, "-e", words + main, expected=42, no_opt=no_opt)
+                run(*args, "--exe", "-o", binary, "-e", words + main, no_opt=no_opt)
+                run(program=binary, expected=42)
+                run(*flags, "--link", caller, library, no_opt=no_opt)
+                for source, error in rejected:
+                    run(*args, "-e", source, expected=1, error=error, no_opt=no_opt)
+                run(UNSAFE, *args, "-e", "extern make_slice ( i64 -- owned-slice ) ;", expected=1,
+                    error="extern declarations cannot return an owned-slice", no_opt=no_opt)
+
+
 def test_direct_integer():
     words = """
         : quo ( i64 i64 -- i64 ) / ;
@@ -1191,6 +1271,7 @@ if __name__ == "__main__":
     test_direct_scalar()
     test_loop_owner_replacement()
     test_branch_owner_join()
+    test_owned_slice_result()
     test_direct_integer()
     test_direct_slice_bounds()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")
