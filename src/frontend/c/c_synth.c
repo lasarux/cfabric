@@ -2656,6 +2656,11 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 lv.kind = LV_NONE;
                 continue;
             }
+            if (ty_is_wide_int(lv.type)) {
+                ev = wide_increment(lv, k == TOK_DEC, false);
+                lv.kind = LV_NONE;
+                continue;
+            }
             ExprVal old_v = lval_to_rval(lv);
             uint16_t next_w;
             if (ty_is_float(lv.type)) {
@@ -2668,7 +2673,11 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
                 emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
                 if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
-                    next_w = convert_value(next_w, make_type(TY_I64), lv.type);
+                    /* The addend is a native int, not a 64-bit object.  Coercing
+                     * from TY_I64 is wrong where 64-bit integers are lowered as
+                     * an address of a pair (IA-32): the result would be
+                     * reinterpreted as a pointer to an 8-byte wide value. */
+                    next_w = convert_value(next_w, word_int_type(false), lv.type);
                 }
             }
             if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
@@ -3889,7 +3898,9 @@ static ExprVal synth_unary(void) {
             next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
             emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
             if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
-                next_w = convert_value(next_w, make_type(TY_I64), lv.type);
+                /* See synth_postfix_tail: the arithmetic result is a native
+                 * int, so narrow/zero-extend it from the target word type. */
+                next_w = convert_value(next_w, word_int_type(false), lv.type);
             }
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);

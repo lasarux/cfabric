@@ -267,7 +267,9 @@ def test_bare_metal_x86():
             unsigned long cr0;
             __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
             __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
-            __asm__ volatile ("cli; hlt");
+            /* multi-statement asm; note a real `cli; hlt` here would stop
+             * the guest before the exit device is reached. */
+            __asm__ volatile ("cld; pause");
             return (int)(a & 0);
         }
         """, 0),

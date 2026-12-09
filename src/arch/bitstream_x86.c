@@ -571,9 +571,14 @@ static void emit_core_code(IPCore *core) {
             uint32_t rd = dst_int_reg(n, X_EAX);
             uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             unsigned cnt = n->aux & 31u;
+            /* Shift destroys its operand.  When the input is a live home in a
+             * different register, shifting it in place would corrupt that
+             * variable's home (a loop whose counter is shifted for indexing
+             * then re-read from its register: `bitmap[f>>5]` followed by
+             * `f++` spun forever).  Copy first, then shift the destination. */
+            if (rd != rs) { mov_rr((uint8_t)rd, (uint8_t)rs); rs = rd; }
             if (cnt) { eb(0xC1); modrm_rr(op == OP_SHL_IMM ? 4u : op == OP_LSR_IMM ? 5u : 7u, (uint8_t)rs);
                        eb((uint8_t)cnt); }
-            if (rd != rs) mov_rr((uint8_t)rd, (uint8_t)rs);
             store_int_dst(n, rd);
             break;
         }
@@ -636,6 +641,16 @@ static void emit_core_code(IPCore *core) {
             uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             bool sgn = op == OP_SXTB || op == OP_SXTH;
             bool byte = op == OP_SXTB || op == OP_UXTB;
+            /* In 32-bit encodings the byte forms of registers 4..7 are
+             * AH/CH/DH/BH, not the low bytes of ESP/EBP/ESI/EDI, and those
+             * low bytes are only nameable with a REX prefix.  A char living
+             * in esi/edi (two of the three allocatable homes) must therefore
+             * be copied to a legacy byte register before the extension. */
+            if (byte && rs > X_EBX) {
+                uint32_t t = pick_scratch(rd, 8, 8);
+                mov_rr((uint8_t)t, (uint8_t)rs);
+                rs = t;
+            }
             eb(0x0F); eb((uint8_t)(byte ? (sgn ? 0xBE : 0xB6) : (sgn ? 0xBF : 0xB7)));
             modrm_rr((uint8_t)rd, (uint8_t)rs);
             store_int_dst(n, rd);

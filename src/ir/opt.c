@@ -1911,6 +1911,11 @@ static void pass_dsp_fusion(const IPCore *core) {
 
 static bool is_side_effect_root(uint8_t op) {
     if (cf_op_is_atomic(op)) return true;
+    /* Inline assembly emits raw bytes (OP_ASM_BYTES) and physical-register
+     * staging (OP_X86_ASM_STAGE/STORE) with no data-flow consumers: the
+     * ordering is positional.  Without this they are pruned as unused and the
+     * asm statement silently disappears. */
+    if (cf_op_is_inline_asm(op)) return true;
     switch (op) {
     case OP_MEM_ST:
     case OP_MEM_BLOCK:
