@@ -1,0 +1,954 @@
+/* Tests for the embeddable image API (include/cf_image.h).
+ *
+ * Every image is mapped into memory this program allocates itself, at a base
+ * it picks far from its own code, and written through a second mapping of
+ * the same pages, as an embedder on a W^X system would do. */
+#define _GNU_SOURCE
+#include "cf_image.h"
+
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
+
+static int s_failures, s_checks;
+
+#define CHECK(cond) check((cond), #cond, __LINE__)
+#define CHECK_EQ_INT(actual, expected) check_int((long long)(actual), (long long)(expected), #actual, __LINE__)
+
+static void check(int ok, const char *what, int line) {
+    s_checks++;
+    if (!ok) {
+        s_failures++;
+        fprintf(stderr, "FAIL line %d: %s\n", line, what);
+    }
+}
+
+static void check_int(long long actual, long long expected, const char *what, int line) {
+    s_checks++;
+    if (actual != expected) {
+        s_failures++;
+        fprintf(stderr, "FAIL line %d: %s = %lld, expected %lld\n", line, what, actual, expected);
+    }
+}
+
+/* ---- Host symbols offered to images --------------------------------------- */
+
+int host_value = 7;
+static int host_calls;
+
+static int host_mul(int a, int b) {
+    host_calls++;
+    return a * b;
+}
+
+static int host_sum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int total = 0;
+    for (int i = 0; i < n; i++) total += va_arg(ap, int);
+    va_end(ap);
+    return total;
+}
+
+static double host_dsum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double total = 0;
+    for (int i = 0; i < n; i++) total += va_arg(ap, double);
+    va_end(ap);
+    return total;
+}
+
+static long long host_mixed(const char *tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    long long a = va_arg(ap, int);
+    double b = va_arg(ap, double);
+    long long c = va_arg(ap, long long);
+    const char *d = va_arg(ap, const char *);
+    va_end(ap);
+    return (long long)strlen(tag) * 100000 + a * 1000 + (long long)(b * 10) + c + (long long)strlen(d);
+}
+
+typedef struct {
+    const char *name;
+    void *address;
+} HostSymbol;
+
+static const HostSymbol s_host_symbols[] = {
+    { "host_value", &host_value },
+    { "host_mul", (void *)host_mul },
+    { "host_sum", (void *)host_sum },
+    { "host_dsum", (void *)host_dsum },
+    { "host_mixed", (void *)host_mixed },
+    { "snprintf", (void *)snprintf },
+    { "vsnprintf", (void *)vsnprintf },
+    { "strlen", (void *)strlen },
+    { "memcpy", (void *)memcpy },
+    { "memset", (void *)memset },
+    { "malloc", (void *)malloc },
+    { "free", (void *)free },
+};
+
+static void *resolve(const char *name, void *user_data) {
+    (void)user_data;
+    for (size_t i = 0; i < sizeof(s_host_symbols) / sizeof(s_host_symbols[0]); i++)
+        if (!strcmp(s_host_symbols[i].name, name)) return s_host_symbols[i].address;
+    return NULL;
+}
+
+/* ---- Headers served to images ---------------------------------------------- */
+
+typedef struct {
+    const char *path;
+    const char *text;
+} Header;
+
+static const Header s_headers[] = {
+    { "magic.h", "#define MAGIC 1234\nstatic inline int twice(int x) { return 2 * x; }\n" },
+    { "sub/outer.h", "#include \"inner.h\"\n#define OUTER (INNER + 1)\n" },
+    { "sub/inner.h", "#define INNER 41\n" },
+    { "sys/thing.h", "#define THING 5\n" },
+    { "broken.h", "int broken(void) { return }\n" },
+    { "self.h", "#include \"self.h\"\n" },
+};
+
+static const char *load_header(const char *path, size_t *length, void *user_data) {
+    (void)user_data;
+    for (size_t i = 0; i < sizeof(s_headers) / sizeof(s_headers[0]); i++) {
+        if (!strcmp(s_headers[i].path, path)) {
+            *length = strlen(s_headers[i].text);
+            return s_headers[i].text;
+        }
+    }
+    return NULL;
+}
+
+/* ---- Mapping ----------------------------------------------------------------- */
+
+typedef struct {
+    CfImage *image;
+    uint8_t *exec;
+    size_t size;
+} Mapped;
+
+static size_t page_size(void) {
+    return (size_t)sysconf(_SC_PAGESIZE);
+}
+
+static int far_from_host(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t refs[3] = { (uintptr_t)&host_value, (uintptr_t)host_mul, (uintptr_t)snprintf };
+    for (int i = 0; i < 3; i++) {
+        uintptr_t d = a > refs[i] ? a - refs[i] : refs[i] - a;
+        if (d < (UINT64_C(5) << 30)) return 0;
+    }
+    return 1;
+}
+
+static pthread_mutex_t s_map_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Reserves `size` bytes far away from this program and returns a second,
+ * writable view of the same pages in *alias. */
+static uint8_t *map_pages(size_t size, uint8_t **alias) {
+    static const uintptr_t hints[] = {
+        UINT64_C(0x600000000000), UINT64_C(0x300000000000), UINT64_C(0x5000000000),
+        UINT64_C(0x3000000000), UINT64_C(0x1800000000),
+    };
+    static uintptr_t next_offset;
+    pthread_mutex_lock(&s_map_lock);
+    uintptr_t offset = next_offset;
+    next_offset = (next_offset + UINT64_C(0x1000000)) % UINT64_C(0x100000000);
+    pthread_mutex_unlock(&s_map_lock);
+    for (size_t h = 0; h < sizeof(hints) / sizeof(hints[0]); h++) {
+        void *hint = (void *)(hints[h] + offset);
+#ifdef __APPLE__
+        void *exec = mmap(hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (exec == MAP_FAILED) continue;
+        if (!far_from_host(exec)) {
+            munmap(exec, size);
+            continue;
+        }
+        mach_vm_address_t view = 0;
+        vm_prot_t cur, max;
+        kern_return_t kr = mach_vm_remap(mach_task_self(), &view, size, 0, VM_FLAGS_ANYWHERE,
+                                         mach_task_self(), (mach_vm_address_t)(uintptr_t)exec,
+                                         FALSE, &cur, &max, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS || mprotect((void *)(uintptr_t)view, size, PROT_READ | PROT_WRITE) != 0) {
+            munmap(exec, size);
+            return NULL;
+        }
+        mprotect(exec, size, PROT_NONE);
+        *alias = (uint8_t *)(uintptr_t)view;
+#else
+        int fd = memfd_create("cf-image", 0);
+        if (fd < 0 || ftruncate(fd, (off_t)size) != 0) return NULL;
+        void *exec = mmap(hint, size, PROT_NONE, MAP_SHARED, fd, 0);
+        if (exec == MAP_FAILED || !far_from_host(exec)) {
+            if (exec != MAP_FAILED) munmap(exec, size);
+            close(fd);
+            continue;
+        }
+        void *view = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (view == MAP_FAILED) {
+            munmap(exec, size);
+            return NULL;
+        }
+        *alias = view;
+#endif
+        return exec;
+    }
+    return NULL;
+}
+
+static int protect(uint8_t *base, const CfImageSegment *segment) {
+    if (!segment->size) return 0;
+    int prot = 0;
+    if (segment->protection & CF_IMAGE_PROT_READ) prot |= PROT_READ;
+    if (segment->protection & CF_IMAGE_PROT_WRITE) prot |= PROT_WRITE;
+    if (segment->protection & CF_IMAGE_PROT_EXEC) prot |= PROT_EXEC;
+    return mprotect(base + segment->offset, segment->size, prot);
+}
+
+static __thread char s_last_error[512];
+
+static CfImageResolveFunc s_resolve = resolve;
+
+static int map_image(CfImage *image, Mapped *out) {
+    size_t size = cf_image_get_size(image);
+    s_last_error[0] = '\0';
+    if (cf_image_get_alignment(image) < page_size() || size % page_size()) return -1;
+    uint8_t *alias = NULL;
+    uint8_t *exec = map_pages(size, &alias);
+    if (!exec) {
+        snprintf(s_last_error, sizeof(s_last_error), "cannot map %zu bytes far from the host", size);
+        return -1;
+    }
+    char *error = NULL;
+    if (cf_image_relocate(image, alias, (uintptr_t)exec, s_resolve, NULL, &error) != 0) {
+        snprintf(s_last_error, sizeof(s_last_error), "%s", error ? error : "(no message)");
+        cf_image_free_error(error);
+        munmap(alias, size);
+        munmap(exec, size);
+        return -1;
+    }
+    munmap(alias, size);
+    CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
+    cf_image_get_segments(image, segments);
+    for (int i = 0; i < CF_IMAGE_SEGMENT_COUNT; i++)
+        if (protect(exec, &segments[i]) != 0) return -1;
+#ifdef __APPLE__
+    sys_icache_invalidate(exec, segments[CF_IMAGE_SEGMENT_TEXT].size);
+#else
+    __builtin___clear_cache((char *)exec, (char *)exec + segments[CF_IMAGE_SEGMENT_TEXT].size);
+#endif
+    out->image = image;
+    out->exec = exec;
+    out->size = size;
+    return 0;
+}
+
+static CfImage *compile(const char *source, char **error) {
+    static const CfImageDefine defines[] = { { "VALUE", "77" }, { "FLAG", NULL } };
+    static const char *const dirs[] = { "", "sys" };
+    CfImageOptions options = {
+        .defines = defines, .define_count = 2,
+        .include_dirs = dirs, .include_dir_count = 2,
+        .load_header = load_header, .load_header_data = NULL,
+        .page_size = page_size() > 16384 ? page_size() : 16384,
+    };
+    return cf_image_compile(source, &options, error);
+}
+
+static int load(const char *source, Mapped *out) {
+    char *error = NULL;
+    CfImage *image = compile(source, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        return -1;
+    }
+    if (map_image(image, out) != 0) {
+        fprintf(stderr, "map failed: %s\n", s_last_error);
+        cf_image_free(image);
+        return -1;
+    }
+    return 0;
+}
+
+static void unload(Mapped *m) {
+    munmap(m->exec, m->size);
+    cf_image_free(m->image);
+    m->image = NULL;
+}
+
+#define SYM(m, type, name) ((type)cf_image_find_symbol((m)->image, name))
+
+/* ---- Sources ---------------------------------------------------------------- */
+
+static const char s_basic[] =
+    "#include \"magic.h\"\n"
+    "#include \"sub/outer.h\"\n"
+    "#include <thing.h>\n"
+    "int add(int a, int b) { return a + b; }\n"
+    "int counter_value = 5;\n"
+    "int zeroed[64];\n"
+    "int bump(void) {\n"
+    "    static int calls;\n"
+    "    calls++;\n"
+    "    counter_value += 10;\n"
+    "    zeroed[calls] = calls;\n"
+    "    return calls * 1000 + counter_value;\n"
+    "}\n"
+    "const char *greeting(void) { return \"hello, image\"; }\n"
+    "int macros(void) { return MAGIC + twice(OUTER) + THING + VALUE + FLAG; }\n"
+    "static int hidden_helper(int x) { return x + 1; }\n"
+    "int use_hidden(int x) { return hidden_helper(x) * 3; }\n";
+
+static const char s_tables[] =
+    "static int sq(int x) { return x * x; }\n"
+    "static int neg(int x) { return -x; }\n"
+    "int triple(int x) { return 3 * x; }\n"
+    "int (*const ops[])(int) = { sq, neg, triple };\n"
+    "static int values[] = { 10, 20, 30 };\n"
+    "int *ptrs[] = { &values[0], &values[2] };\n"
+    "const char *names[] = { \"zero\", \"one\", \"two\" };\n"
+    "struct entry { const char *name; int (*fn)(int); int *slot; };\n"
+    "static struct entry entries[] = { { \"sq\", sq, &values[1] }, { \"triple\", triple, 0 } };\n"
+    "int apply(int i, int x) { return ops[i](x); }\n"
+    "int deref(int i) { return *ptrs[i]; }\n"
+    "const char *name_of(int i) { return names[i]; }\n"
+    "int entry_call(int i, int x) { return entries[i].fn(x) + (entries[i].slot ? *entries[i].slot : 0); }\n"
+    "typedef int (*op_fn)(int);\n"
+    "op_fn pick(int i) { return ops[i]; }\n"
+    "int classify(int x) {\n"
+    "    switch (x) {\n"
+    "    case 0: return 11; case 1: return 22; case 2: return 33; case 3: return 44;\n"
+    "    case 4: return 55; case 5: return 66; case 6: return 77; case 7: return 88;\n"
+    "    case 8: return 99; case 9: return 110; case 10: return 121; case 11: return 132;\n"
+    "    default: return -1;\n"
+    "    }\n"
+    "}\n"
+    "double scale(double x) { return x * 2.5 + 0.125; }\n"
+    "float fscale(float x) { return x * 1.5f - 0.25f; }\n"
+    "static const double weights[] = { 0.5, 0.25, 0.125 };\n"
+    "double weigh(int i, double x) { return weights[i] * x + 1e10; }\n"
+    "struct pt { int x, y; };\n"
+    "struct big { long a, b, c, d; };\n"
+    "struct vec3 { double x, y, z; };\n"
+    "struct pt pt_add(struct pt a, struct pt b) { struct pt r = { a.x + b.x, a.y + b.y }; return r; }\n"
+    "struct big big_twice(struct big v) { v.a *= 2; v.b *= 2; v.c *= 2; v.d *= 2; return v; }\n"
+    "double dot(struct vec3 a, struct vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\n"
+    "struct vec3 cross_z(void) { struct vec3 r = { 0.5, -1.5, 2.25 }; return r; }\n"
+    "long long sum_array(const int *v, int n) { long long t = 0; for (int i = 0; i < n; i++) t += v[i] * 3; return t; }\n";
+
+static const char s_externs[] =
+    "#include <stdio.h>\n"
+    "#include <stdarg.h>\n"
+    "extern int host_value;\n"
+    "extern int host_mul(int a, int b);\n"
+    "extern int host_sum(int n, ...);\n"
+    "extern double host_dsum(int n, ...);\n"
+    "extern long long host_mixed(const char *tag, ...);\n"
+    "int *host_value_ptr = &host_value;\n"
+    "int (*mul_ptr)(int, int) = host_mul;\n"
+    "int use_far(int a) { host_value += a; return host_mul(host_value, 2); }\n"
+    "int *addr_of_host_value(void) { return &host_value; }\n"
+    "void *addr_of_host_mul(void) { return (void *)host_mul; }\n"
+    "int via_ptr(int a, int b) { return mul_ptr(a, b) + *host_value_ptr; }\n"
+    "int call_sum(void) { return host_sum(9, 1, 2, 3, 4, 5, 6, 7, 8, 9); }\n"
+    "double call_dsum(void) { return host_dsum(10, 0.5, 1.5, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0); }\n"
+    "long long call_mixed(void) { return host_mixed(\"tag\", 7, 2.5, 100000000000LL, \"four\"); }\n"
+    "int format(char *buf, unsigned long size) { return snprintf(buf, size, \"%d-%s-%.2f-%ld\", 42, \"x\", 1.5, 123456789012L); }\n"
+    "int vsum(int n, ...) { va_list ap; va_start(ap, n); int t = 0; for (int i = 0; i < n; i++) t += va_arg(ap, int); va_end(ap); return t; }\n"
+    "double vdsum(int n, ...) { va_list ap; va_start(ap, n); double t = 0; for (int i = 0; i < n; i++) t += va_arg(ap, double); va_end(ap); return t; }\n"
+    "int vformat(char *buf, unsigned long size, const char *fmt, ...) { va_list ap; va_start(ap, fmt);\n"
+    "    int n = vsnprintf(buf, size, fmt, ap); va_end(ap); return n; }\n"
+    "int vformat_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8, char *buf, const char *fmt, ...) {\n"
+    "    va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, 64, fmt, ap); va_end(ap);\n"
+    "    return n + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8; }\n"
+    "int vsum_late(int a1, int a2, int a3, int a4, int a5, int a6, int a7, int n, ...) {\n"
+    "    va_list ap; va_start(ap, n); int t = a1 + a2 + a3 + a4 + a5 + a6 + a7;\n"
+    "    for (int i = 0; i < n; i++) t += va_arg(ap, int) * 100; va_end(ap); return t; }\n"
+    "extern int maybe_there(void) __attribute__((weak));\n"
+    "int has_maybe(void) { return maybe_there != 0; }\n";
+
+static const char s_shared[] =
+    "int shared = SHARED_INIT;\n"
+    "int get(void) { return shared; }\n"
+    "void set(int v) { shared = v; }\n";
+
+/* ---- Tests ------------------------------------------------------------------ */
+
+static void test_basic(void) {
+    Mapped m;
+    if (load(s_basic, &m) != 0) {
+        CHECK(!"basic image loads");
+        return;
+    }
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "add")(40, 2), 42);
+    int (*bump)(void) = SYM(&m, int (*)(void), "bump");
+    int *counter = SYM(&m, int *, "counter_value");
+    CHECK(counter != NULL);
+    CHECK_EQ_INT(*counter, 5);
+    CHECK_EQ_INT(bump(), 1015);
+    CHECK_EQ_INT(bump(), 2025);
+    *counter = 100;
+    CHECK_EQ_INT(bump(), 3110);
+    int *zeroed = SYM(&m, int *, "zeroed");
+    CHECK_EQ_INT(zeroed[0], 0);
+    CHECK_EQ_INT(zeroed[3], 3);
+    CHECK_EQ_INT(zeroed[63], 0);
+    const char *(*greeting)(void) = SYM(&m, const char *(*)(void), "greeting");
+    CHECK(strcmp(greeting(), "hello, image") == 0);
+    CHECK((uint8_t *)greeting() >= m.exec && (uint8_t *)greeting() < m.exec + m.size);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "macros")(), 1234 + 84 + 5 + 77 + 1);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "use_hidden")(4), 15);
+    CHECK(cf_image_find_symbol(m.image, "hidden_helper") == NULL);
+    CHECK(cf_image_find_symbol(m.image, "twice") == NULL);
+    CHECK(cf_image_find_symbol(m.image, "nope") == NULL);
+
+    CfImageSegment s[CF_IMAGE_SEGMENT_COUNT];
+    cf_image_get_segments(m.image, s);
+    CHECK(s[0].offset == 0 && s[0].size > 0 && s[0].protection == (CF_IMAGE_PROT_READ | CF_IMAGE_PROT_EXEC));
+    CHECK(s[1].offset >= s[0].size && s[1].protection == CF_IMAGE_PROT_READ);
+    CHECK(s[2].offset >= s[1].offset + s[1].size && s[2].protection == (CF_IMAGE_PROT_READ | CF_IMAGE_PROT_WRITE));
+    CHECK(s[2].offset + s[2].size == m.size);
+    CHECK((uint8_t *)counter >= m.exec + s[2].offset && (uint8_t *)counter < m.exec + m.size);
+    CHECK((uint8_t *)bump >= m.exec && (uint8_t *)bump < m.exec + s[0].size);
+    unload(&m);
+}
+
+typedef struct {
+    int functions, data, bad;
+    const Mapped *m;
+} SymbolCount;
+
+static void count_symbol(const char *name, CfImageSymbolKind kind, void *address, void *user_data) {
+    SymbolCount *c = user_data;
+    if (kind == CF_IMAGE_SYMBOL_FUNCTION) c->functions++;
+    else c->data++;
+    if (strcmp(name, "hidden_helper") == 0 || strcmp(name, "twice") == 0 || name[0] == '_') {
+        fprintf(stderr, "  unexpected symbol %s\n", name);
+        c->bad++;
+    }
+    if ((uint8_t *)address < c->m->exec || (uint8_t *)address >= c->m->exec + c->m->size) c->bad++;
+}
+
+static void test_symbols(void) {
+    Mapped m;
+    if (load(s_basic, &m) != 0) {
+        CHECK(!"symbols image loads");
+        return;
+    }
+    SymbolCount c = { 0, 0, 0, &m };
+    cf_image_enumerate_symbols(m.image, count_symbol, &c);
+    CHECK_EQ_INT(c.functions, 5);
+    CHECK_EQ_INT(c.data, 2);
+    CHECK_EQ_INT(c.bad, 0);
+    int (*add)(int, int) = SYM(&m, int (*)(int, int), "add");
+    cf_image_drop_metadata(m.image);
+    CHECK(cf_image_find_symbol(m.image, "add") == NULL);
+    CHECK_EQ_INT(add(1, 2), 3);
+    CHECK(cf_image_get_size(m.image) == m.size);
+    char *error = NULL;
+    CHECK(cf_image_relocate(m.image, m.exec, (uintptr_t)m.exec, resolve, NULL, &error) == -1);
+    CHECK(error != NULL);
+    cf_image_free_error(error);
+    unload(&m);
+}
+
+static void test_tables(void) {
+    Mapped m;
+    if (load(s_tables, &m) != 0) {
+        CHECK(!"tables image loads");
+        return;
+    }
+    int (*apply)(int, int) = SYM(&m, int (*)(int, int), "apply");
+    CHECK_EQ_INT(apply(0, 7), 49);
+    CHECK_EQ_INT(apply(1, 7), -7);
+    CHECK_EQ_INT(apply(2, 7), 21);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "deref")(0), 10);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "deref")(1), 30);
+    CHECK(strcmp(SYM(&m, const char *(*)(int), "name_of")(2), "two") == 0);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "entry_call")(0, 5), 45);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "entry_call")(1, 5), 15);
+    int (*(*pick)(int))(int) = SYM(&m, int (*(*)(int))(int), "pick");
+    CHECK((void *)pick(2) == cf_image_find_symbol(m.image, "triple"));
+    void **ops = SYM(&m, void **, "ops");
+    CHECK(ops[2] == cf_image_find_symbol(m.image, "triple"));
+    int (*classify)(int) = SYM(&m, int (*)(int), "classify");
+    for (int i = -3; i < 15; i++) CHECK_EQ_INT(classify(i), (i >= 0 && i < 12) ? (i + 1) * 11 : -1);
+    double (*scale)(double) = SYM(&m, double (*)(double), "scale");
+    CHECK(scale(4.0) == 10.125);
+    float (*fscale)(float) = SYM(&m, float (*)(float), "fscale");
+    CHECK(fscale(3.0f) == 4.25f);
+    double (*weigh)(int, double) = SYM(&m, double (*)(int, double), "weigh");
+    CHECK(weigh(2, 8.0) == 1e10 + 1.0);
+    int arr[37];
+    long long expect = 0;
+    for (int i = 0; i < 37; i++) {
+        arr[i] = i * i - 50;
+        expect += arr[i] * 3;
+    }
+    CHECK_EQ_INT(SYM(&m, long long (*)(const int *, int), "sum_array")(arr, 37), expect);
+    unload(&m);
+}
+
+/* Structures passed and returned by value across the image boundary. */
+struct pt { int x, y; };
+struct big { long a, b, c, d; };
+struct vec3 { double x, y, z; };
+
+static struct pt host_pt_scale(struct pt p, int k) {
+    struct pt r = { p.x * k, p.y * k };
+    return r;
+}
+
+static const char s_struct_abi[] =
+    "struct pt { int x, y; };\n"
+    "struct big { long a, b, c, d; };\n"
+    "struct vec3 { double x, y, z; };\n"
+    "struct pt pt_add(struct pt a, struct pt b) { struct pt r = { a.x + b.x, a.y + b.y }; return r; }\n"
+    "struct big big_twice(struct big v) { v.a *= 2; v.b *= 2; v.c *= 2; v.d *= 2; return v; }\n"
+    "double dot(struct vec3 a, struct vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\n"
+    "struct vec3 cross_z(void) { struct vec3 r = { 0.5, -1.5, 2.25 }; return r; }\n"
+    "extern struct pt host_pt_scale(struct pt p, int k);\n"
+    "int call_host_pt(void) { struct pt p = { 3, 4 }; struct pt r = host_pt_scale(p, 5); return r.x * 100 + r.y; }\n"
+    "static struct pt mk(int x, int y) { struct pt r = { x, y }; return r; }\n"
+    "static int sum_pt(struct pt p) { return p.x + p.y; }\n"
+    "int internal_structs(void) { return sum_pt(mk(20, 22)); }\n";
+
+static void *resolve_struct(const char *name, void *user_data) {
+    if (!strcmp(name, "host_pt_scale")) return (void *)host_pt_scale;
+    return resolve(name, user_data);
+}
+
+static void test_struct_abi(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_struct_abi, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error);
+        CHECK(!"struct image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_struct;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"struct image maps");
+        cf_image_free(image);
+        return;
+    }
+    const char *which = getenv("CF_TEST_STRUCT");
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "internal_structs")(), 42);
+    if (!which || !strcmp(which, "pt")) {
+        struct pt a = { 1, 2 }, b = { 30, 40 };
+        struct pt r = SYM(&m, struct pt (*)(struct pt, struct pt), "pt_add")(a, b);
+        CHECK(r.x == 31 && r.y == 42);
+    }
+    if (!which || !strcmp(which, "big")) {
+        struct big v = { 1, -2, 3, 1L << 40 };
+        struct big w = SYM(&m, struct big (*)(struct big), "big_twice")(v);
+        CHECK(w.a == 2 && w.b == -4 && w.c == 6 && w.d == (1L << 41));
+    }
+    if (!which || !strcmp(which, "dot")) {
+        struct vec3 p = { 1, 2, 3 }, q = { 4, 5, 6 };
+        CHECK(SYM(&m, double (*)(struct vec3, struct vec3), "dot")(p, q) == 32.0);
+    }
+    if (!which || !strcmp(which, "ret")) {
+        struct vec3 z = SYM(&m, struct vec3 (*)(void), "cross_z")();
+        CHECK(z.x == 0.5 && z.y == -1.5 && z.z == 2.25);
+    }
+    if (!which || !strcmp(which, "host")) CHECK_EQ_INT(SYM(&m, int (*)(void), "call_host_pt")(), 1520);
+    unload(&m);
+}
+
+static void test_externs(void) {
+    Mapped m;
+    if (load(s_externs, &m) != 0) {
+        CHECK(!"externs image loads");
+        return;
+    }
+    CHECK(far_from_host(m.exec));
+    host_value = 7;
+    host_calls = 0;
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "use_far")(3), 20);
+    CHECK_EQ_INT(host_value, 10);
+    CHECK_EQ_INT(host_calls, 1);
+    CHECK(SYM(&m, int *(*)(void), "addr_of_host_value")() == &host_value);
+    CHECK(SYM(&m, void *(*)(void), "addr_of_host_mul")() == (void *)host_mul);
+    CHECK(*SYM(&m, int **, "host_value_ptr") == &host_value);
+    CHECK(*SYM(&m, void **, "mul_ptr") == (void *)host_mul);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "via_ptr")(6, 7), 52);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "call_sum")(), 45);
+    CHECK(SYM(&m, double (*)(void), "call_dsum")() == 11.0);
+    CHECK_EQ_INT(SYM(&m, long long (*)(void), "call_mixed")(), 300000 + 7000 + 25 + 100000000000LL + 4);
+    char buf[64] = { 0 };
+    int n = SYM(&m, int (*)(char *, unsigned long), "format")(buf, sizeof(buf));
+    CHECK(strcmp(buf, "42-x-1.50-123456789012") == 0);
+    CHECK_EQ_INT(n, 22);
+    if (strcmp(buf, "42-x-1.50-123456789012") != 0) fprintf(stderr, "  format produced '%s'\n", buf);
+    memset(buf, 0, sizeof(buf));
+    n = SYM(&m, int (*)(char *, unsigned long, const char *, ...), "vformat")(buf, sizeof(buf), "%s|%d|%.1f|%s|%d|%d|%d",
+                                                                            "va", 1, 2.5, "list", 3, 4, 5);
+    CHECK(strcmp(buf, "va|1|2.5|list|3|4|5") == 0);
+    CHECK_EQ_INT(n, 19);
+    memset(buf, 0, sizeof(buf));
+    n = SYM(&m, int (*)(int, int, int, int, int, int, int, int, char *, const char *, ...), "vformat_late")(
+        1, 2, 3, 4, 5, 6, 7, 8, buf, "%s|%d|%s", "late", 9, "args");
+    CHECK(strcmp(buf, "late|9|args") == 0);
+    CHECK_EQ_INT(n, 11 + 36);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int, int, int, int, int, int, int, ...), "vsum_late")(1, 2, 3, 4, 5, 6, 7, 3, 1, 2, 3), 628);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, ...), "vsum")(5, 1, 2, 3, 4, 5), 15);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, ...), "vsum")(10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+    CHECK(SYM(&m, double (*)(int, ...), "vdsum")(10, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0) == 9.0);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "has_maybe")(), 0);
+    unload(&m);
+}
+
+static void test_errors(void) {
+    char *error = NULL;
+    CfImage *image = compile("int f( { return 1; }\n", &error);
+    CHECK(image == NULL);
+    CHECK(error != NULL && strstr(error, "line 1") != NULL);
+    if (error) printf("  syntax error: %s\n", error);
+    cf_image_free_error(error);
+
+    error = NULL;
+    image = compile("int a;\nint b;\nint g(void) {\n  return undeclared_thing;\n}\n", &error);
+    CHECK(image == NULL);
+    CHECK(error != NULL && strstr(error, "line 4") != NULL);
+    if (error) printf("  undeclared: %s\n", error);
+    cf_image_free_error(error);
+
+    error = NULL;
+    image = compile("#include \"does_not_exist.h\"\nint f(void) { return 1; }\n", &error);
+    CHECK(image == NULL);
+    CHECK(error != NULL && strstr(error, "does_not_exist.h") != NULL);
+    if (error) printf("  missing header: %s\n", error);
+    cf_image_free_error(error);
+
+    error = NULL;
+    image = compile("#include <does_not_exist.h>\nint f(void) { return 1; }\n", &error);
+    printf("  missing system header: %s\n", error ? error : "ACCEPTED");
+    cf_image_free_error(error);
+    cf_image_free(image);
+
+    error = NULL;
+    image = compile("#include \"broken.h\"\nint f(void) { return 1; }\n", &error);
+    CHECK(image == NULL);
+    if (error) printf("  error in header: %s\n", error);
+    cf_image_free_error(error);
+
+    error = NULL;
+    image = compile("#error stop here\n", &error);
+    CHECK(image == NULL && error != NULL && strstr(error, "stop here") != NULL);
+    cf_image_free_error(error);
+
+    error = NULL;
+    image = compile("extern int missing_fn(void);\nextern int missing_data;\n"
+                    "int f(void) { return missing_fn() + missing_data; }\n", &error);
+    CHECK(image != NULL);
+    if (image) {
+        Mapped m;
+        CHECK(map_image(image, &m) != 0);
+        CHECK(strstr(s_last_error, "missing_") != NULL);
+        printf("  unresolved: %s\n", s_last_error);
+        cf_image_free(image);
+    }
+
+    error = NULL;
+    CfImageOptions options = { .page_size = 1000 };
+    CHECK(cf_image_compile("int x;", &options, &error) == NULL && error != NULL);
+    cf_image_free_error(error);
+
+    char *name = malloc(400);
+    memset(name, 'a', 399);
+    name[399] = '\0';
+    char *src = malloc(1024);
+    snprintf(src, 1024, "int %s(void) { return 1; }\n", name);
+    error = NULL;
+    image = compile(src, &error);
+    if (image) {
+        Mapped m;
+        if (map_image(image, &m) == 0) {
+            int (*f)(void) = (int (*)(void))cf_image_find_symbol(m.image, name);
+            CHECK(f == NULL || f() == 1);
+            printf("  400-character identifier: accepted, symbol %s\n", f ? "found" : "not found");
+            unload(&m);
+        } else {
+            cf_image_free(image);
+        }
+    } else {
+        printf("  400-character identifier: %s\n", error);
+    }
+    cf_image_free_error(error);
+    free(src);
+    free(name);
+
+    CfImageDefine long_define = { "LONG_VALUE", NULL };
+    char *value = malloc(300);
+    memset(value, '1', 299);
+    value[299] = '\0';
+    long_define.value = value;
+    CfImageOptions define_options = { .defines = &long_define, .define_count = 1 };
+    error = NULL;
+    image = cf_image_compile("int x;\n", &define_options, &error);
+    CHECK(image == NULL && error != NULL);
+    if (error) printf("  long define: %s\n", error);
+    cf_image_free_error(error);
+    free(value);
+}
+
+static void test_limits(void) {
+    /* Many functions: past the static function table. */
+    size_t cap = 10000 * 48;
+    char *src = malloc(cap), *p = src;
+    for (int i = 0; i < 9000; i++) p += sprintf(p, "int f%d(void) { return %d; }\n", i, i);
+    char *error = NULL;
+    CfImage *image = compile(src, &error);
+    printf("  9000 functions: %s\n", image ? "accepted" : error);
+    if (image) {
+        Mapped m;
+        if (map_image(image, &m) == 0) {
+            CHECK_EQ_INT(SYM(&m, int (*)(void), "f8999")(), 8999);
+            unload(&m);
+        } else {
+            cf_image_free(image);
+        }
+    }
+    cf_image_free_error(error);
+    free(src);
+
+    /* A large source: 8 MB of comments and one function. */
+    cap = 8u << 20;
+    src = malloc(cap + 64);
+    for (size_t i = 0; i < cap; i += 64)
+        memcpy(src + i, "/* padding padding padding padding padding padding padding.. */\n", 64);
+    strcpy(src + cap, "int big(void) { return 9; }\n");
+    error = NULL;
+    image = compile(src, &error);
+    printf("  8 MB source: %s\n", image ? "accepted" : error);
+    if (image) {
+        Mapped m;
+        if (map_image(image, &m) == 0) {
+            CHECK_EQ_INT(SYM(&m, int (*)(void), "big")(), 9);
+            unload(&m);
+        } else {
+            cf_image_free(image);
+        }
+    }
+    cf_image_free_error(error);
+    free(src);
+
+    error = NULL;
+    image = compile("#include \"self.h\"\n", &error);
+    CHECK(image == NULL);
+    printf("  recursive include: %s\n", error ? error : "ACCEPTED");
+    cf_image_free_error(error);
+}
+
+static void *deep_main(void *arg) {
+    int *ok = arg;
+    static const struct { const char *open, *close; } shapes[] = { { "(", ")" }, { "- ", "" }, { "{", "}" } };
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t n = 20000, len = 64 + n * 4;
+        char *src = malloc(len), *p = src;
+        p += sprintf(p, "int f(int x) { %s", k == 2 ? "" : "return ");
+        for (size_t i = 0; i < n; i++) p += sprintf(p, "%s", shapes[k].open);
+        p += sprintf(p, "%s", k == 2 ? "x++;" : "x");
+        for (size_t i = 0; i < n; i++) p += sprintf(p, "%s", shapes[k].close);
+        sprintf(p, "%s }\n", k == 2 ? " return x;" : ";");
+        char *error = NULL;
+        CfImageOptions options = { .stack_size = 512 * 1024 };
+        CfImage *image = cf_image_compile(src, &options, &error);
+        printf("  %zu nested '%s': %s\n", n, shapes[k].open, image ? "accepted" : error);
+        if (!image && (!error || !strstr(error, "nests too deeply"))) *ok = 0;
+        cf_image_free(image);
+        cf_image_free_error(error);
+        free(src);
+    }
+    return NULL;
+}
+
+/* Deep nesting must fail cleanly on a thread with the stack size it claims. */
+static void test_deep_nesting(void) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    int ok = 1;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_create(&thread, &attr, deep_main, &ok);
+    pthread_join(thread, NULL);
+    pthread_attr_destroy(&attr);
+    CHECK(ok);
+}
+
+static void test_two_images(void) {
+    static const CfImageDefine one = { "SHARED_INIT", "1" }, two = { "SHARED_INIT", "2" };
+    CfImageOptions options = { .define_count = 1, .page_size = 16384 };
+    char *error = NULL;
+    options.defines = &one;
+    CfImage *a = cf_image_compile(s_shared, &options, &error);
+    options.defines = &two;
+    CfImage *b = cf_image_compile(s_shared, &options, &error);
+    CHECK(a && b);
+    Mapped ma, mb;
+    if (!a || !b || map_image(a, &ma) != 0 || map_image(b, &mb) != 0) {
+        CHECK(!"two images map");
+        return;
+    }
+    int (*get_a)(void) = SYM(&ma, int (*)(void), "get"), (*get_b)(void) = SYM(&mb, int (*)(void), "get");
+    void (*set_a)(int) = SYM(&ma, void (*)(int), "set");
+    CHECK_EQ_INT(get_a(), 1);
+    CHECK_EQ_INT(get_b(), 2);
+    set_a(10);
+    CHECK_EQ_INT(get_a(), 10);
+    CHECK_EQ_INT(get_b(), 2);
+    CHECK(SYM(&ma, int *, "shared") != SYM(&mb, int *, "shared"));
+    Mapped mc;
+    if (load(s_basic, &mc) == 0) unload(&mc);
+    CHECK_EQ_INT(get_a(), 10);
+    CHECK_EQ_INT(get_b(), 2);
+    unload(&ma);
+    unload(&mb);
+}
+
+/* cf_image_compile() needs the embedder to serialize it; everything else on
+ * distinct images runs concurrently. */
+static pthread_mutex_t s_compile_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int id;
+    int ok;
+} Worker;
+
+static void *worker_main(void *arg) {
+    Worker *w = arg;
+    char src[256];
+    snprintf(src, sizeof(src), "int shared = %d;\nint get(void) { return shared * %d; }\n", w->id, w->id + 1);
+    w->ok = 1;
+    for (int round = 0; round < 20; round++) {
+        char *error = NULL;
+        pthread_mutex_lock(&s_compile_lock);
+        CfImage *image = compile(src, &error);
+        pthread_mutex_unlock(&s_compile_lock);
+        if (!image) {
+            cf_image_free_error(error);
+            w->ok = 0;
+            return NULL;
+        }
+        Mapped m;
+        if (map_image(image, &m) != 0) {
+            w->ok = 0;
+            cf_image_free(image);
+            return NULL;
+        }
+        if (SYM(&m, int (*)(void), "get")() != w->id * (w->id + 1)) w->ok = 0;
+        unload(&m);
+    }
+    return NULL;
+}
+
+static size_t s_thread_stack = 1u << 20;
+
+static void test_threads(void) {
+    pthread_t threads[4];
+    Worker workers[4];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, s_thread_stack);
+    for (int i = 0; i < 4; i++) {
+        workers[i] = (Worker){ i + 3, 0 };
+        pthread_create(&threads[i], &attr, worker_main, &workers[i]);
+    }
+    pthread_attr_destroy(&attr);
+    for (int i = 0; i < 4; i++) {
+        pthread_join(threads[i], NULL);
+        CHECK(workers[i].ok);
+    }
+}
+
+static long max_rss_kb(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+#ifdef __APPLE__
+    return ru.ru_maxrss / 1024;
+#else
+    return ru.ru_maxrss;
+#endif
+}
+
+static void test_loop(void) {
+    long before = 0;
+    for (int i = 0; i < 300; i++) {
+        if (i == 60) before = max_rss_kb();
+        Mapped m;
+        if (load(i % 3 == 0 ? s_tables : i % 3 == 1 ? s_externs : s_basic, &m) != 0) {
+            CHECK(!"loop image loads");
+            return;
+        }
+        if (i % 3 == 0) CHECK_EQ_INT(SYM(&m, int (*)(int), "classify")(5), 66);
+        if (i % 3 == 2) CHECK_EQ_INT(SYM(&m, int (*)(void), "bump")(), 1015);
+        unload(&m);
+        char *error = NULL;
+        CHECK(compile("int broken( {\n", &error) == NULL);
+        cf_image_free_error(error);
+    }
+    long after = max_rss_kb();
+    printf("  max RSS after warm-up: %ld KB -> %ld KB\n", before, after);
+    CHECK(after - before < 8192);
+}
+
+int main(int argc, char **argv) {
+    alarm(100);
+    if (argc > 1 && !strcmp(argv[1], "struct-abi")) {
+        test_struct_abi();
+        printf("%d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "threads")) {
+        s_thread_stack = (size_t)strtoul(argv[2], NULL, 0);
+        test_threads();
+        printf("%d checks, %d failures\n", s_checks, s_failures);
+        return s_failures ? 1 : 0;
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("basic\n");
+    test_basic();
+    printf("symbols\n");
+    test_symbols();
+    printf("tables\n");
+    test_tables();
+    printf("externs\n");
+    test_externs();
+    printf("errors\n");
+    test_errors();
+    printf("limits\n");
+    test_limits();
+    printf("deep nesting\n");
+    test_deep_nesting();
+    printf("two images\n");
+    test_two_images();
+    printf("threads\n");
+    test_threads();
+    printf("loop\n");
+    test_loop();
+    printf("%d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}

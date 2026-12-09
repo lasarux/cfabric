@@ -107,6 +107,16 @@ void *cf_resolve_extern_quiet(const char *name) {
     return NULL;
 }
 
+/* Images reject thread-local storage, so there are no per-thread blocks. */
+uint8_t *cf_jit_tls_addr(uint8_t *unit, uint32_t offset, uint32_t size) {
+    (void)unit;
+    (void)offset;
+    (void)size;
+    return NULL;
+}
+
+void cf_jit_tls_invalidate(void) {}
+
 void cf_write_zeros(FILE *out, uint64_t count) {
     (void)out;
     (void)count;
