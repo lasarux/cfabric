@@ -467,7 +467,10 @@ static void emit_core_code(IPCore *core) {
             uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             unsigned idx = op == OP_ADD_IMM ? 0u : op == OP_SUB_IMM ? 5u : 4u;
             if (rd != rs) mov_rr((uint8_t)rd, (uint8_t)rs);
-            alu_ri(idx, (uint8_t)rd, n->imm);
+            /* AND_IMM keeps its mask in the constant pool; the arithmetic
+             * immediate ops carry the value in `imm` directly. */
+            int32_t imm = op == OP_AND_IMM ? (int32_t)g_cf.consts[n->imm] : n->imm;
+            alu_ri(idx, (uint8_t)rd, imm);
             store_int_dst(n, rd);
             break;
         }
@@ -744,6 +747,51 @@ static void emit_core_code(IPCore *core) {
                 patch_short(at);
             }
             store_int_dst(n, c);
+            break;
+        }
+
+        case OP_DSP_ADD_SHL: case OP_DSP_ADD_ASR: {
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            uint32_t a = load_int_op(n->in0, pick_scratch(rd, 8, 8));
+            uint32_t b = load_int_op(n->in1, pick_scratch(rd, a, 8));
+            uint32_t t = X_EAX;
+            if (rd == X_EAX || a == X_EAX || b == X_EAX) {
+                t = X_ECX;
+                if (rd == X_ECX || a == X_ECX || b == X_ECX) t = X_EDX;
+                if (rd == X_EDX || a == X_EDX || b == X_EDX) t = b; /* b is a scratch */
+            }
+            if (t != b) mov_rr((uint8_t)t, (uint8_t)b);
+            eb(0xC1); modrm_rr(op == OP_DSP_ADD_SHL ? 4u : 7u, (uint8_t)t); eb(n->aux & 31u);
+            alu_rr(0, (uint8_t)t, (uint8_t)a);
+            store_int_dst(n, t);
+            break;
+        }
+        case OP_DSP_MADD: case OP_DSP_MSUB: {
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            uint32_t a = load_int_op(n->in0, pick_scratch(rd, 8, 8));
+            uint32_t b = load_int_op(n->in1, pick_scratch(rd, a, 8));
+            uint32_t c = load_int_op(n->in2, pick_scratch(rd, a, b));
+            if (op == OP_DSP_MADD) {
+                imul_rr((uint8_t)a, (uint8_t)b); /* a *= b (a is last use) */
+                alu_rr(0, (uint8_t)a, (uint8_t)c);
+            } else {
+                imul_rr((uint8_t)a, (uint8_t)b);
+                alu_rr(5, (uint8_t)c, (uint8_t)a); /* c -= a */
+                a = c;
+            }
+            store_int_dst(n, a);
+            break;
+        }
+        case OP_SMULH: {
+            push_r(X_EAX); push_r(X_EDX);
+            uint32_t a = load_int_op(n->in0, X_EAX);
+            if (a != X_EAX) mov_rr(X_EAX, (uint8_t)a);
+            uint32_t b = load_int_op(n->in1, X_ECX);
+            if (b != X_ECX) mov_rr(X_ECX, (uint8_t)b);
+            eb(0xF7); modrm_rr(5, X_ECX); /* imul ecx: edx:eax */
+            mov_rr(X_ECX, X_EDX);
+            pop_r(X_EDX); pop_r(X_EAX);
+            store_int_dst(n, X_ECX);
             break;
         }
 

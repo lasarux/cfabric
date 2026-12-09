@@ -183,42 +183,66 @@ def test_bare_metal_x64():
 
 def test_bare_metal_x86():
     print("\n=== Bare-Metal IA-32 (i686) Multiboot Test ===")
-    src = """
-    static int add(int a, int b) { return a + b; }
-    int g = 5;
-    int kmain(void) {
-        int arr[4];
-        int s = 0;
-        for (int i = 0; i < 4; i++) arr[i] = i * 3;
-        for (int i = 0; i < 4; i++) s += arr[i];
-        s += add(g, 7);
-        if (s > 100) s = 100;
-        return s;
-    }
-    """
+    cases = (
+        ("""
+        static int add(int a, int b) { return a + b; }
+        int g = 5;
+        int kmain(void) {
+            int arr[4];
+            int s = 0;
+            for (int i = 0; i < 4; i++) arr[i] = i * 3;
+            for (int i = 0; i < 4; i++) s += arr[i];
+            s += add(g, 7);
+            if (s > 100) s = 100;
+            return s;
+        }
+        """, 30),
+        ("""
+        int fib(int n) { return n < 2 ? n : fib(n-1) + fib(n-2); }
+        int kmain(void) { return fib(10); }
+        """, 55),
+        ("""
+        struct P { int x; char c; short s; };
+        int garr[3] = {1, 2, 3};
+        char msg[] = "abc";
+        int kmain(void) {
+            struct P p = {10, 'A', 300};
+            int sum = p.x + p.c + p.s;
+            sum += garr[0] + garr[2];
+            sum += msg[1];
+            int *q = &garr[1];
+            *q = 7;
+            sum += garr[1];
+            return sum & 0x7f;
+        }
+        """, 100),
+    )
+    qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:
-        c_path = os.path.join(td, "k32.c")
-        img = os.path.join(td, "k32.elf")
-        with open(c_path, "w") as f:
-            f.write(src)
-        r = run([CF, "--bare-metal", "--arch=i686", "--stats", "-o", img, c_path])
-        assert r.returncode == 0, f"bm i686 build failed: {r.stderr}"
-        data = open(img, "rb").read()
-        assert data[0:4] == b"\x7fELF", "missing ELF header"
-        assert data[4] == 1, "not ELFCLASS32"
-        e_machine = int.from_bytes(data[0x12:0x14], "little")
-        assert e_machine == 3, f"not EM_386 (got {e_machine})"
-        print(f"  [PASS] emitted IA-32 Multiboot ELF32 ({len(data)} bytes)")
-
-        qemu = shutil.which("qemu-system-i386")
-        if qemu:
+        for num, (src, expected) in enumerate(cases):
+            c_path = os.path.join(td, f"k32_{num}.c")
+            img = os.path.join(td, f"k32_{num}.elf")
+            with open(c_path, "w") as f:
+                f.write(src)
+            r = run([CF, "--bare-metal", "--arch=i686", "--stats", "-o", img, c_path])
+            assert r.returncode == 0, f"bm i686 build failed: {r.stderr}"
+            data = open(img, "rb").read()
+            assert data[0:4] == b"\x7fELF", "missing ELF header"
+            assert data[4] == 1, "not ELFCLASS32"
+            e_machine = int.from_bytes(data[0x12:0x14], "little")
+            assert e_machine == 3, f"not EM_386 (got {e_machine})"
+            if not qemu:
+                continue
             q = run([qemu, "-nographic", "-no-reboot", "-kernel", img,
                      "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], timeout=15)
-            assert q.returncode == (30 << 1) | 1, (
-                f"unexpected IA-32 exit code {q.returncode} (wanted {(30 << 1) | 1})\n"
+            assert q.returncode == (expected << 1) | 1, (
+                f"case {num}: IA-32 exit code {q.returncode} "
+                f"(wanted {(expected << 1) | 1} for kmain()=={expected})\n"
                 f"stdout={q.stdout!r}\nstderr={q.stderr!r}"
             )
-            print("  [PASS] qemu-system-i386 boot & return value verified!")
+        print(f"  [PASS] emitted IA-32 Multiboot ELF32")
+        if qemu:
+            print(f"  [PASS] qemu-system-i386 boot & {len(cases)} return values verified!")
         else:
             print("  [SKIP] qemu-system-i386 not installed")
 
