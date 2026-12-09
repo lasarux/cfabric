@@ -20,7 +20,8 @@ typedef struct {
     int64_t immediate;
     int line;
     uint16_t result, left, right;
-    uint8_t op, aux;
+    uint16_t op;
+    uint8_t aux;
     bool checked;
 } TfOperation;
 
@@ -109,7 +110,7 @@ void cf_tf_return(unsigned value) {
     finish_block(OP_RET, 0, value);
 }
 
-void cf_tf_value(unsigned result, uint8_t type, uint8_t op, uint8_t aux,
+void cf_tf_value(unsigned result, uint8_t type, uint16_t op, uint8_t aux,
                  unsigned left, unsigned right, int64_t immediate, bool checked, int line) {
     if (graph.op_count == MAX_NODES) cf_die(line, "tforth: too many scalar operations");
     if (result != WIRE_NONE) graph.types[result] = type;
@@ -138,20 +139,25 @@ static uint16_t slot_for(uint16_t value) {
     return graph.slots[value];
 }
 
-static unsigned trap_writer(void) {
-    const char *name = g_cf.target_os == CF_OS_WINDOWS ? "_write" : "write";
+static unsigned runtime_symbol(const char *name, CType result, const CType *params, unsigned count) {
     for (unsigned i = 0; i < g_cf.extern_count; i++)
         if (!strcmp(g_cf.externs[i].name, name)) return i;
     if (g_cf.extern_count == MAX_EXTERNS) cf_die(0, "tforth: too many runtime symbols");
     unsigned id = g_cf.extern_count++;
-    ExternFn *writer = &g_cf.externs[id];
-    *writer = (ExternFn){.ret_type.base = TY_I64, .num_params = 3, .param_offset = cf_reserve_param_types(3)};
-    strcpy(writer->name, name);
-    CType *params = g_cf.param_types + writer->param_offset;
-    params[0] = (CType){.base = TY_I32};
-    params[1] = (CType){.base = TY_VOID, .ptr_depth = 1};
-    params[2] = (CType){.base = TY_I64};
+    ExternFn *symbol = &g_cf.externs[id];
+    *symbol = (ExternFn){.ret_type = result, .num_params = count, .param_offset = cf_reserve_param_types(count)};
+    strcpy(symbol->name, name);
+    if (count) memcpy(g_cf.param_types + symbol->param_offset, params, count * sizeof(*params));
     return id;
+}
+
+static uint16_t runtime_call(const char *name, CType result, const CType *params,
+                             const uint16_t *args, unsigned count) {
+    unsigned symbol = runtime_symbol(name, result, params, count);
+    for (unsigned i = 0; i < count; i++)
+        g_cf.nodes[node(OP_ARG, 0, i, args[i], WIRE_NONE, cf_type_size(params[i]))].next = UINT16_MAX;
+    graph.core->has_calls = true;
+    return node(OP_EXTERN_CALL, 0, count, WIRE_NONE, WIRE_NONE, symbol);
 }
 
 static void lower_guard(uint16_t condition, const TfOperation *op) {
@@ -166,13 +172,40 @@ static void lower_guard(uint16_t condition, const TfOperation *op) {
         uint16_t text = node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
                              cf_store_literal(message, (size_t)length));
         uint16_t args[] = {fd, text, constant(length)};
-        for (unsigned i = 0; i < 3; i++)
-            g_cf.nodes[node(OP_ARG, 0, i, args[i], WIRE_NONE, 0)].next = UINT16_MAX;
-        node(OP_EXTERN_CALL, 0, 3, WIRE_NONE, WIRE_NONE, trap_writer());
-        graph.core->has_calls = true;
+        const CType params[] = {{.base = TY_I32}, {.base = TY_VOID, .ptr_depth = 1}, {.base = TY_I64}};
+        const char *name = g_cf.target_os == CF_OS_WINDOWS ? "_write" : "write";
+        runtime_call(name, (CType){.base = TY_I64}, params, args, 3);
     }
     node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, 0);
     node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, ok);
+}
+
+static void abort_if(uint16_t condition, int line) {
+    uint32_t ok = cf_new_label(line);
+    node(OP_BRZ, 0, 0, condition, WIRE_NONE, ok);
+    runtime_call("abort", (CType){.base = TY_VOID}, NULL, NULL, 0);
+    node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, 0);
+    node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, ok);
+}
+
+static uint16_t lower_slice_new(const TfOperation *op, uint16_t length) {
+    const CType pointer = {.base = TY_VOID, .ptr_depth = 1};
+    const CType sizes[] = {{.base = TY_U64}, {.base = TY_U64}};
+    uint16_t too_large = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, length, constant(INT64_MAX / 8), 0);
+    abort_if(too_large, op->line);
+
+    uint32_t done = cf_new_label(op->line);
+    uint16_t slot = slot_for(op->result);
+    uint16_t zero = constant(0);
+    node(OP_FFLOP_WR, 0, 0, zero, WIRE_NONE, slot);
+    node(OP_BRZ, 0, 0, length, WIRE_NONE, done);
+    uint16_t args[] = {length, constant(8)};
+    uint16_t address = runtime_call("calloc", pointer, sizes, args, 2);
+    uint16_t failed = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, address, zero, 0);
+    abort_if(failed, op->line);
+    node(OP_FFLOP_WR, 0, 0, address, WIRE_NONE, slot);
+    node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, done);
+    return node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, slot);
 }
 
 static uint16_t wire_for(const uint16_t *wires, uint16_t value) {
@@ -186,6 +219,15 @@ static void lower_operation(const TfOperation *op, uint16_t *wires) {
     uint8_t flags = value_flags(op->result);
     uint16_t wire;
     switch (op->op) {
+    case TF_ALIAS:
+        wire = left;
+        break;
+    case TF_SLICE_NEW:
+        wire = lower_slice_new(op, left);
+        break;
+    case TF_SLICE_DROP:
+        runtime_call("free", (CType){.base = TY_VOID}, &(CType){.base = TY_VOID, .ptr_depth = 1}, &left, 1);
+        return;
     case OP_CONST:
         wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
                     WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));

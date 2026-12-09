@@ -90,6 +90,7 @@ typedef struct {
 typedef struct {
     ForthType type;
     unsigned id;
+    unsigned extent; /* Second value ID for a direct slice descriptor. */
     unsigned owner; /* Zero for scalars and views from outside the word. */
     bool literal;
     int64_t integer;
@@ -738,14 +739,14 @@ static const char *value_ctype(ForthType type) {
 
 static uint8_t scalar_type(ForthType type) {
     static const uint8_t types[] = {TY_VOID, TY_I32, TY_I64, TY_BOOL};
-    return types[type];
+    return is_slice(type) ? TY_U64 : types[type];
 }
 
 static void direct_unsupported(ForthToken token) {
     cf_die(token.line, "tforth: '%.*s' is outside the direct scalar subset", CF_STR_FMT(token.text));
 }
 
-static void direct_value(ForthValue result, uint8_t op, uint8_t aux, unsigned left,
+static void direct_value(ForthValue result, uint16_t op, uint8_t aux, unsigned left,
                          unsigned right, int64_t immediate, bool checked, ForthToken token) {
     cf_tf_value(result.id, scalar_type(result.type), op, aux, left, right, immediate, checked, token.line);
 }
@@ -796,6 +797,7 @@ static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
     body->locals += has_extent(type) ? 2 : 1;
     if (body->locals > MAX_LOCALS) cf_die(token.line, "tforth: too many locals in word");
     ForthValue value = {.type = type, .id = body->next_value++};
+    if (body->direct && has_extent(type)) value.extent = body->next_value++;
     if (is_owner(type)) value.owner = value.id + 1;
     return value;
 }
@@ -890,7 +892,9 @@ static void discard(ForthBody *body, ForthToken token) {
     if (is_owner(value.type)) {
         require_hosted(token);
         check_owner_access(body, value, token, true);
-        if (value.type == FORTH_FILE) {
+        if (body->direct) {
+            cf_tf_value(WIRE_NONE, TY_VOID, TF_SLICE_DROP, 0, value.id, WIRE_NONE, 0, false, token.line);
+        } else if (value.type == FORTH_FILE) {
             forth_file_used = true;
             emit("if (__tf_v%u) (void)__tf_fclose(__tf_v%u);\n", value.id, value.id);
         } else {
@@ -1238,6 +1242,12 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         ForthValue count = pop_type(stack, FORTH_I64, token);
         bool bytes = primitive == FORTH_BYTES_NEW;
         ForthValue owner = new_value(body, bytes ? FORTH_OWNED_BYTES : FORTH_OWNED_SLICE, token);
+        if (body->direct) {
+            direct_value(owner, TF_SLICE_NEW, 0, count.id, WIRE_NONE, 0, false, token);
+            cf_tf_value(owner.extent, TY_I64, TF_ALIAS, 0, count.id, WIRE_NONE, 0, false, token.line);
+            push(stack, owner, token);
+            break;
+        }
         emit("long long __tf_n%u = __tf_v%u;\n", owner.id, count.id);
         if (bytes) emit("if (__tf_n%u < 0) abort();\n", owner.id);
         else emit_slice_length_guard(owner.id);
@@ -1260,10 +1270,15 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         ForthType type = exclusive ? FORTH_MUT_SLICE : FORTH_SLICE;
         if (owner.type == FORTH_OWNED_BYTES) type = exclusive ? FORTH_MUT_CADDR : FORTH_CADDR;
         if (owner.type == FORTH_STRING) type = FORTH_STR;
-        ForthValue view = new_value(body, type, token);
-        view.owner = owner.owner;
-        emit("%s __tf_p%u = (%s)__tf_p%u;\nlong long __tf_n%u = __tf_n%u;\n",
-             value_ctype(type), view.id, value_ctype(type), owner.id, view.id, owner.id);
+        ForthValue view = owner;
+        if (body->direct) {
+            view.type = type;
+        } else {
+            view = new_value(body, type, token);
+            view.owner = owner.owner;
+            emit("%s __tf_p%u = (%s)__tf_p%u;\nlong long __tf_n%u = __tf_n%u;\n",
+                 value_ctype(type), view.id, value_ctype(type), owner.id, view.id, owner.id);
+        }
         push(stack, owner, token);
         push(stack, view, token);
         break;
@@ -1275,7 +1290,8 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
             cf_die(token.line, "tforth: 'bytes-len' expects a byte buffer or view, got %s",
                    type_names[slice.type]);
         ForthValue result = new_value(body, FORTH_I64, token);
-        emit("long long __tf_v%u = __tf_n%u;\n", result.id, slice.id);
+        if (body->direct) direct_value(result, TF_ALIAS, 0, slice.extent, WIRE_NONE, 0, false, token);
+        else emit("long long __tf_v%u = __tf_n%u;\n", result.id, slice.id);
         push(stack, slice, token);
         push(stack, result, token);
         break;
@@ -1951,6 +1967,7 @@ static bool direct_primitive(ForthPrimitive primitive) {
            (primitive >= FORTH_WRAP_ADD && primitive <= FORTH_WRAP_MUL) ||
            primitive == FORTH_NARROW || primitive == FORTH_WIDEN || primitive == FORTH_TRUE ||
            primitive == FORTH_FALSE || primitive == FORTH_CHAR_LITERAL ||
+           primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_LEN ||
            primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }
 
@@ -2253,7 +2270,32 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     }
 }
 
-static void check_join(const ForthStack *a, const ForthStack *b, ForthToken token) {
+typedef struct {
+    const ForthStack *data, *returns;
+} ForthStacks;
+
+static bool has_origin(ForthStacks stacks, unsigned origin, bool views_only) {
+    const ForthStack *both[] = {stacks.data, stacks.returns};
+    for (unsigned s = 0; s < 2; s++) {
+        for (unsigned i = 0; i < both[s]->count; i++) {
+            ForthValue value = both[s]->values[i];
+            if (value.owner == origin && (!views_only || !is_owner(value.type))) return true;
+        }
+    }
+    return false;
+}
+
+static bool replaces_owner(ForthStacks header, ForthStacks edge, ForthValue old, ForthValue next) {
+    /* A loop-carried slot stands for the current allocation. Rebind it only
+     * when the old allocation has been consumed and neither side carries a
+     * view of the changing allocation, on either stack. */
+    return old.type == FORTH_OWNED_SLICE && !has_origin(header, old.owner, true) &&
+           !has_origin(header, next.owner, false) && !has_origin(edge, old.owner, false) &&
+           !has_origin(edge, next.owner, true);
+}
+
+static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToken token,
+                             ForthStacks header, ForthStacks edge) {
     if (a->count != b->count)
         cf_die(token.line, "tforth: stack depth differs at '%.*s' (%u versus %u)",
                CF_STR_FMT(token.text), a->count, b->count);
@@ -2261,10 +2303,15 @@ static void check_join(const ForthStack *a, const ForthStack *b, ForthToken toke
         if (a->values[i].type != b->values[i].type)
             cf_die(token.line, "tforth: stack types differ at '%.*s' in slot %u (%s versus %s)",
                    CF_STR_FMT(token.text), i + 1, type_names[a->values[i].type], type_names[b->values[i].type]);
-        if (a->values[i].owner != b->values[i].owner)
+        if (a->values[i].owner != b->values[i].owner &&
+            !(header.data && replaces_owner(header, edge, a->values[i], b->values[i])))
             cf_die(token.line, "tforth: ownership differs at '%.*s' in stack slot %u",
                    CF_STR_FMT(token.text), i + 1);
     }
+}
+
+static void check_join(const ForthStack *a, const ForthStack *b, ForthToken token) {
+    check_stack_join(a, b, token, (ForthStacks){0}, (ForthStacks){0});
 }
 
 static unsigned flow_label(ForthBody *body, ForthToken token) {
@@ -2287,6 +2334,11 @@ static void flow_branch(ForthBody *body, unsigned label, ForthValue condition,
     else emit("if (%s__tf_v%u) goto __tf_l%u;\n", when_zero ? "!" : "", condition.id, label);
 }
 
+static void pass_value(ForthValue dest, ForthValue source, ForthToken token) {
+    cf_tf_pass(dest.id, source.id, scalar_type(dest.type), token.line);
+    if (is_slice(dest.type)) cf_tf_pass(dest.extent, source.extent, TY_I64, token.line);
+}
+
 static ForthStack capture_stack(ForthBody *body, const ForthStack *stack, ForthToken token) {
     /* Each edge gets its own storage while keeping the types and ownership of
      * the logical stack. Loop back-edges can then assign all slots in parallel. */
@@ -2296,7 +2348,7 @@ static ForthStack capture_stack(ForthBody *body, const ForthStack *stack, ForthT
         ForthValue dest = copy_value(body, source, token);
         captured.values[i] = dest;
         if (body->direct) {
-            cf_tf_pass(dest.id, source.id, scalar_type(dest.type), token.line);
+            pass_value(dest, source, token);
         } else {
             declare_value(dest);
             assign(dest, source);
@@ -2311,10 +2363,7 @@ static void assign_stack(const ForthStack *dest, const ForthStack *source) {
 
 static void flow_assign(ForthBody *body, const ForthStack *dest, const ForthStack *source, ForthToken token) {
     if (body->direct) {
-        for (unsigned i = 0; i < dest->count; i++) {
-            ForthValue param = dest->values[i];
-            cf_tf_pass(param.id, source->values[i].id, scalar_type(param.type), token.line);
-        }
+        for (unsigned i = 0; i < dest->count; i++) pass_value(dest->values[i], source->values[i], token);
     } else {
         assign_stack(dest, source);
     }
@@ -2357,8 +2406,11 @@ static void emit_back_edge(ForthBody *body, const ForthStack *entry, const Forth
                           unsigned begin, ForthToken token) {
     if (body->loop_depth != loop_depth)
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
-    check_join(entry, &body->stack, token);
-    check_return_join(return_entry, &body->returns, token);
+    ForthStacks header = {entry, return_entry}, edge = {&body->stack, &body->returns};
+    if (return_entry->count != body->returns.count)
+        cf_die(token.line, "tforth: return stack depth differs at '%.*s'", CF_STR_FMT(token.text));
+    check_stack_join(entry, &body->stack, token, header, edge);
+    check_stack_join(return_entry, &body->returns, token, header, edge);
     if (body->direct) {
         flow_assign(body, entry, &body->stack, token);
         flow_assign(body, return_entry, &body->returns, token);

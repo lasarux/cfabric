@@ -975,7 +975,7 @@ def test_direct_scalar():
             (": f ( bool -- i64 ) if 1 then ;", "stack depth differs at 'then'"),
             (": f ( i64 -- i64 ) begin dup 0 > while drop repeat ;", "stack depth differs at 'repeat'"),
             (": f ( -- ) 1 >r ;", "return stack must be empty"),
-            (": f ( -- ) 1 slice-new drop ;", "outside the direct scalar subset"),
+            (": f ( -- ) 1 bytes-new drop ;", "outside the direct scalar subset"),
         ):
             run(direct, "--lang=tforth", "-e", source_text, expected=1, error=error)
 
@@ -1002,6 +1002,49 @@ def test_direct_scalar():
                 run("-e", script, module, program=node)
 
 
+def test_loop_owner_replacement():
+    replace = """
+        : replace_loop ( i64 -- i64 )
+            1 slice-new swap
+            begin dup 0 > while
+                1- >r
+                borrow slice-len drop drop
+                drop r@ 42 + slice-new r>
+            repeat
+            drop slice-len swap drop
+        ;
+        : replace_saved ( i64 -- i64 )
+            1 slice-new >r
+            begin dup 0 > while
+                1- r> drop dup 42 + slice-new >r
+            repeat
+            drop r> slice-len swap drop
+        ;
+        : main ( -- i64 ) 4 replace_loop 42 = 4 replace_saved 42 = and if 42 else 1 then ;
+    """
+    rejects = (
+        ("1 slice-new 1 begin dup 0 > while 1- >r borrow >r drop "
+         "1 slice-new r> drop r> repeat 2drop 0", "with a live borrow"),
+        ("1 slice-new borrow >r 1 begin dup 0 > while 1- swap r> drop drop "
+         "2 slice-new borrow >r swap repeat 2drop r> drop 0", "ownership differs at 'repeat'"),
+        ("1 slice-new 2 slice-new 1 begin dup 0 > while 1- >r swap r> repeat drop 2drop 0",
+         "ownership differs at 'repeat'"),
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "owner"
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                args = (*flags, "--lang=tforth")
+                run(*args, "-e", replace, expected=42, no_opt=no_opt)
+                run(*args, "--exe", "-o", binary, "-e", replace, no_opt=no_opt)
+                run(program=binary, expected=42)
+                for body, error in rejects:
+                    run(*args, "-e", f": main ( -- i64 ) {body} ;", expected=1, error=error, no_opt=no_opt)
+                for length in (-1, 1 << 60):
+                    run(*args, "-e", f": main ( -- i64 ) {length} slice-new drop 0 ;",
+                        expected=-signal.SIGABRT, no_opt=no_opt)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1015,4 +1058,5 @@ if __name__ == "__main__":
     test_abi_guards()
     test_wasm_arithmetic()
     test_direct_scalar()
+    test_loop_owner_replacement()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

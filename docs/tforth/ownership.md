@@ -52,10 +52,12 @@ cannot return a view into an allocation it created.
 | Integer overflow, narrowing, and invalid division | During execution for checked arithmetic. Wrapping words have explicit modulo behavior. |
 | Imported native behavior and exported buffer lifetime | The caller and callee must uphold the [C boundary contract](interop.md). |
 
-The compiler rejects a program when the control-flow paths disagree about
-owners or live views. General lifetime-parameterized results and last-use
-inference are future work. TForth permits checked console and filesystem
-operations available to the process.
+At a loop back-edge an `owned-slice` can replace the owner in the same slot.
+The body must consume the old owner, and neither stack may carry a view of
+the changing allocation into the next iteration. Unchanged owners and their
+live views can still cross the edge. General lifetime-parameterized results
+and last-use inference are future work. TForth permits checked console and
+filesystem operations available to the process.
 
 ## Slices and ownership
 

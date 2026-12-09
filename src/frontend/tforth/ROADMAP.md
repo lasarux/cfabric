@@ -130,15 +130,17 @@ effects.
 
 ## 5. Track ownership across control flow
 
-Joins currently require equal owner IDs slot by slot. This rejects an `if`
-whose arms each allocate an owner and a loop that drops and replaces its
-loop-carried owner. Both patterns can preserve unique ownership.
+Branch joins currently require equal owner IDs slot by slot. Loop back-edges
+can replace an `owned-slice` in its slot once the old owner is consumed and
+neither stack carries a view of the changing allocation.
 
 - [ ] Track transfers on each incoming edge and check ownership and loan
   state at joins. A selected view must remain tied to its possible owners.
-- [ ] Compute loan state across loop back-edges. Permit owner replacement
-  when the old owner is consumed and no view of it can survive into the next
-  iteration.
+- [x] Permit owner replacement on loop back-edges for `owned-slice` with
+  no carried views of the changing allocation. Check both stacks in both
+  compilation paths.
+- [ ] Compute loan state across loop back-edges to admit more patterns with
+  loop-carried views.
 - [ ] Evaluate reuse of CFabric's checked IR verifier before extending the
   stack scan. It already has control-flow dataflow, reference liveness, and
   shared and exclusive slice types.
