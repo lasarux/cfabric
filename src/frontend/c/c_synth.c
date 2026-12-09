@@ -2590,7 +2590,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             uint16_t idx_w = (idx_ev.type.ptr_depth == 0 && !idx_ev.type.is_array &&
                               (idx_ev.type.base == TY_I32 || idx_ev.type.base == TY_I64))
                              ? idx_ev.wire
-                             : coerce_wire(idx_ev.wire, idx_ev.type, make_type(TY_I64));
+                             : coerce_wire(idx_ev.wire, idx_ev.type, word_int_type(true));
 
             uint32_t esz = cf_type_size(elem_ty);
             uint8_t sc = size_to_scale(esz);
@@ -3916,13 +3916,13 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
                 uint16_t c = emit_const_int((int64_t)esz);
                 diff = emit_node(OP_SDIV, FLAG_PURE, 0, diff, c, WIRE_NONE, 0);
             }
-            ExprVal r = { diff, make_type(TY_I64) };
+            ExprVal r = { diff, word_int_type(false) };
             return r;
         }
         ExprVal ptr = ty_is_ptr_or_arr(lhs.type) ? lhs : rhs;
         ExprVal idx = ty_is_ptr_or_arr(lhs.type) ? rhs : lhs;
         uint32_t esz = cf_type_size(cf_deref_type(ptr.type));
-        uint16_t iw = coerce_wire(idx.wire, idx.type, make_type(TY_I64));
+        uint16_t iw = coerce_wire(idx.wire, idx.type, word_int_type(true));
         if (esz > 1) {
             uint16_t c = emit_const_int((int64_t)esz);
             iw = emit_node(OP_MUL, FLAG_PURE, 0, iw, c, WIRE_NONE, 0);

@@ -131,6 +131,8 @@ typedef struct {
 } Drel;
 
 static Buf  s_data;
+/* Dynamic section indices for .data/.bss, filled in before globals stream. */
+static uint16_t s_sec_data, s_sec_bss;
 static uint32_t s_bss_len;
 static Grec *s_grecs;
 static uint32_t s_grec_count, s_grec_cap;
@@ -190,11 +192,11 @@ static void g_begin(void *ctx, const GlobalVar *var, bool initialized) {
     rec->sym      = -1;
     if (initialized) {
         buf_pad(&s_data, align);
-        rec->shndx = SEC_DATA;
+        rec->shndx = s_sec_data;
         rec->value = s_data.len;
     } else {
         s_bss_len = (s_bss_len + align - 1) & ~(align - 1);
-        rec->shndx = SEC_BSS;
+        rec->shndx = s_sec_bss;
         rec->value = s_bss_len;
         s_bss_len += var->byte_size;
     }
@@ -277,6 +279,16 @@ bool cf_elf32_x86_write(FILE *out) {
     for (uint32_t i = 0; i < core_count; i++) s_core_sym[i] = -1;
     for (uint32_t i = 0; i < global_count; i++) s_global_sym[i] = -1;
     for (uint32_t i = 0; i < extern_count; i++) s_extern_sym[i] = -1;
+
+    /* 0. Section indices are assigned before anything refers to them: one
+     * executable section per function, then .data, .bss and .rodata. */
+    {
+        uint32_t bodies = 0;
+        for (uint32_t c = 0; c < core_count; c++)
+            if (cf_core_has_body(&g_cf.cores[c])) bodies++;
+        s_sec_data = (uint16_t)(1 + bodies);
+        s_sec_bss  = (uint16_t)(s_sec_data + 1);
+    }
 
     /* 1. Stream globals into the .data and .bss images. */
     CfObjectGlobals writer = { g_begin, g_zeros, g_bytes, g_pointer, g_end, g_static_bss };
