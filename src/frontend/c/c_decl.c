@@ -368,7 +368,17 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                       cf_str_eq(name, CF_STR_LIT("dllexport")) ||
                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
-                      cf_str_eq(name, CF_STR_LIT("pure")))) {
+                      cf_str_eq(name, CF_STR_LIT("pure")) ||
+                      /* Accepted because they do not change code generation
+                       * here: control flow never falls out of a `noreturn`
+                       * function, `used` only controls pruning, and
+                       * `always_inline` matches the default inliner. */
+                      cf_str_eq(name, CF_STR_LIT("noreturn")) ||
+                      cf_str_eq(name, CF_STR_LIT("used")) ||
+                      cf_str_eq(name, CF_STR_LIT("always_inline")) ||
+                      /* Ignored uniformly for both definitions and calls, so
+                       * caller and callee still agree on the cdecl ABI. */
+                      cf_str_eq(name, CF_STR_LIT("regparm")))) {
                     s_warned_about_attributes = true;
                     fprintf(stderr, "cfabric: line %u: warning: ignoring unsupported declaration attribute '%.*s'\n",
                             attribute->line, CF_STR_FMT(name));

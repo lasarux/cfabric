@@ -71,6 +71,9 @@ static uint32_t s_local_top;   /* local_base + local_mem_bytes: the region's low
 typedef struct {
     uint16_t wire;
     uint8_t  idx;
+    bool     wide;      /* 64-bit integer or double: the value is 8 bytes */
+    bool     f32;       /* 4-byte float */
+    bool     fp;        /* floating point: read from its spill home */
 } X86Arg;
 static X86Arg s_args[MAX_CALL_ARGS];
 static int    s_argc;
@@ -95,13 +98,16 @@ static inline void e32(uint32_t v) {
 
 static inline bool is_gpr(uint32_t r) { return r < 8u; }
 
+static uint32_t s_cur_node;
+
 /* Pick one of the scratch registers eax/ecx/edx that none of a, b, c occupy.
  * Values >= 8 (not a GPR) never collide. */
 static uint32_t pick_scratch(uint32_t a, uint32_t b, uint32_t c) {
     static const uint32_t cand[3] = { X_EAX, X_ECX, X_EDX };
     for (int i = 0; i < 3; i++)
         if (cand[i] != a && cand[i] != b && cand[i] != c) return cand[i];
-    cf_die(0, "IA-32: no free scratch register");
+    cf_die(0, "IA-32: no free scratch register (a=%u b=%u c=%u node=%u op=%s)", a, b, c,
+           s_cur_node, cf_op_name(g_cf.nodes[s_cur_node].op));
     return X_EAX;
 }
 
@@ -224,13 +230,16 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
         return scratch;
     }
     if (m->flags & FLAG_FLOAT)
-        cf_die(0, "IA-32: floating point is not implemented yet");
+        cf_die(0, "IA-32: floating-point operand used as an integer (wire=%u op=%s reg=%u consumer=%u %s aux=%u)",
+               w, cf_op_name(m->op), m->reg, s_cur_node,
+               cf_op_name(g_cf.nodes[s_cur_node].op), g_cf.nodes[s_cur_node].aux);
     if (is_gpr(m->reg)) return m->reg;
     if (m->reg == REG_SPILLED) {
         mov_rm((uint8_t)scratch, X_EBP, -1, 0, spill_disp(m->next));
         return scratch;
     }
-    cf_die(0, "IA-32: unallocated operand (op=%s reg=%u)", cf_op_name(m->op), m->reg);
+    cf_die(0, "IA-32: unallocated operand (wire=%u op=%s reg=%u flags=%02x imm=%d)",
+           w, cf_op_name(m->op), m->reg, m->flags, m->imm);
     return scratch;
 }
 
@@ -260,6 +269,12 @@ static void jcc_rel32(uint8_t cc, uint32_t label) {
 /* Short forward branch used inside a single lowering sequence. */
 static uint32_t short_jcc(uint8_t cc) {
     eb((uint8_t)(0x70u + cc));
+    uint32_t at = s_off;
+    eb(0);
+    return at;
+}
+static uint32_t short_jmp(void) {
+    eb(0xEB);
     uint32_t at = s_off;
     eb(0);
     return at;
@@ -422,6 +437,8 @@ static bool x86_handles_fp(uint8_t op) {
     case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FCMP:
     case OP_ITOF: case OP_UTOF: case OP_FTOI: case OP_FTOU:
     case OP_F32_TO_F64: case OP_F64_TO_F32:
+    case OP_MUX: case OP_DSP_FMADD: case OP_DSP_FMSUB:
+    case OP_MEM_LD: case OP_MEM_ST:
         return true;
     default:
         return false;
@@ -435,6 +452,7 @@ static void emit_core_code(IPCore *core) {
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
+        s_cur_node = i;
         if (n->flags & FLAG_DEAD) continue;
         uint8_t op = n->op;
         if ((n->flags & FLAG_FLOAT) && op != OP_ARG && !x86_handles_fp(op))
@@ -650,6 +668,70 @@ static void emit_core_code(IPCore *core) {
             if (dd != INT32_MIN) fp_store(dd, f32);
             break;
         }
+        case OP_DSP_FMADD: case OP_DSP_FMSUB: {
+            bool f32 = node_f32(n);
+            fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
+            fp_arith(1, fp_disp(&g_cf.nodes[n->in1]), f32);        /* fmul */
+            if (op == OP_DSP_FMADD) {
+                fp_arith(0, fp_disp(&g_cf.nodes[n->in2]), f32);    /* fadd */
+            } else {
+                fp_load(fp_disp(&g_cf.nodes[n->in2]), f32);        /* st0 = c, st1 = a*b */
+                eb(0xDE); eb(0xE1);                                /* fsubrp st(1), st */
+            }
+            int32_t dd = dst_fp_disp(n);
+            if (dd != INT32_MIN) fp_store(dd, f32);
+            break;
+        }
+        case OP_MUX: {
+            if (n->flags & FLAG_FLOAT) {
+            bool f32 = node_f32(n);
+            uint32_t cond = load_int_op(n->in2, pick_scratch(8, 8, 8));
+            uint32_t cslot = pick_scratch(cond, 8, 8);
+            (void)cslot;
+            int32_t dst = dst_fp_disp(n);
+            int32_t srct = fp_disp(&g_cf.nodes[n->in0]);
+            int32_t srcf = fp_disp(&g_cf.nodes[n->in1]);
+            test_rr((uint8_t)cond, (uint8_t)cond);
+            uint32_t at = short_jcc(0x4); /* jz take-false */
+            if (dst != INT32_MIN) {
+                mov_rm(X_EAX, X_EBP, -1, 0, srct);
+                mov_mr(X_EBP, -1, 0, dst, X_EAX);
+                if (!f32) {
+                    mov_rm(X_EAX, X_EBP, -1, 0, srct + 4);
+                    mov_mr(X_EBP, -1, 0, dst + 4, X_EAX);
+                }
+            }
+            uint32_t done = short_jmp();
+            patch_short(at);
+            if (dst != INT32_MIN) {
+                mov_rm(X_EAX, X_EBP, -1, 0, srcf);
+                mov_mr(X_EBP, -1, 0, dst, X_EAX);
+                if (!f32) {
+                    mov_rm(X_EAX, X_EBP, -1, 0, srcf + 4);
+                    mov_mr(X_EBP, -1, 0, dst + 4, X_EAX);
+                }
+            }
+            patch_short(done);
+            break;
+            }
+            /* (in2 ? in0 : in1) */
+            uint32_t t = load_int_op(n->in0, X_EAX);   /* true  */
+            uint32_t u = load_int_op(n->in1, pick_scratch(t, 8, 8)); /* false */
+            uint32_t c = load_int_op(n->in2, pick_scratch(t, u, 8));
+            /* The condition is dead after the test, so its register becomes
+             * the result: no fourth scratch is needed. */
+            test_rr((uint8_t)c, (uint8_t)c);
+            mov_rr((uint8_t)c, (uint8_t)u);
+            if (cf_x86_686()) {
+                eb(0x0F); eb(0x45); modrm_rr((uint8_t)c, (uint8_t)t); /* cmovnz */
+            } else {
+                uint32_t at = short_jcc(0x4); /* jz done */
+                mov_rr((uint8_t)c, (uint8_t)t);
+                patch_short(at);
+            }
+            store_int_dst(n, c);
+            break;
+        }
         case OP_FNEG: case OP_FABS: case OP_FSQRT: {
             bool f32 = node_f32(n);
             fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
@@ -657,6 +739,44 @@ static void emit_core_code(IPCore *core) {
             eb(op == OP_FNEG ? 0xE0 : op == OP_FABS ? 0xE1 : 0xFA);
             int32_t dd = dst_fp_disp(n);
             if (dd != INT32_MIN) fp_store(dd, f32);
+            break;
+        }
+        case OP_BR_FCMP: {
+            /* Compare, materialise the boolean, then branch on it. */
+            bool f32 = node_f32(n);
+            push_r(X_EAX);
+            fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
+            x87_mem(f32 ? 0xD8 : 0xDC, 3, fp_disp(&g_cf.nodes[n->in1]));
+            eb(0xDF); eb(0xE0); eb(0x9E);
+            switch (n->aux) {
+            case CC_EQ:
+                eb(0x0F); eb(0x94); modrm_rr(0, X_EAX);
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX);
+                eb(0x20); modrm_rr(X_EDX, X_EAX);
+                break;
+            case CC_NE:
+                eb(0x0F); eb(0x95); modrm_rr(0, X_EAX);
+                eb(0x0F); eb(0x9A); modrm_rr(0, X_EDX);
+                eb(0x08); modrm_rr(X_EDX, X_EAX);
+                break;
+            case CC_LT:
+                eb(0x0F); eb(0x92); modrm_rr(0, X_EAX);
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX);
+                eb(0x20); modrm_rr(X_EDX, X_EAX);
+                break;
+            case CC_LE:
+                eb(0x0F); eb(0x96); modrm_rr(0, X_EAX);
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX);
+                eb(0x20); modrm_rr(X_EDX, X_EAX);
+                break;
+            case CC_GT: eb(0x0F); eb(0x97); modrm_rr(0, X_EAX); break;
+            case CC_GE: eb(0x0F); eb(0x93); modrm_rr(0, X_EAX); break;
+            default: cf_die(0, "IA-32: bad FP condition %u", n->aux);
+            }
+            eb(0x0F); eb(0xB6); modrm_rr(X_ECX, X_EAX);  /* movzx ecx, al */
+            pop_r(X_EAX);
+            test_rr(X_ECX, X_ECX);
+            jcc_rel32(0x5, (uint32_t)n->imm);            /* jnz target */
             break;
         }
         case OP_FCMP: {
@@ -829,16 +949,46 @@ static void emit_core_code(IPCore *core) {
         }
 
         case OP_MEM_LD: {
+            uint8_t kind = MEM_AUX_KIND(n->aux);
+            if (kind == MEM_F32 || kind == MEM_F64) {
+                bool f32 = kind == MEM_F32;
+                uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
+                int idx = -1;
+                if (n->in1 != WIRE_NONE)
+                    idx = (int)load_int_op(n->in1, pick_scratch(base, 8, 8));
+                eb(f32 ? 0xD9 : 0xDD);
+                modrm_mem(0, (int)base, idx, MEM_AUX_SCALE(n->aux), n->imm); /* fld */
+                int32_t dd = dst_fp_disp(n);
+                if (dd != INT32_MIN) fp_store(dd, f32);
+                else { eb(0xDD); eb(0xD8); }
+                break;
+            }
             uint32_t rd = dst_int_reg(n, pick_scratch(8, 8, 8));
             emit_load_mem(rd, MEM_AUX_KIND(n->aux), n->in0, n->in1,
                           MEM_AUX_SCALE(n->aux), n->imm);
             store_int_dst(n, rd);
             break;
         }
-        case OP_MEM_ST:
-            emit_store_mem(MEM_AUX_KIND(n->aux), n->in2, n->in0, n->in1,
+        case OP_MEM_ST: {
+            uint8_t kind = MEM_AUX_KIND(n->aux);
+            if (kind == MEM_F32 || kind == MEM_F64) {
+                bool f32 = kind == MEM_F32;
+                uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
+                int idx = -1;
+                if (n->in1 != WIRE_NONE)
+                    idx = (int)load_int_op(n->in1, pick_scratch(base, 8, 8));
+                fp_load(fp_disp(&g_cf.nodes[n->in2]), f32);
+                x87_mem(f32 ? 0xD9 : 0xDD, 3, 0);         /* placeholder, replaced below */
+                /* fp_store emits opcode+modrm with an ebp base; re-emit by hand. */
+                s_off -= 2;
+                eb(f32 ? 0xD9 : 0xDD);
+                modrm_mem(3, (int)base, idx, MEM_AUX_SCALE(n->aux), n->imm);
+                break;
+            }
+            emit_store_mem(kind, n->in2, n->in0, n->in1,
                            MEM_AUX_SCALE(n->aux), n->imm);
             break;
+        }
 
         case OP_LABEL:
             s_lbl[n->imm] = s_off;
@@ -878,11 +1028,39 @@ static void emit_core_code(IPCore *core) {
                        g_cf.externs[n->imm].name);
             /* cdecl: push the padding first (higher addresses), then the
              * arguments in reverse order so arg0 ends up at [esp]. */
-            uint32_t pad = (4u - ((uint32_t)s_argc & 3u)) & 3u;
+            /* Resolve each argument's stack width first: cdecl alignment
+             * depends on the total, including 8-byte floats and longs. */
+            uint32_t words = 0;
+            for (int k = 0; k < s_argc; k++) {
+                const Node *av = &g_cf.nodes[s_args[k].wire];
+                if (av->flags & FLAG_FLOAT) {
+                    s_args[k].fp = true;
+                    s_args[k].f32 = (av->flags & FLAG_F32) != 0;
+                    s_args[k].wide = !s_args[k].f32;
+                }
+                words += s_args[k].wide ? 2u : 1u;
+            }
+            uint32_t pad = (4u - (words & 3u)) & 3u;
             for (uint32_t k = 0; k < pad; k++) eb(0x6A), eb(0); /* push 0 */
             for (int k = s_argc - 1; k >= 0; k--) {
+                if (s_args[k].fp) {
+                    /* Doubles/floats travel on the stack from their spill home. */
+                    int32_t d = fp_disp(&g_cf.nodes[s_args[k].wire]);
+                    if (s_args[k].f32) {
+                        eb(0xFF); modrm_mem(6, X_EBP, -1, 0, d);   /* push [ebp+d] */
+                    } else {
+                        eb(0xFF); modrm_mem(6, X_EBP, -1, 0, d + 4); /* push [ebp+d+4] */
+                        eb(0xFF); modrm_mem(6, X_EBP, -1, 0, d);     /* push [ebp+d]   */
+                    }
+                    continue;
+                }
                 uint32_t r = load_int_op(s_args[k].wire, pick_scratch(8, 8, 8));
-                push_r((uint8_t)r);
+                if (s_args[k].wide) {
+                    eb(0xFF); modrm_mem(6, (int)r, -1, 0, 4);
+                    eb(0xFF); modrm_mem(6, (int)r, -1, 0, 0);
+                } else {
+                    push_r((uint8_t)r);
+                }
             }
             uint32_t cleanup = ((uint32_t)s_argc + pad) * 4u;
             s_argc = 0;
@@ -912,26 +1090,6 @@ static void emit_core_code(IPCore *core) {
             }
             emit_epilogue();
             break;
-
-        case OP_MUX: {
-            /* (in2 ? in0 : in1) */
-            uint32_t t = load_int_op(n->in0, X_EAX);   /* true  */
-            uint32_t u = load_int_op(n->in1, pick_scratch(t, 8, 8)); /* false */
-            uint32_t c = load_int_op(n->in2, pick_scratch(t, u, 8));
-            /* The condition is dead after the test, so its register becomes
-             * the result: no fourth scratch is needed. */
-            test_rr((uint8_t)c, (uint8_t)c);
-            mov_rr((uint8_t)c, (uint8_t)u);
-            if (cf_x86_686()) {
-                eb(0x0F); eb(0x45); modrm_rr((uint8_t)c, (uint8_t)t); /* cmovnz */
-            } else {
-                uint32_t at = short_jcc(0x4); /* jz done */
-                mov_rr((uint8_t)c, (uint8_t)t);
-                patch_short(at);
-            }
-            store_int_dst(n, c);
-            break;
-        }
 
         case OP_MUX_CMP_IMM: {
             uint32_t t = load_int_op(n->in0, X_EAX);
@@ -984,19 +1142,17 @@ static void emit_core_code(IPCore *core) {
             break;
         }
         case OP_DSP_MADD: case OP_DSP_MSUB: {
-            uint32_t rd = dst_int_reg(n, X_EAX);
+            /* Load the addend straight into the destination so the product only
+             * needs two scratch registers, not three. */
+            uint32_t rd = dst_int_reg(n, pick_scratch(8, 8, 8));
+            uint32_t c = load_int_op(n->in2, rd == X_EAX ? X_ECX : X_EAX);
+            if (rd != c) mov_rr((uint8_t)rd, (uint8_t)c);
             uint32_t a = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             uint32_t b = load_int_op(n->in1, pick_scratch(rd, a, 8));
-            uint32_t c = load_int_op(n->in2, pick_scratch(rd, a, b));
-            if (op == OP_DSP_MADD) {
-                imul_rr((uint8_t)a, (uint8_t)b); /* a *= b (a is last use) */
-                alu_rr(0, (uint8_t)a, (uint8_t)c);
-            } else {
-                imul_rr((uint8_t)a, (uint8_t)b);
-                alu_rr(5, (uint8_t)c, (uint8_t)a); /* c -= a */
-                a = c;
-            }
-            store_int_dst(n, a);
+            imul_rr((uint8_t)a, (uint8_t)b);
+            if (op == OP_DSP_MADD) alu_rr(0, (uint8_t)rd, (uint8_t)a);
+            else alu_rr(5, (uint8_t)rd, (uint8_t)a); /* rd -= product */
+            store_int_dst(n, rd);
             break;
         }
         case OP_SMULH: {
@@ -1015,6 +1171,44 @@ static void emit_core_code(IPCore *core) {
         case OP_ASM_FIXED: {
             uint32_t bits = (uint32_t)n->imm;
             for (uint8_t k = 0; k < n->aux; k++) eb((uint8_t)(bits >> (8 * k)));
+            break;
+        }
+        case OP_RET_ADDR: {
+            if (n->aux != 0)
+                cf_die(0, "IA-32: __builtin_return_address() only supports level 0");
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            mov_rm((uint8_t)rd, X_EBP, -1, 0, 4); /* return address sits at [ebp+4] */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ASM_BYTES: {
+            /* Literal instruction bytes parked in the string pool. */
+            const uint8_t *bytes = (const uint8_t *)g_cf.str_pool + (uint32_t)n->imm;
+            for (uint8_t k = 0; k < n->aux; k++) eb(bytes[k]);
+            break;
+        }
+        case OP_X86_ASM_STAGE: {
+            /* Load a wire directly into the operand's physical register.  Each
+             * form is a single instruction, so no scratch register is used and
+             * already-staged operands cannot be clobbered. */
+            uint8_t dst = (uint8_t)n->imm;
+            const Node *m = &g_cf.nodes[n->in0];
+            if (m->op == OP_CONST && !(m->flags & FLAG_FLOAT)) {
+                mov_ri(dst, (uint32_t)g_cf.consts[m->imm]);
+            } else if (m->flags & FLAG_FLOAT) {
+                cf_die(0, "IA-32: floating-point inline assembly operands are not supported yet");
+            } else if (is_gpr(m->reg)) {
+                if (m->reg != dst) mov_rr(dst, (uint8_t)m->reg);
+            } else if (m->reg == REG_SPILLED) {
+                mov_rm(dst, X_EBP, -1, 0, spill_disp(m->next));
+            } else {
+                cf_die(0, "IA-32: cannot stage asm operand (op=%s reg=%u)", cf_op_name(m->op), m->reg);
+            }
+            break;
+        }
+        case OP_X86_ASM_STORE: {
+            /* Store the operand's physical register (aux) to its frame home. */
+            mov_mr(X_EBP, -1, 0, local_disp((uint32_t)n->imm), n->aux);
             break;
         }
         case OP_COMPILER_BARRIER:
@@ -1055,6 +1249,59 @@ static void emit_core_code(IPCore *core) {
             eb(0xFA); eb(0xF4);                    /* cli; hlt */
             break;
         }
+
+        case OP_ATOMIC_LD: {
+            uint8_t kind = (uint8_t)n->aux;
+            uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
+            uint32_t rd = dst_int_reg(n, pick_scratch(base, 8, 8));
+            emit_load_mem(rd, kind, n->in0, n->in1, 0, n->imm);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ATOMIC_ST: {
+            uint32_t value = load_int_op(n->in1, pick_scratch(8, 8, 8));
+            emit_store_mem((uint8_t)n->aux, n->in1, n->in0, WIRE_NONE, 0, n->imm);
+            (void)value;
+            break;
+        }
+        case OP_ATOMIC_ADD: {
+            /* lock xadd [addr], reg returns the old value in reg. */
+            uint8_t kind = (uint8_t)n->aux;
+            if (kind != MEM_I32 && kind != MEM_U32 && kind != MEM_U16 &&
+                kind != MEM_U8 && kind != MEM_I8 && kind != MEM_I16)
+                cf_die(0, "IA-32: atomic arithmetic on this width is not implemented yet");
+            unsigned width = cf_mem_width(kind);
+            uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
+            uint32_t val = load_int_op(n->in1, pick_scratch(base, 8, 8));
+            eb(0xF0); /* lock */
+            if (width == 2) eb(0x66);
+            eb(0x0F); eb(0xC1);
+            uint8_t vreg = (uint8_t)val;
+            if (width == 1 && vreg > 3) cf_die(0, "IA-32: byte atomic add needs al/cl/dl/bl");
+            modrm_mem(vreg, (int)base, -1, 0, 0);
+            store_int_dst(n, val);
+            break;
+        }
+        case OP_ATOMIC_FENCE:
+            if (n->imm == ATOMIC_SEQ_CST) { eb(0x0F); eb(0xAE); eb(0xF0); } /* mfence */
+            break;
+        case OP_ATOMIC_RMW: {
+            int rmw = (n->imm >> ATOMIC_ORDER_BITS) & 7;
+            uint8_t kind = (uint8_t)n->aux;
+            unsigned width = cf_mem_width(kind);
+            if (rmw != ATOMIC_RMW_EXCHANGE)
+                cf_die(0, "IA-32: this atomic read-modify-write is not implemented yet");
+            if (width != 4 && width != 2 && width != 1)
+                cf_die(0, "IA-32: atomic exchange on this width is not implemented yet");
+            uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
+            uint32_t val = load_int_op(n->in1, pick_scratch(base, 8, 8));
+            if (width == 2) eb(0x66);
+            eb(0x87); modrm_mem((uint8_t)val, (int)base, -1, 0, 0); /* xchg (implicitly locked) */
+            store_int_dst(n, val);
+            break;
+        }
+        case OP_ATOMIC_CAS:
+            cf_die(0, "IA-32: atomic compare-exchange is not implemented yet");
 
         case OP_VA_BASE: {
             if (n->aux != VA_STACK)

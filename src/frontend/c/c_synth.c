@@ -2426,10 +2426,10 @@ static int strongest_failure_order(int success) {
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
     CType type = cf_deref_type(pointer);
     if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
-         g_cf.target_arch != ARCH_METAL) ||
+         g_cf.target_arch != ARCH_X86 && g_cf.target_arch != ARCH_METAL) ||
         (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
-        cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64, x86-64 or Metal");
+        cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64, x86-64, IA-32 or Metal");
     if (g_cf.target_arch == ARCH_METAL && cf_mem_width(type_to_mem_kind(type)) != 4)
         cf_die((int)line, "GPU/Metal requires a 32-bit atomic object");
     type.atomic_level = 0;
@@ -2926,6 +2926,43 @@ static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_SUB, line);
+    /* Legacy GCC __sync_* spellings map onto the same atomic lowering; their
+     * memory order is a full barrier, which is what OP_ATOMIC_* emits. */
+    if (cf_str_eq(name, CF_STR_LIT("__sync_synchronize"))) {
+        ExprVal unused;
+        if (peek_kind() != TOK_RPAREN) unused = synth_assign();
+        (void)unused;
+        expect_tok(TOK_RPAREN, "')' after __sync_synchronize");
+        if (g_cf.target_arch == ARCH_X86)
+            emit_node(OP_ATOMIC_FENCE, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, ATOMIC_SEQ_CST);
+        return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+    }
+    if (cf_str_eq(name, CF_STR_LIT("__sync_lock_release"))) {
+        ExprVal ptr = synth_assign();
+        expect_tok(TOK_RPAREN, "')' after __sync_lock_release");
+        CType type = atomic_builtin_type(ptr.type, line);
+        uint16_t zero = coerce_wire(emit_const_int(0), make_type(TY_I32), type);
+        emit_atomic(OP_ATOMIC_ST, type, ptr.wire, zero, ATOMIC_SEQ_CST);
+        return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+    }
+    if (cf_str_eq(name, CF_STR_LIT("__sync_lock_test_and_set")))
+        return synth_atomic_builtin_order(OP_ATOMIC_RMW, ATOMIC_RMW_EXCHANGE, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_val_compare_and_swap")))
+        return synth_atomic_compare_exchange(line);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_fetch_and_add")))
+        return synth_atomic_builtin_order(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_fetch_and_sub")))
+        return synth_atomic_builtin_order(OP_ATOMIC_ADD, ATOMIC_RMW_SUB, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_fetch_and_and")))
+        return synth_atomic_builtin_order(OP_ATOMIC_RMW, ATOMIC_RMW_AND, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_fetch_and_or")))
+        return synth_atomic_builtin_order(OP_ATOMIC_RMW, ATOMIC_RMW_OR, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_fetch_and_xor")))
+        return synth_atomic_builtin_order(OP_ATOMIC_RMW, ATOMIC_RMW_XOR, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_add_and_fetch")))
+        return synth_atomic_builtin_order(OP_ATOMIC_ADD, ATOMIC_RMW_C11_ADD, line, false);
+    if (cf_str_eq(name, CF_STR_LIT("__sync_sub_and_fetch")))
+        return synth_atomic_builtin_order(OP_ATOMIC_ADD, ATOMIC_RMW_C11_SUB, line, false);
     if (cf_str_eq(name, CF_STR_LIT("__cf_atomic_fetch_add")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_C11_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__cf_atomic_fetch_sub")))

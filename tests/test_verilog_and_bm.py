@@ -250,6 +250,39 @@ def test_bare_metal_x86():
         }
         int kmain(void) { return sum(3, 10, 20, 12); }
         """, 42),
+        ("""
+        static inline unsigned char inb(unsigned short port) {
+            unsigned char r;
+            __asm__ volatile ("inb %1, %0" : "=a"(r) : "Nd"(port));
+            return r;
+        }
+        static inline void outb(unsigned short port, unsigned char v) {
+            __asm__ volatile ("outb %0, %1" : : "a"(v), "Nd"(port));
+        }
+        int kmain(void) {
+            unsigned a, b, c, d;
+            outb(0x80, 0x42);
+            __asm__ volatile ("movl $0, %%eax\\n\\t"
+                              "cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : : "cc", "memory");
+            unsigned long cr0;
+            __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+            __asm__ volatile ("mov %0, %%cr0" : : "r"(cr0) : "memory");
+            __asm__ volatile ("cli; hlt");
+            return (int)(a & 0);
+        }
+        """, 0),
+        ("""
+        /* struct + array + pointer + string through the cdecl ABI */
+        struct P { int x; char c; short s; };
+        static int scale(int v) { return v * 3; }
+        int kmain(void) {
+            struct P p = {10, 'A', 300};
+            int arr[3] = {1, 2, 3};
+            int *q = &arr[1];
+            *q = 7;
+            return (p.x + p.c + p.s + arr[0] + arr[1] + arr[2] - scale(1)) & 0x7f;
+        }
+        """, 127),
     )
     qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:

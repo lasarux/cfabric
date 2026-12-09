@@ -576,6 +576,10 @@ enum NetOp {
     OP_MEM_BLOCK,     /* in0 = destination, in1 = source or WIRE_NONE for zero, imm = byte count */
     OP_ASM_FIXED,     /* imm = instruction bits, aux = encoded byte count */
     OP_ARM64_ASM_REG, /* imm = instruction bits with registers supplied by PnR */
+    OP_ASM_BYTES,     /* imm = string-pool offset + 1, aux = encoded byte count */
+    OP_X86_ASM_STAGE, /* in0 = value, imm = physical IA-32 register to load it into */
+    OP_X86_ASM_STORE, /* in0 = physical IA-32 register, imm = frame offset to store it to */
+    OP_RET_ADDR,      /* aux = frame level; returns the caller's return address */
     OP_X87,           /* aux = enum X87Op; x86-64 extended-precision `long double`.
                        * Arithmetic/conversions write a 16-byte result slot in
                        * in2; comparisons/truth/conversions to scalars produce

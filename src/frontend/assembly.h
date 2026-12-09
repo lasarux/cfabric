@@ -14,6 +14,28 @@ typedef struct {
     bool unary;
 } Arm64AsmOp;
 
+/* One resolved IA-32 assembly operand. */
+enum X86AsmArgKind { X86A_REG = 0, X86A_IMM, X86A_MEM };
+
+typedef struct {
+    uint8_t kind;      /* enum X86AsmArgKind */
+    uint8_t reg;       /* REG / MEM base: 0..7 (eax, ecx, edx, ebx, esp, ebp, esi, edi) */
+    uint8_t size;      /* 0 = 32-bit, 1 = 8-bit, 2 = 16-bit */
+    int32_t imm;       /* IMM value or MEM displacement */
+    bool    cr;        /* `%cr0`..`%cr4` control register */
+    uint8_t crno;
+} X86AsmArg;
+
+#define X86_ASM_MAX_BYTES 32
+typedef struct {
+    uint8_t bytes[X86_ASM_MAX_BYTES];
+    uint8_t len;
+} X86AsmInsn;
+
+/* Encode one AT&T-syntax IA-32 instruction with already-resolved operands.
+ * Returns false when the mnemonic or operand shape is unsupported. */
+bool cf_x86_asm_encode(CfStr mnemonic, const X86AsmArg *args, unsigned nargs, X86AsmInsn *out);
+
 AsmInsn cf_asm_fixed(int arch, CfStr mnemonic, CfStr operands);
 const Arm64AsmOp *cf_arm64_asm_op(CfStr mnemonic);
 

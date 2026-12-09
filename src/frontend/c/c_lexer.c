@@ -2340,6 +2340,33 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");
         if (g_cf.cli_flags & CLI_ZBB) DEFINE_MACRO("__riscv_zbb", "1");
+    } else if (g_cf.target_arch == ARCH_X86) {
+        /* Intel IA-32: ILP32, little-endian, `char` is signed, `long double`
+         * is the 80-bit x87 type (12 bytes at 4-byte alignment). */
+        DEFINE_MACRO("__i386__", "1");
+        DEFINE_MACRO("__i386", "1");
+        if (g_cf.target_cpu == CF_CPU_X86_I686) {
+            DEFINE_MACRO("__i686__", "1");
+            DEFINE_MACRO("__i686", "1");
+        }
+        DEFINE_MACRO("__ILP32__", "1");
+        DEFINE_MACRO("__ATOMIC_RELAXED", "0");
+        DEFINE_MACRO("__ATOMIC_CONSUME", "1");
+        DEFINE_MACRO("__ATOMIC_ACQUIRE", "2");
+        DEFINE_MACRO("__ATOMIC_RELEASE", "3");
+        DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
+        DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "4");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "4");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "12");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "4");
     } else if (g_cf.target_arch == ARCH_XTENSA) {
         /* Espressif ESP32 / ESP32-S2 / ESP32-S3: Xtensa LX6/LX7, little-endian,
          * ILP32, call0 ABI.  Plain `char` is unsigned. */
@@ -2479,6 +2506,18 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
             }
             if (len == 8 && memcmp(st, "__LINE__", 8) == 0) {
                 emit_tok(TOK_INT, 0, line, (int64_t)line);
+                continue;
+            }
+            /* Build stamps: fixed 11-byte ("Mmm dd yyyy") and 9-byte
+             * ("hh:mm:ss") strings so the values are deterministic. */
+            if (len == 8 && memcmp(st, "__DATE__", 8) == 0) {
+                uint32_t off = cf_store_literal("Jan 01 1970", 12);
+                emit_tok(TOK_STR, 1, line, (int64_t)off);
+                continue;
+            }
+            if (len == 8 && memcmp(st, "__TIME__", 8) == 0) {
+                uint32_t off = cf_store_literal("00:00:00", 9);
+                emit_tok(TOK_STR, 1, line, (int64_t)off);
                 continue;
             }
             CfStr name = cf_str(st, len);
