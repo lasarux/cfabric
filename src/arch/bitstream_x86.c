@@ -31,14 +31,21 @@ enum X86Reg {
 };
 
 enum X86FixKind {
-    XF_LBL_REL32 = 0,
-    XF_CORE_REL32,
-    XF_ABS_DATA,
-    XF_ABS_STRING,
-    XF_ABS_CORE,
-    XF_ABS_EXTERN,
-    XF_LBL_ABS32
+    XF_LBL_REL32    = CF_X86_FIX_LBL_REL32,
+    XF_CORE_REL32   = CF_X86_FIX_CORE_REL32,
+    XF_EXTERN_REL32 = CF_X86_FIX_EXTERN_REL32,
+    XF_ABS_DATA     = CF_X86_FIX_ABS_DATA,
+    XF_ABS_STRING   = CF_X86_FIX_ABS_STRING,
+    XF_ABS_CORE     = CF_X86_FIX_ABS_CORE,
+    XF_ABS_EXTERN   = CF_X86_FIX_ABS_EXTERN,
+    XF_LBL_ABS32    = CF_X86_FIX_LBL_ABS32
 };
+
+/* Relocatable ELF32 output: absolute references and cross-symbol calls become
+ * relocations for the linker instead of being patched to runtime addresses. */
+static bool x86_object_mode(void) {
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+}
 
 typedef struct {
     uint32_t patch_off;
@@ -617,10 +624,14 @@ static void emit_core_code(IPCore *core) {
             break;
         }
         case OP_CORE_ADDR: {
-            if (n->aux == 1)
-                cf_die(0, "IA-32: external function addresses are not available in bare-metal images");
             uint32_t rd = dst_int_reg(n, X_EAX);
-            mov_fix32((uint8_t)rd, XF_ABS_CORE, (uint32_t)n->imm);
+            if (n->aux == 1) {
+                if (!x86_object_mode())
+                    cf_die(0, "IA-32: external function addresses are not available in bare-metal images");
+                mov_fix32((uint8_t)rd, XF_ABS_EXTERN, (uint32_t)n->imm);
+            } else {
+                mov_fix32((uint8_t)rd, XF_ABS_CORE, (uint32_t)n->imm);
+            }
             store_int_dst(n, rd);
             break;
         }
@@ -669,7 +680,10 @@ static void emit_core_code(IPCore *core) {
             s_args[s_argc++] = (X86Arg){n->in0, n->aux};
             break;
 
-        case OP_CORE_CALL: case OP_CORE_TAIL: case OP_CALL_IND: {
+        case OP_CORE_CALL: case OP_CORE_TAIL: case OP_CALL_IND: case OP_EXTERN_CALL: {
+            if (op == OP_EXTERN_CALL && !x86_object_mode())
+                cf_die(0, "IA-32: extern call '%s' is not available in bare-metal mode",
+                       g_cf.externs[n->imm].name);
             /* cdecl: push the padding first (higher addresses), then the
              * arguments in reverse order so arg0 ends up at [esp]. */
             uint32_t pad = (4u - ((uint32_t)s_argc & 3u)) & 3u;
@@ -685,10 +699,12 @@ static void emit_core_code(IPCore *core) {
                 eb(0xFF); modrm_rr(2, (uint8_t)fn);
             } else {
                 eb(0xE8);
-                add_fixup(XF_CORE_REL32, (uint32_t)n->imm);
+                add_fixup(op == OP_EXTERN_CALL ? XF_EXTERN_REL32 : XF_CORE_REL32,
+                          (uint32_t)n->imm);
             }
             if (cleanup) { eb(0x81); eb(0xC4); e32(cleanup); } /* add esp, cleanup */
-            if (op == OP_CORE_CALL && n->reg != REG_NONE) store_int_dst(n, X_EAX);
+            if ((op == OP_CORE_CALL || op == OP_EXTERN_CALL) && n->reg != REG_NONE)
+                store_int_dst(n, X_EAX);
             if (op == OP_CORE_TAIL) { emit_epilogue(); }
             break;
         }
@@ -869,6 +885,8 @@ static void patch_fixups(void) {
         X86Fixup *fx = &s_fix[f];
         int32_t rel = 0;
         uint32_t abs = 0;
+        /* In object mode the linker owns everything except intra-core labels. */
+        if (x86_object_mode() && fx->kind != XF_LBL_REL32) continue;
         switch (fx->kind) {
         case XF_LBL_REL32:
             if (!s_lbl_seen[fx->target_id]) cf_die(0, "IA-32: unresolved label %u", fx->target_id);
@@ -914,4 +932,19 @@ void cf_bitstream_emit_x86(void) {
     }
     patch_fixups();
     g_cf.jit_len = s_off;
+}
+
+/* --- Object-writer interface ------------------------------------------------ */
+uint32_t cf_x86_fixup_count(void) { return s_fix_cnt; }
+
+void cf_x86_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind, uint32_t *target) {
+    if (index >= s_fix_cnt) cf_die(0, "IA-32 fixup index out of range");
+    *patch_off = s_fix[index].patch_off;
+    *kind     = s_fix[index].kind;
+    *target   = s_fix[index].target_id;
+}
+
+uint32_t cf_x86_label_offset(uint32_t id) {
+    if (id >= MAX_LABELS || !s_lbl_seen[id]) cf_die(0, "IA-32: unknown label %u", id);
+    return s_lbl[id];
 }

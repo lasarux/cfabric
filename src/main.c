@@ -68,8 +68,18 @@ static bool is_ignored_option(const char *arg) {
      * dependency flags do not write depfiles and codegen uses its normal settings. */
     static const char *const ignored[] = {
         "-MD", "-MMD", "-MP",
-        "-g", "-w",
+        "-g", "-w", "-pipe",
         "-fno-common", "-fvisibility=hidden", "-fwrapv",
+        /* Freestanding bare-metal builds: CFabric always compiles without a
+         * hosted runtime, and its own codegen already omits frame pointers and
+         * stack protectors where it chooses. */
+        "-ffreestanding", "-fno-builtin", "-fomit-frame-pointer",
+        "-fno-stack-protector", "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables", "-fno-ident",
+        "-fno-pic", "-fno-pie", "-fno-plt", "-fno-exceptions",
+        "-fdata-sections", "-ffunction-sections",
+        "-m32", "-mno-red-zone", "-mno-sse", "-mno-sse2", "-mno-mmx",
+        "-mno-80387", "-mstackrealign", "-fshort-wchar",
     };
     /* Leave -Wl,..., -Wa,..., and -Wp,... to their respective drivers. */
     if (!strncmp(arg, "-W", 2) && (!arg[2] || arg[3] != ',')) return true;
@@ -331,6 +341,7 @@ static bool uses_macho_objects(void) {
 
 static bool native_object_target(void) {
     return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+           g_cf.target_arch == ARCH_X86 ||
            (g_cf.target_arch == ARCH_RV64 && !uses_macho_objects());
 }
 
@@ -680,8 +691,22 @@ static int write_arm64_object(const char *path) {
     return ok ? 0 : 1;
 }
 
+static int write_x86_object(const char *path) {
+    FILE *out = fopen(path, "wb");
+    if (!out) {
+        fprintf(stderr, "cfabric: cannot create IA-32 object '%s': %s\n", path, strerror(errno));
+        return 1;
+    }
+    bool ok = cf_elf32_x86_write(out);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) fprintf(stderr, "cfabric: cannot write IA-32 object '%s'\n", path);
+    return ok ? 0 : 1;
+}
+
 static int write_hosted_object(const char *path) {
-    int result = g_cf.target_arch == ARCH_ARM64 ? write_arm64_object(path) : assemble_hosted_object(path);
+    int result = g_cf.target_arch == ARCH_ARM64 ? write_arm64_object(path)
+               : g_cf.target_arch == ARCH_X86 ? write_x86_object(path)
+               : assemble_hosted_object(path);
 #if CF_FRONTEND_VALA
     if (!result && vala_has_header_bridges()) return merge_vala_header_bridges(path);
 #endif
@@ -1452,6 +1477,15 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--cpu=i686") == 0 || strcmp(a, "--cpu=pentiumpro") == 0) {
             g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I686; continue;
         }
+        if (strncmp(a, "-march=", 7) == 0) {
+            const char *m = a + 7;
+            if (!strcmp(m, "i386") || !strcmp(m, "i486") || !strcmp(m, "i586")) {
+                g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I386;
+            } else if (!strcmp(m, "i686") || !strcmp(m, "pentiumpro")) {
+                g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I686;
+            }
+            continue;
+        }
         if (strcmp(a, "--cpu=i386") == 0) {
             g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I386; continue;
         }
@@ -1687,9 +1721,11 @@ int main(int argc, char **argv) {
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
-    /* The IA-32 backend currently emits a bare-metal Multiboot image only. */
-    if (g_cf.target_arch == ARCH_X86 && !(g_cf.cli_flags & CLI_BARE_METAL))
-        cf_die(0, "IA-32 requires --bare-metal -o <output.elf> for now");
+    /* IA-32 is available as a bare-metal Multiboot image or (-c) as an
+     * ELF32 relocatable object; there is no in-process IA-32 JIT. */
+    if (g_cf.target_arch == ARCH_X86 &&
+        !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
+        cf_die(0, "IA-32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
     if (g_cf.target_arch == ARCH_Z80) {
         g_cf.z80_code_base = 0x010Cu;
         if (out_path) {

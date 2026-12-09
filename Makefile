@@ -47,6 +47,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bitstream_arm64.c \
              src/arch/bitstream_x64.c \
              src/arch/bitstream_x86.c \
+             src/arch/elf32_x86.c \
              src/arch/bitstream_rv64.c \
              src/arch/rv64_enc.c \
              src/arch/bitstream_xtensa.c \

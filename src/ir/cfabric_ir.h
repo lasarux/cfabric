@@ -1495,6 +1495,22 @@ enum CfX64FixKind {
     CF_X64_FIX_ABS_STRING,
     CF_X64_FIX_ABS_EXTERN
 };
+/* IA-32 fixups exported for the ELF32 object writer. */
+enum CfX86FixKind {
+    CF_X86_FIX_LBL_REL32 = 0,
+    CF_X86_FIX_CORE_REL32,
+    CF_X86_FIX_EXTERN_REL32,
+    CF_X86_FIX_ABS_DATA,
+    CF_X86_FIX_ABS_STRING,
+    CF_X86_FIX_ABS_CORE,
+    CF_X86_FIX_ABS_EXTERN,
+    CF_X86_FIX_LBL_ABS32
+};
+uint32_t cf_x86_fixup_count(void);
+void     cf_x86_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind, uint32_t *target);
+uint32_t cf_x86_label_offset(uint32_t id);
+bool     cf_elf32_x86_write(FILE *out);
+
 uint32_t cf_x64_fixup_count(void);
 uint32_t cf_x64_label_offset(uint32_t id);
 uint32_t cf_rv64_label_offset(uint32_t id);
