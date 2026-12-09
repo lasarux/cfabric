@@ -51,6 +51,7 @@ extern char **environ;
 
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
+    if (arch == ARCH_X86)   return g_cf.target_cpu == CF_CPU_X86_I686 ? "i686" : "i386";
     if (arch == ARCH_RV64)  return "RV64";
     if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
     if (arch == ARCH_Z80)    return "Z80";
@@ -105,6 +106,8 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --arch=i686|i386          32-bit IA-32 (i686 adds cmov/bswap/fcmov)\n"
+        "  --cpu=i686|i386           IA-32 instruction level\n"
         "  --target=x86_64-windows   Cross-compile Windows x64 (PE32+/COFF)\n"
         "  --os=windows              Target the Windows ABI (use with --arch=x64)\n"
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
@@ -1439,6 +1442,19 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--arch=x64") == 0 || strcmp(a, "--arch=x86_64") == 0 || strcmp(a, "--arch=x86-64") == 0) {
             g_cf.target_arch = ARCH_X64; continue;
         }
+        if (strcmp(a, "--arch=i686") == 0 || strcmp(a, "--arch=i386") == 0 ||
+            strcmp(a, "--arch=x86") == 0 || strcmp(a, "--arch=ia32") == 0) {
+            g_cf.target_arch = ARCH_X86;
+            if (g_cf.target_cpu == CF_CPU_DEFAULT)
+                g_cf.target_cpu = strcmp(a, "--arch=i686") == 0 ? CF_CPU_X86_I686 : CF_CPU_X86_I386;
+            continue;
+        }
+        if (strcmp(a, "--cpu=i686") == 0 || strcmp(a, "--cpu=pentiumpro") == 0) {
+            g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I686; continue;
+        }
+        if (strcmp(a, "--cpu=i386") == 0) {
+            g_cf.target_arch = ARCH_X86; g_cf.target_cpu = CF_CPU_X86_I386; continue;
+        }
         if (strcmp(a, "--target=x86_64-windows") == 0 ||
             strcmp(a, "--target=x64-windows") == 0 ||
             strcmp(a, "--target=x86_64-pc-windows-msvc") == 0) {
@@ -1671,6 +1687,9 @@ int main(int argc, char **argv) {
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
+    /* The IA-32 backend currently emits a bare-metal Multiboot image only. */
+    if (g_cf.target_arch == ARCH_X86 && !(g_cf.cli_flags & CLI_BARE_METAL))
+        cf_die(0, "IA-32 requires --bare-metal -o <output.elf> for now");
     if (g_cf.target_arch == ARCH_Z80) {
         g_cf.z80_code_base = 0x010Cu;
         if (out_path) {
@@ -2073,6 +2092,13 @@ int main(int argc, char **argv) {
                             g_cf.cores[g_cf.main_core_id].jit_offset,
                             init_off, g_cf.init_core_id >= 0,
                             (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_X86) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=i686 requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_x86_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                g_cf.cores[g_cf.main_core_id].jit_offset,
+                                init_off, g_cf.init_core_id >= 0,
+                                (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;

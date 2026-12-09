@@ -134,6 +134,14 @@
 #define BM_XTENSA_DATA_BASE  0xD0100000ULL
 #define BM_XTENSA_STACK_TOP  0xD7FFFFF0ULL
 
+/* IA-32 bare-metal layout for QEMU `-kernel` (Multiboot1 ELF32).
+ * 0x00100000 code + Multiboot header, 0x00180000 strings, 0x00400000 data,
+ * stack growing down from 0x00800000. */
+#define BM_X86_CODE_BASE    0x00100000ULL
+#define BM_X86_STR_BASE     0x00180000ULL
+#define BM_X86_DATA_BASE    0x00400000ULL
+#define BM_X86_STACK_TOP    0x00800000ULL
+
 #define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
 #define DATA_ARENA_SIZE   67108864  /* 64 MB lazy-paged global/static data arena
                                      * (address space only: untouched pages are
@@ -159,6 +167,14 @@
 #define ARCH_Z80          8   /* Zilog Z80: 8-bit CPU, 16-bit addressing */
 #define ARCH_6502         9   /* MOS 6502: 8-bit CPU, 16-bit addressing */
 #define ARCH_M68K         10  /* Motorola 68000: 32-bit big-endian ILP32 */
+#define ARCH_X86          11  /* Intel IA-32: 32-bit little-endian ILP32 */
+
+/* IA-32 instruction-set level.  i386 is the architectural baseline; i686 is
+ * the P6 (Pentium Pro) level, which adds cmov, bswap and fcmov.  The level is
+ * a codegen gate, not a different ABI. */
+#define CF_CPU_DEFAULT    0
+#define CF_CPU_X86_I386   1
+#define CF_CPU_X86_I686   2
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -938,6 +954,7 @@ typedef struct {
      * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
     bool      allow_buffer_growth;
     int       target_arch;
+    int       target_cpu;      /* ISA level within target_arch (CF_CPU_*) */
     int       target_os;       /* enum CfTargetOs; defaults to the host OS */
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
@@ -1037,7 +1054,12 @@ static inline bool cf_target_ilp16(void) {
     return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502;
 }
 static inline bool cf_target_ilp32(void) {
-    return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K;
+    return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K ||
+           g_cf.target_arch == ARCH_X86;
+}
+/* IA-32 at the P6 level: cmov, bswap and fcmov are available. */
+static inline bool cf_x86_686(void) {
+    return g_cf.target_arch == ARCH_X86 && g_cf.target_cpu == CF_CPU_X86_I686;
 }
 static inline bool cf_target_windows(void) {
     return g_cf.target_os == CF_OS_WINDOWS;
@@ -1120,6 +1142,7 @@ static inline bool cf_uses_quad(void) {
     if (cf_target_windows()) return false;
     if (g_cf.target_arch == ARCH_ARM64) return CF_NATIVE_ARM_QUAD != 0;
     if (g_cf.target_arch == ARCH_X64) return CF_NATIVE_X87_QUAD != 0;
+    if (g_cf.target_arch == ARCH_X86) return true; /* IA-32 always has the x87 FPU */
     return false;
 }
 
@@ -1488,6 +1511,7 @@ uint32_t cf_link_init_at(uint32_t index);
 uint32_t cf_link_entry_offset(void);
 int      cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset);
 void     cf_bitstream_emit_rv64(void);
+void     cf_bitstream_emit_x86(void);
 void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_z80(void);
 void     cf_bitstream_emit_6502(void);
@@ -1563,6 +1587,9 @@ void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t
 void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                               uint32_t entry_off, uint32_t init_off, bool has_init,
                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_x86_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                             uint32_t entry_off, uint32_t init_off, bool has_init,
+                             const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                                 uint32_t entry_off, uint32_t init_off, bool has_init,
                                 const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);

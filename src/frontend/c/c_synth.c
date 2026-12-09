@@ -5993,7 +5993,8 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
     if (s_check_overflow) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
     if (g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_Z80 ||
-        g_cf.target_arch == ARCH_6502 || g_cf.target_arch == ARCH_M68K)
+        g_cf.target_arch == ARCH_6502 || g_cf.target_arch == ARCH_M68K ||
+        g_cf.target_arch == ARCH_X86)
         return false; /* no 128-bit SIMD on these targets */
     if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */
     if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;

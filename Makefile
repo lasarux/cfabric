@@ -46,6 +46,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
              src/arch/bitstream_x64.c \
+             src/arch/bitstream_x86.c \
              src/arch/bitstream_rv64.c \
              src/arch/rv64_enc.c \
              src/arch/bitstream_xtensa.c \
@@ -66,6 +67,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/gpu/gpu_autoloop.c \
              src/arch/bm_arm64.c \
              src/arch/bm_x64.c \
+             src/arch/bm_x86.c \
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
              src/arch/bm_z80.c \

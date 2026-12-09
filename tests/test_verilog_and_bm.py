@@ -181,6 +181,48 @@ def test_bare_metal_x64():
             print("  [SKIP] qemu-system-x86_64 not installed")
 
 
+def test_bare_metal_x86():
+    print("\n=== Bare-Metal IA-32 (i686) Multiboot Test ===")
+    src = """
+    static int add(int a, int b) { return a + b; }
+    int g = 5;
+    int kmain(void) {
+        int arr[4];
+        int s = 0;
+        for (int i = 0; i < 4; i++) arr[i] = i * 3;
+        for (int i = 0; i < 4; i++) s += arr[i];
+        s += add(g, 7);
+        if (s > 100) s = 100;
+        return s;
+    }
+    """
+    with tempfile.TemporaryDirectory() as td:
+        c_path = os.path.join(td, "k32.c")
+        img = os.path.join(td, "k32.elf")
+        with open(c_path, "w") as f:
+            f.write(src)
+        r = run([CF, "--bare-metal", "--arch=i686", "--stats", "-o", img, c_path])
+        assert r.returncode == 0, f"bm i686 build failed: {r.stderr}"
+        data = open(img, "rb").read()
+        assert data[0:4] == b"\x7fELF", "missing ELF header"
+        assert data[4] == 1, "not ELFCLASS32"
+        e_machine = int.from_bytes(data[0x12:0x14], "little")
+        assert e_machine == 3, f"not EM_386 (got {e_machine})"
+        print(f"  [PASS] emitted IA-32 Multiboot ELF32 ({len(data)} bytes)")
+
+        qemu = shutil.which("qemu-system-i386")
+        if qemu:
+            q = run([qemu, "-nographic", "-no-reboot", "-kernel", img,
+                     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], timeout=15)
+            assert q.returncode == (30 << 1) | 1, (
+                f"unexpected IA-32 exit code {q.returncode} (wanted {(30 << 1) | 1})\n"
+                f"stdout={q.stdout!r}\nstderr={q.stderr!r}"
+            )
+            print("  [PASS] qemu-system-i386 boot & return value verified!")
+        else:
+            print("  [SKIP] qemu-system-i386 not installed")
+
+
 def test_bare_metal_rv64():
     print("\n=== Bare-Metal RISC-V 64-bit M-Mode Kernel Test ===")
     src = os.path.join(ROOT, "examples", "c", "cos_kernel_riscv64.c")
@@ -265,6 +307,7 @@ def main():
     test_verilog()
     test_bare_metal_arm64()
     test_bare_metal_x64()
+    test_bare_metal_x86()
     test_bare_metal_rv64()
     test_firmware_function_collection()
     test_firmware_callback_initialization()

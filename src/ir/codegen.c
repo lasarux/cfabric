@@ -136,6 +136,8 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
             cf_bitstream_emit_6502();
         } else if (g_cf.target_arch == ARCH_M68K) {
             cf_bitstream_emit_68k();
+        } else if (g_cf.target_arch == ARCH_X86) {
+            cf_bitstream_emit_x86();
         } else {
             cf_bitstream_emit_x64();
         }

@@ -143,6 +143,12 @@ static const uint8_t RV64_FP_COMB[9]    = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28,
 static const uint8_t XTENSA_INT_PIN[4]  = { 12, 13, 14, 15 };
 static const uint8_t XTENSA_INT_COMB[4] = { 8, 9, 10, 11 };
 
+/* IA-32 physical reg IDs: 0=eax,1=ecx,2=edx,3=ebx,4=esp,5=ebp,6=esi,7=edi.
+ * ebx/esi/edi are callee-saved; eax is the only combinational wire.  ecx and
+ * edx are emitter scratch and are deliberately never allocated. */
+static const uint8_t X86_INT_PIN[3] = { 3, 6, 7 };
+
+
 /* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15 */
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
@@ -1114,6 +1120,37 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         core->num_int_flops = (uint16_t)max_int_used;
         core->num_fp_flops  = 0;
         for (int k = 0; k < 4; k++) active_int_comb[n_active_int_comb++] = XTENSA_INT_COMB[k];
+    } else if (target_arch == ARCH_X86) {
+        /* IA-32 (cdecl): callee-saved ebx/esi/edi are the Flip-Flops.  eax,
+         * ecx and edx are emitter scratch and are never allocated: the
+         * two-address encoder freely overwrites them for materialised
+         * constants, address temporaries and fixed-register sequences.
+         * ebp/esp are reserved (frame and stack pointer).  FP slots spill
+         * until x87 lowering lands. */
+        int max_int_used = 0;
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s]) continue;
+            if (core->slots[s].is_fp || core->slots[s].is_vec) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+                continue;
+            }
+            bool assigned = false;
+            for (int k = 0; k < 3; k++) {
+                uint8_t r = X86_INT_PIN[k];
+                if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                          slot_first, slot_last, slot_used)) {
+                    core->slots[s].phys = r;
+                    core->used_callee_mask |= (1u << r);
+                    if (k + 1 > max_int_used) max_int_used = k + 1;
+                    assigned = true;
+                    break;
+                }
+            }
+            if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+        }
+        core->num_int_flops = (uint16_t)max_int_used;
+        core->num_fp_flops  = 0;
     } else if (target_arch == ARCH_Z80 || target_arch == ARCH_6502 || target_arch == ARCH_M68K) {
         /* 8-bit targets (Z80/6502) and M68K: spill all locals to frame slots. */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
