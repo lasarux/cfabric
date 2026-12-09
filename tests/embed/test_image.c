@@ -1659,6 +1659,269 @@ static void test_implicit_imports(void) {
     unload(&m);
 }
 
+/* ---- Atomic builtins ------------------------------------------------------------ */
+
+#define ATOMIC_TYPES(X) \
+    X(unsigned char, u8) X(unsigned short, u16) X(unsigned int, u32) X(unsigned long long, u64) \
+    X(signed char, s8) X(int, s32)
+
+#define ATOMIC_RMW_COUNT 34
+#define ATOMIC_ACCESS_COUNT 7
+#define ATOMIC_CAS_COUNT 6
+
+static const char s_atomics[] =
+    "#include <stdatomic.h>\n"
+    "#define OPS(T, s) \\\n"
+    "T rmw_##s(int op, T *p, T v) {\\\n"
+    "    _Atomic(T) *a = (_Atomic(T) *)p;\\\n"
+    "    T r = 0;\\\n"
+    "    switch (op) {\\\n"
+    "    case 0: return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);\\\n"
+    "    case 1: return __atomic_fetch_sub(p, v, __ATOMIC_ACQUIRE);\\\n"
+    "    case 2: return __atomic_fetch_and(p, v, __ATOMIC_RELEASE);\\\n"
+    "    case 3: return __atomic_fetch_or(p, v, __ATOMIC_ACQ_REL);\\\n"
+    "    case 4: return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);\\\n"
+    "    case 5: return __atomic_add_fetch(p, v, __ATOMIC_RELAXED);\\\n"
+    "    case 6: return __atomic_sub_fetch(p, v, __ATOMIC_ACQUIRE);\\\n"
+    "    case 7: return __atomic_and_fetch(p, v, __ATOMIC_RELEASE);\\\n"
+    "    case 8: return __atomic_or_fetch(p, v, __ATOMIC_ACQ_REL);\\\n"
+    "    case 9: return __atomic_xor_fetch(p, v, __ATOMIC_SEQ_CST);\\\n"
+    "    case 10: return __sync_fetch_and_add(p, v);\\\n"
+    "    case 11: return __sync_fetch_and_sub(p, v);\\\n"
+    "    case 12: return __sync_fetch_and_and(p, v);\\\n"
+    "    case 13: return __sync_fetch_and_or(p, v);\\\n"
+    "    case 14: return __sync_fetch_and_xor(p, v);\\\n"
+    "    case 15: return __sync_add_and_fetch(p, v);\\\n"
+    "    case 16: return __sync_sub_and_fetch(p, v);\\\n"
+    "    case 17: return __sync_and_and_fetch(p, v);\\\n"
+    "    case 18: return __sync_or_and_fetch(p, v);\\\n"
+    "    case 19: return __sync_xor_and_fetch(p, v);\\\n"
+    "    case 20: return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);\\\n"
+    "    case 21: return __sync_lock_test_and_set(p, v);\\\n"
+    "    case 22: __atomic_exchange(p, &v, &r, __ATOMIC_SEQ_CST); return r;\\\n"
+    "    case 23: return atomic_fetch_add(a, v);\\\n"
+    "    case 24: return atomic_fetch_sub_explicit(a, v, memory_order_relaxed);\\\n"
+    "    case 25: return atomic_fetch_and(a, v);\\\n"
+    "    case 26: return atomic_fetch_or(a, v);\\\n"
+    "    case 27: return atomic_fetch_xor(a, v);\\\n"
+    "    case 28: return atomic_exchange(a, v);\\\n"
+    "    case 29: return *a += v;\\\n"
+    "    case 30: return *a -= v;\\\n"
+    "    case 31: return *a &= v;\\\n"
+    "    case 32: return *a |= v;\\\n"
+    "    case 33: return *a ^= v;\\\n"
+    "    }\\\n"
+    "    return 0;\\\n"
+    "}\\\n"
+    "T access_##s(int op, T *p, T v) {\\\n"
+    "    _Atomic(T) *a = (_Atomic(T) *)p;\\\n"
+    "    T r = 0;\\\n"
+    "    switch (op) {\\\n"
+    "    case 0: return __atomic_load_n(p, __ATOMIC_ACQUIRE);\\\n"
+    "    case 1: __atomic_load(p, &r, __ATOMIC_SEQ_CST); return r;\\\n"
+    "    case 2: return atomic_load(a);\\\n"
+    "    case 3: __atomic_store_n(p, v, __ATOMIC_RELEASE); return 0;\\\n"
+    "    case 4: __atomic_store(p, &v, __ATOMIC_SEQ_CST); return 0;\\\n"
+    "    case 5: atomic_store_explicit(a, v, memory_order_relaxed); return 0;\\\n"
+    "    case 6: __sync_lock_release(p); return 0;\\\n"
+    "    }\\\n"
+    "    return 0;\\\n"
+    "}\\\n"
+    "int cas_##s(int op, T *p, T *e, T v) {\\\n"
+    "    _Atomic(T) *a = (_Atomic(T) *)p;\\\n"
+    "    T want = *e;\\\n"
+    "    switch (op) {\\\n"
+    "    case 0: return __atomic_compare_exchange_n(p, e, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE);\\\n"
+    "    case 1: while (!__atomic_compare_exchange_n(p, e, v, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))\\\n"
+    "                if (*e != want) return 0;\\\n"
+    "            return 1;\\\n"
+    "    case 2: return __atomic_compare_exchange(p, e, &v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);\\\n"
+    "    case 3: if (__sync_bool_compare_and_swap(p, want, v)) return 1; *e = *p; return 0;\\\n"
+    "    case 4: return atomic_compare_exchange_strong(a, e, v);\\\n"
+    "    case 5: { T old = __sync_val_compare_and_swap(p, want, v); *e = old; return old == want; }\\\n"
+    "    }\\\n"
+    "    return -1;\\\n"
+    "}\\\n"
+    "void hammer_##s(T *p, int n) {\\\n"
+    "    for (int i = 0; i < n; i++) {\\\n"
+    "        __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);\\\n"
+    "        __atomic_add_fetch(p, 2, __ATOMIC_SEQ_CST);\\\n"
+    "        __sync_fetch_and_add(p, 3);\\\n"
+    "        atomic_fetch_add((_Atomic(T) *)p, 4);\\\n"
+    "        ++*(_Atomic(T) *)p;\\\n"
+    "        *(_Atomic(T) *)p -= 1;\\\n"
+    "        T e = __atomic_load_n(p, __ATOMIC_RELAXED);\\\n"
+    "        while (!__atomic_compare_exchange_n(p, &e, (T)(e + 5), 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}\\\n"
+    "        __sync_sub_and_fetch(p, 6);\\\n"
+    "        __atomic_fetch_sub(p, 1, __ATOMIC_RELEASE);\\\n"
+    "    }\\\n"
+    "}\n"
+    "OPS(unsigned char, u8)\n"
+    "OPS(unsigned short, u16)\n"
+    "OPS(unsigned int, u32)\n"
+    "OPS(unsigned long long, u64)\n"
+    "OPS(signed char, s8)\n"
+    "OPS(int, s32)\n"
+    "void locked_add(unsigned char *lock, long long *counter, int n, int sync) {\n"
+    "    for (int i = 0; i < n; i++) {\n"
+    "        if (sync) {\n"
+    "            while (__sync_lock_test_and_set(lock, 1)) {}\n"
+    "            (*counter)++;\n"
+    "            __sync_lock_release(lock);\n"
+    "        } else {\n"
+    "            while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {}\n"
+    "            (*counter)++;\n"
+    "            __atomic_clear(lock, __ATOMIC_RELEASE);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "int flags(void) {\n"
+    "    static atomic_flag f = ATOMIC_FLAG_INIT;\n"
+    "    unsigned char b = 0;\n"
+    "    int r = atomic_flag_test_and_set(&f) * 1000 + atomic_flag_test_and_set_explicit(&f, memory_order_acquire) * 100;\n"
+    "    atomic_flag_clear(&f);\n"
+    "    r += atomic_flag_test_and_set(&f) * 10 + __atomic_test_and_set(&b, __ATOMIC_SEQ_CST);\n"
+    "    r += b * 3;\n"
+    "    __atomic_clear(&b, __ATOMIC_SEQ_CST);\n"
+    "    return r + b * 7;\n"
+    "}\n"
+    "int fences(void) {\n"
+    "    __atomic_thread_fence(__ATOMIC_SEQ_CST);\n"
+    "    __atomic_signal_fence(__ATOMIC_ACQUIRE);\n"
+    "    __sync_synchronize();\n"
+    "    atomic_thread_fence(memory_order_release);\n"
+    "    atomic_signal_fence(memory_order_seq_cst);\n"
+    "    atomic_int x = 3;\n"
+    "    return __atomic_always_lock_free(8, 0) + __atomic_is_lock_free(4, 0) * 2 + atomic_is_lock_free(&x) * 4 +\n"
+    "           !__atomic_always_lock_free(16, 0) * 8 + (ATOMIC_INT_LOCK_FREE == 2) * 16 + kill_dependency(x) * 32;\n"
+    "}\n";
+
+/* The neighbours of an atomic object, which its operations must not touch. */
+#define ATOMIC_FENCED(cell, fence) ((cell)[0] == (fence) && (cell)[2] == (fence) && (cell)[3] == (fence))
+
+/* The operations of rmw_*: GCC's fetch_OP, OP_fetch, __sync_fetch_and_OP and
+ * __sync_OP_and_fetch for add, sub, and, or and xor, three exchanges, then
+ * C11's fetch_OP, exchange, and compound assignment. */
+#define ATOMIC_EXPECT(T, s) \
+    static T atomic_rmw_expect_##s(int op, T old, T v, T *object) { \
+        int kind = op < 20 ? op % 5 : op < 23 ? 5 : op < 28 ? op - 23 : op == 28 ? 5 : op - 29; \
+        int returns_new = (op >= 5 && op < 10) || (op >= 15 && op < 20) || op >= 29; \
+        switch (kind) { \
+        case 0: *object = (T)(old + v); break; \
+        case 1: *object = (T)(old - v); break; \
+        case 2: *object = (T)(old & v); break; \
+        case 3: *object = (T)(old | v); break; \
+        case 4: *object = (T)(old ^ v); break; \
+        default: *object = v; break; \
+        } \
+        return returns_new ? *object : old; \
+    } \
+    static void check_atomics_##s(Mapped *m) { \
+        T (*rmw)(int, T *, T) = SYM(m, T (*)(int, T *, T), "rmw_" #s); \
+        T (*access)(int, T *, T) = SYM(m, T (*)(int, T *, T), "access_" #s); \
+        int (*cas)(int, T *, T *, T) = SYM(m, int (*)(int, T *, T *, T), "cas_" #s); \
+        T old = (T)0xF0E1D2C3B4A59687ULL, v = (T)0x1122334455667798ULL; \
+        T fence = (T)0x5A5A5A5A5A5A5A5AULL; \
+        for (int op = 0; op < ATOMIC_RMW_COUNT; op++) { \
+            T cell[4] = { fence, old, fence, fence }, want_object; \
+            T want = atomic_rmw_expect_##s(op, old, v, &want_object); \
+            T got = rmw(op, &cell[1], v); \
+            check(got == want && cell[1] == want_object && ATOMIC_FENCED(cell, fence), "atomic rmw " #s, op); \
+        } \
+        for (int op = 0; op < ATOMIC_ACCESS_COUNT; op++) { \
+            T cell[4] = { fence, old, fence, fence }; \
+            T got = access(op, &cell[1], v); \
+            T want = op < 3 ? old : 0; \
+            T want_object = op < 3 ? old : op < 6 ? v : 0; \
+            check(got == want && cell[1] == want_object && ATOMIC_FENCED(cell, fence), "atomic access " #s, op); \
+        } \
+        for (int op = 0; op < ATOMIC_CAS_COUNT; op++) { \
+            T cell[4] = { fence, old, fence, fence }, expected[4] = { fence, old, fence, fence }; \
+            int ok = cas(op, &cell[1], &expected[1], v); \
+            check(ok == 1 && cell[1] == v && expected[1] == old && ATOMIC_FENCED(cell, fence) && \
+                  ATOMIC_FENCED(expected, fence), "atomic cas success " #s, op); \
+            expected[1] = (T)(old + 1); \
+            ok = cas(op, &cell[1], &expected[1], old); \
+            check(ok == 0 && cell[1] == v && expected[1] == v && ATOMIC_FENCED(cell, fence) && \
+                  ATOMIC_FENCED(expected, fence), "atomic cas failure " #s, op); \
+        } \
+    }
+ATOMIC_TYPES(ATOMIC_EXPECT)
+
+typedef struct {
+    void (*hammer)(void *, int);
+    void *object;
+    int n;
+} AtomicHammer;
+
+static void *atomic_hammer_main(void *p) {
+    AtomicHammer *h = p;
+    h->hammer(h->object, h->n);
+    return NULL;
+}
+
+typedef struct {
+    void (*add)(unsigned char *, long long *, int, int);
+    unsigned char *lock;
+    long long *counter;
+    int n, sync;
+} AtomicLocked;
+
+static void *atomic_locked_main(void *p) {
+    AtomicLocked *l = p;
+    l->add(l->lock, l->counter, l->n, l->sync);
+    return NULL;
+}
+
+#define ATOMIC_HAMMER(T, s) \
+    { \
+        T object = 0; \
+        AtomicHammer h = { (void (*)(void *, int))SYM(&m, void (*)(T *, int), "hammer_" #s), &object, n }; \
+        Thread threads[2]; \
+        for (int i = 0; i < 2; i++) CHECK(start_thread(&threads[i], atomic_hammer_main, &h, 1 << 20) == 0); \
+        for (int i = 0; i < 2; i++) join_thread(threads[i]); \
+        CHECK(object == (T)(2 * n * 8)); \
+    }
+#define ATOMIC_CHECK(T, s) check_atomics_##s(&m);
+
+
+static void test_atomics(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_atomics, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"atomics image compiles");
+        return;
+    }
+    Mapped m;
+    s_imports[0] = '\0';
+    s_resolve = resolve_recording;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"atomics image maps");
+        cf_image_free(image);
+        return;
+    }
+    check(s_imports[0] == '\0', s_imports, __LINE__);
+    ATOMIC_TYPES(ATOMIC_CHECK)
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "flags")(), 100 + 3);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "fences")(), 1 + 2 + 4 + 8 + 16 + 3 * 32);
+    const int n = 20000;
+    ATOMIC_TYPES(ATOMIC_HAMMER)
+    for (int sync = 0; sync < 2; sync++) {
+        unsigned char lock = 0;
+        long long counter = 0;
+        AtomicLocked l = { SYM(&m, void (*)(unsigned char *, long long *, int, int), "locked_add"), &lock, &counter, n, sync };
+        Thread threads[2];
+        for (int i = 0; i < 2; i++) CHECK(start_thread(&threads[i], atomic_locked_main, &l, 1 << 20) == 0);
+        for (int i = 0; i < 2; i++) join_thread(threads[i]);
+        CHECK(counter == 2LL * n && lock == 0);
+    }
+    unload(&m);
+}
+
 /* ---- Instruction set baseline ------------------------------------------------------ */
 
 static const char s_isa[] =
@@ -3197,6 +3460,8 @@ int main(int argc, char **argv) {
     test_long_double();
     printf("implicit imports\n");
     test_implicit_imports();
+    printf("atomics\n");
+    test_atomics();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

@@ -325,6 +325,10 @@ static void inject_sigaction(void) {
 
 #endif
 
+static bool stdatomic_available(void) {
+    return (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64) && !(g_cf.cli_flags & CLI_VERILOG);
+}
+
 static void inject_stdatomic(void) {
     if (s_vhdr_seen[VH_ATOMICS]) return;
     s_vhdr_seen[VH_ATOMICS] = 1;
@@ -345,7 +349,16 @@ static void inject_stdatomic(void) {
         "typedef _Atomic(long long) atomic_llong;\n"
         "typedef _Atomic(unsigned long long) atomic_ullong;\n"
         "typedef _Atomic(size_t) atomic_size_t;\n"
+        "typedef struct { unsigned char __value; } atomic_flag;\n"
     );
+    DEFINE_MACRO("ATOMIC_FLAG_INIT", "{ 0 }");
+    DEFINE_MACRO("ATOMIC_BOOL_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_CHAR_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_SHORT_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_INT_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_LONG_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_LLONG_LOCK_FREE", "2");
+    DEFINE_MACRO("ATOMIC_POINTER_LOCK_FREE", "2");
 #define ATOMIC_FUNCTION(name, body, ...) \
     cf_pp_define_macro(CF_STR_LIT(name), CF_STR_LIT(body), (CfStr[]){__VA_ARGS__}, \
                  sizeof((CfStr[]){__VA_ARGS__}) / sizeof(CfStr), false, true)
@@ -370,6 +383,14 @@ static void inject_stdatomic(void) {
     ATOMIC_BINARY(atomic_fetch_xor, __atomic_fetch_xor);
     ATOMIC_COMPARE(atomic_compare_exchange_strong, 0);
     ATOMIC_COMPARE(atomic_compare_exchange_weak, 1);
+    ATOMIC_FUNCTION("atomic_flag_test_and_set_explicit", "__atomic_test_and_set(o, m)", CF_STR_LIT("o"), CF_STR_LIT("m"));
+    ATOMIC_FUNCTION("atomic_flag_test_and_set", "__atomic_test_and_set(o, memory_order_seq_cst)", CF_STR_LIT("o"));
+    ATOMIC_FUNCTION("atomic_flag_clear_explicit", "__atomic_clear(o, m)", CF_STR_LIT("o"), CF_STR_LIT("m"));
+    ATOMIC_FUNCTION("atomic_flag_clear", "__atomic_clear(o, memory_order_seq_cst)", CF_STR_LIT("o"));
+    ATOMIC_FUNCTION("atomic_thread_fence", "__atomic_thread_fence(m)", CF_STR_LIT("m"));
+    ATOMIC_FUNCTION("atomic_signal_fence", "__atomic_signal_fence(m)", CF_STR_LIT("m"));
+    ATOMIC_FUNCTION("atomic_is_lock_free", "__atomic_is_lock_free(sizeof(*(o)), (o))", CF_STR_LIT("o"));
+    ATOMIC_FUNCTION("kill_dependency", "(y)", CF_STR_LIT("y"));
 #undef ATOMIC_COMPARE
 #undef ATOMIC_BINARY
 #undef ATOMIC_FUNCTION
@@ -705,6 +726,11 @@ static void inject_integer_literals(void) {
  * CRT's stdio streams and errno.  Only the standard hosted subset is here;
  * POSIX headers are rejected explicitly instead of injecting a host layout. */
 static bool cf_pp_inject_windows_header(CfStr hdr) {
+    if (cf_str_eq(hdr, CF_STR_LIT("stdatomic.h"))) {
+        if (!stdatomic_available()) return false;
+        inject_stdatomic();
+        return true;
+    }
     if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
         const CfStr expr = CF_STR_LIT("condition");
         if (cf_pp_macro_defined(CF_STR_LIT("NDEBUG"))) {
@@ -1253,8 +1279,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_PRI_WIDTH(PTR);
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdatomic.h"))) {
-        if (g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG))
-            inject_stdatomic();
+        if (stdatomic_available()) inject_stdatomic();
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
         if (!s_vhdr_seen[18]) {
             s_vhdr_seen[18] = 1;

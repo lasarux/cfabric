@@ -152,8 +152,8 @@ static inline void qualify_atomic(CType *type) {
     if (type->atomic_level || type->is_array ||
         (!type->ptr_depth && (type->base == TY_VOID || type->base >= TY_F32)))
         cf_die((int)cur_line(), "_Atomic requires a single qualifier on an integer or pointer type");
-    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
-        cf_die((int)cur_line(), "atomic objects currently require ARM64");
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) || (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)cur_line(), "atomic objects require ARM64 or x86-64");
     type->atomic_level = type->ptr_depth + 1;
 }
 

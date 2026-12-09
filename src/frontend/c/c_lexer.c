@@ -2184,6 +2184,23 @@ static const char *lex_wide_strings(const char *p, uint32_t *line_io, Encoding e
     return p;
 }
 
+/* GCC's generic atomic builtins, which pass values through pointers, in
+ * terms of the _n ones. */
+static void define_generic_atomics(void) {
+    static const CfStr p[] = { CF_STR_INIT("p"), CF_STR_INIT("v"), CF_STR_INIT("r"), CF_STR_INIT("m") };
+    static const CfStr load[] = { CF_STR_INIT("p"), CF_STR_INIT("r"), CF_STR_INIT("m") };
+    static const CfStr cas[] = { CF_STR_INIT("p"), CF_STR_INIT("e"), CF_STR_INIT("d"), CF_STR_INIT("w"),
+                                 CF_STR_INIT("s"), CF_STR_INIT("f") };
+    cf_pp_define_macro(CF_STR_LIT("__atomic_load"), CF_STR_LIT("((void)(*(r) = __atomic_load_n((p), (m))))"),
+                       load, 3, false, true);
+    cf_pp_define_macro(CF_STR_LIT("__atomic_store"), CF_STR_LIT("__atomic_store_n((p), *(r), (m))"),
+                       load, 3, false, true);
+    cf_pp_define_macro(CF_STR_LIT("__atomic_exchange"),
+                       CF_STR_LIT("((void)(*(r) = __atomic_exchange_n((p), *(v), (m))))"), p, 4, false, true);
+    cf_pp_define_macro(CF_STR_LIT("__atomic_compare_exchange"),
+                       CF_STR_LIT("__atomic_compare_exchange_n((p), (e), *(d), (w), (s), (f))"), cas, 6, false, true);
+}
+
 static void preprocess_source(const char *src, bool use_cli_defines) {
     while (s_macro_arg_blocks) release_macro_args();
     if (g_cf.allow_buffer_growth) {
@@ -2291,14 +2308,15 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__PIC__", "2");
         DEFINE_MACRO("__pic__", "2");
     }
+    DEFINE_MACRO("__ATOMIC_RELAXED", "0");
+    DEFINE_MACRO("__ATOMIC_CONSUME", "1");
+    DEFINE_MACRO("__ATOMIC_ACQUIRE", "2");
+    DEFINE_MACRO("__ATOMIC_RELEASE", "3");
+    DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
+    DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
+    define_generic_atomics();
     if (g_cf.target_arch == ARCH_ARM64) {
         DEFINE_MACRO("__aarch64__", "1");
-        DEFINE_MACRO("__ATOMIC_RELAXED", "0");
-        DEFINE_MACRO("__ATOMIC_CONSUME", "1");
-        DEFINE_MACRO("__ATOMIC_ACQUIRE", "2");
-        DEFINE_MACRO("__ATOMIC_RELEASE", "3");
-        DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
-        DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
     } else if (g_cf.target_arch == ARCH_RV64) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");

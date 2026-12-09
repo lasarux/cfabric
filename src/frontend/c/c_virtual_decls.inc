@@ -161,10 +161,14 @@ static const VirtualDeclToken vdecl_stdatomic_types_tokens[] = {
     {685, TOK_KW_TYPEDEF, 7, 15, 0}, {693, TOK_KW_ATOMIC, 7, 15, 0}, {0, TOK_LPAREN, 1, 15, 0},
     {701, TOK_IDENT, 6, 15, 0}, {0, TOK_RPAREN, 1, 15, 0}, {709, TOK_IDENT, 13, 15, 0},
     {0, TOK_SEMI, 1, 15, 0},
+    {724, TOK_KW_TYPEDEF, 7, 16, 0}, {732, TOK_KW_STRUCT, 6, 16, 0}, {0, TOK_LBRACE, 1, 16, 0},
+    {741, TOK_KW_UNSIGNED, 8, 16, 0}, {750, TOK_KW_CHAR, 4, 16, 0}, {755, TOK_IDENT, 7, 16, 0},
+    {0, TOK_SEMI, 1, 16, 0}, {0, TOK_RBRACE, 1, 16, 0}, {766, TOK_IDENT, 11, 16, 0},
+    {0, TOK_SEMI, 1, 16, 0},
 };
 static const VirtualDeclBlock vdecl_stdatomic_types = {
     vdecl_stdatomic_types_tokens, NULL,
-    sizeof(vdecl_stdatomic_types_tokens) / sizeof(*vdecl_stdatomic_types_tokens), 16,
+    sizeof(vdecl_stdatomic_types_tokens) / sizeof(*vdecl_stdatomic_types_tokens), 17,
 };
 
 static const VirtualDeclToken vdecl_arm64_ptrace_types_tokens[] = {

@@ -1292,6 +1292,21 @@ static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_
     return (ExprVal){value, type};
 }
 
+static uint16_t atomic_new_value(enum AtomicRmw rmw, CType type, uint16_t old, uint16_t value);
+
+/* &=, |= and ^= on an atomic object. */
+static ExprVal atomic_bitwise_update(LVal lv, ExprVal operand, uint16_t aop) {
+    CType type = lv.type;
+    type.atomic_level = 0;
+    if (type.ptr_depth || type.base == TY_BOOL)
+        cf_die((int)cur_line(), "atomic bitwise assignment requires an integer other than _Bool");
+    enum AtomicRmw rmw = aop == TOK_AMPEQ ? ATOMIC_RMW_AND : aop == TOK_PIPEEQ ? ATOMIC_RMW_OR : ATOMIC_RMW_XOR;
+    uint16_t value = coerce_wire(operand.wire, operand.type, type);
+    uint16_t old = emit_atomic(OP_ATOMIC_RMW, type, lval_address(lv), value,
+                               ATOMIC_SEQ_CST | (int)rmw << ATOMIC_ORDER_BITS);
+    return (ExprVal){atomic_new_value(rmw, type, old, value), type};
+}
+
 static uint16_t emit_mem_load(LVal lv) {
     if (ty_is_quad(lv.type)) return lval_address(lv);
     if (lv.kind == LV_BITFIELD) return access_bitfield(lv, WIRE_NONE);
@@ -2343,7 +2358,28 @@ static void check_atomic_alignment(uint16_t address, CType type) {
     emit_trap_guard(misaligned, "misaligned atomic address");
 }
 
+/* How an atomic builtin takes its memory order and what it returns. */
+typedef enum {
+    ATOMIC_FORM_FETCH,     /* __atomic_fetch_OP: the old value */
+    ATOMIC_FORM_NEW,       /* __atomic_OP_fetch: the new value */
+    ATOMIC_FORM_SYNC,      /* __sync_fetch_and_OP: the old value, sequentially consistent */
+    ATOMIC_FORM_SYNC_NEW,  /* __sync_OP_and_fetch */
+    ATOMIC_FORM_SYNC_LOCK, /* __sync_lock_test_and_set: acquire */
+} AtomicForm;
+
+static uint16_t atomic_new_value(enum AtomicRmw rmw, CType type, uint16_t old, uint16_t value) {
+    uint8_t op = rmw == ATOMIC_RMW_AND ? OP_AND : rmw == ATOMIC_RMW_OR ? OP_OR : rmw == ATOMIC_RMW_XOR ? OP_XOR : OP_ADD;
+    uint16_t wire = emit_node(op, FLAG_PURE, 0, old, value, WIRE_NONE, 0);
+    return coerce_wire(wire, make_type(TY_I64), type);
+}
+
+static ExprVal synth_atomic_builtin_form(uint8_t op, enum AtomicRmw rmw, AtomicForm form, uint32_t line);
+
 static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t line) {
+    return synth_atomic_builtin_form(op, rmw, ATOMIC_FORM_FETCH, line);
+}
+
+static ExprVal synth_atomic_builtin_form(uint8_t op, enum AtomicRmw rmw, AtomicForm form, uint32_t line) {
     ExprVal pointer = synth_assign();
     CType type = atomic_builtin_type(pointer.type, line);
     if ((op == OP_ATOMIC_ADD || (op == OP_ATOMIC_RMW && rmw != ATOMIC_RMW_EXCHANGE)) &&
@@ -2360,16 +2396,134 @@ static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t lin
             if (rmw == ATOMIC_RMW_SUB) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
         }
     }
-    int order = parse_atomic_order(op, line, ATOMIC_SEQ_CST);
+    int order = form == ATOMIC_FORM_SYNC_LOCK ? ATOMIC_ACQUIRE
+              : form == ATOMIC_FORM_SYNC || form == ATOMIC_FORM_SYNC_NEW ? ATOMIC_SEQ_CST
+              : parse_atomic_order(op, line, ATOMIC_SEQ_CST);
     expect_tok(TOK_RPAREN, "')' after atomic operation");
     check_atomic_alignment(pointer.wire, type);
     if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_ORDER_BITS;
     uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
-    if (rmw == ATOMIC_RMW_ADD_FETCH) {
-        wire = emit_node(OP_ADD, FLAG_PURE, 0, wire, value, WIRE_NONE, 0);
-        wire = coerce_wire(wire, make_type(TY_I64), type);
-    }
+    if (form == ATOMIC_FORM_NEW || form == ATOMIC_FORM_SYNC_NEW) wire = atomic_new_value(rmw, type, wire, value);
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
+}
+
+/* __sync_val_compare_and_swap and __sync_bool_compare_and_swap. */
+static ExprVal synth_sync_compare_and_swap(bool returns_value, uint32_t line) {
+    ExprVal pointer = synth_assign();
+    CType type = atomic_builtin_type(pointer.type, line);
+    expect_tok(TOK_COMMA, "',' before the old value");
+    ExprVal old = synth_assign();
+    expect_tok(TOK_COMMA, "',' before the new value");
+    ExprVal desired = synth_assign();
+    expect_tok(TOK_RPAREN, "')' after compare and swap");
+    uint16_t value = coerce_wire(desired.wire, desired.type, type);
+    uint32_t offset = reserve_local_storage(type, 0);
+    uint16_t slot = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+    LVal expected = {LV_MEM, 0, slot, WIRE_NONE, 0, 0, type};
+    emit_mem_store(expected, coerce_wire(old.wire, old.type, type));
+    check_atomic_alignment(pointer.wire, type);
+    uint16_t swapped = emit_node(OP_ATOMIC_CAS, FLAG_BOOL, type_to_mem_kind(type), pointer.wire, slot, value,
+                                 ATOMIC_SEQ_CST | (ATOMIC_SEQ_CST << ATOMIC_ORDER_BITS));
+    if (!returns_value) return (ExprVal){swapped, make_type(TY_BOOL)};
+    return (ExprVal){emit_mem_load(expected), type};
+}
+
+/* __atomic_test_and_set and __atomic_clear, on the byte at any pointer. */
+static ExprVal synth_atomic_flag(bool set, uint32_t line) {
+    ExprVal pointer = synth_assign();
+    if (!ty_is_ptr_or_arr(pointer.type)) cf_die((int)line, "atomic flag operations require a pointer");
+    CType type = atomic_builtin_type(cf_ptr_to(make_type(TY_U8)), line);
+    int order = parse_atomic_order(set ? OP_ATOMIC_RMW : OP_ATOMIC_ST, line, ATOMIC_SEQ_CST);
+    expect_tok(TOK_RPAREN, "')' after atomic flag operation");
+    if (!set) {
+        emit_atomic(OP_ATOMIC_ST, type, pointer.wire, emit_const_int(0), order);
+        return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+    }
+    order |= ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS;
+    uint16_t old = emit_atomic(OP_ATOMIC_RMW, type, pointer.wire, emit_const_int(1), order);
+    uint16_t was_set = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, old, emit_const_int(0), WIRE_NONE, 0);
+    return (ExprVal){was_set, make_type(TY_BOOL)};
+}
+
+/* __atomic_always_lock_free and __atomic_is_lock_free: objects of 1, 2, 4
+ * and 8 bytes are. */
+static ExprVal synth_atomic_lock_free(void) {
+    int64_t size = cf_parse_const_expr();
+    expect_tok(TOK_COMMA, "',' before the object pointer");
+    (void)synth_assign();
+    expect_tok(TOK_RPAREN, "')' after lock-free query");
+    bool lock_free = size == 1 || size == 2 || size == 4 || size == 8;
+    return (ExprVal){emit_const_int(lock_free), make_type(TY_BOOL)};
+}
+
+static ExprVal synth_atomic_fence(bool thread, uint32_t line) {
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+         g_cf.target_arch != ARCH_METAL) || (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)line, "atomic fences require ARM64, x86-64 or Metal");
+    int order = ATOMIC_SEQ_CST;
+    if (peek_kind() != TOK_RPAREN) order = synth_atomic_order(OP_ATOMIC_FENCE, line, ATOMIC_SEQ_CST);
+    expect_tok(TOK_RPAREN, "')' after atomic fence");
+    if (order != ATOMIC_RELAXED) {
+        if (thread) emit_node(OP_ATOMIC_FENCE, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, order);
+        else emit_node(OP_COMPILER_BARRIER, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    }
+    return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+}
+
+typedef struct {
+    const char *name;
+    uint8_t op;
+    uint8_t rmw;
+    uint8_t form;
+} AtomicBuiltin;
+
+static const AtomicBuiltin s_atomic_builtins[] = {
+    { "__atomic_add_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_ADD, ATOMIC_FORM_NEW },
+    { "__atomic_sub_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_SUB, ATOMIC_FORM_NEW },
+    { "__atomic_and_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_AND, ATOMIC_FORM_NEW },
+    { "__atomic_or_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_OR, ATOMIC_FORM_NEW },
+    { "__atomic_xor_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_XOR, ATOMIC_FORM_NEW },
+    { "__sync_fetch_and_add", OP_ATOMIC_ADD, ATOMIC_RMW_ADD, ATOMIC_FORM_SYNC },
+    { "__sync_fetch_and_sub", OP_ATOMIC_ADD, ATOMIC_RMW_SUB, ATOMIC_FORM_SYNC },
+    { "__sync_fetch_and_and", OP_ATOMIC_RMW, ATOMIC_RMW_AND, ATOMIC_FORM_SYNC },
+    { "__sync_fetch_and_or", OP_ATOMIC_RMW, ATOMIC_RMW_OR, ATOMIC_FORM_SYNC },
+    { "__sync_fetch_and_xor", OP_ATOMIC_RMW, ATOMIC_RMW_XOR, ATOMIC_FORM_SYNC },
+    { "__sync_add_and_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_ADD, ATOMIC_FORM_SYNC_NEW },
+    { "__sync_sub_and_fetch", OP_ATOMIC_ADD, ATOMIC_RMW_SUB, ATOMIC_FORM_SYNC_NEW },
+    { "__sync_and_and_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_AND, ATOMIC_FORM_SYNC_NEW },
+    { "__sync_or_and_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_OR, ATOMIC_FORM_SYNC_NEW },
+    { "__sync_xor_and_fetch", OP_ATOMIC_RMW, ATOMIC_RMW_XOR, ATOMIC_FORM_SYNC_NEW },
+    { "__sync_lock_test_and_set", OP_ATOMIC_RMW, ATOMIC_RMW_EXCHANGE, ATOMIC_FORM_SYNC_LOCK },
+};
+
+/* The builtins above, the __sync ones that take no value, and the flag,
+ * fence and lock-free ones; false if `name` is none of them. */
+static bool synth_more_atomic_builtins(CfStr name, uint32_t line, ExprVal *result) {
+    for (size_t i = 0; i < sizeof(s_atomic_builtins) / sizeof(s_atomic_builtins[0]); i++) {
+        const AtomicBuiltin *b = &s_atomic_builtins[i];
+        if (cf_str_eq(name, cf_str(b->name, strlen(b->name)))) {
+            *result = synth_atomic_builtin_form(b->op, (enum AtomicRmw)b->rmw, (AtomicForm)b->form, line);
+            return true;
+        }
+    }
+    if (cf_str_eq(name, CF_STR_LIT("__sync_val_compare_and_swap"))) *result = synth_sync_compare_and_swap(true, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__sync_bool_compare_and_swap"))) *result = synth_sync_compare_and_swap(false, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__sync_lock_release"))) {
+        ExprVal pointer = synth_assign();
+        CType type = atomic_builtin_type(pointer.type, line);
+        expect_tok(TOK_RPAREN, "')' after lock release");
+        check_atomic_alignment(pointer.wire, type);
+        emit_atomic(OP_ATOMIC_ST, type, pointer.wire, emit_const_int(0), ATOMIC_RELEASE);
+        *result = (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+    }
+    else if (cf_str_eq(name, CF_STR_LIT("__sync_synchronize"))) *result = synth_atomic_fence(true, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__atomic_signal_fence"))) *result = synth_atomic_fence(false, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__atomic_test_and_set"))) *result = synth_atomic_flag(true, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__atomic_clear"))) *result = synth_atomic_flag(false, line);
+    else if (cf_str_eq(name, CF_STR_LIT("__atomic_always_lock_free")) ||
+             cf_str_eq(name, CF_STR_LIT("__atomic_is_lock_free"))) *result = synth_atomic_lock_free();
+    else return false;
+    return true;
 }
 
 static ExprVal synth_atomic_compare_exchange(uint32_t line) {
@@ -2535,18 +2689,9 @@ static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
         return synth_va_call(name, line);
 
-    if (cf_str_eq(name, CF_STR_LIT("__atomic_add_fetch")))
-        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD_FETCH, line);
-    if (cf_str_eq(name, CF_STR_LIT("__atomic_thread_fence"))) {
-        if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
-             g_cf.target_arch != ARCH_METAL) || (g_cf.cli_flags & CLI_VERILOG))
-            cf_die((int)line, "atomic thread fence requires ARM64, x86-64 or Metal");
-        int order = synth_atomic_order(OP_ATOMIC_FENCE, line, ATOMIC_SEQ_CST);
-        expect_tok(TOK_RPAREN, "')' after atomic thread fence");
-        if (order != ATOMIC_RELAXED)
-            emit_node(OP_ATOMIC_FENCE, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, order);
-        return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
-    }
+    ExprVal atomic;
+    if (synth_more_atomic_builtins(name, line, &atomic)) return atomic;
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_thread_fence"))) return synth_atomic_fence(true, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_add")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
@@ -3558,6 +3703,8 @@ static ExprVal synth_assign(void) {
         if (atomic_object(lv.type) && aop != TOK_ASSIGN) {
             if (aop == TOK_PLUSEQ || aop == TOK_MINUSEQ)
                 return atomic_update(lv, rhs, aop == TOK_MINUSEQ, true);
+            if (aop == TOK_AMPEQ || aop == TOK_PIPEEQ || aop == TOK_CARETEQ)
+                return atomic_bitwise_update(lv, rhs, aop);
             cf_die((int)cur_line(), "unsupported atomic compound assignment");
         }
         if (aop == TOK_ASSIGN && ty_is_struct(lv.type)) {

@@ -568,7 +568,7 @@ static inline bool cf_op_is_atomic(uint8_t op) {
 
 enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
                  ATOMIC_RMW_OR, ATOMIC_RMW_XOR, ATOMIC_RMW_EXCHANGE,
-                 ATOMIC_RMW_C11_ADD, ATOMIC_RMW_C11_SUB, ATOMIC_RMW_ADD_FETCH };
+                 ATOMIC_RMW_C11_ADD, ATOMIC_RMW_C11_SUB };
 #define ATOMIC_ORDER_BITS 3
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {

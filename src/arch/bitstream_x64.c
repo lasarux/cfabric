@@ -1201,12 +1201,20 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
  * PnR never hands rax/rcx/rdx to wires (see the X64 pools), so they are safe
  * scratch here: rcx holds the object address, rdx the value, rax the
  * cmpxchg accumulator.  Width comes from the node's MemKind. */
+/* Takes the opcode of the 16- to 64-bit form; byte objects use the byte one,
+ * one less, with a REX prefix so that registers 4-7 are spl-dil. */
 static void x64_atom_mem(uint8_t mk, int reg, int base, bool lock,
                          uint8_t op0, int op1) {
     uint32_t w = cf_mem_width(mk);
     if (lock) eb(0xF0);
     if (w == 2) eb(0x66);
-    rex(w == 8, reg, 0, base);
+    if (w == 1) {
+        rex_force(false, reg, 0, base);
+        if (op1 >= 0) op1--;
+        else op0--;
+    } else {
+        rex(w == 8, reg, 0, base);
+    }
     eb(op0);
     if (op1 >= 0) eb((uint8_t)op1);
     modrm_mem(reg, base, -1, 0, 0);
@@ -1233,10 +1241,10 @@ static void x64_mov_rdx_rax(uint8_t mk) {
  * sign/zero-extend sub-word and 32-bit values so the upper bits are not stale. */
 static void x64_extend_result(uint8_t mk, int reg) {
     switch (mk) {
-    case MEM_U8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xB6); modrm_rr(reg, reg); break;
-    case MEM_I8:  rex(false, reg, 0, reg); eb(0x0F); eb(0xBE); modrm_rr(reg, reg); break;
+    case MEM_U8:  rex_force(false, reg, 0, reg); eb(0x0F); eb(0xB6); modrm_rr(reg, reg); break;
+    case MEM_I8:  rex(true, reg, 0, reg); eb(0x0F); eb(0xBE); modrm_rr(reg, reg); break;
     case MEM_U16: rex(false, reg, 0, reg); eb(0x0F); eb(0xB7); modrm_rr(reg, reg); break;
-    case MEM_I16: rex(false, reg, 0, reg); eb(0x0F); eb(0xBF); modrm_rr(reg, reg); break;
+    case MEM_I16: rex(true, reg, 0, reg); eb(0x0F); eb(0xBF); modrm_rr(reg, reg); break;
     case MEM_U32: rex(false, reg, 0, reg); eb(0x89); modrm_rr(reg, reg); break;
     case MEM_I32: rex(true,  reg, 0, reg); eb(0x63); modrm_rr(reg, reg); break;
     default: break;   /* 64-bit needs nothing */
