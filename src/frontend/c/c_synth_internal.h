@@ -6,7 +6,7 @@
 #include <string.h>
 
 typedef enum {
-    SYM_TYPEDEF, SYM_STRUCT, SYM_ENUM, SYM_GLOBAL, SYM_CORE, SYM_EXTERN, SYM_COUNT
+    SYM_TYPEDEF, SYM_STRUCT, SYM_ENUM, SYM_ENUM_TAG, SYM_GLOBAL, SYM_CORE, SYM_EXTERN, SYM_COUNT
 } SymKind;
 
 typedef struct {
@@ -30,13 +30,19 @@ void cf_synth_checked_c(void);
 
 static inline bool uses_arm_va_record(void) { return cf_ir_uses_arm_va_record(); }
 
+/* x86-64 SysV: va_list is __va_list_tag[1]. */
+static inline bool uses_sysv_va_record(void) {
+    return g_cf.target_arch == ARCH_X64 && !cf_target_windows();
+}
+
 static inline CType builtin_va_list_type(void) {
+    if (uses_sysv_va_record()) return (CType){.base = TY_ARM_VA_LIST, .is_array = 1, .array_len = 1};
     return uses_arm_va_record() ? (CType){.base = TY_ARM_VA_LIST}
                                 : (CType){.base = TY_I8, .ptr_depth = 1};
 }
 
 static inline const StructDef *type_record(CType type) {
-    return type.base == TY_ARM_VA_LIST ? &cf_arm_va_list_record
+    return type.base == TY_ARM_VA_LIST ? cf_va_list_record()
                                       : &g_cf.structs[type.base - TY_STRUCT_BASE];
 }
 

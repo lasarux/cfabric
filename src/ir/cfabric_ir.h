@@ -579,6 +579,7 @@ enum BaseType {
     TY_F64,
     TY_F128,
     TY_STRUCT_BASE = 16,  /* Translation-unit records start here. */
+    /* The va_list record: AAPCS64's, or SysV x86-64's __va_list_tag. */
     TY_ARM_VA_LIST = TY_STRUCT_BASE + MAX_STRUCTS
 };
 
@@ -668,6 +669,8 @@ typedef struct {
 } StructDef;
 
 extern const StructDef cf_arm_va_list_record;
+extern const StructDef cf_sysv_va_list_record;
+const StructDef *cf_va_list_record(void);
 
 enum SymbolVisibility { VIS_UNSET, VIS_DEFAULT, VIS_HIDDEN, VIS_PROTECTED, VIS_INTERNAL };
 
@@ -1004,15 +1007,25 @@ static inline uint32_t cf_ptr_size(void) { return cf_target_ilp16() ? 2u : (cf_t
 static inline uint32_t cf_long_size(void) {
     return (cf_target_ilp32() || cf_target_llp64()) ? 4u : 8u;
 }
+/* As the platform's C ABI has them: Windows has a 16-bit unsigned wchar_t
+ * and wint_t; AAPCS64 makes char, wchar_t and wint_t unsigned, except on
+ * Darwin and Windows; elsewhere they are signed, but for glibc's unsigned
+ * wint_t. */
+static inline bool cf_target_aapcs64_unsigned(void) {
+    return g_cf.target_arch == ARCH_ARM64 && g_cf.target_os == CF_OS_LINUX;
+}
 static inline uint32_t cf_wchar_size(void) {
     if (cf_target_windows() || cf_target_ilp32()) return 2u;
-    return (uint32_t)sizeof(wchar_t);
+    return 4u;
 }
 static inline bool cf_wchar_is_unsigned(void) {
-    if (cf_target_windows()) return true;
-    return (wchar_t)-1 > 0;
+    if (cf_target_ilp32()) return (wchar_t)-1 > 0;
+    return cf_target_windows() || cf_target_aapcs64_unsigned();
 }
-static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32(); }
+static inline bool cf_wint_is_unsigned(void) {
+    return g_cf.target_os != CF_OS_DARWIN;
+}
+static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32() || cf_target_aapcs64_unsigned(); }
 
 static inline bool cf_batches_object_ir(void) {
     if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) || g_cf.par_threads) return false;

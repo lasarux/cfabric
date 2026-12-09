@@ -4,8 +4,16 @@ const StructDef cf_arm_va_list_record = {
     .size = sizeof(ArmVaList), .align = 8, .defined = 1,
 };
 
+const StructDef cf_sysv_va_list_record = {
+    .size = 24, .align = 8, .defined = 1,
+};
+
+const StructDef *cf_va_list_record(void) {
+    return g_cf.target_arch == ARCH_X64 ? &cf_sysv_va_list_record : &cf_arm_va_list_record;
+}
+
 static const StructDef *type_record(CType type) {
-    return type.base == TY_ARM_VA_LIST ? &cf_arm_va_list_record
+    return type.base == TY_ARM_VA_LIST ? cf_va_list_record()
                                       : &g_cf.structs[type.base - TY_STRUCT_BASE];
 }
 

@@ -5,6 +5,7 @@
 #ifndef NARROW_H
 #define NARROW_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 enum narrow_color { NARROW_RED = -2, NARROW_GREEN = 7 };
@@ -18,6 +19,8 @@ enum narrow_color { NARROW_RED = -2, NARROW_GREEN = 7 };
     X(si, int, 4, -5, 0xFFFFFFFB) \
     X(ui, unsigned int, 4, 4000000000u, 0xEE6B2800) \
     X(b, _Bool, 1, 1, 0x01) \
+    X(c, char, 1, 200, 0xC8) \
+    X(wc, wchar_t, sizeof(wchar_t), -2, (UINT64_C(1) << (8 * sizeof(wchar_t))) - 2) \
     X(e, enum narrow_color, 4, NARROW_RED, 0xFFFFFFFE)
 
 /* The encoding of a value with every bit above it set to garbage. */

@@ -339,7 +339,7 @@ static bool symbol_scope_visible(uint32_t scope) {
 }
 
 static bool symbol_kind_is_scoped(SymKind kind) {
-    return kind == SYM_TYPEDEF || kind == SYM_STRUCT || kind == SYM_ENUM;
+    return kind == SYM_TYPEDEF || kind == SYM_STRUCT || kind == SYM_ENUM || kind == SYM_ENUM_TAG;
 }
 
 void cf_synth_add_enum(CfStr name, int64_t value) {
@@ -1175,6 +1175,9 @@ static uint8_t volatile_mem_aux(CType type) {
 }
 
 static bool is_va_list(CType type) {
+    if (uses_sysv_va_record())
+        return type.base == TY_ARM_VA_LIST && !type.ptr_to_arr &&
+               (type.is_array ? type.ptr_depth == 0 && !type.inner_shape : type.ptr_depth == 1);
     CType builtin = builtin_va_list_type();
     return type.base == builtin.base && type.ptr_depth == builtin.ptr_depth &&
            !type.is_array;
@@ -2222,6 +2225,15 @@ static void write_va_cursor(LVal list, uint16_t value) {
     else emit_mem_store(list, value);
 }
 
+/* The va_list's record, where the platform's va_list is one (AAPCS64's
+ * record, SysV x86-64's __va_list_tag[1]); otherwise WIRE_NONE, for a
+ * va_list that is a cursor. */
+static uint16_t va_list_record(LVal list) {
+    if (uses_arm_va_record()) return lval_address(list);
+    if (uses_sysv_va_record()) return lval_to_rval(list).wire;
+    return WIRE_NONE;
+}
+
 static ExprVal synth_va_call(CfStr name, uint32_t line) {
     bool start = cf_str_eq(name, CF_STR_LIT("va_start"));
     if (start && (!s_cur_core || !s_cur_core->is_variadic))
@@ -2235,18 +2247,17 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     if (start) {
         expect_tok(TOK_COMMA, "',' before last named parameter");
         expect_tok(TOK_IDENT, "last named parameter");
-        bool record = uses_arm_va_record();
-        uint16_t value = cf_ir_va_start(s_cur_core, record ? lval_address(list) : WIRE_NONE, line);
-        if (!record) write_va_cursor(list, value);
+        uint16_t record = va_list_record(list);
+        uint16_t value = cf_ir_va_start(s_cur_core, record, line);
+        if (record == WIRE_NONE) write_va_cursor(list, value);
     } else if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
         expect_tok(TOK_COMMA, "',' before source va_list");
         LVal src = synth_operand_lvalue();
         if (src.kind == LV_NONE || !is_va_list(src.type))
             cf_die((int)line, "va_copy: second argument must be a va_list");
-        bool record = uses_arm_va_record();
-        uint16_t value = cf_ir_va_copy(s_cur_core, record ? lval_address(list) : WIRE_NONE,
-                                      lval_to_rval(src).wire, line);
-        if (!record) write_va_cursor(list, value);
+        uint16_t record = va_list_record(list);
+        uint16_t value = cf_ir_va_copy(s_cur_core, record, lval_to_rval(src).wire, line);
+        if (record == WIRE_NONE) write_va_cursor(list, value);
     } else if (cf_str_eq(name, CF_STR_LIT("va_arg"))) {
         expect_tok(TOK_COMMA, "',' before the va_arg type");
         CType type = cf_parse_type_name();

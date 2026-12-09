@@ -2091,6 +2091,7 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__int64", "long long");
     }
     DEFINE_MACRO("__LINE__", "__LINE__");
+    if (cf_char_is_unsigned()) DEFINE_MACRO("__CHAR_UNSIGNED__", "1");
 
     /* Built-in target identification macros */
     DEFINE_MACRO("__CFABRIC__", "1");

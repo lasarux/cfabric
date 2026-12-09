@@ -653,6 +653,34 @@ static void inject_dirent(void) {
 
 #endif
 
+static void define_char_limits(void) {
+    if (cf_char_is_unsigned()) {
+        DEFINE_MACRO("CHAR_MIN", "0");
+        DEFINE_MACRO("CHAR_MAX", "255");
+    } else {
+        DEFINE_MACRO("CHAR_MIN", "(-128)");
+        DEFINE_MACRO("CHAR_MAX", "127");
+    }
+}
+
+/* POSIX targets: wchar_t and wint_t are 32 bits. */
+static void define_wide_limits(void) {
+    if (cf_wchar_is_unsigned()) {
+        DEFINE_MACRO("WCHAR_MIN", "0U");
+        DEFINE_MACRO("WCHAR_MAX", "4294967295U");
+    } else {
+        DEFINE_MACRO("WCHAR_MIN", "(-2147483647 - 1)");
+        DEFINE_MACRO("WCHAR_MAX", "2147483647");
+    }
+    if (cf_wint_is_unsigned()) {
+        DEFINE_MACRO("WINT_MIN", "0U");
+        DEFINE_MACRO("WINT_MAX", "4294967295U");
+    } else {
+        DEFINE_MACRO("WINT_MIN", "(-2147483647 - 1)");
+        DEFINE_MACRO("WINT_MAX", "2147483647");
+    }
+}
+
 static void inject_integer_literals(void) {
     const CfStr value = CF_STR_LIT("n");
 #define DEFINE_LITERAL(name, suffix) \
@@ -721,8 +749,7 @@ static bool cf_pp_inject_windows_header(CfStr hdr) {
             DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
             DEFINE_MACRO("UINT_MAX",   "4294967295U");
             DEFINE_MACRO("CHAR_BIT",   "8");
-            DEFINE_MACRO("CHAR_MIN",   "(-128)");
-            DEFINE_MACRO("CHAR_MAX",   "127");
+            define_char_limits();
             DEFINE_MACRO("SCHAR_MIN",  "(-128)");
             DEFINE_MACRO("SCHAR_MAX",  "127");
             DEFINE_MACRO("UCHAR_MAX",  "255");
@@ -1201,8 +1228,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
             DEFINE_MACRO("UINT_MAX",   "4294967295U");
             DEFINE_MACRO("CHAR_BIT",   "8");
-            DEFINE_MACRO("CHAR_MIN",   "(-128)");
-            DEFINE_MACRO("CHAR_MAX",   "127");
+            define_char_limits();
+            define_wide_limits();
             DEFINE_MACRO("SCHAR_MIN",  "(-128)");
             DEFINE_MACRO("SCHAR_MAX",  "127");
             DEFINE_MACRO("UCHAR_MAX",  "255");

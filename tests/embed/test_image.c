@@ -6,14 +6,18 @@
 #define _GNU_SOURCE
 #include "cf_image.h"
 #include "narrow.h"
+#include "types.h"
 
+#include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #ifdef _WIN32
 #include <malloc.h>
@@ -320,7 +324,7 @@ typedef struct {
     char *text;
 } SharedHeader;
 
-static SharedHeader s_shared_headers[] = { { "abi_shapes.h", NULL }, { "narrow.h", NULL } };
+static SharedHeader s_shared_headers[] = { { "abi_shapes.h", NULL }, { "narrow.h", NULL }, { "types.h", NULL } };
 
 static const char *shared_header(SharedHeader *h, size_t *length) {
     if (!h->text) {
@@ -1037,6 +1041,223 @@ static void test_narrow(void) {
     CHECK_EQ_INT(SYM(&m, long long (*)(uint64_t), "pick")(minus_one), 10);
     CHECK_EQ_INT(SYM(&m, long long (*)(uint64_t), "index_neg")(minus_one), 2);
     NARROW_TYPES(CHECK_NARROW)
+    unload(&m);
+}
+
+/* ---- Implementation-defined types (types.h) ---------------------------------------- */
+
+#define TYPES_SYMBOL(name) { "host_" #name, (void *)host_##name },
+
+static const HostSymbol s_types_symbols[] = {
+    TYPES_SYMBOL(char_take) TYPES_SYMBOL(char_ret) TYPES_SYMBOL(char_va) TYPES_SYMBOL(va_pointer_sum)
+    TYPES_SYMBOL(wchar_take)
+    TYPES_SYMBOL(wchar_ret) TYPES_SYMBOL(chars_sum) TYPES_SYMBOL(chars_fill) TYPES_SYMBOL(wide_sum)
+    TYPES_SYMBOL(wide_fill) TYPES_SYMBOL(bits_sum) TYPES_SYMBOL(bits_fill) TYPES_SYMBOL(more_sum)
+    TYPES_SYMBOL(more_fill) TYPES_SYMBOL(layout_sum) TYPES_SYMBOL(layout_fill)
+};
+
+static void *resolve_types(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_types_symbols) / sizeof(s_types_symbols[0]); i++)
+        if (!strcmp(s_types_symbols[i].name, name)) return s_types_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+/* Each property as the host compiler has it, for the image to assert. */
+#define HOST_TYPE_PROPERTIES(X) \
+    X(CHAR_SIGNED, (char)-1 < 0) \
+    X(CHAR_MIN, CHAR_MIN) \
+    X(CHAR_MAX, CHAR_MAX) \
+    X(WCHAR_SIZE, sizeof(wchar_t)) \
+    X(WCHAR_SIGNED, (wchar_t)-1 < 0) \
+    X(WCHAR_MIN, WCHAR_MIN) \
+    X(WCHAR_MAX, WCHAR_MAX) \
+    X(WINT_SIZE, sizeof(wint_t)) \
+    X(WINT_SIGNED, (wint_t)-1 < 0) \
+    X(LONG_SIZE, sizeof(long)) \
+    X(PTR_SIZE, sizeof(void *)) \
+    X(SIZE_T_SIZE, sizeof(size_t)) \
+    X(PTRDIFF_SIZE, sizeof(ptrdiff_t)) \
+    X(INTPTR_SIZE, sizeof(intptr_t)) \
+    X(BOOL_SIZE, sizeof(_Bool)) \
+    X(ENUM_SMALL_SIZE, sizeof(enum types_small)) \
+    X(ENUM_SMALL_SIGNED, (enum types_small)-1 < 0) \
+    X(ENUM_NEGATIVE_SIZE, sizeof(enum types_negative)) \
+    X(ENUM_NEGATIVE_SIGNED, (enum types_negative)-1 < 0) \
+    X(ENUM_HIGH_SIZE, sizeof(enum types_high)) \
+    X(ENUM_HIGH_SIGNED, (enum types_high)-1 < 0) \
+    X(ALIGN_LONG_LONG, offsetof(struct { char c; long long v; }, v)) \
+    X(ALIGN_DOUBLE, offsetof(struct { char c; double v; }, v)) \
+    X(VA_LIST_SIZE, sizeof(va_list)) \
+    X(SIZEOF_CHARS, sizeof(struct types_chars)) \
+    X(OFFSET_CHARS_S, offsetof(struct types_chars, s)) \
+    X(OFFSET_CHARS_E, offsetof(struct types_chars, e)) \
+    X(SIZEOF_WIDE, sizeof(struct types_wide)) \
+    X(OFFSET_WIDE_W, offsetof(struct types_wide, w)) \
+    X(OFFSET_WIDE_S, offsetof(struct types_wide, s)) \
+    X(OFFSET_WIDE_V, offsetof(struct types_wide, v)) \
+    X(SIZEOF_BITS, sizeof(struct types_bits)) \
+    X(OFFSET_BITS_I, offsetof(struct types_bits, i)) \
+    X(SIZEOF_MORE_BITS, sizeof(struct types_more_bits)) \
+    X(OFFSET_MORE_BITS_C, offsetof(struct types_more_bits, c)) \
+    X(SIZEOF_LAYOUT, sizeof(struct types_layout)) \
+    X(OFFSET_LAYOUT_LL, offsetof(struct types_layout, ll)) \
+    X(OFFSET_LAYOUT_D, offsetof(struct types_layout, d)) \
+    X(OFFSET_LAYOUT_B, offsetof(struct types_layout, b)) \
+    X(OFFSET_LAYOUT_E, offsetof(struct types_layout, e)) \
+    X(OFFSET_LAYOUT_C4, offsetof(struct types_layout, c4))
+
+#define TYPE_PROPERTY_COUNT(key, expr) +1
+#define TYPE_PROPERTY_ASSERT(key, expr) "_Static_assert((" #expr ") == HOST_" #key ", \"" #key "\");\n"
+
+static const char s_types[] =
+    "#include <limits.h>\n"
+    "#include <stdarg.h>\n"
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include \"types.h\"\n"
+    "#if defined(__CHAR_UNSIGNED__) == HOST_CHAR_SIGNED\n"
+    "#error \"__CHAR_UNSIGNED__ disagrees with the host\"\n"
+    "#endif\n"
+    HOST_TYPE_PROPERTIES(TYPE_PROPERTY_ASSERT)
+    "TYPES_FUNCTIONS(img_)\n"
+    "long long char_ops(int v) {\n"
+    "    char c = (char)v;\n"
+    "    short t[512];\n"
+    "    for (int i = 0; i < 512; i++) t[i] = (short)(i - 256);\n"
+    "    short *mid = t + 256;\n"
+    "    return (c < 0) * 1000000LL + (c >> 1) * 1000LL + mid[c];\n"
+    "}\n"
+    "long long char_to_host(int v) { return host_char_take((char)v) * 1000 + host_char_ret(v); }\n"
+    "long long char_va_to_host(int v) { return host_char_va(2, (char)v, (char)(v + 1)); }\n"
+    "long long wchar_to_host(int v) { return host_wchar_take((wchar_t)v) * 3 + host_wchar_ret(v); }\n"
+    "long long va_split(int n, ...) {\n"
+    "    va_list ap;\n"
+    "    va_start(ap, n);\n"
+    "    long long first = host_va_pointer_sum(n, &ap);\n"
+    "    long long rest = va_arg(ap, int);\n"
+    "    va_end(ap);\n"
+    "    return first * 1000 + rest;\n"
+    "}\n"
+    "#define ROUNDTRIP(kind, type) \\\n"
+    "    long long kind##_to_host(int seed) { type x; img_##kind##_fill(&x, seed); return host_##kind##_sum(&x); } \\\n"
+    "    long long kind##_from_host(int seed) { type x; host_##kind##_fill(&x, seed); return img_##kind##_sum(&x); }\n"
+    "ROUNDTRIP(chars, struct types_chars)\n"
+    "ROUNDTRIP(wide, struct types_wide)\n"
+    "ROUNDTRIP(bits, struct types_bits)\n"
+    "ROUNDTRIP(more, struct types_more_bits)\n"
+    "ROUNDTRIP(layout, struct types_layout)\n"
+    "int plain_bit_field_signed(void) { struct { int x : 3; } s; memset(&s, 0xFF, sizeof(s)); return s.x < 0; }\n";
+
+static long long (*s_img_va_pointer_sum)(int n, va_list *ap);
+
+static long long host_va_split(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long long first = s_img_va_pointer_sum(n, &ap);
+    long long rest = va_arg(ap, int);
+    va_end(ap);
+    return first * 1000 + rest;
+}
+
+static long long host_char_ops(int v) {
+    char c = (char)v;
+    short t[512];
+    for (int i = 0; i < 512; i++) t[i] = (short)(i - 256);
+    short *mid = t + 256;
+    return (c < 0) * 1000000LL + (c >> 1) * 1000LL + mid[(int)c];
+}
+
+#define CHECK_ROUNDTRIP(kind, type) \
+    for (int seed = 0; seed < 4; seed++) { \
+        type x, y; \
+        memset(&x, 0, sizeof(x)); \
+        memset(&y, 0, sizeof(y)); \
+        host_##kind##_fill(&x, seed); \
+        long long want = host_##kind##_sum(&x); \
+        check(SYM(&m, long long (*)(int), #kind "_to_host")(seed) == want, #kind " from image to host", __LINE__); \
+        check(SYM(&m, long long (*)(int), #kind "_from_host")(seed) == want, #kind " from host to image", __LINE__); \
+        check(SYM(&m, long long (*)(const type *), "img_" #kind "_sum")(&x) == want, #kind " read by image", \
+              __LINE__); \
+        SYM(&m, void (*)(type *, int), "img_" #kind "_fill")(&y, seed); \
+        check(memcmp(&x, &y, sizeof(x)) == 0, #kind " written by image", __LINE__); \
+    }
+
+static void test_types(void) {
+    enum { COUNT = 0 HOST_TYPE_PROPERTIES(TYPE_PROPERTY_COUNT) };
+    static char names[COUNT][32], values[COUNT][32];
+    CfImageDefine defines[COUNT];
+    int n = 0;
+#define TYPE_PROPERTY_DEFINE(key, expr) \
+    snprintf(names[n], sizeof(names[n]), "HOST_%s", #key); \
+    snprintf(values[n], sizeof(values[n]), "%lld", (long long)(expr)); \
+    defines[n].name = names[n]; \
+    defines[n].value = values[n]; \
+    n++;
+    HOST_TYPE_PROPERTIES(TYPE_PROPERTY_DEFINE)
+#ifdef __MINGW32__
+    /* GCC makes an enum with no negative values unsigned, also on Windows,
+     * where MSVC, whose ABI images follow, makes every enum int. */
+    for (int i = 0; i < COUNT; i++)
+        if (!strcmp(names[i], "HOST_ENUM_SMALL_SIGNED") || !strcmp(names[i], "HOST_ENUM_HIGH_SIGNED"))
+            strcpy(values[i], "1");
+#endif
+    CfImageOptions options = {
+        .defines = defines, .define_count = COUNT,
+        .include_dirs = (const char *const[]){ "" }, .include_dir_count = 1,
+        .load_header = load_header,
+        .page_size = page_size() > 16384 ? page_size() : 16384,
+    };
+    char *error = NULL;
+    CfImage *image = cf_image_compile(s_types, &options, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"types image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_types;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"types image maps");
+        cf_image_free(image);
+        return;
+    }
+    for (int v = 0x70; v <= 0xFF; v++) {
+        char c = (char)v;
+        check(SYM(&m, long long (*)(char), "img_char_take")(c) == c, "char argument", __LINE__);
+        check(SYM(&m, char (*)(int), "img_char_ret")(v) == c, "char result", __LINE__);
+        check(SYM(&m, long long (*)(int), "char_ops")(v) == host_char_ops(v), "char operations", __LINE__);
+        check(SYM(&m, long long (*)(int), "char_to_host")(v) == host_char_take(c) * 1000 + host_char_ret(v),
+              "char to host", __LINE__);
+        check(SYM(&m, long long (*)(int), "char_va_to_host")(v) == host_char_va(2, c, (char)(v + 1)),
+              "char variadic to host", __LINE__);
+        check(SYM(&m, long long (*)(int, ...), "img_char_va")(2, c, (char)(v + 1)) ==
+                  host_char_va(2, c, (char)(v + 1)), "char variadic from host", __LINE__);
+    }
+    static const int wide_values[] = { 0x41, 0x7FFF, 0x8001, 0xFFFF, 0x10000, -1, -2 };
+    for (size_t i = 0; i < sizeof(wide_values) / sizeof(wide_values[0]); i++) {
+        int v = wide_values[i];
+        wchar_t w = (wchar_t)v;
+        check(SYM(&m, long long (*)(wchar_t), "img_wchar_take")(w) == host_wchar_take(w), "wchar_t argument",
+              __LINE__);
+        check(SYM(&m, wchar_t (*)(int), "img_wchar_ret")(v) == w, "wchar_t result", __LINE__);
+        check(SYM(&m, long long (*)(int), "wchar_to_host")(v) == host_wchar_take(w) * 3 + host_wchar_ret(v),
+              "wchar_t to host", __LINE__);
+    }
+    CHECK(SYM(&m, long long (*)(int, ...), "va_split")(2, 4, 5, 6) == 45006);
+    s_img_va_pointer_sum = SYM(&m, long long (*)(int, va_list *), "img_va_pointer_sum");
+    CHECK(host_va_split(3, 1, 2, 3, 7) == 123007);
+    CHECK_ROUNDTRIP(chars, struct types_chars)
+    CHECK_ROUNDTRIP(wide, struct types_wide)
+    CHECK_ROUNDTRIP(bits, struct types_bits)
+    CHECK_ROUNDTRIP(more, struct types_more_bits)
+    CHECK_ROUNDTRIP(layout, struct types_layout)
+    struct { int x : 3; } plain;
+    memset(&plain, 0xFF, sizeof(plain));
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "plain_bit_field_signed")(), plain.x < 0);
     unload(&m);
 }
 
@@ -2570,6 +2791,8 @@ int main(int argc, char **argv) {
     test_shapes();
     printf("narrow\n");
     test_narrow();
+    printf("types\n");
+    test_types();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

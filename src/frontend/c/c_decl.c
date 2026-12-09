@@ -82,6 +82,10 @@ static bool lookup_typedef(CfStr name, CType *type) {
                                     : (uns ? TY_U32 : TY_I32));
         return true;
     }
+    if (cf_str_eq(name, CF_STR_LIT("wint_t"))) {
+        *type = make_type(cf_wchar_size() == 2 ? TY_U16 : cf_wint_is_unsigned() ? TY_U32 : TY_I32);
+        return true;
+    }
     if (name.len < 6 || name.len > 9 || name.ptr[name.len - 2] != '_' || name.ptr[name.len - 1] != 't')
         return false;
     const BuiltinTypedef *aliases = s_builtin_typedefs[name.len - 6];
@@ -759,6 +763,11 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
 
     uint64_t bits = 0;
     bool align_unnamed = g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
+    /* Windows (MSVC, and MinGW by default): a bit-field takes a storage unit
+     * of its type, which the following bit-fields of the same size share
+     * while they fit. */
+    bool ms_bitfields = cf_target_windows();
+    uint64_t unit_start = 0, unit_bits = 0, unit_used = 0;
     sd->align = attrs.alignment ? attrs.alignment : 1;
     for (uint16_t i = 0; i < sd->num_fields; i++) {
         StructField *field = &sd->fields[i];
@@ -773,6 +782,27 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
         if (field->name.len || is_anonymous_member(field) || align_unnamed) {
             if (align > sd->align) sd->align = align;
         }
+        if (ms_bitfields && field->bit_size) {
+            unsigned width = field->bit_size - 1;
+            if (!width) {
+                if (unit_bits) start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
+                unit_bits = 0;
+            } else if (!is_union && unit_bits == field_bits && unit_used + width <= unit_bits) {
+                start = unit_start + unit_used;
+                unit_used += width;
+            } else {
+                start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
+                unit_start = start;
+                unit_bits = field_bits;
+                unit_used = width;
+            }
+            field->offset = (uint32_t)(start / 8);
+            field->bit_shift = (uint8_t)(start % 8);
+            uint64_t end = unit_bits ? unit_start + unit_bits : start;
+            if (!is_union || end > bits) bits = end;
+            continue;
+        }
+        unit_bits = 0;
         if (field->bit_size) {
             unsigned width = field->bit_size - 1;
             if (!width) align_bits = cf_type_align(field->type) * 8;
@@ -831,9 +861,18 @@ void cf_parse_static_assert(void) {
         cf_die((int)line, "static assertion failed: %.*s", CF_STR_FMT(message));
 }
 
-static void parse_enum_body(void) {
+/* The type an enum takes: MSVC always makes it int; GCC and Clang the first
+ * of unsigned int, int, unsigned long and long that holds its values. */
+static CType enum_type(int64_t min, int64_t max) {
+    if (cf_target_windows()) return make_type(TY_I32);
+    if (min >= 0) return make_type(max <= (int64_t)UINT32_MAX ? TY_U32 : TY_U64);
+    return make_type(min >= INT32_MIN && max <= INT32_MAX ? TY_I32 : TY_I64);
+}
+
+static CType parse_enum_body(void) {
     expect_tok(TOK_LBRACE, "'{' in enum");
-    int64_t next_val = 0;
+    int64_t next_val = 0, min = 0, max = 0;
+    bool first = true;
     uint32_t first_enumerator = cf_synth_enum_mark();
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         /* `true`, `false` and `NULL` are lexed as keywords, but C allows them
@@ -853,10 +892,30 @@ static void parse_enum_body(void) {
             (cf_synth_in_block_scope() &&
              cf_synth_symbol_in_current_scope(SYM_ENUM, ename)))
             cf_die((int)cur_line(), "redefinition of enumerator '%.*s'", CF_STR_FMT(ename));
+        if (first || next_val < min) min = next_val;
+        if (first || next_val > max) max = next_val;
+        first = false;
         cf_synth_add_enum(ename, next_val++);
         if (peek_kind() == TOK_COMMA) cf_token_pos++;
     }
     expect_tok(TOK_RBRACE, "'}' after enum");
+    return enum_type(min, max);
+}
+
+/* Enum tags share the typedef table's storage, under their own symbol kind. */
+static void add_enum_tag(CfStr tag, CType type) {
+    int idx = cf_synth_find_symbol(SYM_ENUM_TAG, tag);
+    if (idx < 0 || (cf_synth_in_block_scope() && !cf_synth_symbol_in_current_scope(SYM_ENUM_TAG, tag))) {
+        if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
+        idx = (int)s_typedef_count++;
+        cf_synth_add_symbol(SYM_ENUM_TAG, (uint32_t)idx, tag);
+    }
+    s_typedefs[idx] = type;
+}
+
+static CType enum_tag_type(CfStr tag) {
+    int idx = cf_synth_find_symbol(SYM_ENUM_TAG, tag);
+    return idx >= 0 ? s_typedefs[idx] : make_type(TY_I32);
 }
 
 CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs) {
@@ -988,9 +1047,17 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
 
         if (k == TOK_KW_ENUM && !got_base) {
             cf_token_pos++;
-            if (peek_kind() == TOK_IDENT) cf_token_pos++;
-            if (peek_kind() == TOK_LBRACE) parse_enum_body();
-            res = make_type(TY_I32);
+            CfStr tag = {0};
+            if (peek_kind() == TOK_IDENT) {
+                tag = tok_name(cur_tok());
+                cf_token_pos++;
+            }
+            if (peek_kind() == TOK_LBRACE) {
+                res = parse_enum_body();
+                if (tag.len) add_enum_tag(tag, res);
+            } else {
+                res = tag.len ? enum_tag_type(tag) : make_type(TY_I32);
+            }
             named_type = true;
             continue;
         }
