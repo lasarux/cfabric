@@ -1261,6 +1261,129 @@ static void test_types(void) {
     unload(&m);
 }
 
+/* ---- Wide character and string literals ------------------------------------------ */
+
+static long long host_wide_hash(const wchar_t *s) {
+    long long sum = 0;
+    for (size_t i = 0; s[i]; i++) sum = sum * 31 + (long long)s[i];
+    return sum;
+}
+
+/* The C library's and Windows' own, through wrappers: MSVC does not take
+ * their addresses in constant initializers. */
+static size_t host_wcslen(const wchar_t *s) {
+    return wcslen(s);
+}
+
+#ifdef _WIN32
+static int WINAPI host_lstrlenW(LPCWSTR s) {
+    return lstrlenW(s);
+}
+#endif
+
+static const HostSymbol s_wide_symbols[] = {
+    { "host_wide_hash", (void *)host_wide_hash },
+    { "wcslen", (void *)host_wcslen },
+#ifdef _WIN32
+    { "lstrlenW", (void *)host_lstrlenW },
+#endif
+};
+
+static void *resolve_wide(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_wide_symbols) / sizeof(s_wide_symbols[0]); i++)
+        if (!strcmp(s_wide_symbols[i].name, name)) return s_wide_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+static const char s_wide[] =
+    "#include <stddef.h>\n"
+    "extern size_t wcslen(const wchar_t *s);\n"
+    "extern long long host_wide_hash(const wchar_t *s);\n"
+    "const wchar_t *g_pointer = L\"pointer \\u00e9\\U0001F600\";\n"
+    "wchar_t g_array[] = L\"array\";\n"
+    "wchar_t g_sized[8] = L\"ab\";\n"
+    "const wchar_t g_concat[] = L\"wide\" \"narrow\" L\"\\x41\\101\" \"\\u00e9\";\n"
+    "const wchar_t g_utf8[] = L\"\xc3\xa9\xf0\x9f\x98\x80\";\n"
+    "unsigned short g_u16[] = u\"\\U0001F600x\";\n"
+    "unsigned int g_u32[] = U\"\\U0001F600x\";\n"
+    "char g_u8[] = u8\"\\u00e9\" \"!\";\n"
+    "#define WIDEN2(x) L ## x\n"
+    "#define WIDEN(x) WIDEN2(x)\n"
+    "const wchar_t *g_pasted = WIDEN(\"pasted\");\n"
+    "_Static_assert(sizeof(L\"ab\") == 3 * sizeof(wchar_t), \"sizeof L\");\n"
+    "_Static_assert(sizeof(u\"ab\") == 6 && sizeof(U\"ab\") == 12, \"sizeof u and U\");\n"
+    "_Static_assert(sizeof(L'a') == sizeof(wchar_t) && sizeof(u'a') == 2 && sizeof(U'a') == 4, \"sizeof chars\");\n"
+    "_Static_assert(sizeof(g_concat) == 14 * sizeof(wchar_t), \"concatenation\");\n"
+    "long long char_values(void) { return L'a' * 1000000LL + L'\\u00e9' * 1000 + u'\\x7fff' + U'\\U0001F600'; }\n"
+    "int wide_negative(void) { return L'\\xffff' < 0; }\n"
+    "int narrow_char(void) { return '\\xff'; }\n"
+    "size_t pointer_length(void) { return wcslen(g_pointer); }\n"
+    "size_t local_lengths(void) {\n"
+    "    wchar_t buffer[] = L\"local\\u00e9\";\n"
+    "    wchar_t padded[6] = L\"ab\";\n"
+    "    const wchar_t *p = L\"lit\" L\"eral\";\n"
+    "    return wcslen(buffer) * 10000 + wcslen(p) * 100 + wcslen(padded) * 10 + padded[5] + sizeof(buffer) / sizeof(wchar_t);\n"
+    "}\n"
+    "long long pass_literal(void) { return host_wide_hash(L\"pass\\U0001F600\"); }\n"
+    "const wchar_t *get_literal(void) { return L\"get \\u00e9\"; }\n"
+    "wchar_t index_literal(int i) { return L\"xyz\"[i]; }\n"
+    "#ifdef _WIN32\n"
+    "int __stdcall lstrlenW(const wchar_t *s);\n"
+    "int windows_length(void) { return lstrlenW(L\"W api \\u00e9\\U0001F600\"); }\n"
+    "#endif\n";
+
+static void test_wide(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_wide, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"wide image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_wide;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"wide image maps");
+        cf_image_free(image);
+        return;
+    }
+    static const wchar_t pointer[] = L"pointer \u00e9\U0001F600", concat[] = L"widenarrowAA\u00e9";
+    CHECK(wcscmp(*SYM(&m, const wchar_t **, "g_pointer"), pointer) == 0);
+    CHECK(memcmp(SYM(&m, const wchar_t *, "g_array"), L"array", sizeof(L"array")) == 0);
+    static const wchar_t sized[8] = L"ab";
+    CHECK(memcmp(SYM(&m, const wchar_t *, "g_sized"), sized, sizeof(sized)) == 0);
+    CHECK(memcmp(SYM(&m, const wchar_t *, "g_concat"), concat, sizeof(concat)) == 0);
+    CHECK(memcmp(SYM(&m, const wchar_t *, "g_utf8"), L"\u00e9\U0001F600", sizeof(L"\u00e9\U0001F600")) == 0);
+    static const unsigned short u16[] = { 0xD83D, 0xDE00, 'x', 0 };
+    static const unsigned int u32[] = { 0x1F600, 'x', 0 };
+    static const char u8[] = { (char)0xC3, (char)0xA9, '!', 0 };
+    CHECK(memcmp(SYM(&m, const unsigned short *, "g_u16"), u16, sizeof(u16)) == 0);
+    CHECK(memcmp(SYM(&m, const unsigned int *, "g_u32"), u32, sizeof(u32)) == 0);
+    CHECK(memcmp(SYM(&m, const char *, "g_u8"), u8, sizeof(u8)) == 0);
+    CHECK(wcscmp(*SYM(&m, const wchar_t **, "g_pasted"), L"pasted") == 0);
+    CHECK(SYM(&m, long long (*)(void), "char_values")() == 'a' * 1000000LL + 0xE9 * 1000 + 0x7FFF + 0x1F600);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "wide_negative")(), (wchar_t)0xFFFF < 0);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "narrow_char")(), '\xff');
+    CHECK(SYM(&m, size_t (*)(void), "pointer_length")() == wcslen(pointer));
+    CHECK(SYM(&m, size_t (*)(void), "local_lengths")() == 6 * 10000 + 7 * 100 + 2 * 10 + 0 + 7);
+    CHECK(SYM(&m, long long (*)(void), "pass_literal")() == host_wide_hash(L"pass\U0001F600"));
+    CHECK(wcscmp(SYM(&m, const wchar_t *(*)(void), "get_literal")(), L"get \u00e9") == 0);
+    CHECK(SYM(&m, wchar_t (*)(int), "index_literal")(1) == L'y');
+#ifdef _WIN32
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "windows_length")(), 9);
+#endif
+    unload(&m);
+    expect_rejected("int f(void) { return L'ab'; }", "multi-character wide character literals");
+    expect_rejected("int f(void) { return u'\\U0001F600'; }", "does not fit in a 16-bit character literal");
+    expect_rejected("const void *p = L\"a\" u\"b\";", "different prefixes");
+    expect_rejected("const void *p = u\"\\x10000\";", "escape sequence out of range");
+    expect_rejected("const void *p = L\"\\x\";", "no following hex digits");
+    expect_rejected("const void *p = L\"\xff\";", "invalid UTF-8");
+}
+
 /* ---- Instruction set baseline ------------------------------------------------------ */
 
 static const char s_isa[] =
@@ -2793,6 +2916,8 @@ int main(int argc, char **argv) {
     test_narrow();
     printf("types\n");
     test_types();
+    printf("wide\n");
+    test_wide();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

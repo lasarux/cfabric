@@ -981,13 +981,18 @@ bool cf_const_expr_in_array_bound(bool enable) {
     return previous;
 }
 
+/* int, or the type of an L'', u'' or U'' literal. */
+static CType char_literal_type(const Token *t) {
+    return make_type(t->len > 1 ? (uint16_t)(t->len - 1) : TY_I32);
+}
+
 static ConstInt parse_const_primary(bool evaluate) {
     CF_CHECK_STACK();
     Token *t = cur_tok();
     CType int_type = make_type(TY_I32);
     switch (t->kind) {
     case TOK_INT: cf_token_pos++; return int_constant(t->val, int_literal_type(t));
-    case TOK_CHAR: cf_token_pos++; return int_constant(t->val, int_type);
+    case TOK_CHAR: cf_token_pos++; return int_constant(t->val, char_literal_type(t));
     case TOK_KW_TRUE: cf_token_pos++; return int_constant(1, int_type);
     case TOK_KW_FALSE: case TOK_KW_NULL: cf_token_pos++; return int_constant(0, int_type);
     case TOK_KW_ALIGNOF: return int_constant(parse_alignof(), make_type(TY_U64));
@@ -1837,7 +1842,7 @@ static bool paren_group_is_lvalue(uint32_t lp) {
         p = close + 1;
     }
     bool lvalue;
-    if (g_cf.tokens[p].kind == TOK_IDENT || g_cf.tokens[p].kind == TOK_STR) {
+    if (g_cf.tokens[p].kind == TOK_IDENT || is_string_token(&g_cf.tokens[p])) {
         lvalue = true;
         p++;
     } else if (g_cf.tokens[p].kind == TOK_LPAREN) {
@@ -1932,7 +1937,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
     } else if (t->kind == TOK_CHAR) {
         cf_token_pos++;
         ev.wire = emit_const_int(t->val);
-        ev.type = make_type(TY_I32);
+        ev.type = char_literal_type(t);
     } else if (t->kind == TOK_KW_TRUE) {
         cf_token_pos++;
         ev.wire = emit_const_int(1);
@@ -1959,10 +1964,11 @@ static ExprVal synth_postfix(LVal *out_lv) {
             ev.wire = emit_const_f64(t->val);
             ev.type = make_type(TY_F64);
         }
-    } else if (t->kind == TOK_STR) {
+    } else if (is_string_token(t)) {
         cf_token_pos++;
-        uint16_t wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
-        CType type = make_type(TY_I8);
+        uint16_t wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                  (int32_t)string_pool_offset(t));
+        CType type = string_element_type(t);
         cf_decl_apply_dims(&type, (uint32_t)t->len + 1);
         lv = (LVal){LV_MEM, 0, wire, WIRE_NONE, 0, 0, type};
     } else if (t->kind == TOK_LPAREN) {
@@ -3810,10 +3816,18 @@ static InitSlot init_next_slot(InitCursor *cursor) {
     }
 }
 
+/* A string literal initializing an array of its element size. */
 static const Token *array_init_string(CType type) {
     const Token *string = cur_tok() + (peek_kind() == TOK_LBRACE);
-    return is_init_array(type) && !type.ptr_depth && !type.inner_shape &&
-           (type.base == TY_I8 || type.base == TY_U8) && string->kind == TOK_STR ? string : NULL;
+    if (!is_init_array(type) || type.ptr_depth || type.inner_shape || !is_string_token(string)) return NULL;
+    CType element = cf_array_element(type);
+    if (ty_is_ptr_or_arr(element)) return NULL;
+    switch (element.base) {
+    case TY_I8: case TY_U8: case TY_I16: case TY_U16: case TY_I32: case TY_U32:
+        return cf_type_size(element) == cf_type_size(string_element_type(string)) ? string : NULL;
+    default:
+        return NULL;
+    }
 }
 
 static void consume_array_init_string(const Token *string) {
@@ -3854,11 +3868,11 @@ static void parse_local_aggregate(uint32_t off, CType type) {
     const Token *string = array_init_string(type);
     if (string) {
         consume_array_init_string(string);
-        const char *bytes = g_cf.str_pool + string->val;
-        uint32_t count = string->len + 1u, size = cf_type_size(type);
-        LVal byte = {LV_MEM, 0, base, WIRE_NONE, 0, 0, make_type(TY_U8)};
-        for (uint32_t i = 0; i < count && i < size; i++, byte.offset++)
-            emit_mem_store(byte, emit_const_int((unsigned char)bytes[i]));
+        CType element = cf_array_element(type);
+        uint32_t count = string->len + 1u, unit = cf_type_size(element);
+        LVal lv = {LV_MEM, 0, base, WIRE_NONE, 0, 0, element};
+        for (uint32_t i = 0; i < count && i < type.array_len; i++, lv.offset += (int32_t)unit)
+            emit_mem_store(lv, emit_const_int(string_unit(string, i)));
         return;
     }
     InitCursor cursor = open_init_cursor(type, off);
@@ -8926,10 +8940,10 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
             init->sym_kind = INIT_LABEL;
             init->sym_id = parse_label_address();
             *type = addr_of_type(make_type(TY_VOID));
-        } else if (peek_kind() == TOK_STR) {
+        } else if (is_string_token(cur_tok())) {
             init->sym_kind = INIT_STRING;
-            init->val = cur_tok()->val;
-            object = make_type(TY_I8);
+            init->val = string_pool_offset(cur_tok());
+            object = string_element_type(cur_tok());
             cf_decl_apply_dims(&object, cur_tok()->len + 1u);
             cf_token_pos++;
         } else if (is_compound_literal(cf_token_pos)) {
@@ -9030,11 +9044,11 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
     const Token *string = array_init_string(*ty);
     if (string) {
         consume_array_init_string(string);
-        const char *bytes = g_cf.str_pool + string->val;
-        uint32_t count = string->len + 1u;
+        CType element = cf_array_element(*ty);
+        uint32_t count = string->len + 1u, unit = cf_type_size(element);
         if (!ty->array_len) ty->array_len = count;
         for (uint32_t i = 0; i < count && i < ty->array_len; i++)
-            record_glob_init(data_off + i, MEM_U8, (unsigned char)bytes[i]);
+            record_glob_init(data_off + i * unit, type_to_mem_kind(element), string_unit(string, i));
     } else if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
         InitCursor cursor = open_init_cursor(*ty, data_off);
         cursor.allow_flexible = flexible;

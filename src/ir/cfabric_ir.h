@@ -203,9 +203,11 @@ enum TokKind {
     TOK_EOF = 0,
     TOK_INT,          /* val = int64 value, len = suffix flags (1=U, 2=L/LL) */
     TOK_FLOAT,        /* val = f64 bits, or string-pool offset for TOKEN_FLOAT128 */
-    TOK_CHAR,         /* val = char byte */
+    TOK_CHAR,         /* val = value, len = 1 (int), or the base type + 1 of L'', u'' or U'' */
     TOK_STR,          /* val = offset into g_cf.str_pool, len = byte length (excl NUL) */
     TOK_IDENT,        /* val = offset into g_cf.pp_buf, len = ident len */
+    TOK_WSTR,         /* L"", u"" or U"": val = str_pool offset | element base type << 32,
+                         len = code units (excl the terminating one) */
 
     /* Keywords */
     TOK_KW_VOID = 10,

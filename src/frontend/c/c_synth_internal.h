@@ -169,6 +169,30 @@ static inline void parse_attributes(DeclAttributes *attrs) {
     if (is_attribute(cur_tok())) cf_parse_gnu_attributes(attrs);
 }
 
+static inline bool is_string_token(const Token *t) {
+    return t->kind == TOK_STR || t->kind == TOK_WSTR;
+}
+
+/* The element type of a string literal: char, or that of its prefix. */
+static inline CType string_element_type(const Token *t) {
+    if (t->kind == TOK_WSTR) return make_type((uint16_t)((uint64_t)t->val >> 32));
+    return make_type(cf_char_is_unsigned() ? TY_U8 : TY_I8);
+}
+
+static inline uint32_t string_pool_offset(const Token *t) {
+    return (uint32_t)t->val;
+}
+
+/* Code unit `i` of a string literal, its terminator included. */
+static inline uint32_t string_unit(const Token *t, uint32_t i) {
+    const uint8_t *units = (const uint8_t *)g_cf.str_pool + string_pool_offset(t);
+    if (t->kind == TOK_STR) return units[i];
+    uint32_t size = cf_type_size(string_element_type(t));
+    uint32_t value = 0;
+    memcpy(&value, units + (size_t)i * size, size);
+    return value;
+}
+
 static inline bool is_type_qualifier(uint16_t kind) {
     return kind == TOK_KW_CONST || kind == TOK_KW_RESTRICT || kind == TOK_KW_VOLATILE;
 }

@@ -1968,13 +1968,9 @@ static int parse_escape(const char **pp, uint32_t line) {
     return val;
 }
 
-static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
+/* \u or \U, at the u or U. */
+static uint32_t parse_universal_character(const char **pp, uint32_t line) {
     const char *p = *pp;
-    if (*p != 'u' && *p != 'U') {
-        bytes[0] = (char)parse_escape(pp, line);
-        return 1;
-    }
-
     unsigned digits = *p++ == 'u' ? 4 : 8;
     uint32_t code = 0;
     for (unsigned i = 0; i < digits; i++, p++) {
@@ -1986,6 +1982,16 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
         (code < 0xa0 && code != '$' && code != '@' && code != 0x60))
         cf_die((int)line, "invalid universal character U+%04X", code);
     *pp = p;
+    return code;
+}
+
+static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
+    const char *p = *pp;
+    if (*p != 'u' && *p != 'U') {
+        bytes[0] = (char)parse_escape(pp, line);
+        return 1;
+    }
+    uint32_t code = parse_universal_character(pp, line);
 
     size_t len = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
     static const unsigned lead[] = { 0, 0, 0xc0, 0xe0, 0xf0 };
@@ -1995,6 +2001,187 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
     }
     bytes[0] = (char)(lead[len] | code);
     return len;
+}
+
+/* ---- Prefixed character and string literals ---------------------------------
+ * L (wchar_t), u (char16_t) and U (char32_t) take code units of their type:
+ * UTF-16 for 16-bit units, UTF-32 for 32-bit ones.  u8 strings are UTF-8,
+ * like unprefixed ones, which source text already is. */
+
+typedef enum { ENC_NONE, ENC_UTF8, ENC_WIDE, ENC_UTF16, ENC_UTF32 } Encoding;
+
+static size_t encoding_prefix(const char *p, Encoding *encoding) {
+    if (p[0] == 'L') *encoding = ENC_WIDE;
+    else if (p[0] == 'U') *encoding = ENC_UTF32;
+    else if (p[0] == 'u' && p[1] == '8') *encoding = ENC_UTF8;
+    else if (p[0] == 'u') *encoding = ENC_UTF16;
+    else *encoding = ENC_NONE;
+    return *encoding == ENC_NONE ? 0 : *encoding == ENC_UTF8 ? 2 : 1;
+}
+
+static uint16_t encoding_base(Encoding encoding) {
+    if (encoding == ENC_UTF16) return TY_U16;
+    if (encoding == ENC_UTF32) return TY_U32;
+    bool uns = cf_wchar_is_unsigned();
+    return cf_wchar_size() == 2 ? (uns ? TY_U16 : TY_I16) : (uns ? TY_U32 : TY_I32);
+}
+
+static uint32_t encoding_unit_size(Encoding encoding) {
+    return encoding == ENC_WIDE ? cf_wchar_size() : encoding == ENC_UTF16 ? 2u : encoding == ENC_UTF32 ? 4u : 1u;
+}
+
+/* Decodes one UTF-8 sequence of the source. */
+static uint32_t decode_utf8(const char **pp, uint32_t line) {
+    const unsigned char *p = (const unsigned char *)*pp;
+    uint32_t code = *p++;
+    unsigned extra = code < 0x80 ? 0 : (code & 0xE0) == 0xC0 ? 1 : (code & 0xF0) == 0xE0 ? 2 :
+                     (code & 0xF8) == 0xF0 ? 3 : 4;
+    if (extra == 4) cf_die((int)line, "invalid UTF-8 in a wide literal");
+    if (extra) code &= 0x3Fu >> extra;
+    for (unsigned i = 0; i < extra; i++, p++) {
+        if ((*p & 0xC0) != 0x80) cf_die((int)line, "invalid UTF-8 in a wide literal");
+        code = code << 6 | (*p & 0x3Fu);
+    }
+    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+        cf_die((int)line, "invalid UTF-8 in a wide literal");
+    *pp = (const char *)p;
+    return code;
+}
+
+/* The next character of a prefixed literal, as a code point (`*is_unit`
+ * false) or, for \x and octal escapes, as a code unit. */
+static uint32_t wide_character(const char **pp, uint32_t line, bool *is_unit) {
+    const char *p = *pp;
+    *is_unit = false;
+    if (*p != '\\') return decode_utf8(pp, line);
+    p++;
+    if (*p == 'u' || *p == 'U') {
+        *pp = p;
+        return parse_universal_character(pp, line);
+    }
+    *is_unit = *p == 'x' || (*p >= '0' && *p <= '7');
+    uint32_t value = 0;
+    if (*p == 'x') {
+        p++;
+        if (!isxdigit((unsigned char)*p)) cf_die((int)line, "\\x used with no following hex digits");
+        for (; isxdigit((unsigned char)*p); p++) {
+            if (value >> 28) cf_die((int)line, "hex escape sequence out of range");
+            value = value << 4 | hex_digit(*p);
+        }
+        *pp = p;
+        return value;
+    }
+    *pp = p;
+    return (uint32_t)parse_escape(pp, line);
+}
+
+static void check_unit(uint32_t value, uint32_t unit_size, uint32_t line) {
+    if (unit_size < 4 && value >> (8 * unit_size))
+        cf_die((int)line, "escape sequence out of range");
+}
+
+/* Appends `code` as code units of `unit_size` bytes; returns their count. */
+static uint32_t store_code_point(uint32_t code, uint32_t unit_size) {
+    if (unit_size == 4) {
+        cf_store_literal(&code, 4);
+        return 1;
+    }
+    if (code < 0x10000) {
+        uint16_t unit = (uint16_t)code;
+        cf_store_literal(&unit, 2);
+        return 1;
+    }
+    uint16_t pair[2] = { (uint16_t)(0xD800 + ((code - 0x10000) >> 10)), (uint16_t)(0xDC00 + (code & 0x3FF)) };
+    cf_store_literal(pair, 4);
+    return 2;
+}
+
+/* A character literal with an L, u or U prefix, from its opening quote. */
+static int64_t lex_wide_character(const char **pp, uint32_t line, Encoding encoding) {
+    const char *p = *pp + 1;
+    if (*p == '\'' || *p == '\n' || !*p) cf_die((int)line, "empty character literal");
+    bool is_unit;
+    uint32_t value = wide_character(&p, line, &is_unit);
+    uint32_t unit_size = encoding_unit_size(encoding);
+    if (is_unit) check_unit(value, unit_size, line);
+    else if (unit_size == 2 && value > 0xFFFF)
+        cf_die((int)line, "character U+%04X does not fit in a 16-bit character literal", value);
+    if (*p != '\'') cf_die((int)line, "multi-character wide character literals are not supported");
+    *pp = p + 1;
+    uint16_t base = encoding_base(encoding);
+    if (base == TY_I16) return (int16_t)value;
+    if (base == TY_I32) return (int32_t)value;
+    return value;
+}
+
+/* The encoding a sequence of adjacent string literals takes: the prefix of
+ * any of them other than u8. */
+static Encoding string_sequence_encoding(const char *p, uint32_t line) {
+    Encoding result = ENC_NONE;
+    for (;;) {
+        Encoding encoding;
+        p += encoding_prefix(p, &encoding);
+        if (*p != '"') return result;
+        if (encoding != ENC_NONE && encoding != ENC_UTF8) {
+            if (result != ENC_NONE && result != encoding)
+                cf_die((int)line, "concatenation of string literals with different prefixes");
+            result = encoding;
+        }
+        for (p++; *p && *p != '"'; p++)
+            if (*p == '\\' && p[1]) p++;
+        if (*p) p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    }
+}
+
+/* Whether a string literal, prefixed or not, starts at p. */
+static bool string_literal_starts(const char *p) {
+    Encoding encoding;
+    return p[encoding_prefix(p, &encoding)] == '"';
+}
+
+/* Lexes adjacent string literals, one of them L, u or U prefixed, into a
+ * TOK_WSTR. */
+static const char *lex_wide_strings(const char *p, uint32_t *line_io, Encoding encoding) {
+    uint32_t line = *line_io;
+    uint32_t unit_size = encoding_unit_size(encoding);
+    while (g_cf.str_used % unit_size) cf_store_literal("", 1);
+    uint32_t off = g_cf.str_used, units = 0;
+    for (;;) {
+        Encoding piece;
+        p += encoding_prefix(p, &piece);
+        p++;
+        while (*p != '"') {
+            if (!*p) cf_die((int)line, "unterminated string literal");
+            if (*p == '\n') { line++; p++; continue; }
+            if (p[0] == '\\' && p[1] == '\n') { p += 2; line++; continue; }
+            bool is_unit;
+            uint32_t value = wide_character(&p, line, &is_unit);
+            if (is_unit) {
+                check_unit(value, unit_size, line);
+                cf_store_literal(&value, unit_size);
+                units++;
+            } else {
+                units += store_code_point(value, unit_size);
+            }
+        }
+        p++;
+        const char *look = p;
+        uint32_t look_line = line;
+        while (*look == ' ' || *look == '\t' || *look == '\r' || *look == '\n') {
+            if (*look == '\n') look_line++;
+            look++;
+        }
+        if (!string_literal_starts(look)) break;
+        p = look;
+        line = look_line;
+    }
+    if (units > UINT16_MAX) cf_die((int)line, "string literal exceeds %u characters", (unsigned)UINT16_MAX);
+    uint32_t zero = 0;
+    cf_store_literal(&zero, unit_size);
+    emit_tok(TOK_WSTR, (uint16_t)units, line, (int64_t)off | (int64_t)encoding_base(encoding) << 32);
+    *line_io = line;
+    return p;
 }
 
 static void preprocess_source(const char *src, bool use_cli_defines) {
@@ -2221,6 +2408,24 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
             continue;
         }
 
+        /* Prefixed character and string literals */
+        Encoding encoding;
+        size_t prefix = encoding_prefix(p, &encoding);
+        if (prefix && (p[prefix] == '"' || (p[prefix] == '\'' && encoding != ENC_UTF8))) {
+            if (p[prefix] == '\'') {
+                p += prefix;
+                int64_t value = lex_wide_character(&p, line, encoding);
+                emit_tok(TOK_CHAR, (uint16_t)(encoding_base(encoding) + 1), line, value);
+                continue;
+            }
+            Encoding sequence = string_sequence_encoding(p, line);
+            if (sequence != ENC_NONE) {
+                p = lex_wide_strings(p, &line, sequence);
+                continue;
+            }
+            p += prefix;
+        }
+
         /* Identifiers & Keywords */
         if (is_ident_start(*p)) {
             const char *st = p;
@@ -2346,12 +2551,18 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 cf_die((int)line, "unterminated character literal");
             }
             p++;
+            if (!cf_char_is_unsigned()) val = (signed char)val;
             emit_tok(TOK_CHAR, 1, line, (int64_t)val);
             continue;
         }
 
         /* String literal (automatically concatenates adjacent "..." "...") */
         if (*p == '"') {
+            Encoding sequence = string_sequence_encoding(p, line);
+            if (sequence != ENC_NONE) {
+                p = lex_wide_strings(p, &line, sequence);
+                continue;
+            }
             uint32_t off = g_cf.str_used;
             uint32_t lit_len = 0;
             while (*p == '"') {
@@ -2384,8 +2595,9 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                     if (*look == '\n') look_line++;
                     look++;
                 }
-                if (*look == '"') {
-                    p = look;
+                if (string_literal_starts(look)) {
+                    Encoding piece;
+                    p = look + encoding_prefix(look, &piece);
                     line = look_line;
                 }
             }
