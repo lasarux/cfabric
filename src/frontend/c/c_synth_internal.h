@@ -130,18 +130,19 @@ static inline CType make_type(uint16_t base) {
 }
 
 /* The target's binary128 or x87 format where the host has it; elsewhere
- * double, marked where the host's is x87's so that it stays out of the ABI. */
+ * double, marked where the target's format is another so that it stays out
+ * of the ABI. */
 static inline CType long_double_type(void) {
     if (cf_uses_quad()) return make_type(TY_F128);
     CType t = make_type(TY_F64);
-    t.x87_long_double = cf_long_double_is_x87();
+    t.unsupported_long_double = cf_long_double_unsupported();
     return t;
 }
 
-static inline void reject_x87_long_double(CType t, const char *construct) {
-    if (t.x87_long_double)
-        cf_die((int)cur_line(), "long double %s is not supported: this target's long double is x87's 80-bit format",
-               construct);
+static inline void reject_unsupported_long_double(CType t, const char *construct) {
+    if (t.unsupported_long_double)
+        cf_die((int)cur_line(), "long double %s is not supported: this target's long double is %s",
+               construct, cf_unsupported_long_double_format());
 }
 
 static inline bool atomic_object(CType type) {

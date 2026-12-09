@@ -60,7 +60,14 @@
 #define CF_ABI_DARWIN 0
 #endif
 
-#if defined(__linux__) && defined(__aarch64__) && __LDBL_MANT_DIG__ == 113
+/* The host's long double, by significand width: 64 for x87's 80-bit
+ * format, 113 for IEEE binary128.  A build may define it to stand in for
+ * a host that it does not run on. */
+#ifndef CF_HOST_LDBL_MANT_DIG
+#define CF_HOST_LDBL_MANT_DIG LDBL_MANT_DIG
+#endif
+
+#if defined(__linux__) && defined(__aarch64__) && CF_HOST_LDBL_MANT_DIG == 113
 #define CF_NATIVE_ARM_QUAD 1
 #else
 #define CF_NATIVE_ARM_QUAD 0
@@ -69,17 +76,25 @@
 /* x86-64 SysV `long double` is x87 80-bit extended precision, stored in 16
  * bytes.  The host's strtold supplies the bytes for literals, so this is only
  * sound when the host itself is x86-64. */
-#if defined(__x86_64__) && !defined(_WIN32) && __LDBL_MANT_DIG__ == 64
+#if defined(__x86_64__) && !defined(_WIN32) && CF_HOST_LDBL_MANT_DIG == 64
 #define CF_NATIVE_X87_QUAD 1
 #else
 #define CF_NATIVE_X87_QUAD 0
 #endif
 
 /* The host's long double is x87's 80-bit format: x86-64 SysV, and MinGW. */
-#if LDBL_MANT_DIG == 64
+#if CF_HOST_LDBL_MANT_DIG == 64
 #define CF_HOST_X87_LONG_DOUBLE 1
 #else
 #define CF_HOST_X87_LONG_DOUBLE 0
+#endif
+
+/* The host is x86-64 with IEEE binary128 long double, as Android has it,
+ * which code generation for x86-64 does not have. */
+#if defined(__x86_64__) && CF_HOST_LDBL_MANT_DIG == 113
+#define CF_HOST_X64_BINARY128 1
+#else
+#define CF_HOST_X64_BINARY128 0
 #endif
 
 /* The host compiler is MinGW's, whose C types follow GCC's rules on Windows
@@ -91,7 +106,7 @@
 #endif
 
 #define TOKEN_FLOAT128 2
-#define TOKEN_FLOAT_X87 3
+#define TOKEN_FLOAT_LONG_DOUBLE 3
 #define ARG_QUAD 0x80u
 /* OP_ARG.next: a named argument that goes in the integer registers even if
  * it is floating point (a variadic callee on Windows arm64).  Variadic
@@ -611,7 +626,7 @@ typedef struct {
     uint16_t fn_sig;      /* 0 = ordinary type, otherwise function signature index + 1 */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
     uint8_t  is_array:1;  /* 1 if array type (decays to pointer in rvalue) */
-    uint8_t  x87_long_double:1; /* long double computed as double, its x87 format being unsupported */
+    uint8_t  unsupported_long_double:1; /* long double computed as double, its own format being unsupported */
     uint8_t  :2;
     uint8_t  ptr_to_arr:4;/* Pointer layers outside the array shape */
     uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
@@ -1106,11 +1121,18 @@ static inline bool cf_uses_quad(void) {
     return false;
 }
 
-/* Whether long double is x87's 80-bit format but computed as double, which
- * keeps it out of the ABI: on x86-64 without native x87 support (see
+/* Whether long double has a format that code generation does not have,
+ * x87's 80-bit format or binary128, and is computed as double, which keeps
+ * it out of the ABI: on x86-64 without native x87 support (see
  * CF_NATIVE_X87_QUAD), except where Windows hosts use MSVC's format. */
-static inline bool cf_long_double_is_x87(void) {
+static inline bool cf_long_double_unsupported(void) {
     return g_cf.target_arch == ARCH_X64 && !cf_uses_quad() && (!cf_target_windows() || CF_HOST_X87_LONG_DOUBLE);
+}
+
+/* That format, as diagnostics name it: the host's, where the host is
+ * x86-64, and otherwise that of x86-64 SysV. */
+static inline const char *cf_unsupported_long_double_format(void) {
+    return CF_HOST_X64_BINARY128 ? "IEEE binary128" : "x87's 80-bit format";
 }
 
 static inline bool cf_uses_arm_quad(void) {

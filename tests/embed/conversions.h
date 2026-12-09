@@ -13,7 +13,22 @@
 #include <float.h>
 #include <string.h>
 
-#if !defined(__CFABRIC__) && LDBL_MANT_DIG == 64 && defined(_WIN32)
+/* The library's view of the host's long double; see cfabric_ir.h. */
+#ifdef CF_HOST_LDBL_MANT_DIG
+#define CONV_HOST_LDBL_MANT_DIG CF_HOST_LDBL_MANT_DIG
+#else
+#define CONV_HOST_LDBL_MANT_DIG LDBL_MANT_DIG
+#endif
+
+/* Where the image computes long double as double: x87's format on
+ * Windows, and binary128 on x86-64. */
+#if (CONV_HOST_LDBL_MANT_DIG == 64 && defined(_WIN32)) || (CONV_HOST_LDBL_MANT_DIG == 113 && defined(__x86_64__))
+#define CONV_LONG_DOUBLE_UNSUPPORTED 1
+#else
+#define CONV_LONG_DOUBLE_UNSUPPORTED 0
+#endif
+
+#if !defined(__CFABRIC__) && CONV_LONG_DOUBLE_UNSUPPORTED
 #define CONV_LD double
 #else
 #define CONV_LD long double

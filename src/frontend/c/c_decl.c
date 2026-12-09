@@ -518,7 +518,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                                                                     : "function type alias is only allowed in a function declaration");
         return g_cf.fn_sigs[ret_ty.fn_sig - 1];
     }
-    reject_x87_long_double(ret_ty, "return value");
+    reject_unsupported_long_double(ret_ty, "return value");
     expect_tok(TOK_LPAREN, "'(' before parameters");
     FnSig sig = {.ret_type = ret_ty};
     CType params[MAX_CALL_ARGS];
@@ -560,7 +560,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                                CF_STR_FMT(name));
             }
             if (names) names[sig.num_params] = name;
-            reject_x87_long_double(pt, "parameter");
+            reject_unsupported_long_double(pt, "parameter");
             params[sig.num_params++] = pt;
             if (peek_kind() != TOK_COMMA) break;
             cf_token_pos++;
@@ -723,7 +723,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                 flexible = peek_kind() == TOK_LBRACK && g_cf.tokens[cf_token_pos + 1].kind == TOK_RBRACK;
                 cf_parse_array_dimensions(&ft, false);
             }
-            if (!ft.ptr_depth) reject_x87_long_double(ft, "struct or union member");
+            if (!ft.ptr_depth) reject_unsupported_long_double(ft, "struct or union member");
             uint8_t bit_size = 0;
             if (peek_kind() == TOK_COLON) {
                 cf_token_pos++;

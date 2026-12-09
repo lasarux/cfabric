@@ -1480,11 +1480,20 @@ static void test_wide(void) {
 
 /* ---- long double --------------------------------------------------------------- */
 
-#if LDBL_MANT_DIG == 64 && defined(_WIN32)
+#if CONV_LONG_DOUBLE_UNSUPPORTED
+
+#if CONV_HOST_LDBL_MANT_DIG == 113
+#define UNSUPPORTED_LONG_DOUBLE "IEEE binary128"
+#else
+#define UNSUPPORTED_LONG_DOUBLE "x87's 80-bit format"
+#endif
+
+#define resolve_conversions resolve
 
 static void test_long_double(void) {
     static const char *const rejected[][2] = {
-        { "long double f(void) { return 1; }\n", "long double return value" },
+        { "long double f(void) { return 1; }\n",
+          "long double return value is not supported: this target's long double is " UNSUPPORTED_LONG_DOUBLE },
         { "double f(long double x) { return (double)x; }\n", "long double parameter" },
         { "typedef long double ld;\nextern void f(ld *p);\n", "long double parameter" },
         { "typedef long double (*fn)(int);\n", "long double return value" },
@@ -1580,6 +1589,8 @@ static void *resolve_long_double(const char *name, void *user_data) {
         if (!strcmp(s_long_double_symbols[i].name, name)) return s_long_double_symbols[i].address;
     return resolve(name, user_data);
 }
+
+#define resolve_conversions resolve_long_double
 
 static const char s_long_double[] =
     "#include <stdarg.h>\n"
@@ -1762,9 +1773,7 @@ static void check_conversion(const Mapped *m, const char *name, const void *src,
 
 static void test_conversions(void) {
     Mapped m;
-#if LDBL_MANT_DIG == 113
-    s_resolve = resolve_long_double;
-#endif
+    s_resolve = resolve_conversions;
     int loaded = load(s_conversions, &m);
     s_resolve = resolve;
     if (loaded != 0) {
