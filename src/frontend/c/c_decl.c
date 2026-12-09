@@ -866,8 +866,10 @@ void cf_parse_static_assert(void) {
 
 /* The type an enum takes: MSVC always makes it int; GCC and Clang the first
  * of unsigned int, int, unsigned long and long that holds its values. */
+/* MSVC makes every enum int; GCC and Clang, also MinGW's, take unsigned int
+ * where no enumerator is negative, and wider types where needed. */
 static CType enum_type(int64_t min, int64_t max) {
-    if (cf_target_windows()) return make_type(TY_I32);
+    if (cf_target_windows() && !CF_HOST_MINGW) return make_type(TY_I32);
     if (min >= 0) return make_type(max <= (int64_t)UINT32_MAX ? TY_U32 : TY_U64);
     return make_type(min >= INT32_MIN && max <= INT32_MAX ? TY_I32 : TY_I64);
 }

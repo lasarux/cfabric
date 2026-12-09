@@ -1086,6 +1086,7 @@ static void *resolve_types(const char *name, void *user_data) {
     X(ENUM_NEGATIVE_SIGNED, (enum types_negative)-1 < 0) \
     X(ENUM_HIGH_SIZE, sizeof(enum types_high)) \
     X(ENUM_HIGH_SIGNED, (enum types_high)-1 < 0) \
+    X(LONG_LONG_SIZE, sizeof(long long)) \
     X(ALIGN_LONG_LONG, offsetof(struct { char c; long long v; }, v)) \
     X(ALIGN_DOUBLE, offsetof(struct { char c; double v; }, v)) \
     X(VA_LIST_SIZE, sizeof(va_list)) \
@@ -1148,7 +1149,8 @@ static const char s_types[] =
     "ROUNDTRIP(bits, struct types_bits)\n"
     "ROUNDTRIP(more, struct types_more_bits)\n"
     "ROUNDTRIP(layout, struct types_layout)\n"
-    "int plain_bit_field_signed(void) { struct { int x : 3; } s; memset(&s, 0xFF, sizeof(s)); return s.x < 0; }\n";
+    "int plain_bit_field_signed(void) { struct { int x : 3; } s; memset(&s, 0xFF, sizeof(s)); return s.x < 0; }\n"
+    "int enum_runtime_signed(void) { volatile enum types_small e = (enum types_small)-1; return e < 0; }\n";
 
 static long long (*s_img_va_pointer_sum)(int n, va_list *ap);
 
@@ -1196,13 +1198,6 @@ static void test_types(void) {
     defines[n].value = values[n]; \
     n++;
     HOST_TYPE_PROPERTIES(TYPE_PROPERTY_DEFINE)
-#ifdef __MINGW32__
-    /* GCC makes an enum with no negative values unsigned, also on Windows,
-     * where MSVC, whose ABI images follow, makes every enum int. */
-    for (int i = 0; i < COUNT; i++)
-        if (!strcmp(names[i], "HOST_ENUM_SMALL_SIGNED") || !strcmp(names[i], "HOST_ENUM_HIGH_SIGNED"))
-            strcpy(values[i], "1");
-#endif
     CfImageOptions options = {
         .defines = defines, .define_count = COUNT,
         .include_dirs = (const char *const[]){ "" }, .include_dir_count = 1,
@@ -1259,6 +1254,8 @@ static void test_types(void) {
     struct { int x : 3; } plain;
     memset(&plain, 0xFF, sizeof(plain));
     CHECK_EQ_INT(SYM(&m, int (*)(void), "plain_bit_field_signed")(), plain.x < 0);
+    volatile enum types_small minus_one = (enum types_small)-1;
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "enum_runtime_signed")(), minus_one < 0);
     unload(&m);
 }
 

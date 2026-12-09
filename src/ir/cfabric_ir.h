@@ -82,6 +82,14 @@
 #define CF_HOST_X87_LONG_DOUBLE 0
 #endif
 
+/* The host compiler is MinGW's, whose C types follow GCC's rules on Windows
+ * where they are implementation-defined, rather than MSVC's. */
+#ifdef __MINGW32__
+#define CF_HOST_MINGW 1
+#else
+#define CF_HOST_MINGW 0
+#endif
+
 #define TOKEN_FLOAT128 2
 #define TOKEN_FLOAT_X87 3
 #define ARG_QUAD 0x80u
