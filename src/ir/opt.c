@@ -7473,7 +7473,7 @@ static void pass_cfg_peephole(IPCore *core) {
 
     /* Thread jump-to-jump trampolines: if OP_LABEL L1 is immediately followed
      * by OP_JMP L2, rewrite branches/jumps targeting L1 to target L2 directly. */
-    uint32_t lbl_jmp[MAX_LABELS];
+    static uint32_t lbl_jmp[MAX_LABELS];
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) lbl_jmp[n->imm] = UINT32_MAX;
@@ -7503,7 +7503,7 @@ static void pass_cfg_peephole(IPCore *core) {
         }
     }
     /* Drop unreferenced labels so dead trampoline blocks are pruned below */
-    uint8_t lbl_ref[MAX_LABELS];
+    static uint8_t lbl_ref[MAX_LABELS];
     memset(lbl_ref, 0, g_cf.label_count * sizeof(*lbl_ref));
     bool has_indirect_br = false;
     for (uint32_t i = start; i < end; i++) {
