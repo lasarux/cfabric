@@ -265,8 +265,64 @@ static void parse_nonnull(DeclAttributes *attrs) {
     expect_tok(TOK_RPAREN, "')' after nonnull arguments");
 }
 
+static void skip_attribute_arguments(void) {
+    if (peek_kind() != TOK_LPAREN) return;
+    unsigned depth = 1;
+    cf_token_pos++;
+    while (depth) {
+        uint16_t k = peek_kind();
+        if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated attribute arguments");
+        if (k == TOK_LPAREN) depth++;
+        else if (k == TOK_RPAREN) depth--;
+        cf_token_pos++;
+    }
+}
+
+static bool is_ignored_declspec(CfStr name) {
+    static const char *const ignored[] = {
+        "dllexport", "noreturn", "nothrow", "restrict", "noalias", "selectany", "deprecated",
+        "allocator", "novtable", "safebuffers", "no_sanitize_address", "empty_bases", "spectre",
+    };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++)
+        if (cf_str_eq(name, cf_str_cstr(ignored[i]))) return true;
+    return false;
+}
+
+/* MSVC's __declspec(a b(...), c): space- or comma-separated attributes. */
+static void parse_declspec(DeclAttributes *attrs) {
+    cf_token_pos++;
+    expect_tok(TOK_LPAREN, "'(' after __declspec");
+    while (peek_kind() != TOK_RPAREN) {
+        const Token *attribute = cur_tok();
+        if (attribute->kind != TOK_IDENT &&
+            (attribute->kind < TOK_KW_VOID || attribute->kind > TOK_KW_NULL))
+            cf_die((int)attribute->line, "expected __declspec attribute name");
+        CfStr name = tok_name(attribute);
+        cf_token_pos++;
+        if (cf_str_eq(name, CF_STR_LIT("align"))) {
+            if (!attrs) cf_die((int)attribute->line, "__declspec(align) is not allowed here");
+            parse_alignment_spec(attrs, false);
+            attrs->declspec_alignment = attrs->alignment;
+        } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
+            if (attrs) attrs->no_inline = true;
+        } else if (cf_str_eq(name, CF_STR_LIT("dllimport"))) {
+            if (attrs) attrs->dll_import = true;
+        } else if (is_ignored_declspec(name)) {
+            skip_attribute_arguments();
+        } else {
+            cf_die((int)attribute->line, "unsupported __declspec attribute '%.*s'", CF_STR_FMT(name));
+        }
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
+    }
+    expect_tok(TOK_RPAREN, "')' after __declspec");
+}
+
 void cf_parse_gnu_attributes(DeclAttributes *attrs) {
     do {
+        if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__declspec"))) {
+            parse_declspec(attrs);
+            continue;
+        }
         cf_token_pos++;
         expect_tok(TOK_LPAREN, "'(' after __attribute__");
         expect_tok(TOK_LPAREN, "'(' before attribute list");
@@ -290,6 +346,8 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                 if (attrs) attrs->weak = true;
             } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
                 if (attrs) attrs->no_inline = true;
+            } else if (cf_str_eq(name, CF_STR_LIT("dllimport"))) {
+                if (attrs) attrs->dll_import = true;
             } else if (cf_str_eq(name, CF_STR_LIT("nonnull")) && attrs) {
                 parse_nonnull(attrs);
             } else if (cf_str_eq(name, CF_STR_LIT("returns_nonnull")) && attrs &&
@@ -303,6 +361,7 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                       cf_str_eq(name, CF_STR_LIT("nonnull")) ||
                       cf_str_eq(name, CF_STR_LIT("returns_nonnull")) ||
                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
+                      cf_str_eq(name, CF_STR_LIT("dllexport")) ||
                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
                       cf_str_eq(name, CF_STR_LIT("pure")))) {
@@ -310,17 +369,7 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                     fprintf(stderr, "cfabric: line %u: warning: ignoring unsupported declaration attribute '%.*s'\n",
                             attribute->line, CF_STR_FMT(name));
                 }
-                if (peek_kind() == TOK_LPAREN) {
-                    unsigned depth = 1;
-                    cf_token_pos++;
-                    while (depth) {
-                        uint16_t k = peek_kind();
-                        if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated attribute arguments");
-                        if (k == TOK_LPAREN) depth++;
-                        else if (k == TOK_RPAREN) depth--;
-                        cf_token_pos++;
-                    }
-                }
+                skip_attribute_arguments();
             }
             if (peek_kind() != TOK_COMMA) break;
             cf_token_pos++;
@@ -824,6 +873,8 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
 
     for (;;) {
         parse_attributes(attrs);
+        /* MSVC: a dllimport object declaration is not a definition. */
+        if (attrs && attrs->dll_import && out_is_extern) *out_is_extern = true;
         uint16_t k = peek_kind();
         if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
             if (k == TOK_KW_VOLATILE) is_volatile = true;
@@ -898,6 +949,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             bool is_union = (k == TOK_KW_UNION);
             cf_token_pos++;
             DeclAttributes record = {0};
+            if (attrs) record.alignment = attrs->declspec_alignment;
             parse_attributes(&record);
             char anon_name[48];
             CfStr sname;

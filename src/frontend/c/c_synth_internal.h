@@ -11,11 +11,13 @@ typedef enum {
 
 typedef struct {
     uint8_t alignment;
+    uint8_t declspec_alignment;  /* MSVC: also aligns a struct defined after it */
     uint8_t visibility;
     bool packed;
     bool no_inline;
     bool weak;
     bool thread_local;
+    bool dll_import;
     bool nonnull_all;
     FnNullability nullability;
 } DeclAttributes;
@@ -142,9 +144,12 @@ static inline CType addr_of_type(CType t) {
     return t;
 }
 
+/* GNU __attribute__ or MSVC __declspec. */
 static inline bool is_attribute(const Token *tok) {
     if (tok->kind != TOK_IDENT) return false;
     switch (tok->len) {
+    case sizeof("__declspec") - 1:
+        return memcmp(tok_text(tok).ptr, "__declspec", sizeof("__declspec") - 1) == 0;
     case sizeof("__attribute__") - 1:
         return memcmp(tok_text(tok).ptr, "__attribute__", sizeof("__attribute__") - 1) == 0;
     case sizeof("__attribute") - 1:

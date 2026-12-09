@@ -1801,6 +1801,78 @@ static void test_declarators(void) {
     expect_declarator_error("int a, (*g(int))(int);", "declaration of its own");
 }
 
+/* ---- MSVC declaration syntax ---------------------------------------------------- */
+
+static const char s_msvc[] =
+    "__declspec(dllimport) int host_value;\n"
+    "int __declspec(dllimport) host_mul(int a, int b);\n"
+    "__declspec(dllimport) extern int host_sum(int n, ...);\n"
+    "__declspec(dllexport) int ds_one(void) { return 1; }\n"
+    "int __declspec(dllexport) ds_two(void) { return 2; }\n"
+    "__declspec(dllexport) __declspec(noinline) static int ds_triple(int x) { return x * 3; }\n"
+    "__declspec(noinline nothrow) int ds_three(void) { return ds_triple(1); }\n"
+    "__declspec(dllexport, noinline) int ds_four(void) { return 4; }\n"
+    "__declspec(deprecated(\"old\")) __declspec(selectany) int ds_data = 5;\n"
+    "__declspec(noreturn) void ds_abort(void);\n"
+    "__declspec(restrict) void *ds_alloc(void);\n"
+    "__declspec(noalias) int ds_five(void) { return 5; }\n"
+    "__attribute__((dllimport)) int host_value;\n"
+    "__attribute__((dllexport)) int ds_six(void) { return 6; }\n"
+    "__declspec(align(16)) static char ds_c1, ds_c2;\n"
+    "static char __declspec(align(16)) ds_c3;\n"
+    "struct __declspec(align(16)) DsTagged { char c; };\n"
+    "typedef struct __declspec(align(8)) { char c; } DsTypedef;\n"
+    "__declspec(align(16)) struct DsLeading { char c; };\n"
+    "int ds_alignment(void) {\n"
+    "  __declspec(align(16)) char local = 1;\n"
+    "  return (int)((unsigned long long)&ds_c2 % 16 + (unsigned long long)&ds_c3 % 16 +\n"
+    "               (unsigned long long)&local % 16 + _Alignof(struct DsTagged) +\n"
+    "               _Alignof(DsTypedef) * 100 + _Alignof(struct DsLeading) * 1000) + local - 1;\n"
+    "}\n"
+    "int ds_imports(int v) { return host_mul(v, host_value) + host_sum(2, 30, 40); }\n"
+    "#ifdef _WIN32\n"
+    "typedef void (__cdecl * DsFn)(void);\n"
+    "typedef unsigned __int64 DsU64;\n"
+    "int __stdcall ds_inc(int x) { return x + 1; }\n"
+    "int (__stdcall * ds_cb)(int) = ds_inc;\n"
+    "static __forceinline int ds_twice(int x) { return x * 2; }\n"
+    "__inline int _stdcall ds_four_again(void) { return 4; }\n"
+    "int __fastcall ds_keywords(void) {\n"
+    "  __int8 a = -1; __int16 b = 2; __int32 c = 3; DsU64 d = ~0ull;\n"
+    "  int * __ptr64 p = &c; int __unaligned * q = &c; __w64 int w = 1;\n"
+    "  int (__vectorcall * f)(int) = ds_inc; int (_cdecl * g)(int) = ds_inc;\n"
+    "  int (__thiscall * h)(int) = ds_inc; int (__clrcall * i)(int) = ds_inc;\n"
+    "  DsFn none = 0; (void)none;\n"
+    "  if (sizeof(a) + sizeof(b) + sizeof(c) + sizeof(d) != 15 || a >= 0 || d >> 63 != 1) return -1;\n"
+    "  return ds_cb(*p) + ds_twice(*q) + f(0) + g(0) + h(0) + i(0) + w + ds_four_again() + b;\n"
+    "}\n"
+    "#endif\n";
+
+static void test_msvc(void) {
+    Mapped m;
+    if (load(s_msvc, &m) != 0) {
+        CHECK(!"msvc image loads");
+    } else {
+        host_value = 7;
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "ds_imports")(3), 21 + 70);
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "ds_one")() + SYM(&m, int (*)(void), "ds_two")() +
+                     SYM(&m, int (*)(void), "ds_three")() + SYM(&m, int (*)(void), "ds_four")() +
+                     SYM(&m, int (*)(void), "ds_five")() + SYM(&m, int (*)(void), "ds_six")(), 21);
+        CHECK_EQ_INT(*SYM(&m, int *, "ds_data"), 5);
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "ds_alignment")(), 16 + 800 + 16000);
+        CHECK(cf_image_find_symbol(m.image, "host_value") == NULL);
+#ifdef _WIN32
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "ds_keywords")(), 4 + 6 + 4 + 1 + 4 + 2);
+#endif
+        unload(&m);
+    }
+    expect_declarator_error("__declspec(thread) int t;", "unsupported __declspec attribute 'thread'");
+    expect_declarator_error("__declspec(naked) void f(void) {}", "unsupported __declspec attribute 'naked'");
+    expect_declarator_error("int * __declspec(align(8)) p;", "__declspec(align) is not allowed here");
+    expect_declarator_error("__declspec(align(3)) int x;", "alignment must be a power of two");
+    expect_declarator_error("__declspec(dllexport int f(void);", "unsupported __declspec attribute 'int'");
+}
+
 static void test_source_name(void) {
     expect_error_at("#include \"three.h\"\n#include <stdio.h>\nint ok(void) { return ONE; }\n"
                     "int bad(void) { return undeclared_thing; }\n",
@@ -2302,6 +2374,8 @@ int main(int argc, char **argv) {
     test_errors();
     printf("declarators\n");
     test_declarators();
+    printf("msvc\n");
+    test_msvc();
     printf("source name\n");
     test_source_name();
     printf("limits\n");

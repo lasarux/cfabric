@@ -2076,6 +2076,19 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
         DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
         DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        /* MSVC keywords: one calling convention on x64 and arm64, and
+         * qualifiers with no effect there. */
+        static const char *const no_ops[] = {
+            "__cdecl", "__stdcall", "__fastcall", "__vectorcall", "__thiscall", "__clrcall",
+            "_cdecl", "_stdcall", "_fastcall", "__ptr32", "__ptr64", "__unaligned", "__w64",
+        };
+        for (size_t i = 0; i < sizeof(no_ops) / sizeof(no_ops[0]); i++)
+            cf_pp_define_macro(cf_str_cstr(no_ops[i]), CF_STR_LIT(""), NULL, -1, false, true);
+        DEFINE_MACRO("__forceinline", "__inline");
+        DEFINE_MACRO("__int8", "char");
+        DEFINE_MACRO("__int16", "short");
+        DEFINE_MACRO("__int32", "int");
+        DEFINE_MACRO("__int64", "long long");
     }
     DEFINE_MACRO("__LINE__", "__LINE__");
 
