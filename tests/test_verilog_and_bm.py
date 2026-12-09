@@ -300,6 +300,19 @@ def test_bare_metal_x86():
             return (ok + (int)(m & 1)) & 0x7f;
         }
         """, 1),
+        ("""
+        /* signed 64-bit division: the quotient takes the dividend's sign and
+         * the remainder keeps the dividend's sign, as C requires. */
+        int kmain(void) {
+            long long a = -100ll, b = 7ll;
+            long long q = a / b;          /* -14 */
+            long long r = a % b;          /* -2  */
+            long long p = 100ll / -7ll;   /* -14 */
+            long long s = -100ll / -7ll;  /*  14 */
+            int ok = q == -14ll && r == -2ll && p == -14ll && s == 14ll;
+            return ok;
+        }
+        """, 1),
     )
     qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:

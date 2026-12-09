@@ -2000,17 +2000,18 @@ static ExprVal wide_binary(uint16_t op, ExprVal lhs, ExprVal rhs) {
             neg_a = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, wide_ld(a, 4),
                               emit_const_int(0), WIRE_NONE, 0);
             emit_node(OP_BRZ, 0, 0, neg_a, WIRE_NONE, WIRE_NONE, (int32_t)la);
+            /* Negate as 0 - a: `a - 0` would be a no-op. */
             emit_object_copy(wide_addr(ua),
-                             wide_binary(TOK_MINUS, (ExprVal){a, make_type(TY_I64)},
-                                         (ExprVal){wide_from_const(0), make_type(TY_I64)}).wire,
+                             wide_binary(TOK_MINUS, (ExprVal){wide_from_const(0), make_type(TY_I64)},
+                                         (ExprVal){a, make_type(TY_I64)}).wire,
                              8, 0, 0);
             emit_label(la);
             neg_b = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, wide_ld(b, 4),
                               emit_const_int(0), WIRE_NONE, 0);
             emit_node(OP_BRZ, 0, 0, neg_b, WIRE_NONE, WIRE_NONE, (int32_t)lb);
             emit_object_copy(wide_addr(ub),
-                             wide_binary(TOK_MINUS, (ExprVal){b, make_type(TY_I64)},
-                                         (ExprVal){wide_from_const(0), make_type(TY_I64)}).wire,
+                             wide_binary(TOK_MINUS, (ExprVal){wide_from_const(0), make_type(TY_I64)},
+                                         (ExprVal){b, make_type(TY_I64)}).wire,
                              8, 0, 0);
             emit_label(lb);
         }
@@ -2024,8 +2025,8 @@ static ExprVal wide_binary(uint16_t op, ExprVal lhs, ExprVal rhs) {
             uint32_t done = alloc_label();
             emit_node(OP_BRZ, 0, 0, neg, WIRE_NONE, WIRE_NONE, (int32_t)done);
             emit_object_copy(wide_addr(res),
-                             wide_binary(TOK_MINUS, (ExprVal){res, make_type(TY_I64)},
-                                         (ExprVal){wide_from_const(0), make_type(TY_I64)}).wire,
+                             wide_binary(TOK_MINUS, (ExprVal){wide_from_const(0), make_type(TY_I64)},
+                                         (ExprVal){res, make_type(TY_I64)}).wire,
                              8, 0, 0);
             emit_label(done);
         }
