@@ -116,7 +116,7 @@ if get_option('tests').allowed() and not meson.is_subproject()
   test_image = executable('test-image', 'tests/embed/test_image.c',
     include_directories: include_directories('include', 'tests/embed'),
     link_with: [cfabric, narrow_host],
-    dependencies: [dependency('threads')],
+    dependencies: [dependency('threads'), libm],
   )
   test('image', test_image, args: [meson.current_source_dir() / 'tests/embed'], timeout: 120)
 endif

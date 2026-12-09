@@ -19,6 +19,12 @@
  * embedder's stack budget; image.c. */
 void cf_embed_check_stack(void);
 
+/* x86-64 extensions beyond SSE2 that generated code may use: those of the
+ * compiling CPU, unless the embedder asked for the baseline; image.c. */
+#define CF_EMBED_X64_POPCNT 1u
+#define CF_EMBED_X64_SSE41  2u
+unsigned cf_embed_x64_features(void);
+
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>

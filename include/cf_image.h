@@ -59,6 +59,13 @@ typedef struct {
     const char *value;        /* NULL defines the macro as 1 */
 } CfImageDefine;
 
+typedef enum {
+    /* x86-64: use only the instruction set extensions every x86-64 CPU has
+     * (up to SSE2).  By default the code may use POPCNT and SSE4.1 where the
+     * CPU that compiles it has them, so it is meant to run on that machine. */
+    CF_IMAGE_COMPILE_BASELINE_ISA = 1 << 0
+} CfImageCompileFlags;
+
 typedef struct {
     /* Macros defined before the source is read. */
     const CfImageDefine *defines;
@@ -82,6 +89,9 @@ typedef struct {
      * least 256 KiB; 0 selects 512 KiB.  Source that nests too deeply for it
      * is rejected with an error instead of overflowing the stack. */
     size_t               stack_size;
+
+    /* CfImageCompileFlags. */
+    unsigned             flags;
 } CfImageOptions;
 
 typedef enum {

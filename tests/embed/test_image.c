@@ -7,6 +7,7 @@
 #include "cf_image.h"
 #include "narrow.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -792,6 +793,106 @@ static void test_narrow(void) {
     unload(&m);
 }
 
+/* ---- Instruction set baseline ------------------------------------------------------ */
+
+static const char s_isa[] =
+    "#include <math.h>\n"
+    "int popc(unsigned long long x) { return __builtin_popcountll(x); }\n"
+    "double fl(double x) { return floor(x); }\n"
+    "float flf(float x) { return floorf(x); }\n"
+    "void vmul(int *d, const int *s) { for (int i = 0; i < 64; i++) d[i] *= s[i]; }\n"
+    "void vmin(int *d, const int *s) { for (int i = 0; i < 64; i++) if (s[i] < d[i]) d[i] = s[i]; }\n"
+    "void vmax(int *d, const int *s) { for (int i = 0; i < 64; i++) if (s[i] > d[i]) d[i] = s[i]; }\n";
+
+#if defined(__x86_64__)
+/* Counts the x86-64 encodings past SSE2 that the backend can emit. */
+static int count_extensions(const Mapped *m) {
+    CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
+    cf_image_get_segments(m->image, segments);
+    const uint8_t *p = m->exec + segments[CF_IMAGE_SEGMENT_TEXT].offset;
+    size_t n = segments[CF_IMAGE_SEGMENT_TEXT].size;
+    int count = 0;
+    for (size_t i = 0; i + 4 < n; i++) {
+        size_t j = i + ((p[i + 1] & 0xF0) == 0x40 ? 2 : 1);
+        if (p[i] == 0xF3 && p[j] == 0x0F && p[j + 1] == 0xB8) count++;                       /* popcnt */
+        if (p[i] == 0x66 && p[j] == 0x0F && p[j + 1] == 0x3A && (p[j + 2] == 0x0A || p[j + 2] == 0x0B))
+            count++;                                                                         /* roundss/sd */
+        if (p[i] == 0x66 && p[j] == 0x0F && p[j + 1] == 0x38 &&
+            (p[j + 2] == 0x40 || p[j + 2] == 0x39 || p[j + 2] == 0x3D))
+            count++;                                                                         /* pmulld/pminsd/pmaxsd */
+    }
+    return count;
+}
+#endif
+
+static int load_with_flags(const char *source, unsigned flags, Mapped *out) {
+    CfImageOptions options = { .page_size = page_size() > 16384 ? page_size() : 16384, .flags = flags };
+    char *error = NULL;
+    CfImage *image = cf_image_compile(source, &options, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        return -1;
+    }
+    if (map_image(image, out) != 0) {
+        cf_image_free(image);
+        return -1;
+    }
+    return 0;
+}
+
+static void check_isa_results(const Mapped *m) {
+    static const unsigned long long words[] = { 0, 1, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL,
+                                                0x0123456789ABCDEFULL, 0xF0F0F0F00F0F0F0FULL };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        CHECK_EQ_INT(SYM(m, int (*)(unsigned long long), "popc")(words[i]), __builtin_popcountll(words[i]));
+    static const double values[] = { 0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.5e15, -2.5e15 + 0.5,
+                                     4503599627370495.5, -4503599627370495.5, 9007199254740993.0, 1e300,
+                                     -1e300, 1e-300, -1e-300, 123456.75, -123456.75 };
+    double (*fl)(double) = SYM(m, double (*)(double), "fl");
+    float (*flf)(float) = SYM(m, float (*)(float), "flf");
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        double want = floor(values[i]), got = fl(values[i]);
+        check(got == want && signbit(got) == signbit(want), "floor", __LINE__);
+        float wantf = floorf((float)values[i]), gotf = flf((float)values[i]);
+        check(gotf == wantf && signbit(gotf) == signbit(wantf), "floorf", __LINE__);
+    }
+    check(isinf(fl(INFINITY)) && isinf(fl(-INFINITY)) && fl(-INFINITY) < 0 && isnan(fl(NAN)), "floor inf/nan",
+          __LINE__);
+    check(isinf(flf(INFINITY)) && isnan(flf(NAN)) && flf(8388607.5f) == 8388607.0f &&
+          flf(-8388607.5f) == -8388608.0f, "floorf edges", __LINE__);
+    int d[64], s[64], want[64];
+    for (int op = 0; op < 3; op++) {
+        for (int i = 0; i < 64; i++) {
+            d[i] = (i * 7919) % 1000 - 500 + (i == 3 ? -2147483647 : 0);
+            s[i] = (i * 104729) % 997 - 400 + (i == 5 ? 2147483647 : 0);
+            want[i] = op == 0 ? (int)((unsigned)d[i] * (unsigned)s[i]) : op == 1 ? (s[i] < d[i] ? s[i] : d[i])
+                                                                               : (s[i] > d[i] ? s[i] : d[i]);
+        }
+        SYM(m, void (*)(int *, const int *), op == 0 ? "vmul" : op == 1 ? "vmin" : "vmax")(d, s);
+        check(memcmp(d, want, sizeof(d)) == 0, op == 0 ? "vmul" : op == 1 ? "vmin" : "vmax", __LINE__);
+    }
+}
+
+static void test_isa(void) {
+    Mapped native, baseline;
+    if (load_with_flags(s_isa, 0, &native) != 0 ||
+        load_with_flags(s_isa, CF_IMAGE_COMPILE_BASELINE_ISA, &baseline) != 0) {
+        CHECK(!"ISA images load");
+        return;
+    }
+    check_isa_results(&native);
+    check_isa_results(&baseline);
+#if defined(__x86_64__)
+    int native_count = count_extensions(&native);
+    printf("  extension instructions: %d native, %d baseline\n", native_count, count_extensions(&baseline));
+    CHECK_EQ_INT(count_extensions(&baseline), 0);
+    if (__builtin_cpu_supports("popcnt") && __builtin_cpu_supports("sse4.1")) CHECK(native_count >= 6);
+#endif
+    unload(&native);
+    unload(&baseline);
+}
+
 static void test_externs(void) {
     Mapped m;
     if (load(s_externs, &m) != 0) {
@@ -1155,6 +1256,8 @@ int main(int argc, char **argv) {
     test_shapes();
     printf("narrow\n");
     test_narrow();
+    printf("isa\n");
+    test_isa();
     printf("errors\n");
     test_errors();
     printf("limits\n");

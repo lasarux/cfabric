@@ -741,6 +741,42 @@ void cf_embed_check_stack(void) {
     if (used > s_stack_budget) cf_die(0, "source nests too deeply");
 }
 
+/* ---- CPU features ---------------------------------------------------------------- */
+
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+
+static unsigned detect_x64_features(void) {
+    unsigned ecx;
+#ifdef _MSC_VER
+    int regs[4];
+    __cpuid(regs, 1);
+    ecx = (unsigned)regs[2];
+#else
+    unsigned eax, ebx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+#endif
+    unsigned features = 0;
+    if (ecx & (1u << 23)) features |= CF_EMBED_X64_POPCNT;
+    if (ecx & (1u << 19)) features |= CF_EMBED_X64_SSE41;
+    return features;
+}
+#else
+static unsigned detect_x64_features(void) {
+    return 0;
+}
+#endif
+
+static unsigned s_x64_features;
+
+unsigned cf_embed_x64_features(void) {
+    return s_x64_features;
+}
+
 /* ---- Public API ------------------------------------------------------------------- */
 
 static char *make_error(const char *message) {
@@ -787,6 +823,7 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
     s_stack_base = (uintptr_t)&stack_marker;
     s_stack_budget = stack - IMAGE_STACK_RESERVE;
 
+    s_x64_features = options && (options->flags & CF_IMAGE_COMPILE_BASELINE_ISA) ? 0 : detect_x64_features();
     build_reset();
     s_build.options = options;
     g_cf.last_err[0] = '\0';

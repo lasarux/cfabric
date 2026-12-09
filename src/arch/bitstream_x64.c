@@ -123,6 +123,12 @@ static const uint8_t X64_WIN_ARG_GPR[4] = { X_RCX, X_RDX, X_R8, X_R9 };
 #define BM_X64_GLOBALS_ADDR 0x00400000ULL
 #define BM_X64_STR_BASE     0x00180000ULL /* strings copied here by bm_x64.c */
 
+#ifdef CF_EMBED
+#define X64_HAS(feature) ((cf_embed_x64_features() & CF_EMBED_X64_##feature) != 0)
+#else
+#define X64_HAS(feature) true
+#endif
+
 /* --- Low-Level Byte Emitters --- */
 static inline void eb(uint8_t b) {
     if (s_off + 1 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
@@ -407,6 +413,96 @@ static void x_movq_rx(int dst_xmm, int src_gpr) {
     rex(true, dst_xmm, 0, src_gpr);
     eb(0x0F); eb(0x6E);
     modrm_rr(dst_xmm, src_gpr);
+}
+
+/* Fallbacks for CPUs without POPCNT or SSE4.1.  rax, rcx and rdx only
+ * ever hold values consumed by the very next node (pnr.c), so here they are
+ * free unless they are the operands. */
+static int x_free_gpr(int a, int b, int skip) {
+    static const int candidates[3] = { X_RAX, X_RCX, X_RDX };
+    for (int i = 0; i < 3; i++)
+        if (candidates[i] != a && candidates[i] != b && candidates[i] != skip) return candidates[i];
+    return -1;
+}
+
+static void x_shr_imm(int r, uint8_t bits) {
+    rex(true, 0, 0, r); eb(0xC1); modrm_rr(5, r); eb(bits);
+}
+
+static void x_alu_rr(uint8_t opc, int dst, int src) {
+    rex(true, src, 0, dst); eb(opc); modrm_rr(src, dst);
+}
+
+static void x_popcnt_sse2(int rd, int rn) {
+    int t = x_free_gpr(rd, -1, -1);
+    int m = x_free_gpr(rd, t, -1);
+    x_mov_rr(rd, rn);
+    x_mov_rr(t, rd); x_shr_imm(t, 1);
+    x_mov_ri64(m, 0x5555555555555555ULL); x_alu_rr(0x21, t, m);           /* and t, m */
+    x_alu_rr(0x29, rd, t);                                                 /* sub rd, t */
+    x_mov_rr(t, rd); x_shr_imm(t, 2);
+    x_mov_ri64(m, 0x3333333333333333ULL); x_alu_rr(0x21, t, m); x_alu_rr(0x21, rd, m);
+    x_alu_rr(0x01, rd, t);                                                 /* add rd, t */
+    x_mov_rr(t, rd); x_shr_imm(t, 4); x_alu_rr(0x01, rd, t);
+    x_mov_ri64(m, 0x0F0F0F0F0F0F0F0FULL); x_alu_rr(0x21, rd, m);
+    x_mov_ri64(m, 0x0101010101010101ULL);
+    rex(true, rd, 0, m); eb(0x0F); eb(0xAF); modrm_rr(rd, m);              /* imul rd, m */
+    x_shr_imm(rd, 56);
+}
+
+/* floor() without roundsd: values of magnitude 2^52 (2^23) and up, infinities
+ * and NaNs are already integral; others truncate, step down when truncation
+ * rounded up, and keep the sign of the input (floor(-0.0) is -0.0). */
+static void x_floor_sse2(int xd, int xn, bool is_f32) {
+    uint8_t prefix = is_f32 ? 0xF3 : 0xF2;
+    x_movq_xr(X_RCX, xn);
+    x_mov_rr(X_RDX, X_RCX);
+    if (is_f32) {
+        eb(0xD1); modrm_rr(4, X_RDX);                                      /* shl edx, 1 */
+        eb(0x81); modrm_rr(7, X_RDX); e32(0x96000000u);                    /* cmp edx, 2^23 << 1 */
+    } else {
+        rex(true, 0, 0, X_RDX); eb(0xD1); modrm_rr(4, X_RDX);              /* shl rdx, 1 */
+        x_mov_ri64(X_RAX, 0x8660000000000000ULL);                          /* 2^52 << 1 */
+        x_alu_rr(0x39, X_RDX, X_RAX);                                      /* cmp rdx, rax */
+    }
+    eb(0x73); uint32_t big = s_off; eb(0);                                 /* jae big */
+    eb(prefix); rex(true, X_RDX, 0, xn); eb(0x0F); eb(0x2C); modrm_rr(X_RDX, xn);   /* cvttsd2si rdx, xn */
+    eb(prefix); rex(true, 2, 0, X_RDX); eb(0x0F); eb(0x2A); modrm_rr(2, X_RDX);     /* cvtsi2sd xmm2, rdx */
+    if (!is_f32) eb(0x66);
+    rex(false, 2, 0, xn); eb(0x0F); eb(0x2E); modrm_rr(2, xn);             /* ucomisd xmm2, xn */
+    eb(0x76); uint32_t exact = s_off; eb(0);                               /* jbe exact */
+    rex(true, 0, 0, X_RDX); eb(0xFF); modrm_rr(1, X_RDX);                  /* dec rdx */
+    eb(prefix); rex(true, 2, 0, X_RDX); eb(0x0F); eb(0x2A); modrm_rr(2, X_RDX);
+    g_cf.jit_buf[exact] = (uint8_t)(s_off - exact - 1);
+    x_movq_xr(X_RDX, 2);
+    rex(!is_f32, 0, 0, X_RCX); eb(0xC1); modrm_rr(5, X_RCX); eb(is_f32 ? 31 : 63);  /* shr rcx */
+    rex(!is_f32, 0, 0, X_RCX); eb(0xC1); modrm_rr(4, X_RCX); eb(is_f32 ? 31 : 63);  /* shl rcx */
+    x_alu_rr(0x09, X_RDX, X_RCX);                                          /* or rdx, rcx */
+    x_movq_rx(xd, X_RDX);
+    eb(0xEB); uint32_t done = s_off; eb(0);                                /* jmp done */
+    g_cf.jit_buf[big] = (uint8_t)(s_off - big - 1);
+    x_movsd_rr(xd, xn, is_f32);
+    g_cf.jit_buf[done] = (uint8_t)(s_off - done - 1);
+}
+
+/* pmulld / pminsd / pmaxsd, one lane at a time through the stack. */
+static void x_i32x4_lanes_sse2(uint8_t op, int xd, int xm) {
+    eb(0x48); eb(0x83); eb(0xEC); eb(32);                                  /* sub rsp, 32 */
+    eb(0xF3); rex(false, xd, 0, X_RSP); eb(0x0F); eb(0x7F); modrm_mem(xd, X_RSP, -1, 0, 0);   /* movdqu */
+    eb(0xF3); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x7F); modrm_mem(xm, X_RSP, -1, 0, 16);
+    for (int32_t k = 0; k < 4; k++) {
+        eb(0x8B); modrm_mem(X_RAX, X_RSP, -1, 0, 4 * k);                   /* mov eax, [rsp + 4k] */
+        if (op == OP_VMUL) {
+            eb(0x0F); eb(0xAF); modrm_mem(X_RAX, X_RSP, -1, 0, 16 + 4 * k);   /* imul eax, [...] */
+        } else {
+            eb(0x8B); modrm_mem(X_RCX, X_RSP, -1, 0, 16 + 4 * k);          /* mov ecx, [...] */
+            eb(0x39); modrm_rr(X_RCX, X_RAX);                              /* cmp eax, ecx */
+            eb(0x0F); eb(op == OP_VMIN ? 0x4F : 0x4C); modrm_rr(X_RAX, X_RCX);   /* cmovg / cmovl */
+        }
+        eb(0x89); modrm_mem(X_RAX, X_RSP, -1, 0, 4 * k);
+    }
+    eb(0xF3); rex(false, xd, 0, X_RSP); eb(0x0F); eb(0x6F); modrm_mem(xd, X_RSP, -1, 0, 0);
+    eb(0x48); eb(0x83); eb(0xC4); eb(32);                                  /* add rsp, 32 */
 }
 
 static void x_movsd_rip_pool(int xd, uint64_t val, bool is_f32) {
@@ -1760,6 +1856,11 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_POPCNT: {
             int rn = load_xint(n->in0, X_RAX);
             int rd = dst_xint(n, X_RAX);
+            if (!X64_HAS(POPCNT)) {
+                x_popcnt_sse2(rd, rn);
+                store_xint(n, rd);
+                break;
+            }
             if (rd != rn) { rex(false, rd, 0, rd); eb(0x31); modrm_rr(rd, rd); }
             eb(0xF3); rex(true, rd, 0, rn); eb(0x0F); eb(0xB8); modrm_rr(rd, rn); /* popcnt rd, rn */
             store_xint(n, rd);
@@ -2141,6 +2242,11 @@ static void emit_one_core_x64(IPCore *core) {
             /* SSE4.1 roundsd/roundss xd, xn, #1 (floor toward -inf; supported on Rosetta 2 & all modern x64) */
             int xn = load_xfp(n->in0, 0);
             int xd = dst_xfp(n, 0);
+            if (!X64_HAS(SSE41)) {
+                x_floor_sse2(xd, xn, is_f32);
+                store_xfp(n, xd);
+                break;
+            }
             eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x3A); eb(is_f32 ? 0x0A : 0x0B);
             modrm_rr(xd, xn); eb(0x01);
             store_xfp(n, xd);
@@ -2615,6 +2721,9 @@ static void emit_one_core_x64(IPCore *core) {
             if (op == OP_VBIT) {
                 uint8_t opc = (n->aux == 0) ? 0xDB : (n->aux == 1 ? 0xEB : 0xEF);
                 eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
+            } else if ((op == OP_VMUL || op == OP_VMIN || op == OP_VMAX) && n->aux == VEC_I32x4 &&
+                       !X64_HAS(SSE41)) {
+                x_i32x4_lanes_sse2(op, xd, xm);
             } else if (op == OP_VMUL && n->aux == VEC_I32x4) {
                 eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0x38); eb(0x40); modrm_rr(xd, xm); /* pmulld */
             } else if ((op == OP_VMIN || op == OP_VMAX) && n->aux == VEC_I32x4) {
