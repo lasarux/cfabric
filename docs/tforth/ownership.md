@@ -52,6 +52,11 @@ cannot return a view into an allocation it created.
 | Integer overflow, narrowing, and invalid division | During execution for checked arithmetic. Wrapping words have explicit modulo behavior. |
 | Imported native behavior and exported buffer lifetime | The caller and callee must uphold the [C boundary contract](interop.md). |
 
+At `THEN`, both incoming paths can supply different `owned-slice` owners to
+the same slot. Neither path may also carry a view of its selected owner on
+the data or return stack. The joined slot owns whichever allocation the
+branch produced.
+
 At a loop back-edge an `owned-slice` can replace the owner in the same slot.
 The body must consume the old owner, and neither stack may carry a view of
 the changing allocation into the next iteration. Unchanged owners and their

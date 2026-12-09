@@ -2303,17 +2303,16 @@ static bool has_origin(ForthStacks stacks, unsigned origin, bool views_only) {
     return false;
 }
 
-static bool replaces_owner(ForthStacks header, ForthStacks edge, ForthValue old, ForthValue next) {
-    /* A loop-carried slot stands for the current allocation. Rebind it only
-     * when the old allocation has been consumed and neither side carries a
-     * view of the changing allocation, on either stack. */
-    return old.type == FORTH_OWNED_SLICE && !has_origin(header, old.owner, true) &&
-           !has_origin(header, next.owner, false) && !has_origin(edge, old.owner, false) &&
-           !has_origin(edge, next.owner, true);
+static bool joins_owners(ForthStacks left, ForthStacks right, ForthValue a, ForthValue b) {
+    /* Each edge supplies one allocation for the slot. Neither allocation may
+     * have a live view or be represented elsewhere on the opposite edge. */
+    return a.type == FORTH_OWNED_SLICE && !has_origin(left, a.owner, true) &&
+           !has_origin(left, b.owner, false) && !has_origin(right, a.owner, false) &&
+           !has_origin(right, b.owner, true);
 }
 
 static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToken token,
-                             ForthStacks header, ForthStacks edge) {
+                             ForthStacks left, ForthStacks right) {
     if (a->count != b->count)
         cf_die(token.line, "tforth: stack depth differs at '%.*s' (%u versus %u)",
                CF_STR_FMT(token.text), a->count, b->count);
@@ -2322,7 +2321,7 @@ static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToke
             cf_die(token.line, "tforth: stack types differ at '%.*s' in slot %u (%s versus %s)",
                    CF_STR_FMT(token.text), i + 1, type_names[a->values[i].type], type_names[b->values[i].type]);
         if (a->values[i].owner != b->values[i].owner &&
-            !(header.data && replaces_owner(header, edge, a->values[i], b->values[i])))
+            !(left.data && joins_owners(left, right, a->values[i], b->values[i])))
             cf_die(token.line, "tforth: ownership differs at '%.*s' in stack slot %u",
                    CF_STR_FMT(token.text), i + 1);
     }
@@ -2330,6 +2329,13 @@ static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToke
 
 static void check_join(const ForthStack *a, const ForthStack *b, ForthToken token) {
     check_stack_join(a, b, token, (ForthStacks){0}, (ForthStacks){0});
+}
+
+static void check_owner_join(ForthStacks left, ForthStacks right, ForthToken token) {
+    check_stack_join(left.data, right.data, token, left, right);
+    if (left.returns->count != right.returns->count)
+        cf_die(token.line, "tforth: return stack depth differs at '%.*s'", CF_STR_FMT(token.text));
+    check_stack_join(left.returns, right.returns, token, left, right);
 }
 
 static unsigned flow_label(ForthBody *body, ForthToken token) {
@@ -2425,10 +2431,7 @@ static void emit_back_edge(ForthBody *body, const ForthStack *entry, const Forth
     if (body->loop_depth != loop_depth)
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
     ForthStacks header = {entry, return_entry}, edge = {&body->stack, &body->returns};
-    if (return_entry->count != body->returns.count)
-        cf_die(token.line, "tforth: return stack depth differs at '%.*s'", CF_STR_FMT(token.text));
-    check_stack_join(entry, &body->stack, token, header, edge);
-    check_stack_join(return_entry, &body->returns, token, header, edge);
+    check_owner_join(header, edge, token);
     if (body->direct) {
         flow_assign(body, entry, &body->stack, token);
         flow_assign(body, return_entry, &body->returns, token);
@@ -2504,8 +2507,8 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
         if (body->reachable) {
             if (body->loop_depth != then_loops)
                 cf_die(delimiter.line, "tforth: counted-loop state differs at 'then'");
-            check_join(&joined, &body->stack, delimiter);
-            check_return_join(&joined_returns, &body->returns, delimiter);
+            ForthStacks left = {&joined, &joined_returns}, right = {&body->stack, &body->returns};
+            check_owner_join(left, right, delimiter);
             flow_assign(body, &joined, &body->stack, delimiter);
             flow_assign(body, &joined_returns, &body->returns, delimiter);
         }

@@ -130,12 +130,14 @@ effects.
 
 ## 5. Track ownership across control flow
 
-Branch joins currently require equal owner IDs slot by slot. Loop back-edges
-can replace an `owned-slice` in its slot once the old owner is consumed and
-neither stack carries a view of the changing allocation.
+At `THEN`, two branches can supply distinct `owned-slice` owners to one slot.
+Loop back-edges can replace an `owned-slice` once the old owner is consumed.
+Both forms require the changing allocations to have no views on either
+stack at the join.
 
-- [ ] Track transfers on each incoming edge and check ownership and loan
-  state at joins. A selected view must remain tied to its possible owners.
+- [x] Verify distinct `owned-slice` transfers across `THEN` with both
+  stacks free of views of the selected allocations.
+- [ ] Track possible origins for views crossing joins with their owners.
 - [x] Permit owner replacement on loop back-edges for `owned-slice` with
   no carried views of the changing allocation. Check both stacks in both
   compilation paths.

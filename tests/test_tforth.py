@@ -367,8 +367,6 @@ def test_cli():
         (": main ( -- i64 ) true if 1 then ;", "stack depth differs"),
         (": main ( -- i64 ) true if true else 1 then ;", "stack types differ"),
         (": main ( -- i64 ) 1 begin dup 0 > while drop true repeat ;", "stack types differ"),
-        (": main ( -- i64 ) true if 1 slice-new else 1 slice-new then drop 0 ;",
-         "ownership differs"),
         (": main ( -- i64 ) 1 slice-new dup drop drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new 0 over drop drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new 0 2dup 2drop 2drop 0 ;", "cannot copy an owned-slice"),
@@ -1045,6 +1043,40 @@ def test_loop_owner_replacement():
                         expected=-signal.SIGABRT, no_opt=no_opt)
 
 
+def test_branch_owner_join():
+    words = """
+        : selected ( bool -- i64 )
+            if 42 slice-new else 17 slice-new then
+            borrow slice-len swap drop swap drop
+        ;
+        : selected_saved ( bool -- i64 )
+            if 42 slice-new >r else 17 slice-new >r then
+            r> slice-len swap drop
+        ;
+        : main ( -- i64 )
+            true selected 42 = false selected 17 = and
+            true selected_saved 42 = and false selected_saved 17 = and
+            if 42 else 1 then
+        ;
+    """
+    rejected = (
+        "true if 1 slice-new borrow else 2 slice-new borrow then 2drop 0",
+        "true if 1 slice-new borrow >r else 2 slice-new borrow >r then r> 2drop 0",
+        "1 slice-new 2 slice-new true if swap then 2drop 0",
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "branch-owner"
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                args = (*flags, "--lang=tforth")
+                run(*args, "-e", words, expected=42, no_opt=no_opt)
+                run(*args, "--exe", "-o", binary, "-e", words, no_opt=no_opt)
+                run(program=binary, expected=42)
+                for body in rejected:
+                    run(*args, "-e", f": main ( -- i64 ) {body} ;", expected=1,
+                        error="ownership differs at 'then'", no_opt=no_opt)
+
+
 def test_direct_integer():
     words = """
         : quo ( i64 i64 -- i64 ) / ;
@@ -1158,6 +1190,7 @@ if __name__ == "__main__":
     test_wasm_arithmetic()
     test_direct_scalar()
     test_loop_owner_replacement()
+    test_branch_owner_join()
     test_direct_integer()
     test_direct_slice_bounds()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")
