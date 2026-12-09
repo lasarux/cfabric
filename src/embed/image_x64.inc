@@ -25,6 +25,10 @@ void cf_embed_x64_refs(CfEmbedRefFunc func, void *user_data) {
             ref.target_kind = CF_EMBED_TARGET_EXTERN;
             ref.target = object_ref->target;
             break;
+        case CF_OBJ_TLS_GLOBAL:
+        case CF_OBJ_TLS_EXTERN:
+            cf_die(0, "thread-local storage is not supported");
+            break;
         }
         func(&ref, user_data);
     }

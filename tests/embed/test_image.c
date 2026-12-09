@@ -2958,6 +2958,19 @@ static void test_errors(void) {
     if (error) printf("  error in header: %s\n", error);
     cf_image_free_error(error);
 
+    static const char *const thread_locals[] = {
+        "_Thread_local int t = 3;\nint f(void) { return t; }\n",
+        "extern _Thread_local int t;\nint f(void) { return t; }\n",
+    };
+    for (size_t i = 0; i < sizeof(thread_locals) / sizeof(thread_locals[0]); i++) {
+        error = NULL;
+        image = compile(thread_locals[i], &error);
+        CHECK(image == NULL && error != NULL &&
+              (strstr(error, "thread-local storage is not supported") || strstr(error, "_Thread_local requires")));
+        if (error) printf("  thread-local: %s\n", error);
+        cf_image_free_error(error);
+    }
+
     error = NULL;
     image = compile("#error stop here\n", &error);
     CHECK(image == NULL && error != NULL && strstr(error, "stop here") != NULL);
