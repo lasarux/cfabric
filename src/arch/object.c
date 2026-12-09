@@ -422,3 +422,7 @@ bool cf_object_write_asm(FILE *out, bool macho) {
     free(globals);
     return ok;
 }
+
+#ifdef CF_EMBED
+#include "embed/image_x64.inc"
+#endif

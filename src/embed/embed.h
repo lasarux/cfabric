@@ -1,0 +1,53 @@
+#ifndef CF_EMBED_H
+#define CF_EMBED_H
+
+/* Interfaces between the image library (image.c) and the hooks it places in
+ * the shared compiler sources. */
+
+#include "cfabric_ir.h"
+
+/* #include resolution (c_include.inc): candidate paths are offered in order
+ * and the first one the embedder knows wins. */
+uint32_t    cf_embed_include_dir_count(void);
+const char *cf_embed_include_dir(uint32_t index);
+const char *cf_embed_load_header(const char *path, size_t *length);
+
+/* Native code and relocation targets of the last emit, in the neutral form
+ * the image builder consumes. */
+enum CfEmbedRefKind {
+    CF_EMBED_REF_ARM64_PAGE_ADD,   /* adrp + add */
+    CF_EMBED_REF_ARM64_PAGE_LDST,  /* adrp + ldr/str, aux = log2 access size */
+    CF_EMBED_REF_ARM64_PAGE_GOT,   /* adrp + ldr from a GOT slot */
+    CF_EMBED_REF_ARM64_BRANCH26,   /* bl or b */
+    CF_EMBED_REF_X64_LEA,          /* 7-byte lea reg, [rip + disp32] */
+    CF_EMBED_REF_X64_GOT,          /* the lea, rewritten to mov reg, [rip + GOT slot] */
+};
+
+enum CfEmbedTargetKind {
+    CF_EMBED_TARGET_CODE,          /* value = text offset */
+    CF_EMBED_TARGET_CORE,          /* value = core id, its entry */
+    CF_EMBED_TARGET_CORE_BODY,     /* value = core id, past its prologue */
+    CF_EMBED_TARGET_STRING,        /* value = string pool offset */
+    CF_EMBED_TARGET_GLOBAL,        /* value = global id, addend within it */
+    CF_EMBED_TARGET_GLOBAL_OFFSET, /* value = data-arena offset (x86-64) */
+    CF_EMBED_TARGET_STATIC_BSS,    /* value = static BSS offset */
+    CF_EMBED_TARGET_EXTERN,        /* value = extern id */
+};
+
+typedef struct {
+    uint32_t offset;
+    uint8_t  kind;
+    uint8_t  aux;
+    uint8_t  target_kind;
+    uint32_t target;
+    int64_t  addend;
+} CfEmbedRef;
+
+typedef void (*CfEmbedRefFunc)(const CfEmbedRef *ref, void *user_data);
+
+/* Fail (cf_die) on references the image format cannot express. */
+void     cf_embed_arm64_refs(CfEmbedRefFunc func, void *user_data);
+uint32_t cf_embed_arm64_label_offset(uint32_t label);
+void     cf_embed_x64_refs(CfEmbedRefFunc func, void *user_data);
+
+#endif

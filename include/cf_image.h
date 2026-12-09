@@ -1,0 +1,144 @@
+/* ============================================================================
+ * CFabric — Embeddable compiler: C source to a relocatable in-memory image
+ *
+ * cf_image_compile() turns one C translation unit into a self-contained,
+ * heap-owned image.  The embedder allocates memory for it, has it relocated
+ * there (writing through one address while it will execute at another, if it
+ * likes), applies the page protections of each segment, and looks up the
+ * symbols it defines.  The library never allocates executable memory, never
+ * changes page protections, never touches the file system and never resolves
+ * a symbol on its own.
+ *
+ * Image layout, at offsets from the image base:
+ *   text    [0, ...)                code and the veneers of external calls  R-X
+ *   rodata  page-aligned            string literals and the GOT             R--
+ *   data    page-aligned            globals and statics (zero-filled tail)  RW-
+ * Each segment starts on a `page_size` boundary and the image size is a
+ * multiple of it.  An empty segment has size 0.  References to external
+ * symbols go through GOT slots in rodata, so resolved addresses may lie
+ * anywhere in the address space.
+ *
+ * Threading: cf_image_compile() uses process-global compiler state.  Calls to
+ * it must be serialized by the embedder (no two may run at the same time in
+ * one process).  Every other function only reads or writes the image it is
+ * given, so calls on different images need no serialization, and an image
+ * may be used while another one is being compiled.
+ * ============================================================================ */
+#ifndef CF_IMAGE_H
+#define CF_IMAGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct CfImage CfImage;
+
+/* Returns the text of the header at `path` and its length in bytes, or NULL
+ * if there is no such header.  The text must stay valid until the callback
+ * is called again or cf_image_compile() returns; it need not be
+ * NUL-terminated. */
+typedef const char *(*CfImageLoadHeaderFunc)(const char *path, size_t *length, void *user_data);
+
+/* Returns the address of the external symbol `name` (its C name, without any
+ * platform prefix), or NULL if it is unknown. */
+typedef void *(*CfImageResolveFunc)(const char *name, void *user_data);
+
+typedef enum {
+    CF_IMAGE_SYMBOL_FUNCTION,
+    CF_IMAGE_SYMBOL_DATA
+} CfImageSymbolKind;
+
+typedef void (*CfImageSymbolFunc)(const char *name, CfImageSymbolKind kind, void *address,
+                                  void *user_data);
+
+typedef struct {
+    const char *name;
+    const char *value;        /* NULL defines the macro as 1 */
+} CfImageDefine;
+
+typedef struct {
+    /* Macros defined before the source is read. */
+    const CfImageDefine *defines;
+    size_t               define_count;
+
+    /* #include "x" is looked up next to the including header first, then
+     * like #include <x>: as "<dir>/x" for each of these directories in order
+     * ("" means "x" itself; no directories also means just "x").  Each
+     * candidate path is offered to load_header.  A header it does not know
+     * falls back to the compiler's built-in C library headers. */
+    const char *const   *include_dirs;
+    size_t               include_dir_count;
+    CfImageLoadHeaderFunc load_header;
+    void                *load_header_data;
+
+    /* Segment alignment: a power of two of at least 4096, typically the
+     * system page size.  0 selects 16384. */
+    size_t               page_size;
+
+    /* Bytes of stack the calling thread has left for cf_image_compile(), at
+     * least 256 KiB; 0 selects 512 KiB.  Source that nests too deeply for it
+     * is rejected with an error instead of overflowing the stack. */
+    size_t               stack_size;
+} CfImageOptions;
+
+typedef enum {
+    CF_IMAGE_PROT_READ = 1,
+    CF_IMAGE_PROT_WRITE = 2,
+    CF_IMAGE_PROT_EXEC = 4
+} CfImageProtection;
+
+typedef struct {
+    size_t   offset;
+    size_t   size;
+    unsigned protection;      /* CfImageProtection flags */
+} CfImageSegment;
+
+enum { CF_IMAGE_SEGMENT_TEXT, CF_IMAGE_SEGMENT_RODATA, CF_IMAGE_SEGMENT_DATA, CF_IMAGE_SEGMENT_COUNT };
+
+/* Compiles `source` (NUL-terminated).  On failure returns NULL and, if
+ * `error` is non-NULL, stores a message to release with
+ * cf_image_free_error().  Diagnostics name the line where cfabric knows it. */
+CfImage *cf_image_compile(const char *source, const CfImageOptions *options, char **error);
+
+void cf_image_free_error(char *error);
+
+/* Bytes of memory the image needs, a multiple of its alignment. */
+size_t cf_image_get_size(const CfImage *image);
+size_t cf_image_get_alignment(const CfImage *image);
+
+/* Fills in the CF_IMAGE_SEGMENT_COUNT segments, indexed as above. */
+void cf_image_get_segments(const CfImage *image, CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT]);
+
+/* Writes the relocated image to `writable` (cf_image_get_size() bytes) for
+ * execution at `executable`, which may be the same address.  The data
+ * segment's zero-filled tail is written too.  External symbols are resolved
+ * through `resolve`; one that it does not know is an error unless it was
+ * declared weak, in which case it is NULL.  The caller makes the text
+ * executable, and flushes the instruction cache where the architecture
+ * needs it.  Returns 0 on success, -1 with a message in `error` otherwise.
+ * An image can be relocated more than once; symbol addresses follow the
+ * most recent successful relocation. */
+int cf_image_relocate(CfImage *image, void *writable, uintptr_t executable,
+                      CfImageResolveFunc resolve, void *resolve_data, char **error);
+
+/* Symbols with external linkage that the source defines.  Addresses are
+ * those of the last relocation; before the first one they are offsets from
+ * the image base. */
+void  cf_image_enumerate_symbols(const CfImage *image, CfImageSymbolFunc func, void *user_data);
+void *cf_image_find_symbol(const CfImage *image, const char *name);
+
+/* Releases the code bytes, relocations and symbol table.  The relocated
+ * memory is not affected; size and segments stay available, symbol lookups
+ * then find nothing and relocation fails. */
+void cf_image_drop_metadata(CfImage *image);
+
+void cf_image_free(CfImage *image);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CF_IMAGE_H */

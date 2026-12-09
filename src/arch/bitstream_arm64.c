@@ -3335,11 +3335,12 @@ void cf_bitstream_emit_arm64(void) {
     cf_arm64_emit_finish();
 }
 
-#if CF_FRONTEND_C && defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if CF_FRONTEND_C && defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)) && \
+    !defined(CF_EMBED)
 #include "bitstream_arm64_parallel.inc"
 #endif
 
-#if defined(__APPLE__) || defined(__linux__)
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(CF_EMBED)
 #ifdef __APPLE__
 #define ARM_ASM_PREFIX "_"
 /* Retain named local symbols as relocation targets in large sections. */
@@ -3525,4 +3526,8 @@ static void *object_reserve(void *old, size_t *capacity, size_t count, size_t it
 
 #include "bitstream_arm64_macho.inc"
 #include "bitstream_arm64_elf.inc"
+#endif
+
+#ifdef CF_EMBED
+#include "embed/image_arm64.inc"
 #endif

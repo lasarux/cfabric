@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)) && !defined(CF_EMBED)
 #include <sys/mman.h>
 #define CF_LEX_PREFIX 1
 #endif
@@ -1225,7 +1225,15 @@ static IncludeGuard scan_include_guard(const char *s, size_t n) {
     return g;
 }
 
+#ifdef CF_EMBED
+#include "embed/embed.h"
+#include "embed/c_include.inc"
+#endif
+
 static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
+#ifdef CF_EMBED
+    return embed_include_file(name, dir, quoted, depth, line);
+#endif
     PpBuffer *path_buf = &s_inc_paths[depth];
     struct stat st;
     bool absolute = name.ptr[0] == '/';

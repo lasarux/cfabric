@@ -1732,6 +1732,9 @@ static bool is_compound_literal(uint32_t pos) {
 /* Recognize the grouped postfix chains for which the caller needs an lvalue.
  * Subscripts and grouped bases can contain arbitrary expressions. */
 static bool paren_group_is_lvalue(uint32_t lp) {
+#ifdef CF_EMBED
+    cf_embed_check_stack();
+#endif
     uint32_t p = lp + 1;
     if (p >= g_cf.tok_count || cf_is_type_start(p)) return false;
     bool dereference = g_cf.tokens[p].kind == TOK_STAR;
@@ -2800,6 +2803,9 @@ static ExprVal synth_generic(void) {
 }
 
 static ExprVal synth_unary(void) {
+#ifdef CF_EMBED
+    cf_embed_check_stack();
+#endif
     uint16_t k = peek_kind();
 
     if (k == TOK_IDENT && tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Generic"))) {
@@ -6910,6 +6916,9 @@ static void synth_stmt(void) {
 }
 
 static void synth_stmt_value(ExprVal *value) {
+#ifdef CF_EMBED
+    cf_embed_check_stack();
+#endif
     uint16_t k = peek_kind();
     if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
         do {
