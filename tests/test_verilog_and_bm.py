@@ -283,6 +283,23 @@ def test_bare_metal_x86():
             return (p.x + p.c + p.s + arr[0] + arr[1] + arr[2] - scale(1)) & 0x7f;
         }
         """, 127),
+        ("""
+        /* 64-bit integers: literals, arithmetic, carry, shifts, compare,
+         * multiply, division, modulo, and wide arguments/results. */
+        unsigned long long mix(unsigned long long a, unsigned long long b) {
+            unsigned long long c = a * 3ull + b;
+            return (c << 4) ^ (c >> 8);
+        }
+        int kmain(void) {
+            unsigned long long a = 0xF0000000ull, b = 0x20000000ull;
+            unsigned long long sum = a + b;                 /* carries into bit 32 */
+            unsigned long long q = 100000ull / 7ull;
+            unsigned long long r = 100000ull % 7ull;
+            unsigned long long m = mix(2ull, 5ull);
+            int ok = (sum >> 32) == 1 && q == 14285ull && r == 5ull && sum > b;
+            return (ok + (int)(m & 1)) & 0x7f;
+        }
+        """, 1),
     )
     qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:

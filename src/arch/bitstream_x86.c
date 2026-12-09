@@ -286,6 +286,15 @@ static void patch_short(uint32_t at) {
 }
 
 /* --- Prologue / epilogue ---------------------------------------------------- */
+/* Stack bytes a cdecl argument occupies. */
+static int32_t x86_arg_bytes(CType t) {
+    if (ty_is_wide_int(t)) return 8;
+    if (ty_is_quad(t)) return 12;
+    if (ty_is_float(t)) return ty_is_f32(t) ? 4 : 8;
+    if (ty_is_struct(t)) return 4; /* this frontend passes structs by address */
+    return 4;
+}
+
 static void emit_prologue(IPCore *core) {
     /* [ebp-4..-12] hold ebx/esi/edi, so frame slots start below them. */
     uint32_t raw = 16u + (uint32_t)core->num_extra_flops * 8u +
@@ -312,16 +321,31 @@ static void emit_prologue(IPCore *core) {
         cf_die(0, "IA-32 core '%s': locals end at %u but the frame is only %d bytes",
                core->name, s_local_base + core->local_mem_bytes, s_frame);
 
-    /* Incoming arguments: [ebp+8], [ebp+12], ... (cdecl). */
+    /* Incoming arguments: [ebp+8], [ebp+12], ... (cdecl).  Each argument
+     * occupies its ABI size rounded to 4 bytes. */
+    int32_t src = 8;
     for (uint8_t p = 0; p < core->num_params; p++) {
+        CType pty = g_cf.param_types[core->param_offset + p];
+        if (ty_is_wide_int(pty)) {
+            /* 64-bit integers arrive as two words and live in their own frame
+             * object, exactly like `long double`. */
+            uint32_t qoff = g_cf.body_params[core->body_param_offset + p].quad_offset;
+            int32_t d = local_disp(qoff);
+            mov_rm(X_EAX, X_EBP, -1, 0, src);
+            mov_mr(X_EBP, -1, 0, d, X_EAX);
+            mov_rm(X_EAX, X_EBP, -1, 0, src + 4);
+            mov_mr(X_EBP, -1, 0, d + 4, X_EAX);
+            src += 8;
+            continue;
+        }
         uint8_t phys = core->slots[p].phys;
-        int32_t src = 8 + 4 * (int32_t)p;
         if (phys == REG_SPILLED) {
             mov_rm(X_EAX, X_EBP, -1, 0, src);
             mov_mr(X_EBP, -1, 0, extra_disp(core->slots[p].spill_idx), X_EAX);
         } else if (phys != REG_NONE) {
             mov_rm(phys, X_EBP, -1, 0, src);
         }
+        src += (int32_t)x86_arg_bytes(pty);
     }
 }
 
@@ -397,7 +421,7 @@ static void emit_load_mem(uint32_t dst, uint8_t kind, uint16_t base_w,
     case MEM_U16: eb(0x0F); eb(0xB7); break;
     case MEM_I16: eb(0x0F); eb(0xBF); break;
     case MEM_I32: case MEM_U32: eb(0x8B); break;
-    default: cf_die(0, "IA-32: unsupported memory kind %u", kind);
+    default: cf_die(0, "IA-32: unsupported memory kind %u for a scalar load", kind);
     }
     modrm_mem((uint8_t)dst, (int)base, index, scale, disp);
 }
@@ -425,7 +449,7 @@ static void emit_store_mem(uint8_t kind, uint16_t value_w, uint16_t base_w,
         eb(0x89); modrm_mem((uint8_t)value, (int)base, index, scale, disp);
         break;
     default:
-        cf_die(0, "IA-32: unsupported memory kind %u", kind);
+        cf_die(0, "IA-32: unsupported memory kind %u for a scalar store", kind);
     }
 }
 
@@ -439,6 +463,7 @@ static bool x86_handles_fp(uint8_t op) {
     case OP_F32_TO_F64: case OP_F64_TO_F32:
     case OP_MUX: case OP_DSP_FMADD: case OP_DSP_FMSUB:
     case OP_MEM_LD: case OP_MEM_ST:
+    case OP_CORE_CALL: case OP_CALL_IND: case OP_EXTERN_CALL:
         return true;
     default:
         return false;
@@ -627,7 +652,9 @@ static void emit_core_code(IPCore *core) {
             uint32_t rd = dst_int_reg(n, X_EAX);
             uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             uint32_t t = pick_scratch(rd, rs, 8);
-            eb(0x31); modrm_rr((uint8_t)t, (uint8_t)t); /* xor t,t */
+            /* Zeroing must not touch the flags that `test` sets below: `xor`
+             * would clear ZF and CF and make sete/setne meaningless. */
+            mov_ri((uint8_t)t, 0);
             test_rr((uint8_t)rs, (uint8_t)rs);
             setcc_r8(0x4, (uint8_t)t);                  /* sete t */
             if (rd != t) mov_rr((uint8_t)rd, (uint8_t)t);
@@ -645,11 +672,12 @@ static void emit_core_code(IPCore *core) {
             }
             uint32_t rd = dst_int_reg(n, pick_scratch(a, 8, 8));
             if (rd < 4) {
-                eb(0x31); modrm_rr((uint8_t)rd, (uint8_t)rd);
+                /* MOV (not XOR) so the comparison flags survive to setcc. */
+                mov_ri((uint8_t)rd, 0);
                 setcc_r8(x86_cc(n->aux), (uint8_t)rd);
             } else {
                 push_r(X_EAX);
-                eb(0x31); modrm_rr(X_EAX, X_EAX);
+                mov_ri(X_EAX, 0);
                 setcc_r8(x86_cc(n->aux), X_EAX);
                 eb(0x0F); eb(0xB6); modrm_rr((uint8_t)rd, X_EAX); /* movzx rd, al */
                 pop_r(X_EAX);
@@ -1019,7 +1047,11 @@ static void emit_core_code(IPCore *core) {
 
         case OP_ARG:
             if (s_argc >= MAX_CALL_ARGS) cf_die(0, "IA-32: too many call arguments");
-            s_args[s_argc++] = (X86Arg){n->in0, n->aux};
+            s_args[s_argc++] = (X86Arg){
+                .wire = n->in0,
+                .idx  = n->aux,
+                .wide = n->imm == 8,   /* 64-bit integer: two words on the stack */
+            };
             break;
 
         case OP_CORE_CALL: case OP_CORE_TAIL: case OP_CALL_IND: case OP_EXTERN_CALL: {
@@ -1073,13 +1105,33 @@ static void emit_core_code(IPCore *core) {
                           (uint32_t)n->imm);
             }
             if (cleanup) { eb(0x81); eb(0xC4); e32(cleanup); } /* add esp, cleanup */
-            if ((op == OP_CORE_CALL || op == OP_EXTERN_CALL) && n->reg != REG_NONE)
+            if (n->in2 != WIRE_NONE) {
+                /* 64-bit integer result in edx:eax, stored into its slot. */
+                uint32_t slot = load_int_op(n->in2, X_ECX);
+                if (slot != X_ECX) mov_rr(X_ECX, (uint8_t)slot);
+                eb(0x89); modrm_mem(X_EAX, X_ECX, -1, 0, 0);
+                eb(0x89); modrm_mem(X_EDX, X_ECX, -1, 0, 4);
+            } else if (n->flags & FLAG_FLOAT) {
+                /* Floating-point results come back in st(0); park them in the
+                 * wire's spill home (float/double only exist as spilled). */
+                if (n->reg == REG_SPILLED) fp_store(extra_disp(n->next), (n->flags & FLAG_F32) != 0);
+                else { eb(0xDD); eb(0xD8); } /* fstp st(0) */
+            } else if ((op == OP_CORE_CALL || op == OP_EXTERN_CALL) && n->reg != REG_NONE) {
                 store_int_dst(n, X_EAX);
+            }
             if (op == OP_CORE_TAIL) { emit_epilogue(); }
             break;
         }
 
         case OP_RET:
+            if (n->in0 != WIRE_NONE && n->imm == 8) {
+                /* 64-bit integer result: low word in eax, high word in edx. */
+                uint32_t base = load_int_op(n->in0, X_ECX);
+                eb(0x8B); modrm_mem(X_EAX, (int)base, -1, 0, 0);
+                eb(0x8B); modrm_mem(X_EDX, (int)base, -1, 0, 4);
+                emit_epilogue();
+                break;
+            }
             if (n->in0 != WIRE_NONE) {
                 if (n->flags & FLAG_FLOAT) {
                     fp_load(fp_disp(&g_cf.nodes[n->in0]), node_f32(n));
@@ -1153,6 +1205,19 @@ static void emit_core_code(IPCore *core) {
             if (op == OP_DSP_MADD) alu_rr(0, (uint8_t)rd, (uint8_t)a);
             else alu_rr(5, (uint8_t)rd, (uint8_t)a); /* rd -= product */
             store_int_dst(n, rd);
+            break;
+        }
+        case OP_MULHI32: {
+            /* unsigned high 32 bits of a 32x32 product */
+            push_r(X_EAX); push_r(X_EDX);
+            uint32_t a = load_int_op(n->in0, X_EAX);
+            if (a != X_EAX) mov_rr(X_EAX, (uint8_t)a);
+            uint32_t b = load_int_op(n->in1, X_ECX);
+            if (b != X_ECX) mov_rr(X_ECX, (uint8_t)b);
+            eb(0xF7); modrm_rr(4, X_ECX); /* mul ecx: edx:eax */
+            mov_rr(X_ECX, X_EDX);
+            pop_r(X_EDX); pop_r(X_EAX);
+            store_int_dst(n, X_ECX);
             break;
         }
         case OP_SMULH: {

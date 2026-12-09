@@ -472,6 +472,7 @@ enum NetOp {
     OP_DSP_ADD_SHL,   /* in0 + (in1 << aux) */
     OP_DSP_ADD_ASR,   /* in0 + (in1 >>s aux) */
     OP_SMULH,         /* signed high 64 bits of (in0 * in1) */
+    OP_MULHI32,       /* unsigned high 32 bits of the 32x32 product */
     OP_SHL_IMM,       /* in0 << aux */
     OP_ASR_IMM,       /* in0 >>s aux */
     OP_LSR_IMM,       /* in0 >>u aux */
@@ -1061,6 +1062,13 @@ static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K ||
            g_cf.target_arch == ARCH_X86;
 }
+/* 64-bit integers on a 32-bit target: a value is the address of an 8-byte
+ * little-endian object, lowered into machine-word IR on the two halves. */
+static inline bool ty_is_wide_int(CType t) {
+    return g_cf.target_arch == ARCH_X86 && t.ptr_depth == 0 && !t.is_array &&
+           (t.base == TY_I64 || t.base == TY_U64);
+}
+
 /* IA-32 at the P6 level: cmov, bswap and fcmov are available. */
 static inline bool cf_x86_686(void) {
     return g_cf.target_arch == ARCH_X86 && g_cf.target_cpu == CF_CPU_X86_I686;
