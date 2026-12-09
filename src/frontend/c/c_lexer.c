@@ -46,8 +46,13 @@
 #define PP_STATIC_MACRO_PARAMS (256u * 1024u)
 #define PP_STATIC_BUF_COUNT  (2u + MAX_INC_DEPTH + 2u * (MAX_INC_DEPTH + 1u) + \
                               MAX_MACRO_EXP_DEPTH + 2u)
+#ifdef CF_EMBED
+/* The embedded build always grows buffers on the heap. */
+#define PP_STATIC_ARENA_SIZE 1
+#else
 #define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + PP_STATIC_MACRO_PARAMS + \
                               PP_STATIC_BUF_COUNT * PP_STATIC_SLICE)
+#endif
 static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
 static size_t s_pp_arena_used;
 
@@ -177,7 +182,11 @@ typedef struct {
     bool     variadic;
 } MacroDef;
 
+#ifdef CF_EMBED
+#define PP_STATIC_MACROS 1
+#else
 #define PP_STATIC_MACROS 4096
+#endif
 static MacroDef s_static_macros[PP_STATIC_MACROS];
 static MacroDef *s_macros = s_static_macros;
 static size_t s_macro_capacity = PP_STATIC_MACROS;
@@ -230,7 +239,8 @@ static void macro_index_insert(uint32_t idx) {
  * If the table fills we stop recording and diagnostics fall back to the old
  * pp-relative number rather than truncating the map. */
 #define LINE_MAP_MAX 65536
-static struct { uint32_t pp_line; int32_t delta; uint16_t file; } s_line_map[LINE_MAP_MAX];
+typedef struct { uint32_t pp_line; int32_t delta; uint16_t file; } LineMapEntry;
+static CF_SCRATCH(LineMapEntry, s_line_map, LINE_MAP_MAX);
 #ifdef CF_EMBED
 #include "embed/embed.h"
 #define PP_CURRENT_FILE() cf_embed_current_file()
@@ -259,7 +269,11 @@ static void try_lex_prefix(void);
  * long-lived process.  There is no eviction: once the arena is full, further
  * files are just read the old way -- slower, never wrong. */
 #define INC_CACHE_FILES 192
+#ifdef CF_EMBED
+#define INC_CACHE_ARENA 1u    /* headers come from the embedder, uncached */
+#else
 #define INC_CACHE_ARENA (2u * 1024u * 1024u)
+#endif
 #define INC_CACHE_MAX_FILE (256u * 1024u)
 
 typedef struct {
@@ -2442,3 +2456,21 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     cf_embed_lexed();
 #endif
 }
+
+#ifdef CF_EMBED
+/* Returns the heap memory the lexer keeps between translation units. */
+void cf_embed_lexer_release(void) {
+    pp_apply_static_policy();
+    if (s_macros != s_static_macros) free(s_macros);
+    s_macros = NULL;
+    s_macro_capacity = 0;
+    s_token_capacity = 0;   /* g_cf.tokens goes with the compiler state */
+}
+#endif
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_c_lexer[] = {
+    CF_SCRATCH_ENTRY(s_line_map),
+    {NULL, 0}
+};
+#endif

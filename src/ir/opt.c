@@ -385,16 +385,16 @@ static bool is_comm_op(uint8_t op) {
            op == OP_FADD || op == OP_FMUL;
 }
 
-static uint32_t s_opt_lbl_pos[MAX_LABELS];
-static uint32_t s_opt_lbl_uses[MAX_LABELS];
+static CF_SCRATCH(uint32_t, s_opt_lbl_pos, MAX_LABELS);
+static CF_SCRATCH(uint32_t, s_opt_lbl_uses, MAX_LABELS);
 
 /* Branch table for LICM's single-entry check: s_min_branch_pos[p] holds the
  * earliest branch position that targets node p (UINT32_MAX = none). A loop
  * [t..i] is single-entry exactly when every p in [t..i] satisfies
  * min_branch_pos[p] >= t -- one scan of the loop body instead of one scan of
  * the whole core per loop. */
-static uint32_t s_min_branch_pos[MAX_NODES];
-static uint8_t  s_val_width[MAX_NODES];
+static CF_SCRATCH(uint32_t, s_min_branch_pos, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_val_width, MAX_NODES);
 
 enum {
     VW_U8  = 1 << 0,
@@ -1754,7 +1754,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
     }
 }
 
-static uint16_t s_dsp_uses[MAX_NODES];
+static CF_SCRATCH(uint16_t, s_dsp_uses, MAX_NODES);
 
 static void pass_dsp_fusion(const IPCore *core) {
     uint32_t start = core->start_node, end = core->end_node;
@@ -1950,8 +1950,8 @@ static bool is_side_effect_root(uint8_t op) {
  * OP_FFLOP_WR writing it is pushed.  `wr_next` links the writes of one slot,
  * built in the same pass that clears the flags. */
 static uint32_t s_dce_wr_head[MAX_LOCALS];
-static uint32_t s_dce_wr_next[MAX_NODES];
-static uint32_t s_dce_stack[MAX_NODES];
+static CF_SCRATCH(uint32_t, s_dce_wr_next, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_dce_stack, MAX_NODES);
 
 static void pass_dce(uint32_t start, uint32_t end) {
     /* Exact fixed-point DCE including dead Flip-Flop store elimination:
@@ -2023,10 +2023,10 @@ static void pass_dce(uint32_t start, uint32_t end) {
 #define INLINE_MAX_NONLEAF_NODES 48
 #define INLINE_BUF_CAP           16384
 
-static Node     s_inl_buf[INLINE_BUF_CAP];
-static uint16_t s_caller_map[MAX_NODES];
-static uint16_t s_cal_map[MAX_NODES];
-static int32_t  s_lbl_remap[MAX_LABELS];
+static CF_SCRATCH(Node, s_inl_buf, INLINE_BUF_CAP);
+static CF_SCRATCH(uint16_t, s_caller_map, MAX_NODES);
+static CF_SCRATCH(uint16_t, s_cal_map, MAX_NODES);
+static CF_SCRATCH(int32_t, s_lbl_remap, MAX_LABELS);
 
 /* Call-site counts per core.  These used to be recomputed by scanning every
  * node of every core on each query, and core_is_inlinable() asks once per
@@ -2091,13 +2091,13 @@ static uint32_t count_core_loops(const IPCore *c) {
 }
 
 static bool is_opt_branch(uint8_t op);
-uint32_t g_cf_node_heat[MAX_NODES];
-uint64_t g_cf_pgo_core_counts[MAX_CORES];
-uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
-uint64_t g_cf_pgo_br_taken[MAX_PGO_BRANCHES];
-uint64_t g_cf_pgo_br_not_taken[MAX_PGO_BRANCHES];
-uint16_t g_cf_pgo_br_core_id[MAX_PGO_BRANCHES];
-uint16_t g_cf_pgo_br_ordinal[MAX_PGO_BRANCHES];
+CF_SCRATCH(uint32_t, g_cf_node_heat, MAX_NODES);
+uint64_t g_cf_pgo_core_counts[CF_PGO_TABLE(MAX_CORES)];
+uint64_t g_cf_pgo_lbl_counts[CF_PGO_TABLE(MAX_LABELS)];
+uint64_t g_cf_pgo_br_taken[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+uint64_t g_cf_pgo_br_not_taken[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+uint16_t g_cf_pgo_br_core_id[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+uint16_t g_cf_pgo_br_ordinal[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
 uint32_t g_cf_pgo_br_count = 0;
 char     g_cf_pgo_gen_path[512];
 char     g_cf_pgo_use_path[512];
@@ -2120,11 +2120,11 @@ typedef struct {
     uint64_t not_taken;
 } PgoBrEntry;
 
-static PgoCoreEntry s_pgo_cores[MAX_CORES];
+static PgoCoreEntry s_pgo_cores[CF_PGO_TABLE(MAX_CORES)];
 static uint32_t     s_pgo_core_cnt = 0;
-static PgoLblEntry  s_pgo_lbls[MAX_LABELS];
+static PgoLblEntry  s_pgo_lbls[CF_PGO_TABLE(MAX_LABELS)];
 static uint32_t     s_pgo_lbl_cnt = 0;
-static PgoBrEntry   s_pgo_brs[MAX_PGO_BRANCHES];
+static PgoBrEntry   s_pgo_brs[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
 static uint32_t     s_pgo_br_cnt = 0;
 
 /* Coverage of the last --heatmap report: how many loop headers actually
@@ -3313,10 +3313,10 @@ static void pass_contract_ranges(const IPCore *core) {
  * into branchless OP_MUX / conditional-increment instructions, eliminating
  * unpredictable branch mispredictions and redundant loads!
  * ============================================================================ */
-static uint32_t s_opt_loop_end[MAX_NODES];
-static uint8_t  s_opt_skip_node[MAX_NODES];
-static uint16_t s_ifc_subst[MAX_NODES];
-static uint16_t s_ifc_arm_map[MAX_NODES];
+static CF_SCRATCH(uint32_t, s_opt_loop_end, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_opt_skip_node, MAX_NODES);
+static CF_SCRATCH(uint16_t, s_ifc_subst, MAX_NODES);
+static CF_SCRATCH(uint16_t, s_ifc_arm_map, MAX_NODES);
 
 static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t aux,
                          uint16_t in0, uint16_t in1, uint16_t in2, int32_t imm) {
@@ -4382,9 +4382,9 @@ typedef struct {
     uint32_t iv_wr;    /* kind 4: position of that IV's FFLOP_WR */
 } LicmHoist;
 
-static int8_t   s_licm_node_h[MAX_NODES];   /* hoist index for rewritten node, or -1 */
-static uint16_t s_licm_var_idx[MAX_NODES];  /* variant index wire for kind==1, or WIRE_NONE for imm offset */
-static int32_t  s_licm_imm_off[MAX_NODES];  /* folded byte offset for kind==1 when var_idx == WIRE_NONE */
+static CF_SCRATCH(int8_t, s_licm_node_h, MAX_NODES);   /* hoist index for rewritten node, or -1 */
+static CF_SCRATCH(uint16_t, s_licm_var_idx, MAX_NODES);  /* variant index wire for kind==1, or WIRE_NONE for imm offset */
+static CF_SCRATCH(int32_t, s_licm_imm_off, MAX_NODES);  /* folded byte offset for kind==1 when var_idx == WIRE_NONE */
 
 static inline bool licm_mask_has(const uint64_t *m, int slot) {
     if (slot < 0 || slot >= MAX_LOCALS) return true;
@@ -5397,10 +5397,10 @@ static bool pass_licm(IPCore *core) {
  *             spare callee-saved Flip-Flop registers, eliminating repeated
  *             3-instruction `movz+movk+movk` materializations inside loops!
  * ============================================================================ */
-static uint8_t  s_glob_elig[MAX_NODES];
-static uint8_t  s_glob_ldepth[MAX_NODES];
+static CF_SCRATCH(uint8_t, s_glob_elig, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_glob_ldepth, MAX_NODES);
 /* Range-add scratch for the loop-depth sweep (see pass_hoist_global_addrs). */
-static int32_t  s_glob_diff[MAX_NODES + 1];
+static CF_SCRATCH(int32_t, s_glob_diff, MAX_NODES + 1);
 
 /* ============================================================================
  * Pass: General 4x Runtime Inner-Loop Unrolling (pass_loop_unroll)
@@ -7466,6 +7466,9 @@ static bool pass_tail_accum_loop(uint32_t cid) {
 
 /* CFG peephole cleanup: fallthrough jump elimination and branch-over-jump inversion.
  * Excludes OP_BR_FCMP so IEEE-754 NaN ordering semantics are never altered. */
+static CF_SCRATCH(uint32_t, s_cfg_lbl_jmp, MAX_LABELS);
+static CF_SCRATCH(uint8_t, s_cfg_lbl_ref, MAX_LABELS);
+
 static void pass_cfg_peephole(IPCore *core) {
     if ((g_cf.cli_flags & CLI_VERILOG) || core->label_addresses) return;
     uint32_t start = core->start_node, end = core->end_node;
@@ -7473,10 +7476,9 @@ static void pass_cfg_peephole(IPCore *core) {
 
     /* Thread jump-to-jump trampolines: if OP_LABEL L1 is immediately followed
      * by OP_JMP L2, rewrite branches/jumps targeting L1 to target L2 directly. */
-    static uint32_t lbl_jmp[MAX_LABELS];
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
-        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) lbl_jmp[n->imm] = UINT32_MAX;
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_cfg_lbl_jmp[n->imm] = UINT32_MAX;
     }
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
@@ -7485,7 +7487,7 @@ static void pass_cfg_peephole(IPCore *core) {
         while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) ||
                            g_cf.nodes[k].op == OP_NOP || g_cf.nodes[k].op == OP_LABEL)) k++;
         if (k < end && g_cf.nodes[k].op == OP_JMP && (uint32_t)g_cf.nodes[k].imm != (uint32_t)n->imm) {
-            lbl_jmp[n->imm] = (uint32_t)g_cf.nodes[k].imm;
+            s_cfg_lbl_jmp[n->imm] = (uint32_t)g_cf.nodes[k].imm;
         }
     }
     for (uint32_t i = start; i < end; i++) {
@@ -7494,8 +7496,8 @@ static void pass_cfg_peephole(IPCore *core) {
         if (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
             uint32_t tgt = (uint32_t)n->imm;
-            for (int depth = 0; depth < 8 && tgt < MAX_LABELS && lbl_jmp[tgt] != UINT32_MAX; depth++) {
-                uint32_t next = lbl_jmp[tgt];
+            for (int depth = 0; depth < 8 && tgt < MAX_LABELS && s_cfg_lbl_jmp[tgt] != UINT32_MAX; depth++) {
+                uint32_t next = s_cfg_lbl_jmp[tgt];
                 if (next == tgt) break;
                 tgt = next;
             }
@@ -7503,8 +7505,7 @@ static void pass_cfg_peephole(IPCore *core) {
         }
     }
     /* Drop unreferenced labels so dead trampoline blocks are pruned below */
-    static uint8_t lbl_ref[MAX_LABELS];
-    memset(lbl_ref, 0, g_cf.label_count * sizeof(*lbl_ref));
+    memset(s_cfg_lbl_ref, 0, g_cf.label_count * sizeof(*s_cfg_lbl_ref));
     bool has_indirect_br = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
@@ -7514,14 +7515,14 @@ static void pass_cfg_peephole(IPCore *core) {
         } else if ((n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
                     n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP ||
                     n->op == OP_LABEL_ADDR) && (uint32_t)n->imm < MAX_LABELS) {
-            lbl_ref[n->imm] = 1;
+            s_cfg_lbl_ref[n->imm] = 1;
         }
     }
     if (!has_indirect_br) {
         for (uint32_t i = start; i < end; i++) {
             Node *n = &g_cf.nodes[i];
             if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL &&
-                (uint32_t)n->imm < MAX_LABELS && !lbl_ref[n->imm]) {
+                (uint32_t)n->imm < MAX_LABELS && !s_cfg_lbl_ref[n->imm]) {
                 n->op = OP_NOP; n->flags |= FLAG_DEAD;
             }
         }
@@ -8292,3 +8293,33 @@ void cf_opt_netlist(void) {
 #undef OPT_PASS
 #undef OPT_NAME
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_opt[] = {
+    CF_SCRATCH_ENTRY(s_opt_lbl_uses),
+    CF_SCRATCH_ENTRY(s_opt_lbl_pos),
+    CF_SCRATCH_ENTRY(s_min_branch_pos),
+    CF_SCRATCH_ENTRY(s_val_width),
+    CF_SCRATCH_ENTRY(s_dsp_uses),
+    CF_SCRATCH_ENTRY(s_dce_wr_next),
+    CF_SCRATCH_ENTRY(s_dce_stack),
+    CF_SCRATCH_ENTRY(g_cf_node_heat),
+    CF_SCRATCH_ENTRY(s_inl_buf),
+    CF_SCRATCH_ENTRY(s_caller_map),
+    CF_SCRATCH_ENTRY(s_cal_map),
+    CF_SCRATCH_ENTRY(s_lbl_remap),
+    CF_SCRATCH_ENTRY(s_opt_loop_end),
+    CF_SCRATCH_ENTRY(s_opt_skip_node),
+    CF_SCRATCH_ENTRY(s_ifc_subst),
+    CF_SCRATCH_ENTRY(s_ifc_arm_map),
+    CF_SCRATCH_ENTRY(s_licm_var_idx),
+    CF_SCRATCH_ENTRY(s_licm_imm_off),
+    CF_SCRATCH_ENTRY(s_licm_node_h),
+    CF_SCRATCH_ENTRY(s_glob_elig),
+    CF_SCRATCH_ENTRY(s_glob_ldepth),
+    CF_SCRATCH_ENTRY(s_glob_diff),
+    CF_SCRATCH_ENTRY(s_cfg_lbl_jmp),
+    CF_SCRATCH_ENTRY(s_cfg_lbl_ref),
+    {NULL, 0}
+};
+#endif

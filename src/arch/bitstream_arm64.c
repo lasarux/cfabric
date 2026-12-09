@@ -51,7 +51,7 @@ static uint32_t s_end = JIT_BUF_SIZE;
 static ArmFixup *s_fixups;
 static size_t s_fix_capacity;
 static uint32_t s_fix_cnt;
-static uint32_t s_lbl_off[MAX_LABELS];
+static CF_SCRATCH(uint32_t, s_lbl_off, MAX_LABELS);
 static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
@@ -69,9 +69,14 @@ typedef struct {
 } ArmReloc;
 
 /* Each batch uses bounded IR, but relocations accumulate for the whole object. */
-static ArmReloc s_static_relocs[MAX_NODES];
+#ifdef CF_EMBED
+#define ARM_STATIC_RELOCS 256   /* grown on the heap past that */
+#else
+#define ARM_STATIC_RELOCS MAX_NODES
+#endif
+static ArmReloc s_static_relocs[ARM_STATIC_RELOCS];
 static ArmReloc *s_relocs = s_static_relocs;
-static size_t s_reloc_capacity = MAX_NODES;
+static size_t s_reloc_capacity = ARM_STATIC_RELOCS;
 static uint32_t s_reloc_count;
 
 static uint32_t arm64_add_fp_pool(uint64_t val, uint32_t start) {
@@ -1125,6 +1130,15 @@ static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core, uint32_t *out_ski
     return slow_lbl;
 }
 
+static CF_SCRATCH(uint16_t, s_core_wire_uses, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_glob_fold_gid, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_arm_skip_emit, MAX_NODES);
+static CF_SCRATCH(uint16_t, s_cinc_cmp, MAX_NODES);
+static CF_SCRATCH(uint16_t, s_inv_cinc_cmp, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_cmp_flags_only, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_arm_frame_fold, MAX_NODES);
+static CF_SCRATCH(int32_t, s_arm_frame_off, MAX_NODES);
+
 static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_idx = (uint32_t)(core - g_cf.cores);
     if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
@@ -1408,12 +1422,6 @@ static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_fix_start = s_fix_cnt;
 
     /* Detect single-use OP_GLOB_ADDR -> OP_MEM_LD/ST pairs, AND->BRZ/BRNZ, FP zero FCMP, and cinc ADD(x, cmp) */
-    static uint16_t s_core_wire_uses[MAX_NODES];
-    static uint32_t s_glob_fold_gid[MAX_NODES];
-    static uint8_t  s_arm_skip_emit[MAX_NODES];
-    static uint16_t s_cinc_cmp[MAX_NODES];
-    static uint16_t s_inv_cinc_cmp[MAX_NODES];
-    static uint8_t  s_cmp_flags_only[MAX_NODES];
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         s_core_wire_uses[k] = 0;
         s_arm_skip_emit[k]  = (k < shrink_skip_end) ? 1 : 0;
@@ -1579,8 +1587,6 @@ static void emit_one_core_arm64(IPCore *core) {
      * A base is folded only when every one of its uses is a direct frame access
      * with an unsigned, naturally-aligned 12-bit-scaled offset, so an address
      * that escapes (or a huge frame) is left exactly as before. */
-    static uint8_t s_arm_frame_fold[MAX_NODES];
-    static int32_t s_arm_frame_off[MAX_NODES];
     for (uint32_t k = core->start_node; k < core->end_node; k++) s_arm_frame_fold[k] = 0;
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         const Node *sa = &g_cf.nodes[k];
@@ -3225,7 +3231,7 @@ void cf_arm64_emit_start(void) {
     s_fp_pool_cnt = 0;
     if (s_relocs != s_static_relocs) free(s_relocs);
     s_relocs = s_static_relocs;
-    s_reloc_capacity = MAX_NODES;
+    s_reloc_capacity = ARM_STATIC_RELOCS;
     s_reloc_count = 0;
 
     if (g_cf.cli_flags & CLI_BARE_METAL) {
@@ -3530,4 +3536,19 @@ static void *object_reserve(void *old, size_t *capacity, size_t count, size_t it
 
 #ifdef CF_EMBED
 #include "embed/image_arm64.inc"
+#endif
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_arm64[] = {
+    CF_SCRATCH_ENTRY(s_lbl_off),
+    CF_SCRATCH_ENTRY(s_core_wire_uses),
+    CF_SCRATCH_ENTRY(s_glob_fold_gid),
+    CF_SCRATCH_ENTRY(s_arm_skip_emit),
+    CF_SCRATCH_ENTRY(s_cinc_cmp),
+    CF_SCRATCH_ENTRY(s_inv_cinc_cmp),
+    CF_SCRATCH_ENTRY(s_cmp_flags_only),
+    CF_SCRATCH_ENTRY(s_arm_frame_fold),
+    CF_SCRATCH_ENTRY(s_arm_frame_off),
+    {NULL, 0}
+};
 #endif

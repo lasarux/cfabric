@@ -211,6 +211,7 @@ const GlobalInit *cf_global_initializers(uint32_t *count) {
 
 void cf_record_global_initializer(GlobalInit init) {
     static size_t allocated;
+    if (!g_cf.global_inits) allocated = 0;
     if (g_cf.global_init_count == allocated) {
         size_t capacity = allocated ? 2 * allocated : 1024;
         if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*g_cf.global_inits))
@@ -225,6 +226,7 @@ void cf_record_global_initializer(GlobalInit init) {
 
 uint32_t cf_add_const(int64_t value) {
     static size_t capacity;
+    if (!g_cf.consts) capacity = 0;
     if (g_cf.const_count == capacity) {
         size_t next = capacity ? capacity * 2 : 1024;
         if (next > INT32_MAX || next > SIZE_MAX / sizeof(*g_cf.consts))
@@ -241,6 +243,7 @@ uint32_t cf_add_const(int64_t value) {
 
 uint32_t cf_reserve_literal(size_t length) {
     static size_t capacity;
+    if (!g_cf.str_pool) capacity = 0;
     uint32_t offset = g_cf.str_used;
     if (length > INT32_MAX - offset) cf_die(0, "literal pool overflow");
     size_t required = offset + length;
@@ -327,3 +330,15 @@ CType cf_array_element(CType t) {
     }
     return t;
 }
+
+#ifdef CF_EMBED
+/* Returns the IR pools; those in g_cf go with the compiler state. */
+void cf_embed_builder_release(void) {
+    free(s_array_shape);
+    s_array_shape = NULL;
+    s_array_shapes = 0;
+    s_array_capacity = 0;
+    s_param_type_count = s_body_param_count = 0;
+    s_param_type_capacity = s_body_param_capacity = 0;
+}
+#endif

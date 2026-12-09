@@ -16,19 +16,19 @@
 #include <string.h>
 #include <stdlib.h>
 
-uint8_t g_cf_remat[MAX_NODES];
+CF_SCRATCH(uint8_t, g_cf_remat, MAX_NODES);
 
-static uint32_t s_last_use[MAX_NODES];
-static uint32_t s_first_use[MAX_NODES];
-static uint32_t s_first_flop_write[MAX_NODES];
-static uint8_t  s_arm_other_use[MAX_NODES];
-static uint32_t s_last_hot_branch[MAX_LABELS];
+static CF_SCRATCH(uint32_t, s_last_use, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_first_use, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_first_flop_write, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_arm_other_use, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_last_hot_branch, MAX_LABELS);
 
-static uint32_t s_call_pref[MAX_NODES];
-static uint8_t  s_in_call_loop[MAX_NODES];
-static uint8_t  s_loop_depth[MAX_NODES];
-static uint32_t s_cold_origin[MAX_NODES];
-static uint32_t s_lbl_node[MAX_LABELS];
+static CF_SCRATCH(uint32_t, s_call_pref, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_in_call_loop, MAX_NODES);
+static CF_SCRATCH(uint8_t, s_loop_depth, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_cold_origin, MAX_NODES);
+static CF_SCRATCH(uint32_t, s_lbl_node, MAX_LABELS);
 
 /* Exact CFG Backwards Dataflow Liveness tables (zero malloc, PNR_WORDS*64 Flip-Flops) */
 #define MAX_PNR_BBS 2048
@@ -37,12 +37,12 @@ static uint32_t s_bb_start[MAX_PNR_BBS];
 static uint32_t s_bb_end[MAX_PNR_BBS];
 static int32_t  s_bb_succ0[MAX_PNR_BBS];
 static int32_t  s_bb_succ1[MAX_PNR_BBS];
-static uint64_t s_bb_use[MAX_PNR_BBS][PNR_WORDS];
-static uint64_t s_bb_def[MAX_PNR_BBS][PNR_WORDS];
-static uint64_t s_bb_cold[MAX_PNR_BBS][PNR_WORDS];
-static uint64_t s_bb_in[MAX_PNR_BBS][PNR_WORDS];
-static uint64_t s_bb_out[MAX_PNR_BBS][PNR_WORDS];
-static int32_t  s_node_bb[MAX_NODES];
+static CF_SCRATCH2(uint64_t, s_bb_use, MAX_PNR_BBS, PNR_WORDS);
+static CF_SCRATCH2(uint64_t, s_bb_def, MAX_PNR_BBS, PNR_WORDS);
+static CF_SCRATCH2(uint64_t, s_bb_cold, MAX_PNR_BBS, PNR_WORDS);
+static CF_SCRATCH2(uint64_t, s_bb_in, MAX_PNR_BBS, PNR_WORDS);
+static CF_SCRATCH2(uint64_t, s_bb_out, MAX_PNR_BBS, PNR_WORDS);
+static CF_SCRATCH(int32_t, s_node_bb, MAX_NODES);
 
 static inline void pnr_ext_iv(uint32_t *s_first, uint32_t *s_last, uint8_t *s_has,
                               uint16_t s, uint32_t pos) {
@@ -1771,3 +1771,26 @@ bool cf_pnr_is_loop_header(uint32_t label, uint32_t position) {
 bool cf_pnr_arm_int_store_only(uint32_t wire) {
     return s_last_use[wire] > wire && !s_arm_other_use[wire];
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_pnr[] = {
+    CF_SCRATCH_ENTRY(g_cf_remat),
+    CF_SCRATCH_ENTRY(s_last_use),
+    CF_SCRATCH_ENTRY(s_first_use),
+    CF_SCRATCH_ENTRY(s_first_flop_write),
+    CF_SCRATCH_ENTRY(s_arm_other_use),
+    CF_SCRATCH_ENTRY(s_last_hot_branch),
+    CF_SCRATCH_ENTRY(s_call_pref),
+    CF_SCRATCH_ENTRY(s_in_call_loop),
+    CF_SCRATCH_ENTRY(s_loop_depth),
+    CF_SCRATCH_ENTRY(s_cold_origin),
+    CF_SCRATCH_ENTRY(s_lbl_node),
+    CF_SCRATCH_ENTRY(s_bb_use),
+    CF_SCRATCH_ENTRY(s_bb_def),
+    CF_SCRATCH_ENTRY(s_bb_cold),
+    CF_SCRATCH_ENTRY(s_bb_in),
+    CF_SCRATCH_ENTRY(s_bb_out),
+    CF_SCRATCH_ENTRY(s_node_bb),
+    {NULL, 0}
+};
+#endif

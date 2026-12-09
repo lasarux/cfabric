@@ -67,7 +67,7 @@ typedef struct {
 } LVal;
 
 static uint32_t     s_enum_count;
-static FuncBodyInfo s_func_bodies[MAX_CORES];
+static CF_SCRATCH(FuncBodyInfo, s_func_bodies, MAX_CORES);
 static uint32_t     s_func_body_count;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
@@ -89,15 +89,15 @@ static uint16_t s_local_heads[LOCAL_BUCKETS]; /* binding index plus one */
 static uint16_t s_local_chain[MAX_LOCAL_BINDINGS];
 static uint16_t s_local_buckets[MAX_LOCAL_BINDINGS];
 static uint32_t s_indexed_locals;
-static CfStr    s_local_names[MAX_LOCAL_BINDINGS];
-static LocalVar s_locals[MAX_LOCAL_BINDINGS];
+static CF_SCRATCH(CfStr, s_local_names, MAX_LOCAL_BINDINGS);
+static CF_SCRATCH(LocalVar, s_locals, MAX_LOCAL_BINDINGS);
 /* Scope id for each binding, so a redeclaration can be told apart from a legal
  * shadowing declaration in an inner block. */
 static uint32_t s_local_scope[MAX_LOCAL_BINDINGS];
 static uint32_t s_local_count;
 static uint32_t s_scope_next;
 static uint32_t s_scope_current;
-static CfStr    s_escaped_names[MAX_LOCAL_BINDINGS];
+static CF_SCRATCH(CfStr, s_escaped_names, MAX_LOCAL_BINDINGS);
 /* Reuse the table between bodies without clearing every bucket on small C. */
 #define ESCAPED_BUCKETS (2u * MAX_LOCAL_BINDINGS)
 static uint16_t s_escaped_index[ESCAPED_BUCKETS];
@@ -122,7 +122,7 @@ typedef struct {
     uint32_t next, end;
 } SwitchBody;
 
-static SwitchLabel s_switch_labels[MAX_LABELS];
+static CF_SCRATCH(SwitchLabel, s_switch_labels, MAX_LABELS);
 static uint32_t s_switch_label_count;
 static SwitchBody *s_switch_body;
 
@@ -140,8 +140,8 @@ typedef struct {
     uint32_t label;
 } SwitchCase;
 
-static SwitchCase s_switch_cases[CF_SWITCH_MAX_TREE_CASES];
-static SwitchCase s_switch_sorted[CF_SWITCH_MAX_TREE_CASES];
+static CF_SCRATCH(SwitchCase, s_switch_cases, CF_SWITCH_MAX_TREE_CASES);
+static CF_SCRATCH(SwitchCase, s_switch_sorted, CF_SWITCH_MAX_TREE_CASES);
 
 /* Per-function user goto labels */
 static UserLabel *s_user_lbls;
@@ -150,7 +150,7 @@ static uint32_t  s_user_lbl_count;
 static uint32_t  s_user_lbl_highwater;
 static uint32_t  s_static_local_seq;
 
-static uint16_t s_static_literals[MAX_GLOBALS];
+static CF_SCRATCH(uint16_t, s_static_literals, MAX_GLOBALS);
 static uint32_t s_static_literal_count;
 
 /* ============================================================================
@@ -205,7 +205,7 @@ typedef struct {
     size_t capacity;
 } SymIndex;
 
-static SymIndex s_symbols[SYM_COUNT];
+static CF_SCRATCH(SymIndex, s_symbols, SYM_COUNT);
 static uint16_t s_symbol_occupied_counts[SYM_COUNT];
 static int64_t *s_enum_values;
 
@@ -10045,3 +10045,36 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         }
     }
 }
+
+#ifdef CF_EMBED
+/* Returns the heap memory the C frontend keeps between translation units. */
+void cf_embed_synth_release(void) {
+    for (int i = 0; s_symbols && i < SYM_COUNT; i++) free(s_symbols[i].entries);
+    free(s_enum_values);
+    s_enum_values = NULL;
+    free(s_scope_parent);
+    s_scope_parent = NULL;
+    s_scope_capacity = 0;
+    free(s_user_lbls);
+    s_user_lbls = NULL;
+    s_user_lbl_capacity = 0;
+    free(s_object_ir);
+    s_object_ir = NULL;
+    s_object_ir_capacity = 0;
+}
+#endif
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_c_synth[] = {
+    CF_SCRATCH_ENTRY(s_func_bodies),
+    CF_SCRATCH_ENTRY(s_local_names),
+    CF_SCRATCH_ENTRY(s_locals),
+    CF_SCRATCH_ENTRY(s_escaped_names),
+    CF_SCRATCH_ENTRY(s_switch_labels),
+    CF_SCRATCH_ENTRY(s_switch_cases),
+    CF_SCRATCH_ENTRY(s_switch_sorted),
+    CF_SCRATCH_ENTRY(s_static_literals),
+    CF_SCRATCH_ENTRY(s_symbols),
+    {NULL, 0}
+};
+#endif

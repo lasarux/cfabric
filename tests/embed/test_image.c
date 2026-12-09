@@ -20,8 +20,11 @@
 
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 static int s_failures, s_checks;
@@ -1239,6 +1242,72 @@ static long max_rss_kb(void) {
 #endif
 }
 
+static long rss_kb(void) {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (long)(info.resident_size / 1024);
+#else
+    long pages = 0, resident = -1;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    if (fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = -1;
+    fclose(f);
+    return resident < 0 ? -1 : resident * (sysconf(_SC_PAGESIZE) / 1024);
+#endif
+}
+
+/* Memory the compiler freed but the allocator keeps cached is not the
+ * compiler's to account for. */
+static void trim_allocator(void) {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(NULL, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+/* One function big enough to reach far into every per-node and per-label
+ * table: what the compile touched must not stay resident afterwards. */
+static char *big_function_source(int statements) {
+    size_t size = 64 + (size_t)statements * 64;
+    char *source = malloc(size), *p = source;
+    p += sprintf(p, "int churn (int x)\n{\n");
+    for (int i = 0; i < statements; i++)
+        p += sprintf(p, "  if (x & %d) x = (x ^ (x >> 3)) + %d;\n", (i * 7) % 255 + 1, i);
+    sprintf(p, "  return x;\n}\n");
+    return source;
+}
+
+static int churn_reference(int x, int statements) {
+    for (int i = 0; i < statements; i++)
+        if (x & ((i * 7) % 255 + 1)) x = (int)(((unsigned)x ^ (unsigned)(x >> 3)) + (unsigned)i);
+    return x;
+}
+
+static void test_memory(void) {
+    enum { STATEMENTS = 4500 };
+    char *source = big_function_source(STATEMENTS);
+    trim_allocator();
+    long before = rss_kb(), peak_before = max_rss_kb();
+    Mapped m;
+    if (load(source, &m) != 0) {
+        CHECK(!"big function compiles");
+        free(source);
+        return;
+    }
+    trim_allocator();
+    long after = rss_kb(), peak_after = max_rss_kb();
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "churn")(12345), churn_reference(12345, STATEMENTS));
+    unload(&m);
+    free(source);
+    printf("  RSS around a %d-statement compile: %ld KB -> %ld KB (max RSS %ld KB -> %ld KB)\n",
+           STATEMENTS, before, after, peak_before, peak_after);
+    CHECK(before > 0 && after > 0);
+    CHECK(after - before < 2048);
+}
+
 static void test_loop(void) {
     long before = 0;
     for (int i = 0; i < 300; i++) {
@@ -1301,6 +1370,7 @@ int main(int argc, char **argv) {
     printf("threads\n");
     test_threads();
     printf("loop\n");
+    test_memory();
     test_loop();
     printf("%d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;

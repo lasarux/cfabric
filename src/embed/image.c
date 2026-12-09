@@ -154,7 +154,7 @@ static void build_reset(void) {
         image_release_metadata(s_build.image);
         free(s_build.image);
     }
-    free(s_build.code);
+    cf_embed_pages_free(s_build.code, JIT_BUF_SIZE);
     free(s_build.refs);
     free(s_build.extern_import);
     free(s_build.core_import);
@@ -905,6 +905,13 @@ static void set_defines(const CfImageOptions *options) {
     }
 }
 
+/* Releases everything the compile used but the image. */
+static void finish_compile(void) {
+    build_reset();
+    diag_reset();
+    cf_embed_release_state();
+}
+
 CfImage *cf_image_compile(const char *source, const CfImageOptions *options, char **error) {
     if (error) *error = NULL;
     if (!source) {
@@ -928,6 +935,10 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
     s_x64_features = options && (options->flags & CF_IMAGE_COMPILE_BASELINE_ISA) ? 0 : detect_x64_features();
     build_reset();
     diag_reset();
+    if (!cf_embed_acquire_state()) {
+        if (error) *error = make_error("out of memory");
+        return NULL;
+    }
     s_build.options = options;
     g_cf.last_err[0] = '\0';
     g_cf.diagnostic_file = NULL;
@@ -951,14 +962,14 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
 
     if (setjmp(g_cf.err_jmpbuf) != 0) {
         if (error) *error = make_error(g_cf.last_err);
-        build_reset();
-        g_cf.jit_buf = g_cf.jit_slab_base = g_cf.jit_slab_cur = NULL;
+        finish_compile();
         return NULL;
     }
 
     s_build.image = build_alloc(1, sizeof(CfImage));
     s_build.image->page_size = page;
-    s_build.code = build_alloc(JIT_BUF_SIZE, 1);
+    s_build.code = cf_embed_pages_alloc(JIT_BUF_SIZE);
+    if (!s_build.code) cf_die(0, "out of memory");
     g_cf.jit_buf = g_cf.jit_slab_base = g_cf.jit_slab_cur = s_build.code;
     g_cf.jit_slab_size = JIT_BUF_SIZE;
     set_defines(options);
@@ -968,8 +979,7 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
 
     CfImage *image = s_build.image;
     s_build.image = NULL;
-    build_reset();
-    g_cf.jit_buf = g_cf.jit_slab_base = g_cf.jit_slab_cur = NULL;
+    finish_compile();
     return image;
 }
 

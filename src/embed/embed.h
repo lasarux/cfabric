@@ -12,6 +12,18 @@ uint32_t    cf_embed_include_dir_count(void);
 const char *cf_embed_include_dir(uint32_t index);
 const char *cf_embed_load_header(const char *path, size_t *length);
 
+/* Compiler state, allocated for each compile (embed_runtime.c), and the
+ * hooks that return what each part keeps between translation units. */
+void *cf_embed_pages_alloc(size_t size);
+void cf_embed_pages_free(void *pages, size_t size);
+bool cf_embed_acquire_state(void);
+void cf_embed_release_state(void);
+void cf_embed_synth_release(void);
+void cf_embed_lexer_release(void);
+void cf_embed_builder_release(void);
+void cf_embed_arm64_release(void);
+void cf_embed_object_release(void);
+
 /* Diagnostics: the file each line comes from.  File 0 is the source. */
 uint16_t cf_embed_enter_file(const char *path);   /* returns the file left */
 void     cf_embed_leave_file(uint16_t file);

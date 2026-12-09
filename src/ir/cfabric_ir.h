@@ -926,7 +926,38 @@ typedef struct {
     char      cli_defs_val[64][128];
 } CFState;
 
+/* Large working tables.  The embedded build allocates them for each compile
+ * and returns them after it (embed_runtime.c), so they take no space in the
+ * binary and leave no dirty pages behind; each file lists its own in a
+ * cf_scratch_<file> table. */
+#ifdef CF_EMBED
+typedef struct {
+    void  **table;
+    size_t  size;
+} CfScratch;
+#define CF_SCRATCH(type, name, count) \
+    type *name; enum { name##_scratch_count = (count) }
+#define CF_SCRATCH2(type, name, count, inner) \
+    type (*name)[inner]; enum { name##_scratch_count = (count) }
+#define CF_SCRATCH_EXTERN(type, name, count) type *name
+#define CF_SCRATCH_ENTRY(name) {(void **)(void *)&(name), sizeof(*(name)) * name##_scratch_count}
+#else
+#define CF_SCRATCH(type, name, count) type name[count]
+#define CF_SCRATCH2(type, name, count, inner) type name[count][inner]
+#define CF_SCRATCH_EXTERN(type, name, count) type name[count]
+#endif
+
+#ifdef CF_EMBED
+/* Allocated for each compile and released after it (embed_runtime.c). */
+extern CFState *cf_embed_state;
+#define g_cf (*cf_embed_state)
+/* Profiles are read from and written to files, which the embedded build
+ * never opens, so their tables shrink to one entry. */
+#define CF_PGO_TABLE(n) 1
+#else
 extern CFState g_cf;
+#define CF_PGO_TABLE(n) (n)
+#endif
 
 /* Target data model.  The pointer width is selected by the ISA: every backend
  * except Xtensa is LP64 (8-byte pointers), and Xtensa is ILP32.  `long` is a
@@ -1272,16 +1303,16 @@ uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
 #define MAX_PGO_BRANCHES 16384
-extern uint32_t g_cf_node_heat[MAX_NODES];
+extern CF_SCRATCH_EXTERN(uint32_t, g_cf_node_heat, MAX_NODES);
 /* Set by PnR for spilled values that the native emitter may re-execute at each
  * use instead of storing/reloading them (single-use stack-relative loads). */
-extern uint8_t g_cf_remat[MAX_NODES];
-extern uint64_t g_cf_pgo_core_counts[MAX_CORES];
-extern uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
-extern uint64_t g_cf_pgo_br_taken[MAX_PGO_BRANCHES];
-extern uint64_t g_cf_pgo_br_not_taken[MAX_PGO_BRANCHES];
-extern uint16_t g_cf_pgo_br_core_id[MAX_PGO_BRANCHES];
-extern uint16_t g_cf_pgo_br_ordinal[MAX_PGO_BRANCHES];
+extern CF_SCRATCH_EXTERN(uint8_t, g_cf_remat, MAX_NODES);
+extern uint64_t g_cf_pgo_core_counts[CF_PGO_TABLE(MAX_CORES)];
+extern uint64_t g_cf_pgo_lbl_counts[CF_PGO_TABLE(MAX_LABELS)];
+extern uint64_t g_cf_pgo_br_taken[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+extern uint64_t g_cf_pgo_br_not_taken[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+extern uint16_t g_cf_pgo_br_core_id[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
+extern uint16_t g_cf_pgo_br_ordinal[CF_PGO_TABLE(MAX_PGO_BRANCHES)];
 extern uint32_t g_cf_pgo_br_count;
 extern char     g_cf_pgo_gen_path[512];
 extern char     g_cf_pgo_use_path[512];

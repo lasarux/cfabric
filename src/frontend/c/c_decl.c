@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static CType       s_typedefs[MAX_TYPEDEFS];
+static CF_SCRATCH(CType, s_typedefs, MAX_TYPEDEFS);
 static uint32_t     s_typedef_count;
 static bool         s_warned_about_attributes;
 
@@ -14,7 +14,7 @@ typedef struct {
     uint8_t depth;
 } VolatileQualifier;
 
-static VolatileQualifier s_volatile_quals[UINT16_MAX + 1u];
+static CF_SCRATCH(VolatileQualifier, s_volatile_quals, UINT16_MAX + 1u);
 static uint16_t s_volatile_count;
 
 bool cf_decl_has_volatile_types(void) {
@@ -427,6 +427,7 @@ uint16_t cf_register_fn_sig(FnSig sig) {
         }
     }
     static uint32_t capacity;
+    if (!g_cf.fn_sigs) capacity = 0;
     if (g_cf.fn_sig_count == capacity) {
         if (capacity == UINT16_MAX) cf_die((int)cur_line(), "too many function pointer signatures");
         uint32_t next = capacity ? capacity * 2 : 64;
@@ -962,3 +963,11 @@ void cf_parse_typedef_decl(void) {
     }
     expect_tok(TOK_SEMI, "';' after typedef");
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_c_decl[] = {
+    CF_SCRATCH_ENTRY(s_typedefs),
+    CF_SCRATCH_ENTRY(s_volatile_quals),
+    {NULL, 0}
+};
+#endif

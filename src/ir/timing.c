@@ -20,9 +20,9 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 
-static uint32_t s_long[MAX_NODES];      /* latest arrival at a wire */
-static uint32_t s_short[MAX_NODES];     /* earliest arrival from a Flip-Flop */
-static uint32_t s_long_pred[MAX_NODES]; /* predecessor on the critical path */
+static CF_SCRATCH(uint32_t, s_long, MAX_NODES);      /* latest arrival at a wire */
+static CF_SCRATCH(uint32_t, s_short, MAX_NODES);     /* earliest arrival from a Flip-Flop */
+static CF_SCRATCH(uint32_t, s_long_pred, MAX_NODES); /* predecessor on the critical path */
 static uint32_t s_forward_refs;         /* inputs numbered after their user */
 static bool     s_computed;
 static double   s_ns_per_unit = 1.0;
@@ -89,8 +89,8 @@ static uint32_t sat_add(uint32_t a, uint32_t b) {
 }
 
 void cf_compute_timing(void) {
-    memset(s_long, 0, sizeof s_long);
-    memset(s_long_pred, 0xFF, sizeof s_long_pred);
+    memset(s_long, 0, MAX_NODES * sizeof(*s_long));
+    memset(s_long_pred, 0xFF, MAX_NODES * sizeof(*s_long_pred));
     for (uint32_t i = 0; i < MAX_NODES; i++) s_short[i] = CF_TIMING_NONE;
     s_forward_refs = 0;
 
@@ -266,3 +266,12 @@ void cf_dump_timing(void) {
         fprintf(stderr, "[timing] %u forward references treated as sources\n",
                 s_forward_refs);
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_timing[] = {
+    CF_SCRATCH_ENTRY(s_long),
+    CF_SCRATCH_ENTRY(s_short),
+    CF_SCRATCH_ENTRY(s_long_pred),
+    {NULL, 0}
+};
+#endif

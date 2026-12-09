@@ -78,3 +78,15 @@ void cf_embed_arm64_refs(CfEmbedRefFunc func, void *user_data) {
 uint32_t cf_embed_arm64_label_offset(uint32_t label) {
     return label < MAX_LABELS ? s_lbl_off[label] : 0u;
 }
+
+/* Returns the heap memory the backend keeps between translation units. */
+void cf_embed_arm64_release(void) {
+    free(s_fixups);
+    s_fixups = NULL;
+    s_fix_capacity = 0;
+    s_fix_cnt = 0;
+    if (s_relocs != s_static_relocs) free(s_relocs);
+    s_relocs = s_static_relocs;
+    s_reloc_capacity = ARM_STATIC_RELOCS;
+    s_reloc_count = 0;
+}

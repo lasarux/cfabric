@@ -29,3 +29,10 @@ void cf_embed_x64_refs(CfEmbedRefFunc func, void *user_data) {
         func(&ref, user_data);
     }
 }
+
+/* Returns the heap memory object.c keeps between translation units. */
+void cf_embed_object_release(void) {
+    free(s_refs);
+    s_refs = NULL;
+    s_ref_count = s_ref_capacity = 0;
+}

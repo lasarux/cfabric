@@ -63,10 +63,10 @@ enum {
 static uint32_t s_off;
 /* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
 static uint32_t s_end = JIT_BUF_SIZE;
-static X64Fixup s_fixups[MAX_FIXUPS];
+static CF_SCRATCH(X64Fixup, s_fixups, MAX_FIXUPS);
 static uint32_t s_fix_cnt;
-static uint32_t s_lbl_off[MAX_LABELS];
-static uint8_t  s_lbl_seen[MAX_LABELS];
+static CF_SCRATCH(uint32_t, s_lbl_off, MAX_LABELS);
+static CF_SCRATCH(uint8_t, s_lbl_seen, MAX_LABELS);
 static uint64_t s_fp_pool[X64_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
@@ -2950,7 +2950,7 @@ void cf_x64_emit_start(void) {
     if (!link) s_fix_cnt = 0;
     s_fp_pool_cnt = 0;
     s_win64       = cf_target_windows();
-    memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
+    memset(s_lbl_seen, 0, MAX_LABELS * sizeof(*s_lbl_seen));
     cf_object_reset_refs();
     /* Batches are emitted in body order, which need not match core-id order.
      * Mark unemitted cores so consumers can tell them apart. */
@@ -3151,3 +3151,12 @@ uint32_t cf_x64_import_count(void) {
     }
     return count;
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_x64[] = {
+    CF_SCRATCH_ENTRY(s_fixups),
+    CF_SCRATCH_ENTRY(s_lbl_off),
+    CF_SCRATCH_ENTRY(s_lbl_seen),
+    {NULL, 0}
+};
+#endif

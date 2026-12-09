@@ -14,8 +14,110 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
-CFState g_cf;
+CFState *cf_embed_state;
+
+/* Zeroed memory straight from the OS.  Only the pages a compile touches
+ * become resident, and all of them go back on release, where a malloc
+ * allocator may keep a large block cached and zero all of it on reuse. */
+void *cf_embed_pages_alloc(size_t size) {
+#ifdef _WIN32
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void *pages = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return pages == MAP_FAILED ? NULL : pages;
+#endif
+}
+
+void cf_embed_pages_free(void *pages, size_t size) {
+    if (!pages) return;
+#ifdef _WIN32
+    (void)size;
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, size);
+#endif
+}
+
+extern const CfScratch cf_scratch_opt[], cf_scratch_pnr[], cf_scratch_timing[], cf_scratch_function_gc[],
+    cf_scratch_c_synth[], cf_scratch_c_decl[], cf_scratch_c_lexer[], cf_scratch_x64[], cf_scratch_arm64[];
+
+static const CfScratch *const s_scratch_tables[] = {
+    cf_scratch_opt, cf_scratch_pnr, cf_scratch_timing, cf_scratch_function_gc, cf_scratch_c_synth,
+    cf_scratch_c_decl, cf_scratch_c_lexer, cf_scratch_x64, cf_scratch_arm64,
+};
+
+#define SCRATCH_TABLE_COUNT (sizeof(s_scratch_tables) / sizeof(s_scratch_tables[0]))
+#define SCRATCH_ALIGN 64u
+
+static uint8_t *s_scratch;
+static size_t s_scratch_size;
+
+static bool cf_embed_scratch_acquire(void) {
+    size_t size = 0;
+    for (size_t t = 0; t < SCRATCH_TABLE_COUNT; t++) {
+        for (const CfScratch *s = s_scratch_tables[t]; s->table; s++)
+            size += (s->size + SCRATCH_ALIGN - 1) & ~(size_t)(SCRATCH_ALIGN - 1);
+    }
+    s_scratch = cf_embed_pages_alloc(size);
+    if (!s_scratch) return false;
+    s_scratch_size = size;
+    size_t offset = 0;
+    for (size_t t = 0; t < SCRATCH_TABLE_COUNT; t++) {
+        for (const CfScratch *s = s_scratch_tables[t]; s->table; s++) {
+            *s->table = s_scratch + offset;
+            offset += (s->size + SCRATCH_ALIGN - 1) & ~(size_t)(SCRATCH_ALIGN - 1);
+        }
+    }
+    return true;
+}
+
+static void cf_embed_scratch_release(void) {
+    for (size_t t = 0; t < SCRATCH_TABLE_COUNT; t++) {
+        for (const CfScratch *s = s_scratch_tables[t]; s->table; s++) *s->table = NULL;
+    }
+    cf_embed_pages_free(s_scratch, s_scratch_size);
+    s_scratch = NULL;
+    s_scratch_size = 0;
+}
+
+/* Compiler state lives only as long as one compile: the large tables are
+ * fresh zero pages each time, and nothing stays allocated in between. */
+bool cf_embed_acquire_state(void) {
+    cf_embed_state = cf_embed_pages_alloc(sizeof(CFState));
+    if (!cf_embed_state || !cf_embed_scratch_acquire()) {
+        cf_embed_release_state();
+        return false;
+    }
+    return true;
+}
+
+void cf_embed_release_state(void) {
+    if (!cf_embed_state) return;
+    cf_embed_lexer_release();
+    cf_embed_builder_release();
+    cf_embed_arm64_release();
+    cf_embed_object_release();
+    cf_function_gc_end();
+    for (uint32_t i = 0; i < MAX_CORES; i++) free(g_cf.cores[i].slots);
+    for (uint32_t i = 0; i < MAX_STRUCTS; i++) free(g_cf.structs[i].fields);
+    free(g_cf.tokens);
+    free(g_cf.consts);
+    free(g_cf.str_pool);
+    free(g_cf.fn_sigs);
+    free(g_cf.param_types);
+    free(g_cf.body_params);
+    free(g_cf.global_inits);
+    cf_embed_synth_release();
+    cf_embed_scratch_release();
+    cf_embed_pages_free(cf_embed_state, sizeof(CFState));
+    cf_embed_state = NULL;
+}
 
 void cf_grow_core_slots(IPCore *core) {
     if (core->slot_capacity == MAX_LOCALS) cf_die(0, "Flip-Flop slot overflow");

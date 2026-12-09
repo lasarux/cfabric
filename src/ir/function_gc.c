@@ -40,10 +40,10 @@ static size_t s_vertex_capacity, s_edge_capacity, s_def_capacity, s_ref_capacity
 static GcUnit *s_units;
 static int s_unit_count, s_unit;
 static bool s_discovering;
-static GcRange s_ranges[MAX_GLOBALS];
+static CF_SCRATCH(GcRange, s_ranges, MAX_GLOBALS);
 static uint32_t s_range_count;
 static bool s_live_globals[MAX_GLOBALS];
-static const char *s_roots[MAX_CORES];
+static CF_SCRATCH(const char *, s_roots, MAX_CORES);
 static uint32_t s_root_count;
 
 void cf_function_gc_add_root(const char *name) {
@@ -338,3 +338,11 @@ bool cf_function_gc_init_live(uint32_t offset) {
     uint32_t id = global_at(offset);
     return id == UINT32_MAX || s_live_globals[id];
 }
+
+#ifdef CF_EMBED
+const CfScratch cf_scratch_function_gc[] = {
+    CF_SCRATCH_ENTRY(s_ranges),
+    CF_SCRATCH_ENTRY(s_roots),
+    {NULL, 0}
+};
+#endif
