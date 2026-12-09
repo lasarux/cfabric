@@ -1517,6 +1517,17 @@ static const char s_long_double[] =
     "    va_end(ap);\n"
     "    return sum;\n"
     "}\n"
+    "long double named(int a, int b, int c, int d, int e, int f, int g, long double h, int n, ...) {\n"
+    "    va_list ap;\n"
+    "    va_start(ap, n);\n"
+    "    long double sum = a + b + c + d + e + f + g + h;\n"
+    "    for (int i = 0; i < n; i++) {\n"
+    "        sum = sum * 10 + va_arg(ap, long double);\n"
+    "        sum = sum * 10 + va_arg(ap, int);\n"
+    "    }\n"
+    "    va_end(ap);\n"
+    "    return sum;\n"
+    "}\n"
     "long double call_digits(void) { return host_ld_digits(10, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 1.0L); }\n"
     "long double nine(long double a, long double b, long double c, long double d, long double e,\n"
     "                 long double f, long double g, long double h, long double i) {\n"
@@ -1549,11 +1560,11 @@ static void test_long_double(void) {
     volatile long double one = 1;
     CHECK(SYM(&m, long double (*)(long double, int, long double), "scale")(1.25L, 5, 0.5L) == 6.75L);
     CHECK(SYM(&m, long double (*)(void), "call_scale")() == 5.75L);
-#if LDBL_MANT_DIG != 64
     CHECK(SYM(&m, long double (*)(int, ...), "digits")(10, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 1.0L) ==
           1234567891.0L);
     CHECK(SYM(&m, long double (*)(int, ...), "mixed")(3, 1, 2.0L, 3.0, 4, 5.0L, 6.0, 7, 8.0L, 9.0) == 123456789.0L);
-#endif
+    CHECK(SYM(&m, long double (*)(int, int, int, int, int, int, int, long double, int, ...), "named")(
+              1, 1, 1, 1, 1, 1, 1, 2.0L, 2, 3.0L, 4, 5.0L, 6) == 93456);
     CHECK(SYM(&m, long double (*)(void), "call_digits")() == 1234567891.0L);
     CHECK(SYM(&m, long double (*)(long double, long double, long double, long double, long double, long double,
                                   long double, long double, long double), "nine")(1, 2, 3, 4, 5, 6, 7, 8, 9) == 285);
