@@ -16,7 +16,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+#ifdef CF_EMBED
 CF_SCRATCH(uint8_t, g_cf_remat, MAX_NODES);
+#else
+/* A tentative definition lets Mach-O infer common-symbol alignment from the array size. */
+uint8_t g_cf_remat[MAX_NODES] = {0};
+#endif
 
 static CF_SCRATCH(uint32_t, s_last_use, MAX_NODES);
 static CF_SCRATCH(uint32_t, s_first_use, MAX_NODES);
