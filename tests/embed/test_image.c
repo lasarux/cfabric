@@ -9,15 +9,22 @@
 
 #include <math.h>
 #include <setjmp.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <malloc.h>
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
@@ -33,6 +40,100 @@
 #include <ptrauth.h>
 #define HAVE_PTRAUTH 1
 #endif
+#endif
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#define THREAD_LOCAL __declspec(thread)
+#else
+#define THREAD_LOCAL __thread
+#endif
+
+static int popcount64(unsigned long long value) {
+    int count = 0;
+    for (; value; value &= value - 1) count++;
+    return count;
+}
+
+/* ---- Threads, locks and the watchdog ------------------------------------- */
+
+#ifdef _WIN32
+typedef HANDLE Thread;
+typedef volatile LONG Lock;
+#define LOCK_INIT 0
+
+typedef struct {
+    void *(*func)(void *);
+    void *arg;
+} ThreadStart;
+
+static DWORD WINAPI thread_trampoline(LPVOID p) {
+    ThreadStart start = *(ThreadStart *)p;
+    free(p);
+    start.func(start.arg);
+    return 0;
+}
+
+static int start_thread(Thread *thread, void *(*func)(void *), void *arg, size_t stack_size) {
+    ThreadStart *start = malloc(sizeof(*start));
+    start->func = func;
+    start->arg = arg;
+    *thread = CreateThread(NULL, stack_size, thread_trampoline, start, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    return *thread ? 0 : -1;
+}
+
+static void join_thread(Thread thread) {
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+}
+
+static void lock(Lock *l) {
+    while (InterlockedCompareExchange(l, 1, 0) != 0) Sleep(0);
+}
+
+static void unlock(Lock *l) {
+    InterlockedExchange(l, 0);
+}
+
+static DWORD WINAPI watchdog_main(LPVOID seconds) {
+    Sleep((DWORD)(uintptr_t)seconds * 1000u);
+    fprintf(stderr, "watchdog: timed out\n");
+    ExitProcess(124);
+    return 0;
+}
+
+static void start_watchdog(unsigned seconds) {
+    CloseHandle(CreateThread(NULL, 0, watchdog_main, (LPVOID)(uintptr_t)seconds, 0, NULL));
+}
+#else
+typedef pthread_t Thread;
+typedef pthread_mutex_t Lock;
+#define LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+
+static int start_thread(Thread *thread, void *(*func)(void *), void *arg, size_t stack_size) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, stack_size);
+    int result = pthread_create(thread, &attr, func, arg);
+    pthread_attr_destroy(&attr);
+    return result;
+}
+
+static void join_thread(Thread thread) {
+    pthread_join(thread, NULL);
+}
+
+static void lock(Lock *l) {
+    pthread_mutex_lock(l);
+}
+
+static void unlock(Lock *l) {
+    pthread_mutex_unlock(l);
+}
+
+static void start_watchdog(unsigned seconds) {
+    alarm(seconds);
+}
 #endif
 
 /* The address a code pointer refers to, without its arm64e signature. */
@@ -137,8 +238,10 @@ static const HostSymbol s_host_symbols[] = {
     { "malloc", (void *)malloc },
     { "free", (void *)free },
     { "qsort", (void *)qsort },
+#ifndef _WIN32
     { "setjmp", (void *)setjmp },
     { "longjmp", (void *)longjmp },
+#endif
     { "host_apply", (void *)host_apply },
     { "host_apply_big", (void *)host_apply_big },
 };
@@ -219,7 +322,13 @@ typedef struct {
 } Mapped;
 
 static size_t page_size(void) {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
     return (size_t)sysconf(_SC_PAGESIZE);
+#endif
 }
 
 static int far_from_host(const void *p) {
@@ -232,7 +341,7 @@ static int far_from_host(const void *p) {
     return 1;
 }
 
-static pthread_mutex_t s_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static Lock s_map_lock = LOCK_INIT;
 
 /* Reserves `size` bytes far away from this program and returns a second,
  * writable view of the same pages in *alias. */
@@ -242,13 +351,22 @@ static uint8_t *map_pages(size_t size, uint8_t **alias) {
         UINT64_C(0x3000000000), UINT64_C(0x1800000000),
     };
     static uintptr_t next_offset;
-    pthread_mutex_lock(&s_map_lock);
+    lock(&s_map_lock);
     uintptr_t offset = next_offset;
     next_offset = (next_offset + UINT64_C(0x1000000)) % UINT64_C(0x100000000);
-    pthread_mutex_unlock(&s_map_lock);
+    unlock(&s_map_lock);
     for (size_t h = 0; h < sizeof(hints) / sizeof(hints[0]); h++) {
         void *hint = (void *)(hints[h] + offset);
-#ifdef __APPLE__
+#if defined(_WIN32)
+        /* Windows lets one view be writable and then executable. */
+        void *exec = VirtualAlloc(hint, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!exec) continue;
+        if (!far_from_host(exec)) {
+            VirtualFree(exec, 0, MEM_RELEASE);
+            continue;
+        }
+        *alias = exec;
+#elif defined(__APPLE__)
         void *exec = mmap(hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (exec == MAP_FAILED) continue;
         if (!far_from_host(exec)) {
@@ -288,16 +406,43 @@ static uint8_t *map_pages(size_t size, uint8_t **alias) {
     return NULL;
 }
 
+static void unmap_pages(uint8_t *exec, uint8_t *alias, size_t size) {
+#ifdef _WIN32
+    (void)alias;
+    (void)size;
+    VirtualFree(exec, 0, MEM_RELEASE);
+#else
+    if (alias) munmap(alias, size);
+    munmap(exec, size);
+#endif
+}
+
+static void drop_alias(uint8_t *exec, uint8_t *alias, size_t size) {
+    if (alias != exec) unmap_pages(alias, NULL, size);
+}
+
 static int protect(uint8_t *base, const CfImageSegment *segment) {
     if (!segment->size) return 0;
+#ifdef _WIN32
+    DWORD prot = PAGE_NOACCESS, old;
+    if (segment->protection & CF_IMAGE_PROT_EXEC)
+        prot = (segment->protection & CF_IMAGE_PROT_WRITE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+    else if (segment->protection & CF_IMAGE_PROT_WRITE)
+        prot = PAGE_READWRITE;
+    else if (segment->protection & CF_IMAGE_PROT_READ)
+        prot = PAGE_READONLY;
+    return VirtualProtect(base + segment->offset, segment->size, prot, &old) ? 0 : -1;
+#endif
+#ifndef _WIN32
     int prot = 0;
     if (segment->protection & CF_IMAGE_PROT_READ) prot |= PROT_READ;
     if (segment->protection & CF_IMAGE_PROT_WRITE) prot |= PROT_WRITE;
     if (segment->protection & CF_IMAGE_PROT_EXEC) prot |= PROT_EXEC;
     return mprotect(base + segment->offset, segment->size, prot);
+#endif
 }
 
-static __thread char s_last_error[512];
+static THREAD_LOCAL char s_last_error[512];
 
 static CfImageResolveFunc s_resolve = resolve;
 
@@ -315,16 +460,17 @@ static int map_image(CfImage *image, Mapped *out) {
     if (cf_image_relocate(image, alias, (uintptr_t)exec, s_resolve, NULL, &error) != 0) {
         snprintf(s_last_error, sizeof(s_last_error), "%s", error ? error : "(no message)");
         cf_image_free_error(error);
-        munmap(alias, size);
-        munmap(exec, size);
+        unmap_pages(exec, alias != exec ? alias : NULL, size);
         return -1;
     }
-    munmap(alias, size);
+    drop_alias(exec, alias, size);
     CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
     cf_image_get_segments(image, segments);
     for (int i = 0; i < CF_IMAGE_SEGMENT_COUNT; i++)
         if (protect(exec, &segments[i]) != 0) return -1;
-#ifdef __APPLE__
+#if defined(_WIN32)
+    FlushInstructionCache(GetCurrentProcess(), exec, segments[CF_IMAGE_SEGMENT_TEXT].size);
+#elif defined(__APPLE__)
     sys_icache_invalidate(exec, segments[CF_IMAGE_SEGMENT_TEXT].size);
 #else
     __builtin___clear_cache((char *)exec, (char *)exec + segments[CF_IMAGE_SEGMENT_TEXT].size);
@@ -373,7 +519,7 @@ static int load(const char *source, Mapped *out) {
 }
 
 static void unload(Mapped *m) {
-    munmap(m->exec, m->size);
+    unmap_pages(m->exec, NULL, m->size);
     cf_image_free(m->image);
     m->image = NULL;
 }
@@ -455,7 +601,7 @@ static const char s_externs[] =
     "int call_sum(void) { return host_sum(9, 1, 2, 3, 4, 5, 6, 7, 8, 9); }\n"
     "double call_dsum(void) { return host_dsum(10, 0.5, 1.5, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0); }\n"
     "long long call_mixed(void) { return host_mixed(\"tag\", 7, 2.5, 100000000000LL, \"four\"); }\n"
-    "int format(char *buf, unsigned long size) { return snprintf(buf, size, \"%d-%s-%.2f-%ld\", 42, \"x\", 1.5, 123456789012L); }\n"
+    "int format(char *buf, unsigned long size) { return snprintf(buf, size, \"%d-%s-%.2f-%lld\", 42, \"x\", 1.5, 123456789012LL); }\n"
     "int vsum(int n, ...) { va_list ap; va_start(ap, n); int t = 0; for (int i = 0; i < n; i++) t += va_arg(ap, int); va_end(ap); return t; }\n"
     "double vdsum(int n, ...) { va_list ap; va_start(ap, n); double t = 0; for (int i = 0; i < n; i++) t += va_arg(ap, double); va_end(ap); return t; }\n"
     "int vformat(char *buf, unsigned long size, const char *fmt, ...) { va_list ap; va_start(ap, fmt);\n"
@@ -855,7 +1001,7 @@ static const char s_isa[] =
     "void vmin(int *d, const int *s) { for (int i = 0; i < 64; i++) if (s[i] < d[i]) d[i] = s[i]; }\n"
     "void vmax(int *d, const int *s) { for (int i = 0; i < 64; i++) if (s[i] > d[i]) d[i] = s[i]; }\n";
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 /* Counts the x86-64 encodings past SSE2 that the backend can emit. */
 static int count_extensions(const Mapped *m) {
     CfImageSegment segments[CF_IMAGE_SEGMENT_COUNT];
@@ -880,7 +1026,7 @@ static void check_isa_results(const Mapped *m) {
     static const unsigned long long words[] = { 0, 1, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL,
                                                 0x0123456789ABCDEFULL, 0xF0F0F0F00F0F0F0FULL };
     for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
-        CHECK_EQ_INT(SYM(m, int (*)(unsigned long long), "popc")(words[i]), __builtin_popcountll(words[i]));
+        CHECK_EQ_INT(SYM(m, int (*)(unsigned long long), "popc")(words[i]), popcount64(words[i]));
     static const double values[] = { 0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.5e15, -2.5e15 + 0.5,
                                      4503599627370495.5, -4503599627370495.5, 9007199254740993.0, 1e300,
                                      -1e300, 1e-300, -1e-300, 123456.75, -123456.75 };
@@ -967,6 +1113,7 @@ static const char s_code_pointers[] =
     "__attribute__((weak)) int not_provided(int x);\n"
     "int call_weak(int a, int b) { return host_apply(add, a, b); }\n"
     "int call_missing(int x) { return not_provided ? not_provided(x) : -x; }\n"
+    "#ifndef _WIN32\n"
     "typedef long jump_buffer[64];\n"
     "int setjmp(jump_buffer env);\n"
     "void longjmp(jump_buffer env, int value);\n"
@@ -977,7 +1124,8 @@ static const char s_code_pointers[] =
     "    if (caught) return caught * 10;\n"
     "    throw_value(value);\n"
     "    return -1;\n"
-    "}\n";
+    "}\n"
+    "#endif\n";
 
 static Big host_make_big(long x) {
     Big big = { x, x, x };
@@ -1031,7 +1179,9 @@ static void test_code_pointers(void) {
     CHECK_EQ_INT(SYM(&m, int (*)(int), "threaded")(100), 110);
     CHECK_EQ_INT(SYM(&m, int (*)(int, int), "call_weak")(20, 3), 23);
     CHECK_EQ_INT(SYM(&m, int (*)(int), "call_missing")(8), -8);
+#ifndef _WIN32
     CHECK_EQ_INT(SYM(&m, int (*)(int), "catch_value")(4), 40);
+#endif
 #ifdef HAVE_PTRAUTH
     CHECK(is_signed_code_pointer(mul));
     CHECK(is_signed_code_pointer(table[0]));
@@ -1065,6 +1215,20 @@ static void test_code_pointers(void) {
     unload(&m);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+static int cpu_has_popcnt_and_sse41(void) {
+#ifdef _MSC_VER
+    int regs[4];
+    __cpuid(regs, 1);
+    unsigned ecx = (unsigned)regs[2];
+#else
+    unsigned eax, ebx, ecx, edx;
+    __asm__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+#endif
+    return (ecx & (1u << 23)) && (ecx & (1u << 19));
+}
+#endif
+
 static void test_isa(void) {
     Mapped native, baseline;
     if (load_with_flags(s_isa, 0, &native) != 0 ||
@@ -1074,11 +1238,11 @@ static void test_isa(void) {
     }
     check_isa_results(&native);
     check_isa_results(&baseline);
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     int native_count = count_extensions(&native);
     printf("  extension instructions: %d native, %d baseline\n", native_count, count_extensions(&baseline));
     CHECK_EQ_INT(count_extensions(&baseline), 0);
-    if (__builtin_cpu_supports("popcnt") && __builtin_cpu_supports("sse4.1")) CHECK(native_count >= 6);
+    if (cpu_has_popcnt_and_sse41()) CHECK(native_count >= 6);
 #endif
     unload(&native);
     unload(&baseline);
@@ -1440,6 +1604,24 @@ static void *nest_main(void *arg) {
     return NULL;
 }
 
+#ifdef _WIN32
+/* A Windows thread stack ends in guard pages too; the compile gets what lies
+ * above them. */
+static void *nest_thread(void *arg) {
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    s_nest_stack_low = (uintptr_t)low + 4 * page_size();
+    return nest_main(arg);
+}
+
+static void run_nesting(int depth, size_t stack_size) {
+    NestRun run = { depth, 0 };
+    Thread thread;
+    CHECK(start_thread(&thread, nest_thread, &run, stack_size) == 0);
+    join_thread(thread);
+    CHECK_EQ_INT(run.failures, 0);
+}
+#else
 static void run_nesting(int depth, size_t stack_size) {
     size_t page = page_size();
     uint8_t *stack = mmap(NULL, stack_size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1458,6 +1640,7 @@ static void run_nesting(int depth, size_t stack_size) {
     munmap(stack, stack_size + page);
     CHECK_EQ_INT(run.failures, 0);
 }
+#endif
 
 /* Nesting the stack allows compiles; nesting past it fails cleanly. */
 static void test_deep_nesting(void) {
@@ -1505,7 +1688,7 @@ static void test_two_images(void) {
 
 /* cf_image_compile() needs the embedder to serialize it; everything else on
  * distinct images runs concurrently. */
-static pthread_mutex_t s_compile_lock = PTHREAD_MUTEX_INITIALIZER;
+static Lock s_compile_lock = LOCK_INIT;
 
 typedef struct {
     int id;
@@ -1519,9 +1702,9 @@ static void *worker_main(void *arg) {
     w->ok = 1;
     for (int round = 0; round < 20; round++) {
         char *error = NULL;
-        pthread_mutex_lock(&s_compile_lock);
+        lock(&s_compile_lock);
         CfImage *image = compile(src, &error);
-        pthread_mutex_unlock(&s_compile_lock);
+        unlock(&s_compile_lock);
         if (!image) {
             cf_image_free_error(error);
             w->ok = 0;
@@ -1542,22 +1725,31 @@ static void *worker_main(void *arg) {
 static size_t s_thread_stack = 1u << 20;
 
 static void test_threads(void) {
-    pthread_t threads[4];
+    Thread threads[4];
     Worker workers[4];
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, s_thread_stack);
     for (int i = 0; i < 4; i++) {
         workers[i] = (Worker){ i + 3, 0 };
-        pthread_create(&threads[i], &attr, worker_main, &workers[i]);
+        CHECK(start_thread(&threads[i], worker_main, &workers[i], s_thread_stack) == 0);
     }
-    pthread_attr_destroy(&attr);
     for (int i = 0; i < 4; i++) {
-        pthread_join(threads[i], NULL);
+        join_thread(threads[i]);
         CHECK(workers[i].ok);
     }
 }
 
+#ifdef _WIN32
+static long max_rss_kb(void) {
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return -1;
+    return (long)(counters.PeakWorkingSetSize / 1024);
+}
+
+static long rss_kb(void) {
+    PROCESS_MEMORY_COUNTERS counters;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return -1;
+    return (long)(counters.WorkingSetSize / 1024);
+}
+#else
 static long max_rss_kb(void) {
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
@@ -1583,11 +1775,14 @@ static long rss_kb(void) {
     return resident < 0 ? -1 : resident * (sysconf(_SC_PAGESIZE) / 1024);
 #endif
 }
+#endif
 
 /* Memory the compiler freed but the allocator keeps cached is not the
  * compiler's to account for. */
 static void trim_allocator(void) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    _heapmin();
+#elif defined(__APPLE__)
     malloc_zone_pressure_relief(NULL, 0);
 #elif defined(__GLIBC__)
     malloc_trim(0);
@@ -1656,8 +1851,8 @@ static void test_loop(void) {
 }
 
 int main(int argc, char **argv) {
-    alarm(100);
-    if (argc > 1 && strchr(argv[1], '/')) {
+    start_watchdog(100);
+    if (argc > 1 && (strchr(argv[1], '/') || strchr(argv[1], '\\'))) {
         s_shared_dir = argv[1];
         argc--;
         argv++;
