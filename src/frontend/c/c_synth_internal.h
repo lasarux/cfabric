@@ -85,7 +85,7 @@ bool cf_volatile_qualified(CType type);
 void cf_qualify_volatile(CType *type);
 void cf_unqualify_volatile(CType *type);
 FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names);
-bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
+bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty, CfStr *names);
 void cf_parse_typedef_decl(void);
 
 uint16_t cf_register_fn_sig(FnSig sig);
@@ -166,8 +166,10 @@ static inline bool is_function_type(CType type) {
     return type.fn_sig && !type.ptr_depth;
 }
 
+/* A parenthesized declarator: `(*...)` or `((...))`. */
 static inline bool is_fn_ptr_declarator(void) {
-    return peek_kind() == TOK_LPAREN && g_cf.tokens[cf_token_pos + 1].kind == TOK_STAR;
+    return peek_kind() == TOK_LPAREN &&
+           (g_cf.tokens[cf_token_pos + 1].kind == TOK_STAR || g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN);
 }
 
 static inline CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {

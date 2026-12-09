@@ -1725,6 +1725,82 @@ static void expect_error_at(const char *source, const char *where) {
     cf_image_free_error(error);
 }
 
+/* ---- Declarators ---------------------------------------------------------------- */
+
+static const char s_declarators[] =
+    "static int add1(int x) { return x + 1; }\n"
+    "static int add2(int x) { return x + 2; }\n"
+    "static int (*table[2])(int) = { add1, add2 };\n"
+    "int (* get (int i)) (int);\n"
+    "int (* get (int i)) (int) { return table[i]; }\n"
+    "int use_get(int i, int v) { return get(i)(v); }\n"
+    "static int arr[3] = { 4, 5, 6 };\n"
+    "int (* f (void))[3] { return &arr; }\n"
+    "int use_f(void) { return (*f())[2]; }\n"
+    "typedef int (*Fn)(int);\n"
+    "static Fn pick(int i) { return table[i]; }\n"
+    "Fn (* chooser (int k)) (int) { (void)k; return pick; }\n"
+    "int use_chooser(int v) { return chooser(0)(1)(v); }\n"
+    "int (* (* chooser2 (int k)) (int)) (int) { (void)k; return pick; }\n"
+    "int use_chooser2(int v) { return chooser2(0)(0)(v); }\n"
+    "int (* (* grid[2]) (int)) (int) = { pick, pick };\n"
+    "int ((paren)) = 4;\n"
+    "int (* ((paren_fn) (int i))) (int) { return table[i]; }\n"
+    "int use_paren(int v) { int ((z)) = paren; return paren_fn(0)(v) + z; }\n"
+    "int use_grid(int v) { return grid[1](1)(v); }\n"
+    "void (* signal (int sig, void (* handler) (int))) (int);\n"
+    "static void (* s_handler) (int);\n"
+    "static int s_seen;\n"
+    "static void h1(int s) { s_seen = s; }\n"
+    "void (* my_signal (int sig, void (* handler) (int))) (int) { void (*old)(int) = s_handler; s_handler = handler; (void)sig; return old; }\n"
+    "int use_signal(void) { my_signal(1, h1); void (*old)(int) = my_signal(2, 0); old(7); return s_seen; }\n"
+    "int take(int (* (* p) (int)) (int), int v) { return p(1)(v); }\n"
+    "int use_take(int v) { return take(pick, v); }\n"
+    "int take_fn(int (* p (int)) (int), int v) { return p(0)(v); }\n"
+    "int use_take_fn(int v) { return take_fn(pick, v); }\n"
+    "int local_decl(int v) { int (* get (int i)) (int); return get(1)(v); }\n"
+    "int cast_name(int v) { void *p = (void *)pick; return ((int (*(*)(int))(int))p)(0)(v); }\n"
+    "int sizes(void) { return (int)(sizeof(int (*(*)(int))(int)) + sizeof(int (*)[3])); }\n";
+
+static void expect_declarator_error(const char *source, const char *message) {
+    char *error = NULL;
+    CfImage *image = compile(source, &error);
+    check(image == NULL && error != NULL && strstr(error, message) != NULL, message, __LINE__);
+    printf("  %s\n", error ? error : "ACCEPTED");
+    cf_image_free(image);
+    cf_image_free_error(error);
+}
+
+static void test_declarators(void) {
+    Mapped m;
+    if (load(s_declarators, &m) != 0) {
+        CHECK(!"declarator image loads");
+    } else {
+        CHECK_EQ_INT(SYM(&m, int (*)(int, int), "use_get")(1, 40), 42);
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "use_f")(), 6);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_chooser")(10), 12);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_chooser2")(10), 11);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_grid")(10), 12);
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "use_signal")(), 7);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_take")(10), 12);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_take_fn")(10), 11);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "local_decl")(10), 12);
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "cast_name")(10), 11);
+        CHECK_EQ_INT(SYM(&m, int (*)(void), "sizes")(), 2 * (int)sizeof(void *));
+        CHECK_EQ_INT(SYM(&m, int (*)(int), "use_paren")(10), 15);
+        int (*(*get)(int))(int) = SYM(&m, int (*(*)(int))(int), "get");
+        CHECK_EQ_INT(get(0)(1), 2);
+        unload(&m);
+    }
+    expect_declarator_error("int (*f(void))(int)[3];", "function cannot return an array");
+    expect_declarator_error("int (*a[2](void));", "array of functions");
+    expect_declarator_error("int (*f[2])[3](int);", "array of functions");
+    expect_declarator_error("int (*f(void))(void)(int);", "function cannot return a function");
+    expect_declarator_error("int (*(*f)(void);", "expected ')'");
+    expect_declarator_error("struct S { int (*f(void))(int); };", "field declared as a function");
+    expect_declarator_error("int a, (*g(int))(int);", "declaration of its own");
+}
+
 static void test_source_name(void) {
     expect_error_at("#include \"three.h\"\n#include <stdio.h>\nint ok(void) { return ONE; }\n"
                     "int bad(void) { return undeclared_thing; }\n",
@@ -2224,6 +2300,8 @@ int main(int argc, char **argv) {
     test_isa();
     printf("errors\n");
     test_errors();
+    printf("declarators\n");
+    test_declarators();
     printf("source name\n");
     test_source_name();
     printf("limits\n");

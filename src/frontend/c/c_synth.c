@@ -4162,8 +4162,9 @@ static void synth_local_decl(void) {
         CfStr name;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
+            cf_try_parse_fn_ptr_decl(ty, &name, &fpt, NULL);
             ty = fpt;
+            if (!name.len) cf_die((int)cur_line(), "expected variable name");
         } else {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             name = tok_name(cur_tok());
@@ -4191,40 +4192,40 @@ static void synth_local_decl(void) {
                 expect_tok(TOK_SEMI, "';' after extern declaration");
                 return;
             }
-            /* Block-scope function prototype: `extern void f(void);` or a
-             * plain `void f(void);`. A declaration, not an object -- register
-             * it in the extern table so calls resolve by name. */
-            if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
-                if (s_check_span_declarations) s_object_span_mutates_decls = true;
-                FnSig sig = cf_parse_fn_parameters(ty, NULL);
-                parse_attributes(&attrs);
-                expect_tok(TOK_SEMI, "';' after extern declaration");
-                int eid = cf_synth_find_symbol(SYM_EXTERN, name);
-                if (eid < 0) {
-                    if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
-                    eid = (int)g_cf.extern_count++;
-                    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
-                    cf_str_terminate(g_cf.externs[eid].name, name);
-                    sym_index_add(SYM_EXTERN, eid, name);
-                }
-                if (attrs.thread_local)
-                    cf_die((int)cur_line(), "_Thread_local requires an object declaration");
-                g_cf.externs[eid].weak |= attrs.weak;
-                g_cf.externs[eid].ret_type   = sig.ret_type;
-                g_cf.externs[eid].param_offset = sig.param_offset;
-                g_cf.externs[eid].num_params = sig.num_params;
-                g_cf.externs[eid].is_variadic = sig.is_variadic;
-                g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
-                FnNullability nullability = function_nullability(sig, &attrs);
-                merge_function_nullability(&g_cf.externs[eid].nullability, &nullability);
-                if (attrs.no_inline) {
-                    int cid = cf_synth_find_symbol(SYM_CORE, name);
-                    if (cid >= 0) g_cf.cores[cid].no_inline = true;
-                }
-                return;
-            }
-            cf_parse_array_dimensions(&ty, false);
         }
+        /* Block-scope function prototype: `extern void f(void);` or a
+         * plain `void f(void);`. A declaration, not an object -- register
+         * it in the extern table so calls resolve by name. */
+        if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
+            if (s_check_span_declarations) s_object_span_mutates_decls = true;
+            FnSig sig = cf_parse_fn_parameters(ty, NULL);
+            parse_attributes(&attrs);
+            expect_tok(TOK_SEMI, "';' after extern declaration");
+            int eid = cf_synth_find_symbol(SYM_EXTERN, name);
+            if (eid < 0) {
+                if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+                eid = (int)g_cf.extern_count++;
+                memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+                cf_str_terminate(g_cf.externs[eid].name, name);
+                sym_index_add(SYM_EXTERN, eid, name);
+            }
+            if (attrs.thread_local)
+                cf_die((int)cur_line(), "_Thread_local requires an object declaration");
+            g_cf.externs[eid].weak |= attrs.weak;
+            g_cf.externs[eid].ret_type   = sig.ret_type;
+            g_cf.externs[eid].param_offset = sig.param_offset;
+            g_cf.externs[eid].num_params = sig.num_params;
+            g_cf.externs[eid].is_variadic = sig.is_variadic;
+            g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
+            FnNullability nullability = function_nullability(sig, &attrs);
+            merge_function_nullability(&g_cf.externs[eid].nullability, &nullability);
+            if (attrs.no_inline) {
+                int cid = cf_synth_find_symbol(SYM_CORE, name);
+                if (cid >= 0) g_cf.cores[cid].no_inline = true;
+            }
+            return;
+        }
+        cf_parse_array_dimensions(&ty, false);
         /* A binding declared in this block may not be declared again;
          * a binding from an enclosing block may be shadowed. */
         if (local_redefined_in_scope(name))
@@ -9722,12 +9723,15 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         CType ty = base;
         cf_parse_pointer_stars(&ty);
         CfStr name;
-        bool is_fn_ptr_var = false;
+        CfStr pnames[MAX_CALL_ARGS];
+        bool is_fn_ptr_var = false, nested_function = false;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
+            cf_try_parse_fn_ptr_decl(ty, &name, &fpt, pnames);
             ty = fpt;
-            is_fn_ptr_var = true;
+            nested_function = is_function_type(ty);
+            is_fn_ptr_var = !nested_function;
+            if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         } else {
             name = cf_parse_declarator_name();
             if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
@@ -9740,8 +9744,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                 cf_die((int)cur_line(), "_Thread_local requires an object declaration");
             if (attrs.alignment || attrs.packed)
                 cf_die((int)cur_line(), "object alignment attributes require an object declaration");
-            CfStr pnames[MAX_CALL_ARGS];
-            FnSig sig = cf_parse_fn_parameters(ty, pnames);
+            FnSig sig = nested_function ? g_cf.fn_sigs[ty.fn_sig - 1] : cf_parse_fn_parameters(ty, pnames);
             ty = sig.ret_type;
             uint8_t nparams = sig.num_params;
             bool is_va = sig.is_variadic;
@@ -9985,8 +9988,10 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                 cf_parse_pointer_stars(&ty);
                 if (is_fn_ptr_declarator()) {
                     CType fpt;
-                    cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
+                    cf_try_parse_fn_ptr_decl(ty, &name, &fpt, NULL);
                     ty = fpt;
+                    if (is_function_type(ty))
+                        cf_die((int)cur_line(), "a function must be declared in a declaration of its own");
                 } else {
                     name = cf_parse_declarator_name();
                     if (!name.len) cf_die((int)cur_line(), "expected global name");

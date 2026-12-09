@@ -479,8 +479,9 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
             if (peek_kind() == TOK_STAR) cf_parse_pointer_stars(&pt);
             CfStr name = {0};
             CType fnptr;
-            if (peek_kind() == TOK_LPAREN && cf_try_parse_fn_ptr_decl(pt, &name, &fnptr)) {
+            if (peek_kind() == TOK_LPAREN && cf_try_parse_fn_ptr_decl(pt, &name, &fnptr, NULL)) {
                 pt = fnptr;
+                if (is_function_type(pt)) pt.ptr_depth++;
             } else {
                 if (peek_kind() == TOK_IDENT) {
                     name = tok_name(cur_tok());
@@ -519,32 +520,94 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
     return sig;
 }
 
-/* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
-bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
-    if (!is_fn_ptr_declarator()) return false;
-    uint32_t stars = ++cf_token_pos;
-    CType ft = make_type(TY_VOID);
-    cf_parse_pointer_stars(&ft);
-    if (out_name) *out_name = (CfStr){0};
-    if (peek_kind() == TOK_IDENT) {
+/* ---- Parenthesized declarators ------------------------------------------
+ * `T * (D) S` gives D the type "S applied to pointer to T": the suffixes
+ * after a parenthesized declarator bind before the declarator inside it.  So
+ * the parser skips the group, applies the suffixes, then returns to parse the
+ * group with that type, and so on inwards.  This covers functions returning
+ * function pointers or pointers to arrays, arrays of such pointers, and
+ * abstract declarators in type names. */
+
+/* Returns the position after the ')' that closes the '(' at `pos`. */
+static uint32_t skip_group(uint32_t pos) {
+    uint32_t depth = 0;
+    do {
+        uint16_t kind = g_cf.tokens[pos].kind;
+        if (kind == TOK_EOF) cf_die((int)cur_line(), "expected ')' in declarator");
+        if (kind == TOK_LPAREN) depth++;
+        else if (kind == TOK_RPAREN) depth--;
+        pos++;
+    } while (depth);
+    return pos;
+}
+
+/* Applies a parameter list, which makes a function returning `type`, or
+ * array dimensions.  `names` receives the parameter names: suffixes are
+ * parsed from the outside in, so the last list parsed, whose names stay, is
+ * that of the function the declarator names. */
+static CType parse_declarator_suffix(CType type, CfStr *names) {
+    if (peek_kind() == TOK_LPAREN) {
+        if (is_function_type(type)) cf_die((int)cur_line(), "function cannot return a function");
+        if (type.is_array && !type.ptr_to_arr) cf_die((int)cur_line(), "function cannot return an array");
+        FnSig sig = cf_parse_fn_parameters(type, names);
+        CType function = make_type(TY_VOID);
+        function.fn_sig = cf_register_fn_sig(sig);
+        if (peek_kind() == TOK_LPAREN) cf_die((int)cur_line(), "function cannot return a function");
+        if (peek_kind() == TOK_LBRACK) cf_die((int)cur_line(), "function cannot return an array");
+        return function;
+    }
+    if (peek_kind() == TOK_LBRACK) {
+        if (is_function_type(type)) cf_die((int)cur_line(), "array of functions is not allowed");
+        cf_parse_array_dimensions(&type, false);
+        if (peek_kind() == TOK_LPAREN) cf_die((int)cur_line(), "array of functions is not allowed");
+    }
+    return type;
+}
+
+static CType parse_group_declarator(CType type, CfStr *out_name, CfStr *names);
+
+/* Inside a group, '(' opens another group unless it starts a parameter list:
+ * `((*f))`, `((f))` but not `(int)` or `(T)` for a typedef name T. */
+static bool group_follows(void) {
+    if (peek_kind() != TOK_LPAREN) return false;
+    uint32_t next = cf_token_pos + 1;
+    if (g_cf.tokens[next].kind == TOK_STAR || g_cf.tokens[next].kind == TOK_LPAREN) return true;
+    return g_cf.tokens[next].kind == TOK_IDENT && !is_attribute(&g_cf.tokens[next]) && !cf_is_type_start(next);
+}
+
+/* The declarator inside a group: stars, then a nested group or a name, then
+ * suffixes.  The name may be absent, as in a type name. */
+static CType parse_inner_declarator(CType type, CfStr *out_name, CfStr *names) {
+    cf_parse_pointer_stars(&type);
+    if (group_follows()) return parse_group_declarator(type, out_name, names);
+    if (peek_kind() == TOK_IDENT && !is_attribute(cur_tok())) {
         if (out_name) *out_name = tok_name(cur_tok());
         cf_token_pos++;
     }
-    cf_parse_array_dimensions(&ft, false);
-    expect_tok(TOK_RPAREN, "')' in function pointer declarator");
-    if (!ft.is_array && peek_kind() == TOK_LBRACK) {
-        CType at = ret_ty;
-        cf_parse_array_dimensions(&at, false);
-        uint32_t end = cf_token_pos;
-        cf_token_pos = stars;
-        cf_parse_pointer_stars(&at);
-        cf_token_pos = end;
-        *out_ty = at;
-        return true;
-    }
-    FnSig sig = cf_parse_fn_parameters(ret_ty, NULL);
-    ft.fn_sig = cf_register_fn_sig(sig);
-    *out_ty = ft;
+    return parse_declarator_suffix(type, names);
+}
+
+static CType parse_group_declarator(CType type, CfStr *out_name, CfStr *names) {
+    CF_CHECK_STACK();
+    uint32_t inner = cf_token_pos + 1;
+    cf_token_pos = skip_group(cf_token_pos);
+    type = parse_declarator_suffix(type, names);
+    uint32_t end = cf_token_pos;
+    cf_token_pos = inner;
+    type = parse_inner_declarator(type, out_name, names);
+    expect_tok(TOK_RPAREN, "')' in declarator");
+    cf_token_pos = end;
+    return type;
+}
+
+/* Parses a declarator that opens with '(' after the specifiers and stars,
+ * such as `(*name[N])(params)` or `(*name(params))(params)`.  The result is
+ * a function type when the name declares a function; `names` (may be NULL)
+ * then receives its parameter names. */
+bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty, CfStr *names) {
+    if (!is_fn_ptr_declarator()) return false;
+    if (out_name) *out_name = (CfStr){0};
+    *out_ty = parse_group_declarator(ret_ty, out_name, names);
     return true;
 }
 
@@ -595,8 +658,9 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
             bool flexible = false;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
-                cf_try_parse_fn_ptr_decl(ft, &fname, &fpt);
+                cf_try_parse_fn_ptr_decl(ft, &fname, &fpt, NULL);
                 ft = fpt;
+                if (is_function_type(ft)) cf_die((int)cur_line(), "field declared as a function");
             } else if (peek_kind() == TOK_IDENT) {
                 fname = tok_name(cur_tok());
                 cf_token_pos++;
@@ -921,7 +985,7 @@ CType cf_parse_type_name(void) {
     cf_parse_pointer_stars(&t);
     if (is_fn_ptr_declarator()) {
         CType fpt;
-        cf_try_parse_fn_ptr_decl(t, NULL, &fpt);
+        cf_try_parse_fn_ptr_decl(t, NULL, &fpt, NULL);
         return fpt;
     }
     cf_parse_array_dimensions(&t, false);
@@ -939,7 +1003,7 @@ void cf_parse_typedef_decl(void) {
         CfStr alias;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            cf_try_parse_fn_ptr_decl(base, &alias, &fpt);
+            cf_try_parse_fn_ptr_decl(base, &alias, &fpt, NULL);
             base = fpt;
         } else {
             alias = cf_parse_declarator_name();
