@@ -1327,6 +1327,41 @@ def test_shared_slice_last_use():
         "r> 0 slice@ drop 2drop", expected=1, error="with a live borrow")
 
 
+def test_borrowed_slice_result():
+    words = (
+        ": choose ( slice@src bool -- slice@src ) if 1 1 slice-sub exit then 2 1 slice-sub ; "
+        ": forward ( slice@base -- slice@base ) true choose ; "
+        ": empty_view ( slice@src -- slice@src ) slice-len 0 slice-sub ; "
+    )
+    main = (
+        ": main ( -- i64 ) "
+        "0 slice-new borrow empty_view slice-len >r 2drop r> "
+        "3 slice-new 1 42 slice! borrow forward 0 slice@ swap drop swap drop + ;"
+    )
+    rejected = (
+        (": wrong ( slice@src slice -- slice@src ) swap drop ;", "must come from its declared input"),
+        (": wrong ( slice@src slice bool -- slice@src ) if swap drop exit then drop ;",
+         "must come from its declared input"),
+        (": wrong ( slice@src -- slice@src ) drop 1 slice-new borrow swap drop ;", "with a live borrow"),
+        (": wrong ( slice@src -- slice@other ) ;", "unknown slice input 'other'"),
+        (": wrong ( slice@src slice@src -- slice@src ) drop ;", "duplicate slice input lifetime"),
+        (": main ( -- i64 ) 3 slice-new borrow forward swap drop drop 0 ;", "with a live borrow"),
+        (": main ( -- i64 ) 3 slice-new borrow forward >r 1 42 slice! r> 0 slice@ drop 2drop 0 ;",
+         "with a live borrow"),
+    )
+    for flags in ((), ("--tforth-direct",)):
+        args = (*flags, "--lang=tforth")
+        run(*args, "-e", words + main, expected=42)
+        for source, error in rejected:
+            run(*args, "-e", words + source, expected=1, error=error)
+        for length, start, count in ((1, -1, 0), (1, 0, -1), (1, 1, 1), (1, 2, 0), (0, 0, 1),
+                                     (1, 0, 9223372036854775807)):
+            run(*args, "-e", f": main ( -- i64 ) {length} slice-new borrow {start} {count} slice-sub 2drop 0 ;",
+                expected=-signal.SIGABRT)
+    run("--lang=tforth", UNSAFE, "-e", "extern bad ( -- slice@src ) ;",
+        expected=1, error="extern declarations cannot return a borrowed slice")
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1347,4 +1382,5 @@ if __name__ == "__main__":
     test_direct_slice_bounds()
     test_direct_slice_writes()
     test_shared_slice_last_use()
+    test_borrowed_slice_result()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

@@ -72,8 +72,7 @@ r> drop
 This example fails at `drop`. The view on the return stack still
 borrows the allocation. A return must account for every owner and empty the
 return stack. A word can read a view supplied by its caller, consume an
-owned input, or return an owner to its caller. Borrowed results require
-lifetime parameters and are currently rejected.
+owned input, or return a view or owner under the rules below.
 
 ## Return an allocation
 
@@ -88,6 +87,32 @@ ends the borrow and releases the owner with the two `drop` words. The compiler
 checks the same transfer on each `EXIT` and at the end of the definition.
 Words returning `owned-slice` are private to the compiled TForth source,
 including files loaded with `INCLUDE`.
+
+## Return a view tied to an input
+
+```forth
+: second ( slice@src -- slice@src )
+  1 1 slice-sub
+;
+
+3 slice-new 1 42 slice!
+borrow second
+0 slice@ . drop
+drop
+```
+
+This prints `42`. The `@src` label binds the returned shared slice to the
+input named `src`. The compiler checks the origin at every `EXIT` and at
+the end of the definition. A result can be the input itself, a copy, a
+subslice, or a result from another word that preserves that origin. Each
+input label must be unique within the definition. A result must name one
+shared slice input.
+
+`slice-sub` takes a start index and an element count. It checks the range
+against the input length and permits empty ranges at the end of the slice.
+The returned view borrows the same allocation in the caller, so dropping
+the owner or writing before a later use of the view is a compile-time
+error. The result uses a private ABI within the TForth compilation.
 
 ## What the checks cover
 
@@ -107,8 +132,8 @@ branch produced.
 At a loop back-edge an `owned-slice` can replace the owner in the same slot.
 The body must consume the old owner, and neither stack may carry a view of
 the changing allocation into the next iteration. Unchanged owners and their
-live views can still cross the edge. General lifetime-parameterized results
-and tracking multiple possible origins for a view are future work. TForth permits checked console and
+live views can still cross the edge. Tracking multiple possible origins for
+a view is future work. TForth permits checked console and
 filesystem operations available to the process.
 
 ## Slices and ownership
@@ -120,6 +145,7 @@ filesystem operations available to the process.
 | `borrow-mut` | `( owned-slice -- owned-slice mut-slice )` |
 | `slice-len` | `( S -- S i64 )` |
 | `slice@` | `( S i64 -- S i64 )` |
+| `slice-sub` | `( slice i64 i64 -- slice )` |
 | `slice!` | `( W i64 i64 -- W )` |
 | `bytes-new` | `( i64 -- owned-bytes )` |
 | `borrow` | `( owned-bytes -- owned-bytes c-addr )` |

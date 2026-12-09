@@ -141,6 +141,12 @@ void cf_tf_slice_store(unsigned pointer, unsigned length, unsigned index, unsign
                                    .immediate = length, .stored = value, .line = line});
 }
 
+void cf_tf_slice_sub(unsigned result, unsigned pointer, unsigned length, unsigned start, unsigned count, int line) {
+    graph.types[result] = TY_U64;
+    record_operation((TfOperation){.op = TF_SLICE_SUB, .result = result, .left = pointer, .right = start,
+                                   .immediate = length, .stored = count, .line = line});
+}
+
 static uint16_t node(uint8_t op, uint8_t flags, uint8_t aux, uint16_t left, uint16_t right, int32_t imm) {
     if (g_cf.node_count == MAX_NODES) cf_die(0, "tforth: scalar netlist node limit exceeded");
     return cf_ir_append(op, flags, aux, left, right, WIRE_NONE, imm);
@@ -293,6 +299,17 @@ static void lower_operation(const TfOperation *op, uint16_t *wires, bool bounds_
         check_slice_index(right, wire_for(wires, op->immediate), op->line);
         store_i64(left, right, wire_for(wires, op->stored), 3);
         return;
+    case TF_SLICE_SUB: {
+        uint16_t length = wire_for(wires, op->immediate), count = wire_for(wires, op->stored);
+        uint16_t bad_start = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, right, length, 0);
+        abort_if(bad_start, op->line);
+        uint16_t remaining = node(OP_SUB, FLAG_PURE, 0, length, right, 0);
+        uint16_t bad_count = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, count, remaining, 0);
+        abort_if(bad_count, op->line);
+        uint16_t offset = node(OP_SHL_IMM, FLAG_PURE, 3, right, WIRE_NONE, 0);
+        wire = node(OP_ADD, FLAG_PURE, 0, left, offset, 0);
+        break;
+    }
     case OP_CONST:
         wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
                     WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));

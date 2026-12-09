@@ -116,16 +116,17 @@ preserve the lifetime of passed values. [C interop contract](../../../docs/tfort
 ## 4. Carry ownership and lifetimes through stack effects
 
 Words accept owner and shared slice inputs. A private word can return one
-`owned-slice`. Returning an owner alongside a scalar or a view tied to an
-input requires richer output effects.
+`owned-slice` or one shared slice tied to an input. Returning multiple values
+requires richer output effects.
 
 - [x] Support one `owned-slice` result in internal TForth calls. Verify the
   transfer on every return and keep the result ABI private.
 - [ ] Support multiple outputs. Verify that each returned owner transfers
   once and each remaining owner is consumed on every normal return path.
-- [ ] Add lifetime parameters to stack effects. Check borrowed results against
-  their declared input origins and instantiate those relationships at each
-  call site. Reject a result that borrows storage local to the callee.
+- [x] Add an input-tied shared result with `slice@name` in the stack effect.
+  Check the declared input origin at exits and preserve the caller's origin.
+  [Borrowed results](../../../docs/tforth/ownership.md#return-a-view-tied-to-an-input)
+- [ ] Extend lifetime relationships to multiple outputs and reborrows.
   [Lifetime signatures](https://doc.rust-lang.org/reference/lifetime-elision.html)
 
 ## 5. Track ownership across control flow
