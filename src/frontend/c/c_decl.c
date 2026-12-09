@@ -370,9 +370,9 @@ void cf_parse_pointer_stars(CType *type) {
 
 static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
     static const CfStr aliases[] = {
-        CF_STR_LIT("size_t"), CF_STR_LIT("ssize_t"), CF_STR_LIT("FILE"),
-        CF_STR_LIT("va_list"), CF_STR_LIT("wchar_t"), CF_STR_LIT("int32_t"),
-        CF_STR_LIT("uint32_t"), CF_STR_LIT("int64_t"), CF_STR_LIT("uint64_t"),
+        CF_STR_INIT("size_t"), CF_STR_INIT("ssize_t"), CF_STR_INIT("FILE"),
+        CF_STR_INIT("va_list"), CF_STR_INIT("wchar_t"), CF_STR_INIT("int32_t"),
+        CF_STR_INIT("uint32_t"), CF_STR_INIT("int64_t"), CF_STR_INIT("uint64_t"),
     };
     if (spec.base < TY_STRUCT_BASE) {
         *type = make_type(spec.base);

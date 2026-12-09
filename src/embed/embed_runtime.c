@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
+#undef REG_NONE /* the IR's register sentinel, unused here; winnt.h has its own */
 #include <windows.h>
 #else
 #include <sys/mman.h>

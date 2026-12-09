@@ -15,6 +15,10 @@
 
 #define CF_EMBED 1
 
+#ifdef _MSC_VER
+#include "msvc_compat.h"
+#endif
+
 /* Fails (cf_die) once the parser's recursion has used up its share of the
  * embedder's stack budget; image.c. */
 void cf_embed_check_stack(void);

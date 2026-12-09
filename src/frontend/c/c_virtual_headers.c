@@ -8,6 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
+/* A Windows host only compiles for the Windows target, which never takes the
+ * host layouts below. */
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -51,6 +55,7 @@
 #endif
 #endif
 #endif
+#endif
 
 enum {
     VH_FLOAT = 17,
@@ -91,6 +96,7 @@ static void define_text_macro(const char *name, const char *text) {
     cf_pp_define_macro(CF_STR_LIT(#name), CF_STR_LIT(STRINGIFY_HOST(name(type, number, payload))), \
                  args, 3, false, true)
 
+#ifndef _WIN32
 static void define_signal_handler(CfStr name, uintptr_t address) {
     char text[64];
     snprintf(text, sizeof(text), "((__cf_sighandler)0x%" PRIxPTR "ULL)", address);
@@ -317,6 +323,8 @@ static void inject_sigaction(void) {
     EMIT_DECLS(vdecl_sigaction_types_2, "extern int sigaction(int, const struct sigaction *, struct sigaction *);\n");
 }
 
+#endif
+
 static void inject_stdatomic(void) {
     if (s_vhdr_seen[VH_ATOMICS]) return;
     s_vhdr_seen[VH_ATOMICS] = 1;
@@ -367,6 +375,7 @@ static void inject_stdatomic(void) {
 #undef ATOMIC_FUNCTION
 }
 
+#ifndef _WIN32
 #ifdef CF_HAS_ARM64_PTRACE
 static void inject_arm64_ptrace(void) {
     if (s_vhdr_seen[VH_ARM64_PTRACE]) return;
@@ -642,6 +651,8 @@ static void inject_dirent(void) {
     );
 }
 
+#endif
+
 static void inject_integer_literals(void) {
     const CfStr value = CF_STR_LIT("n");
 #define DEFINE_LITERAL(name, suffix) \
@@ -856,12 +867,7 @@ static bool cf_pp_inject_windows_header(CfStr hdr) {
                 "extern long labs(long);\n"
                 "extern long long llabs(long long);\n"
                 "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
-                "extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));\n"
-                "extern int mkstemp(char *);\n"
-                "extern char *mkdtemp(char *);\n"
-                "extern char *realpath(const char *, char *);\n"
-                "extern int setenv(const char *, const char *, int);\n"
-                "extern int unsetenv(const char *);\n");
+                "extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));\n");
         }
         return true;
     }
@@ -1280,6 +1286,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("DBL_HAS_SUBNORM", "1");
             DEFINE_MACRO("LDBL_HAS_SUBNORM", "1");
         }
+#ifndef _WIN32
     } else if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
         if (!s_vhdr_seen[1]) {
             s_vhdr_seen[1] = 1;
@@ -2356,6 +2363,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int mach_timebase_info(mach_timebase_info_data_t *);\n"
             );
         }
+#endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdarg.h"))) {
         /* va_list, va_start and va_arg are compiler builtins. */
     } else if (cf_str_eq(hdr, CF_STR_LIT("libkern/OSCacheControl.h"))) {

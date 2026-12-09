@@ -1,0 +1,11 @@
+EXPORTS
+    cf_image_compile
+    cf_image_free_error
+    cf_image_get_size
+    cf_image_get_alignment
+    cf_image_get_segments
+    cf_image_relocate
+    cf_image_enumerate_symbols
+    cf_image_find_symbol
+    cf_image_drop_metadata
+    cf_image_free

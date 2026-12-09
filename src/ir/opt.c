@@ -1085,7 +1085,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         if ((op == OP_FTOI || op == OP_FTOU) && n->in0 != WIRE_NONE) {
             double v = 0.0;
             if (is_fp_const_val(n->in0, &v) && v == v &&
-                v != 1.0 / 0.0 && v != -1.0 / 0.0) {
+                !isinf(v)) {
                 double t = v < 0.0 ? -floor(-v) : floor(v);
                 int64_t r = 0;
                 bool ok = false;
@@ -1176,7 +1176,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
                         fold_to_fp_const(n, (uint64_t)rb, true);
                         op = OP_CONST;
                     } else if (op == OP_FFLOOR && a == a &&
-                               a != 1.0f / 0.0f && a != -1.0f / 0.0f) {
+                               !isinf(a)) {
                         float r = floorf(a);
                         uint32_t rb = 0;
                         memcpy(&rb, &r, 4);
@@ -1194,7 +1194,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
                         fold_to_fp_const(n, rb, false);
                         op = OP_CONST;
                     } else if (op == OP_FFLOOR && a == a &&
-                               a != 1.0 / 0.0 && a != -1.0 / 0.0) {
+                               !isinf(a)) {
                         double r = floor(a);
                         uint64_t rb = 0;
                         memcpy(&rb, &r, 8);

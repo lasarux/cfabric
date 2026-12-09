@@ -10,7 +10,7 @@ static bool embed_join_path(PpBuffer *path, CfStr dir, CfStr name) {
     return true;
 }
 
-static bool embed_include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
+static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
     PpBuffer *path_buf = &s_inc_paths[depth];
     const char *text = NULL;
     size_t length = 0;

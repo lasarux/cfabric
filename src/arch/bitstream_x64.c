@@ -67,6 +67,7 @@ static CF_SCRATCH(X64Fixup, s_fixups, MAX_FIXUPS);
 static uint32_t s_fix_cnt;
 static CF_SCRATCH(uint32_t, s_lbl_off, MAX_LABELS);
 static CF_SCRATCH(uint8_t, s_lbl_seen, MAX_LABELS);
+static CF_SCRATCH(uint8_t, s_use_flags, MAX_NODES);
 static uint64_t s_fp_pool[X64_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
@@ -1641,7 +1642,7 @@ static void emit_one_core_x64(IPCore *core) {
      * does not rescan the remaining nodes per constant (quadratic on cores
      * made of long CONST + MEM_ST runs, e.g. string-literal writes). */
     uint32_t core_nodes = core->end_node - core->start_node;
-    uint8_t use_flags[core_nodes ? core_nodes : 1];
+    uint8_t *use_flags = s_use_flags;
     memset(use_flags, 0, core_nodes);
     for (uint32_t u = core->start_node; u < core->end_node; u++) {
         const Node *un = &g_cf.nodes[u];
@@ -3157,6 +3158,7 @@ const CfScratch cf_scratch_x64[] = {
     CF_SCRATCH_ENTRY(s_fixups),
     CF_SCRATCH_ENTRY(s_lbl_off),
     CF_SCRATCH_ENTRY(s_lbl_seen),
+    CF_SCRATCH_ENTRY(s_use_flags),
     {NULL, 0}
 };
 #endif

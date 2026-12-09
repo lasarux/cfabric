@@ -12,14 +12,16 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef CF_EMBED
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__)) && !defined(CF_EMBED)
 #include <sys/mman.h>
@@ -261,6 +263,7 @@ static size_t s_lex_prefix_target;
 static void try_lex_prefix(void);
 #endif
 
+#ifndef CF_EMBED
 /* ---- Included-file text cache ---------------------------------------------
  * Doom's 82 translation units include the same ~40 headers, so a link run reads
  * the same small file 3,608 times: 37 ms of the 80 ms lex phase, all of it
@@ -269,11 +272,7 @@ static void try_lex_prefix(void);
  * long-lived process.  There is no eviction: once the arena is full, further
  * files are just read the old way -- slower, never wrong. */
 #define INC_CACHE_FILES 192
-#ifdef CF_EMBED
-#define INC_CACHE_ARENA 1u    /* headers come from the embedder, uncached */
-#else
 #define INC_CACHE_ARENA (2u * 1024u * 1024u)
-#endif
 #define INC_CACHE_MAX_FILE (256u * 1024u)
 
 typedef struct {
@@ -304,6 +303,7 @@ static int64_t inc_mtime_ns(const struct stat *st) {
     return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
 #endif
 }
+#endif
 
 static void pp_emit_char(char c) {
     pp_reserve(&s_pp_output, 1);
@@ -1086,6 +1086,9 @@ static void write_make_dependency(FILE *out, const char *path) {
     write_make_word(out, cf_str_cstr(path), false);
 }
 
+#ifdef CF_EMBED
+#include "embed/c_include.inc"
+#else
 static bool include_candidate(PpBuffer *path, CfStr dir, CfStr name, struct stat *st) {
     path->len = 0;
     pp_append(path, dir);
@@ -1278,14 +1281,7 @@ static IncludeGuard scan_include_guard(const char *s, size_t n) {
     return g;
 }
 
-#ifdef CF_EMBED
-#include "embed/c_include.inc"
-#endif
-
 static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
-#ifdef CF_EMBED
-    return embed_include_file(name, dir, quoted, depth, line);
-#endif
     PpBuffer *path_buf = &s_inc_paths[depth];
     struct stat st;
     bool absolute = name.ptr[0] == '/';
@@ -1384,6 +1380,7 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     preprocess_text(input->data, depth + 1, child_dir, false);
     return true;
 }
+#endif
 
 static bool starts_pp_directive(const char *p) {
     while (is_pp_space(*p) || *p == '\r') p++;
