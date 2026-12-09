@@ -1,4 +1,5 @@
 #include "checked.h"
+#include "liveness.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -521,35 +522,41 @@ static uint64_t term_liveness(const CfCheckedFunction *fn, const BorrowFacts *bo
     return live;
 }
 
+typedef struct {
+    const CfCheckedFunction *fn;
+    const BorrowFacts *borrows;
+    uint64_t entry[CF_CHECKED_MAX_BLOCKS], use[CF_CHECKED_MAX_BLOCKS], def[CF_CHECKED_MAX_BLOCKS];
+} ReferenceFlow;
+
+static bool update_reference_entry(void *context, unsigned block) {
+    ReferenceFlow *flow = context;
+    const CfCheckedTerm *term = &flow->fn->blocks[block].term;
+    uint64_t out = term_liveness(flow->fn, flow->borrows, term, flow->entry);
+    uint64_t in = (out & ~flow->def[block]) | flow->use[block];
+    bool changed = in != flow->entry[block];
+    flow->entry[block] = in;
+    return changed;
+}
+
 static void solve_reference_liveness(const CfCheckedFunction *fn, const BorrowFacts *borrows,
                                      ReferenceLiveness *liveness) {
     /* A reference needed on any successor path is live before the branch. */
-    uint64_t entry[CF_CHECKED_MAX_BLOCKS] = {0};
-    uint64_t use[CF_CHECKED_MAX_BLOCKS] = {0}, def[CF_CHECKED_MAX_BLOCKS] = {0};
+    ReferenceFlow flow = {.fn = fn, .borrows = borrows};
     for (uint16_t b = 0; b < fn->block_count; b++) {
         const CfCheckedBlock *block = &fn->blocks[b];
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
             uint64_t reads, writes;
             reference_use_def(fn, borrows, &fn->ops[i], &reads, &writes);
-            use[b] |= reads & ~def[b];
-            def[b] |= writes;
+            flow.use[b] |= reads & ~flow.def[b];
+            flow.def[b] |= writes;
         }
     }
 
-    bool changed;
-    do {
-        changed = false;
-        for (uint16_t b = fn->block_count; b-- > 0;) {
-            uint64_t out = term_liveness(fn, borrows, &fn->blocks[b].term, entry);
-            uint64_t in = (out & ~def[b]) | use[b];
-            changed |= entry[b] != in;
-            entry[b] = in;
-        }
-    } while (changed);
+    cf_liveness_solve(fn->block_count, update_reference_entry, &flow);
 
     for (uint16_t b = 0; b < fn->block_count; b++) {
         const CfCheckedBlock *block = &fn->blocks[b];
-        uint64_t live = term_liveness(fn, borrows, &block->term, entry);
+        uint64_t live = term_liveness(fn, borrows, &block->term, flow.entry);
         liveness->at_term[b] = live;
         for (uint32_t i = block->first_op + block->op_count; i > block->first_op;) {
             uint64_t reads, writes;

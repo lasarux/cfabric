@@ -271,7 +271,7 @@ def test_cli():
         ("42 >r", "return stack must be empty"),
         ("1 slice-new >r r@", "cannot copy an owned-slice"),
         ("1 slice-new borrow >r drop", "with a live borrow"),
-        ("1 slice-new borrow >r 0 42 slice!", "with a live borrow"),
+        ("1 slice-new borrow >r 0 42 slice! r> 0 slice@ drop 2drop", "with a live borrow"),
         ("true if 1 >r then", "return stack depth differs at 'then'"),
         ("1 0 do 1 >r loop", "return stack depth differs at 'loop'"),
         ("1 case 1 of 1 >r endof endcase", "return stack depth differs at 'endcase'"),
@@ -371,7 +371,7 @@ def test_cli():
         (": main ( -- i64 ) 1 slice-new 0 over drop drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new 0 2dup 2drop 2drop 0 ;", "cannot copy an owned-slice"),
         (": main ( -- i64 ) 1 slice-new borrow swap drop drop 0 ;", "live borrow"),
-        (": main ( -- i64 ) 1 slice-new borrow swap 0 1 slice! drop drop 0 ;", "live borrow"),
+        (": main ( -- i64 ) 1 slice-new borrow >r 0 1 slice! r> 0 slice@ drop 2drop 0 ;", "live borrow"),
         (": main ( -- i64 ) 1 slice-new borrow dup drop swap drop drop 0 ;", "live borrow"),
         (": main ( -- i64 ) 1 slice-new drop drop 0 ;", "stack underflow"),
         (": main ( -- i64 ) 1 slice-new dispose drop 0 ; : dispose ( owned-slice -- ) drop ;",
@@ -1296,6 +1296,37 @@ def test_direct_slice_writes():
                         run(*args, "-e", f": main ( -- i64 ) {body} ;", expected=-signal.SIGABRT, no_opt=no_opt)
 
 
+def test_shared_slice_last_use():
+    programs = (
+        # Read through a view on the data stack, then keep it only to discard it.
+        ("1 slice-new borrow 0 slice@ drop swap 0 42 slice! swap drop 0 slice@ swap drop", 42),
+        # A use on the other branch cannot keep this path's loan live.
+        ("1 slice-new borrow >r true if 0 42 slice! else r> 0 slice@ drop >r then "
+         "r> drop 0 slice@ swap drop", 42),
+        # The back edge carries the view, but the next iteration never reads it.
+        ("1 slice-new borrow >r 2 begin dup 0 > while >r 0 42 slice! r> 1 - repeat "
+         "drop r> drop 0 slice@ swap drop", 42),
+        # A use reached via the return stack and a call keeps the loan live.
+        ("1 slice-new borrow dup >r drop 0 42 slice! r> use_view swap drop", 1),
+        # A use at the join and a use in the next iteration both keep the loan live.
+        ("1 slice-new borrow >r true if 0 42 slice! else then r> use_view swap drop", 1),
+        ("1 slice-new borrow >r 2 begin dup 0 > while r> dup use_view drop >r 1 - "
+         ">r 0 42 slice! r> repeat drop r> drop 0 slice@ swap drop", 1),
+    )
+    callee = ": use_view ( slice -- i64 ) 0 slice@ swap drop ;"
+    for flags in ((), ("--tforth-direct",)):
+        for body, result in programs:
+            error = "with a live borrow" if result == 1 else ""
+            run(*flags, "--lang=tforth", "-e", callee + f": main ( -- i64 ) {body} ;",
+                expected=result, error=error)
+
+    # Counted loop and CASE edges use the generated-C path.
+    run("--lang=tforth", "-e", "1 slice-new borrow >r 2 0 do 0 42 slice! loop r> 0 slice@ drop 2drop",
+        expected=1, error="with a live borrow")
+    run("--lang=tforth", "-e", "1 slice-new borrow >r 1 case 1 of 0 42 slice! endof endcase "
+        "r> 0 slice@ drop 2drop", expected=1, error="with a live borrow")
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1315,4 +1346,5 @@ if __name__ == "__main__":
     test_direct_integer()
     test_direct_slice_bounds()
     test_direct_slice_writes()
+    test_shared_slice_last_use()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

@@ -1,6 +1,7 @@
 #include "cfabric_ir.h"
 #include "frontend.h"
 #include "direct.h"
+#include "borrow.h"
 
 #include <ctype.h>
 #include <fcntl.h>
@@ -805,6 +806,7 @@ static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
     ForthValue value = {.type = type, .id = body->next_value++};
     if (body->direct && has_extent(type)) value.extent = body->next_value++;
     if (is_owner(type)) value.owner = value.id + 1;
+    if (type == FORTH_SLICE) cf_tf_loans_define(value.id, token.line);
     return value;
 }
 
@@ -859,19 +861,24 @@ static bool local_is_mutable(ForthValue value) {
     return value.type == FORTH_I64 || value.type == FORTH_I32 || value.type == FORTH_BOOL;
 }
 
-static void check_stack_loans(const ForthStack *stack, ForthValue owner, ForthToken token, bool exclusive) {
+typedef enum { OWNER_READ, OWNER_EXCLUSIVE, OWNER_SLICE_WRITE } OwnerAccess;
+
+static void check_stack_loans(const ForthStack *stack, ForthValue owner, ForthToken token, OwnerAccess access) {
     for (unsigned i = 0; i < stack->count; i++) {
         ForthValue value = stack->values[i];
-        if (value.owner == owner.owner && !is_owner(value.type) &&
-            (exclusive || is_exclusive_view(value.type)))
+        if (value.owner != owner.owner || is_owner(value.type)) continue;
+        if (value.type == FORTH_SLICE && access == OWNER_SLICE_WRITE) {
+            cf_tf_loans_conflict(value.id, token.line);
+        } else if (access != OWNER_READ || is_exclusive_view(value.type)) {
             cf_die(token.line, "tforth: cannot '%.*s' %s %s with a live borrow",
                    CF_STR_FMT(token.text), owner.type == FORTH_STRING ? "a" : "an", type_names[owner.type]);
+        }
     }
 }
 
-static void check_owner_access(const ForthBody *body, ForthValue owner, ForthToken token, bool exclusive) {
-    check_stack_loans(&body->stack, owner, token, exclusive);
-    check_stack_loans(&body->returns, owner, token, exclusive);
+static void check_owner_access(const ForthBody *body, ForthValue owner, ForthToken token, OwnerAccess access) {
+    check_stack_loans(&body->stack, owner, token, access);
+    check_stack_loans(&body->returns, owner, token, access);
 }
 
 static void check_copy(ForthValue value, ForthToken token) {
@@ -897,7 +904,7 @@ static void discard(ForthBody *body, ForthToken token) {
     ForthValue value = pop(&body->stack, token);
     if (is_owner(value.type)) {
         require_hosted(token);
-        check_owner_access(body, value, token, true);
+        check_owner_access(body, value, token, OWNER_EXCLUSIVE);
         if (body->direct) {
             cf_tf_value(WIRE_NONE, TY_VOID, TF_SLICE_DROP, 0, value.id, WIRE_NONE, 0, false, token.line);
         } else if (value.type == FORTH_FILE) {
@@ -925,8 +932,10 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthValue value = peek(&body->stack, word->input_count - 1 - i, token);
         args[i] = expect_type(value, word->inputs[i], token);
-        if (is_owner(value.type)) check_owner_access(body, value, token, true);
+        if (is_owner(value.type)) check_owner_access(body, value, token, OWNER_EXCLUSIVE);
     }
+    for (unsigned i = 0; i < word->input_count; i++)
+        if (args[i].type == FORTH_SLICE) cf_tf_loans_use(args[i].id, token.line);
     body->stack.count -= word->input_count;
     bool owned = word->result == FORTH_OWNED_SLICE;
     ForthValue result = {.id = WIRE_NONE, .type = FORTH_VOID};
@@ -1296,13 +1305,18 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         bool exclusive = primitive == FORTH_BORROW_MUT;
         if (exclusive && owner.type == FORTH_STRING)
             cf_die(token.line, "tforth: borrow-mut requires an owned byte buffer or slice");
-        check_owner_access(body, owner, token, exclusive);
+        check_owner_access(body, owner, token, exclusive ? OWNER_EXCLUSIVE : OWNER_READ);
         ForthType type = exclusive ? FORTH_MUT_SLICE : FORTH_SLICE;
         if (owner.type == FORTH_OWNED_BYTES) type = exclusive ? FORTH_MUT_CADDR : FORTH_CADDR;
         if (owner.type == FORTH_STRING) type = FORTH_STR;
         ForthValue view = owner;
-        if (body->direct) {
+        if (body->direct && type == FORTH_MUT_SLICE) {
             view.type = type;
+        } else if (body->direct) {
+            view = new_value(body, type, token);
+            view.owner = owner.owner;
+            direct_value(view, TF_ALIAS, 0, owner.id, WIRE_NONE, 0, false, token);
+            cf_tf_value(view.extent, TY_I64, TF_ALIAS, 0, owner.extent, WIRE_NONE, 0, false, token.line);
         } else {
             view = new_value(body, type, token);
             view.owner = owner.owner;
@@ -1316,6 +1330,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_LEN:
     case FORTH_BYTES_LEN: {
         ForthValue slice = primitive == FORTH_LEN ? pop_slice(body, token) : pop(stack, token);
+        if (slice.type == FORTH_SLICE) cf_tf_loans_use(slice.id, token.line);
         if (primitive == FORTH_BYTES_LEN && !is_byte_view(slice.type) && slice.type != FORTH_OWNED_BYTES)
             cf_die(token.line, "tforth: 'bytes-len' expects a byte buffer or view, got %s",
                    type_names[slice.type]);
@@ -1329,7 +1344,8 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_GET: {
         ForthValue index = pop_type(stack, FORTH_I64, token);
         ForthValue slice = pop_slice(body, token);
-        if (is_owner(slice.type)) check_owner_access(body, slice, token, false);
+        if (is_owner(slice.type)) check_owner_access(body, slice, token, OWNER_READ);
+        if (slice.type == FORTH_SLICE) cf_tf_loans_use(slice.id, token.line);
         ForthValue result = new_value(body, FORTH_I64, token);
         if (body->direct) {
             direct_value(result, TF_SLICE_GET, 0, slice.id, index.id, slice.extent, false, token);
@@ -1347,7 +1363,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         ForthValue slice = pop_slice(body, token);
         if (slice.type == FORTH_SLICE)
             cf_die(token.line, "tforth: 'slice!' requires an owned-slice or mut-slice");
-        if (is_owner(slice.type)) check_owner_access(body, slice, token, true);
+        if (is_owner(slice.type)) check_owner_access(body, slice, token, OWNER_SLICE_WRITE);
         if (body->direct) {
             cf_tf_slice_store(slice.id, slice.extent, index.id, value.id, token.line);
         } else {
@@ -1703,7 +1719,7 @@ static void emit_owned_string(ForthBody *body, ForthToken token, bool append) {
      * whose backing allocation this operation may invalidate. */
     if (append) {
         ForthValue old = expect_type(peek(&body->stack, 2, token), FORTH_STRING, token);
-        check_owner_access(body, old, token, true);
+        check_owner_access(body, old, token, OWNER_EXCLUSIVE);
     }
     ForthByteRange input = pop_byte_range(body, token);
     emit_utf8_guard(input.address.id, input.count.id, false);
@@ -1963,6 +1979,8 @@ static void emit_indexed_stack(ForthBody *body, ForthToken token, bool roll) {
             cf_die(token.line, "tforth: '%.*s' needs a literal index for mixed stack types or origins",
                    CF_STR_FMT(token.text));
     }
+    if (first.type == FORTH_SLICE)
+        for (unsigned i = 0; i < stack->count; i++) cf_tf_loans_use(stack->values[i].id, token.line);
     require_hosted(token);
     emit("if (__tf_v%u < 0 || __tf_v%u >= %uLL) abort();\n",
          index.id, index.id, stack->count);
@@ -2361,15 +2379,19 @@ static void check_owner_join(ForthStacks left, ForthStacks right, ForthToken tok
 }
 
 static unsigned flow_label(ForthBody *body, ForthToken token) {
-    return body->direct ? cf_tf_block(token.line) : body->next_label++;
+    unsigned label = body->direct ? cf_tf_block(token.line) : body->next_label++;
+    cf_tf_loans_label(label, token.line);
+    return label;
 }
 
 static void flow_enter(ForthBody *body, unsigned label, ForthToken token) {
+    cf_tf_loans_enter(label);
     if (body->direct) cf_tf_enter(label, token.line);
     else emit("__tf_l%u:;\n", label);
 }
 
 static void flow_jump(ForthBody *body, unsigned label, ForthToken token) {
+    cf_tf_loans_jump(label);
     if (body->direct) cf_tf_jump(label, token.line);
     else emit("goto __tf_l%u;\n", label);
 }
@@ -2393,6 +2415,10 @@ static ForthStack capture_stack(ForthBody *body, const ForthStack *stack, ForthT
         ForthValue source = stack->values[i];
         ForthValue dest = copy_value(body, source, token);
         captured.values[i] = dest;
+        if (dest.type == FORTH_SLICE) {
+            cf_tf_loans_copy(dest.id, source.id, token.line);
+            cf_tf_loans_end_copies(token.line);
+        }
         if (body->direct) {
             pass_value(dest, source, token);
         } else {
@@ -2405,6 +2431,12 @@ static ForthStack capture_stack(ForthBody *body, const ForthStack *stack, ForthT
 
 static void assign_stack(const ForthStack *dest, const ForthStack *source) {
     for (unsigned i = 0; i < dest->count; i++) assign(dest->values[i], source->values[i]);
+}
+
+static void loan_assign_stack(const ForthStack *dest, const ForthStack *source, ForthToken token) {
+    for (unsigned i = 0; i < dest->count; i++)
+        if (dest->values[i].type == FORTH_SLICE)
+            cf_tf_loans_copy(dest->values[i].id, source->values[i].id, token.line);
 }
 
 static void flow_assign(ForthBody *body, const ForthStack *dest, const ForthStack *source, ForthToken token) {
@@ -2433,14 +2465,17 @@ static void join_stack(ForthBody *body, ForthJoin *join, ForthToken token) {
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
     check_join(&join->stack, &body->stack, token);
     check_return_join(&join->returns, &body->returns, token);
+    loan_assign_stack(&join->stack, &body->stack, token);
+    loan_assign_stack(&join->returns, &body->returns, token);
+    cf_tf_loans_end_copies(token.line);
     assign_stack(&join->stack, &body->stack);
     assign_stack(&join->returns, &body->returns);
 }
 
-static void finish_join(ForthBody *body, const ForthJoin *join) {
+static void finish_join(ForthBody *body, const ForthJoin *join, ForthToken token) {
     body->reachable = join->reached;
     if (join->reached) {
-        emit("__tf_l%u:;\n", join->label);
+        flow_enter(body, join->label, token);
         body->stack = join->stack;
         body->returns = join->returns;
         body->loop_depth = join->loop_depth;
@@ -2455,11 +2490,17 @@ static void emit_back_edge(ForthBody *body, const ForthStack *entry, const Forth
     ForthStacks header = {entry, return_entry}, edge = {&body->stack, &body->returns};
     check_owner_join(header, edge, token);
     if (body->direct) {
+        loan_assign_stack(entry, &body->stack, token);
+        loan_assign_stack(return_entry, &body->returns, token);
+        cf_tf_loans_end_copies(token.line);
         flow_assign(body, entry, &body->stack, token);
         flow_assign(body, return_entry, &body->returns, token);
     } else {
         ForthStack next = capture_stack(body, &body->stack, token);
         ForthStack next_returns = capture_stack(body, &body->returns, token);
+        loan_assign_stack(entry, &next, token);
+        loan_assign_stack(return_entry, &next_returns, token);
+        cf_tf_loans_end_copies(token.line);
         assign_stack(entry, &next);
         assign_stack(return_entry, &next_returns);
     }
@@ -2500,6 +2541,7 @@ static void emit_return(ForthBody *body, ForthToken token) {
     } else {
         emit(word ? "return;\n" : "return 0;\n");
     }
+    cf_tf_loans_return();
     body->reachable = false;
 }
 
@@ -2535,6 +2577,9 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth) {
                 cf_die(delimiter.line, "tforth: counted-loop state differs at 'then'");
             ForthStacks left = {&joined, &joined_returns}, right = {&body->stack, &body->returns};
             check_owner_join(left, right, delimiter);
+            loan_assign_stack(&joined, &body->stack, delimiter);
+            loan_assign_stack(&joined_returns, &body->returns, delimiter);
+            cf_tf_loans_end_copies(delimiter.line);
             flow_assign(body, &joined, &body->stack, delimiter);
             flow_assign(body, &joined_returns, &body->returns, delimiter);
         }
@@ -2589,10 +2634,10 @@ static void emit_begin(ForthBody *body, ForthToken token, unsigned depth) {
 }
 
 static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool conditional) {
-    unsigned begin = body->next_label++;
+    unsigned begin = flow_label(body, token);
     unsigned outer_depth = body->loop_depth;
     ForthDoLoop *lexical_outer = body->do_loop;
-    ForthDoLoop loop = {.outer = active_do(body), .exit.label = body->next_label++, .depth = outer_depth + 1};
+    ForthDoLoop loop = {.outer = active_do(body), .exit.label = flow_label(body, token), .depth = outer_depth + 1};
     ForthStack entry, return_entry;
     ForthValue limit;
     if (body->reachable) {
@@ -2603,13 +2648,14 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
         assign(loop.index, start);
         if (conditional) {
             join_stack(body, &loop.exit, token);
+            cf_tf_loans_branch(loop.exit.label, token.line);
             emit("if (__tf_v%u == __tf_v%u) goto __tf_l%u;\n", start.id, limit.id, loop.exit.label);
         }
         entry = capture_stack(body, &body->stack, token);
         return_entry = capture_stack(body, &body->returns, token);
         body->stack = entry;
         body->returns = return_entry;
-        emit("__tf_l%u:;\n", begin);
+        flow_enter(body, begin, token);
     }
     body->do_loop = &loop;
     body->loop_depth = loop.depth;
@@ -2622,7 +2668,7 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
             cf_die(delimiter.line, "tforth: counted loop removed by UNLOOP before its end");
         /* Counted loop indices advance modulo one i64 cell. */
         unsigned index = loop.index.id;
-        unsigned finished = body->next_label++;
+        unsigned finished = flow_label(body, delimiter);
         if (stepped) {
             ForthValue step = pop_type(&body->stack, FORTH_I64, delimiter);
             ForthValue delta = new_value(body, FORTH_I64, delimiter);
@@ -2643,12 +2689,13 @@ static void emit_do(ForthBody *body, ForthToken token, unsigned depth, bool cond
                  "else __tf_v%u = __tf_v%u + 1LL;\n", index, index, index, index);
             emit("if (__tf_v%u == __tf_v%u) goto __tf_l%u;\n", index, limit.id, finished);
         }
+        cf_tf_loans_branch(finished, delimiter.line);
         emit_back_edge(body, &entry, &return_entry, loop.depth, begin, delimiter);
-        emit("__tf_l%u:;\n", finished);
+        flow_enter(body, finished, delimiter);
         body->loop_depth = outer_depth;
         join_stack(body, &loop.exit, delimiter);
     }
-    finish_join(body, &loop.exit);
+    finish_join(body, &loop.exit, delimiter);
     if (!body->reachable) body->loop_depth = outer_depth;
 }
 
@@ -2656,7 +2703,7 @@ static void emit_leave(ForthBody *body, ForthToken token) {
     ForthDoLoop *loop = enclosing_do(body, token);
     body->loop_depth = loop->depth - 1;
     join_stack(body, &loop->exit, token);
-    emit("goto __tf_l%u;\n", loop->exit.label);
+    flow_jump(body, loop->exit.label, token);
     body->reachable = false;
 }
 
@@ -2667,28 +2714,29 @@ static void emit_case(ForthBody *body, ForthToken token, unsigned depth) {
         if (type != FORTH_I64 && type != FORTH_I32 && type != FORTH_BOOL)
             cf_die(token.line, "tforth: 'case' expects i64, i32 or bool");
     }
-    ForthJoin join = {.label = body->next_label++};
+    ForthJoin join = {.label = flow_label(body, token)};
     ForthToken delimiter = emit_sequence(body, depth + 1);
     while (is_token(delimiter, "of")) {
         bool unmatched_reachable = body->reachable;
         unsigned unmatched_loops = body->loop_depth;
-        unsigned next = body->next_label++;
+        unsigned next = flow_label(body, delimiter);
         ForthStack unmatched, unmatched_returns;
         if (unmatched_reachable) {
             ForthValue match = pop_type(&body->stack, type, delimiter);
             unmatched = body->stack;
             unmatched_returns = body->returns;
             ForthValue selector = pop_type(&body->stack, type, delimiter);
+            cf_tf_loans_branch(next, delimiter.line);
             emit("if (__tf_v%u != __tf_v%u) goto __tf_l%u;\n", selector.id, match.id, next);
         }
         delimiter = emit_sequence(body, depth + 1);
         if (!is_token(delimiter, "endof")) cf_die(delimiter.line, "tforth: expected 'endof'");
         if (body->reachable) {
             join_stack(body, &join, delimiter);
-            emit("goto __tf_l%u;\n", join.label);
+            flow_jump(body, join.label, delimiter);
         }
         if (unmatched_reachable) {
-            emit("__tf_l%u:;\n", next);
+            flow_enter(body, next, delimiter);
             body->stack = unmatched;
             body->returns = unmatched_returns;
             body->loop_depth = unmatched_loops;
@@ -2700,7 +2748,7 @@ static void emit_case(ForthBody *body, ForthToken token, unsigned depth) {
     if (body->reachable) (void)pop_type(&body->stack, type, delimiter);
     if (join.reached) {
         if (body->reachable) join_stack(body, &join, delimiter);
-        finish_join(body, &join);
+        finish_join(body, &join, delimiter);
     }
 }
 
@@ -2779,6 +2827,7 @@ static void emit_parameter_guards(const ForthWord *word) {
 
 static void emit_word(const ForthWord *word, bool direct) {
     g_cf.diagnostic_file = word->body.source->diagnostic;
+    cf_tf_loans_start();
     ForthBody body = {
         .lexer = word->body, .word = word, .next_value = direct ? 0 : word->input_count,
         .reachable = true, .direct = direct,
@@ -2810,11 +2859,13 @@ static void emit_word(const ForthWord *word, bool direct) {
     if (!is_token(end, ";"))
         cf_die(end.line, "tforth: unexpected '%.*s'", CF_STR_FMT(end.text));
     if (body.reachable) emit_return(&body, end);
+    cf_tf_loans_verify();
     if (direct) cf_tf_lower();
     else emit("}\n");
 }
 
 static void emit_script(ForthLexer lexer) {
+    cf_tf_loans_start();
     ForthBody body = {.lexer = lexer, .reachable = true};
     emit("int main(void) {\n");
     ForthToken end;
@@ -2834,6 +2885,7 @@ static void emit_script(ForthLexer lexer) {
     if (end.text.len)
         cf_die(end.line, "tforth: unexpected '%.*s' in top-level code", CF_STR_FMT(end.text));
     if (body.reachable) emit_return(&body, end);
+    cf_tf_loans_verify();
     emit("}\n");
 }
 

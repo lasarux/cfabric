@@ -11,7 +11,7 @@ an owned buffer or closes an owned file.
 
 A borrow is a bounded view derived from an owner. `borrow` leaves the owner
 underneath a shared read-only view. `borrow-mut` creates an exclusive view.
-A shared view prevents writes through the owner. An exclusive view prevents
+A shared view prevents conflicting writes while it is needed. An exclusive view prevents
 both reads and writes through the owner. Both prevent releasing or
 transferring the owner while a view is live. A view keeps its origin when
 copied, offset, or moved to the return stack.
@@ -29,6 +29,24 @@ borrow 0 slice@ . drop
 This prints `21` and `42`. After the first `.`, the stack contains the owner
 and the shared view. The following `drop` discards the view, so `slice!`
 can mutate the owner. The final `drop` releases the buffer.
+
+For shared slices the compiler also lets `slice!` write through the owner
+after the last use of every view. Both compilation paths follow copies and
+moves through the data and return stacks, branches, and loop back-edges.
+
+```forth
+1 slice-new borrow >r
+r@ 0 slice@ . drop
+0 42 slice!
+r> drop
+0 slice@ . drop
+```
+
+This prints `0` and `42`. The copy on the return stack is only discarded
+after the write. A subsequent read, length query, or call using that copy
+would make the write fail to compile. Discard all views before releasing or
+transferring their owner. Byte and string views and exclusive borrows still
+require explicit ends.
 
 ## Write through an exclusive view
 
@@ -90,7 +108,7 @@ At a loop back-edge an `owned-slice` can replace the owner in the same slot.
 The body must consume the old owner, and neither stack may carry a view of
 the changing allocation into the next iteration. Unchanged owners and their
 live views can still cross the edge. General lifetime-parameterized results
-and last-use inference are future work. TForth permits checked console and
+and tracking multiple possible origins for a view are future work. TForth permits checked console and
 filesystem operations available to the process.
 
 ## Slices and ownership

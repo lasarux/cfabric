@@ -141,12 +141,14 @@ stack at the join.
 - [x] Permit owner replacement on loop back-edges for `owned-slice` with
   no carried views of the changing allocation. Check both stacks in both
   compilation paths.
-- [ ] Compute loan state across loop back-edges to admit more patterns with
-  loop-carried views.
-- [ ] Evaluate reuse of CFabric's checked IR verifier before extending the
-  stack scan. It already has control-flow dataflow, reference liveness, and
-  shared and exclusive slice types.
-  [Checked IR types](../../ir/checked.h) · [Verifier](../../ir/checked.c#L892)
+- [x] Follow shared slice views across both stacks and loop back-edges when
+  deciding whether a write through the owner conflicts.
+- [x] Compare the shared checked IR with TForth's slice subset and share the
+  backward fixed-point solver. TForth retains its stack transfers and ownership
+  checks. The checked IR currently requires cleanup for slice owners and does
+  not accept an owner return.
+  [Checked IR types](../../ir/checked.h) · [TForth loans](borrow.c)
+- [ ] Generalize loan state at joins to represent different incoming origins.
 
 ## 6. Add exclusive views and reborrowing
 
@@ -158,8 +160,9 @@ views are currently local to the borrowing word.
 - [ ] Support reborrowing and checked splitting into disjoint mutable views.
   Track the parent loan and suspend conflicting parent access while its child
   loans are active. [Borrow splitting](https://doc.rust-lang.org/nomicon/borrow-splitting.html)
-- [ ] Start with explicit loan endings. Add last-use analysis across stack
-  copies, calls, and control flow once the verifier tracks those uses.
+- [x] Infer last use of shared slices across stack copies, calls, and control
+  flow before a write through the owner.
+- [ ] Extend last-use analysis to moves, releases, and other view types.
   [Inferred lifetimes](../../../docs/rfc/safetyplan.md#saf-010)
 
 ## 7. Extend typed stack composition
