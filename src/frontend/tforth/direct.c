@@ -1,5 +1,7 @@
 #include "direct.h"
 
+#include <stdlib.h>
+
 typedef struct {
     uint16_t parameter, value;
 } TfArgument;
@@ -12,7 +14,7 @@ typedef struct {
     uint16_t first_op, end_op;
     TfArguments parameters, arguments;
     uint16_t target, otherwise, value;
-    uint8_t terminator;
+    uint8_t terminator, predecessors;
     bool has_predecessor;
 } TfBlock;
 
@@ -36,6 +38,7 @@ static struct {
     uint16_t slots[MAX_LOCALS];
     uint16_t block_count, op_count, arg_count, first_arg, layout_count, current;
     IPCore *core;
+    bool has_slice_reads;
 } graph;
 
 unsigned cf_tf_block(int line) {
@@ -54,12 +57,15 @@ void cf_tf_enter(unsigned block, int line) {
 
 void cf_tf_start(IPCore *core) {
     graph.core = core;
+    graph.has_slice_reads = false;
     graph.block_count = graph.op_count = graph.arg_count = graph.first_arg = graph.layout_count = 0;
     graph.current = WIRE_NONE;
     memset(graph.types, TY_VOID, sizeof(graph.types));
     memset(graph.slots, 0xff, sizeof(graph.slots));
-    for (unsigned i = 0; i < core->num_params; i++)
-        graph.types[i] = g_cf.param_types[core->param_offset + i].base;
+    for (unsigned i = 0; i < core->num_params; i++) {
+        CType type = g_cf.param_types[core->param_offset + i];
+        graph.types[i] = type.ptr_depth ? TY_U64 : type.base;
+    }
     cf_tf_enter(cf_tf_block(0), 0);
 }
 
@@ -80,6 +86,10 @@ static void finish_block(uint8_t terminator, unsigned target, unsigned value) {
     graph.current = WIRE_NONE;
 }
 
+static void add_predecessor(unsigned block) {
+    if (graph.blocks[block].predecessors < 3) graph.blocks[block].predecessors++;
+}
+
 void cf_tf_jump(unsigned block, int line) {
     TfArguments args = {graph.first_arg, graph.arg_count - graph.first_arg};
     graph.blocks[graph.current].arguments = args;
@@ -96,12 +106,15 @@ void cf_tf_jump(unsigned block, int line) {
                 cf_die(line, "tforth: scalar edge argument does not match its block parameter");
         }
     }
+    add_predecessor(block);
     finish_block(OP_JMP, block, WIRE_NONE);
 }
 
 void cf_tf_branch(unsigned block, unsigned condition, bool when_zero, int line) {
     unsigned fallthrough = cf_tf_block(line);
     graph.blocks[graph.current].otherwise = fallthrough;
+    add_predecessor(block);
+    add_predecessor(fallthrough);
     finish_block(when_zero ? OP_BRZ : OP_BRNZ, block, condition);
     cf_tf_enter(fallthrough, line);
 }
@@ -114,6 +127,7 @@ void cf_tf_value(unsigned result, uint8_t type, uint16_t op, uint8_t aux,
                  unsigned left, unsigned right, int64_t immediate, bool checked, int line) {
     if (graph.op_count == MAX_NODES) cf_die(line, "tforth: too many scalar operations");
     if (result != WIRE_NONE) graph.types[result] = type;
+    graph.has_slice_reads |= op == TF_SLICE_GET;
     graph.ops[graph.op_count++] = (TfOperation){immediate, line, result, left, right, op, aux, checked};
 }
 
@@ -187,11 +201,28 @@ static void abort_if(uint16_t condition, int line) {
     node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, ok);
 }
 
+static void check_slice_length(uint16_t length, int line) {
+    uint16_t too_large = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, length, constant(INT64_MAX / 8), 0);
+    abort_if(too_large, line);
+}
+
+static void check_slice_parameter(uint16_t address, uint16_t length) {
+    check_slice_length(length, 0);
+    uint16_t zero = constant(0);
+    uint16_t align = node(OP_AND, FLAG_PURE, 0, address, constant(7), 0);
+    abort_if(align, 0);
+    uint16_t missing = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, address, zero, 0);
+    uint16_t nonempty = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, length, zero, 0);
+    abort_if(node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, missing, nonempty, 0), 0);
+    uint16_t bytes = node(OP_SHL_IMM, FLAG_PURE, 3, length, WIRE_NONE, 0);
+    uint16_t end = node(OP_ADD, FLAG_PURE, 0, address, bytes, 0);
+    abort_if(node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, end, address, 0), 0);
+}
+
 static uint16_t lower_slice_new(const TfOperation *op, uint16_t length) {
     const CType pointer = {.base = TY_VOID, .ptr_depth = 1};
     const CType sizes[] = {{.base = TY_U64}, {.base = TY_U64}};
-    uint16_t too_large = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, length, constant(INT64_MAX / 8), 0);
-    abort_if(too_large, op->line);
+    check_slice_length(length, op->line);
 
     uint32_t done = cf_new_label(op->line);
     uint16_t slot = slot_for(op->result);
@@ -213,7 +244,7 @@ static uint16_t wire_for(const uint16_t *wires, uint16_t value) {
     return wires[value];
 }
 
-static void lower_operation(const TfOperation *op, uint16_t *wires) {
+static void lower_operation(const TfOperation *op, uint16_t *wires, bool bounds_proven) {
     uint16_t left = wire_for(wires, op->left), right = wire_for(wires, op->right);
     uint8_t flags = value_flags(op->result);
     uint16_t wire;
@@ -228,6 +259,16 @@ static void lower_operation(const TfOperation *op, uint16_t *wires) {
     case TF_SLICE_DROP:
         runtime_call("free", (CType){.base = TY_VOID}, &(CType){.base = TY_VOID, .ptr_depth = 1}, &left, 1);
         return;
+    case TF_SLICE_GET:
+        if (!bounds_proven) {
+            /* A valid descriptor is nonnull whenever its length is positive.
+             * The unsigned comparison also rejects negative indices. */
+            uint16_t length = wire_for(wires, op->immediate);
+            uint16_t bad = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, right, length, 0);
+            abort_if(bad, op->line);
+        }
+        wire = node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 3), left, right, 0);
+        break;
     case OP_CONST:
         wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
                     WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));
@@ -277,9 +318,75 @@ static void lower_operation(const TfOperation *op, uint16_t *wires) {
     if (op->result != WIRE_NONE) wires[op->result] = wire;
 }
 
+typedef struct {
+    uint16_t root[MAX_LOCALS], definition[MAX_LOCALS];
+} TfOrigins;
+
+static void collect_origins(TfOrigins *origins) {
+    memset(origins->definition, 0xff, sizeof(origins->definition));
+    for (unsigned value = 0; value < MAX_LOCALS; value++) origins->root[value] = value;
+    for (unsigned i = 0; i < graph.op_count; i++) {
+        const TfOperation *op = &graph.ops[i];
+        if (op->result == WIRE_NONE) continue;
+        if (op->op == TF_ALIAS) origins->root[op->result] = origins->root[op->left];
+        else origins->definition[op->result] = i;
+    }
+}
+
+static unsigned origin(const TfOrigins *origins, unsigned value) {
+    return value == WIRE_NONE ? WIRE_NONE : origins->root[value];
+}
+
+static const TfOperation *definition(const TfOrigins *origins, unsigned value) {
+    if (value == WIRE_NONE) return NULL;
+    unsigned def = origins->definition[origins->root[value]];
+    return def == WIRE_NONE ? NULL : &graph.ops[def];
+}
+
+static bool is_constant(const TfOrigins *origins, unsigned value, int64_t constant_value) {
+    const TfOperation *op = definition(origins, value);
+    return op && op->op == OP_CONST && op->immediate == constant_value;
+}
+
+static unsigned incoming_value(const TfOrigins *origins, const TfBlock *from, unsigned parameter) {
+    for (unsigned i = 0; i < from->arguments.count; i++) {
+        TfArgument arg = graph.args[from->arguments.first + i];
+        if (arg.parameter == parameter) return origin(origins, arg.value);
+    }
+    return WIRE_NONE;
+}
+
+static bool countdown_bounds(const TfOrigins *origins, unsigned layout, const TfOperation *load) {
+    /* Prove the invariant for a two-edge loop with a single body block.
+     * The entry passes length as the counter. The back-edge keeps length
+     * and passes counter - 1. The body is entered only on counter > 0,
+     * so its decremented index satisfies 0 <= index < length. */
+    if (layout < 2) return false;
+    unsigned header_id = graph.layout[layout - 1], body_id = graph.layout[layout];
+    const TfBlock *entry = &graph.blocks[graph.layout[layout - 2]];
+    const TfBlock *header = &graph.blocks[header_id], *body = &graph.blocks[body_id];
+    if (header->predecessors != 2 || header->terminator != OP_BRZ || header->otherwise != body_id ||
+        body->predecessors != 1 || body->terminator != OP_JMP || body->target != header_id ||
+        entry->terminator != OP_JMP || entry->target != header_id) return false;
+
+    const TfOperation *test = definition(origins, header->value);
+    const TfOperation *index = definition(origins, load->right);
+    if (!test || test->op != OP_CMP || test->aux != CC_GT || !is_constant(origins, test->right, 0) ||
+        !index || index->op != OP_SUB || !is_constant(origins, index->right, 1)) return false;
+    unsigned counter = origin(origins, test->left), length = origin(origins, load->immediate);
+    unsigned initial = incoming_value(origins, entry, length);
+    return initial != WIRE_NONE && incoming_value(origins, entry, counter) == initial &&
+           origin(origins, index->left) == counter &&
+           incoming_value(origins, body, counter) == origin(origins, load->right) &&
+           incoming_value(origins, body, length) == length;
+}
+
 void cf_tf_lower(void) {
     uint16_t wires[MAX_LOCALS];
     memset(wires, 0xff, sizeof(wires));
+    TfOrigins origins;
+    bool optimize_bounds = graph.has_slice_reads && !g_cf.no_opt && !getenv("CF_NO_OPT");
+    if (optimize_bounds) collect_origins(&origins);
     const uint32_t label_base = g_cf.label_count;
     if (graph.block_count > cf_label_limit() - label_base) cf_die(0, "tforth: too many scalar labels");
     g_cf.label_count += graph.block_count;
@@ -294,6 +401,10 @@ void cf_tf_lower(void) {
         }
         wires[i] = wire;
     }
+    for (unsigned i = 0; i < graph.core->num_params; i++) {
+        if (g_cf.param_types[graph.core->param_offset + i].ptr_depth)
+            check_slice_parameter(wires[i], wires[i + 1]);
+    }
     for (unsigned i = 0; i < graph.layout_count; i++) {
         unsigned id = graph.layout[i];
         const TfBlock *block = &graph.blocks[id];
@@ -304,7 +415,11 @@ void cf_tf_lower(void) {
             wires[param] = node(OP_FFLOP_RD, FLAG_PURE | value_flags(param), 0,
                                 WIRE_NONE, WIRE_NONE, slot_for(param));
         }
-        for (unsigned op = block->first_op; op < block->end_op; op++) lower_operation(&graph.ops[op], wires);
+        for (unsigned op = block->first_op; op < block->end_op; op++) {
+            const TfOperation *operation = &graph.ops[op];
+            bool proven = optimize_bounds && operation->op == TF_SLICE_GET && countdown_bounds(&origins, i, operation);
+            lower_operation(operation, wires, proven);
+        }
         /* Operands are the incoming SSA wires, so each read precedes all
          * writes of the edge, including when two parameters trade places. */
         for (unsigned a = 0; a < block->arguments.count; a++) {

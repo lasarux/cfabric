@@ -33,7 +33,7 @@ See [loading source files](io.md#loading-source-files) for `INCLUDE` and `REQUIR
 
 ## Direct scalar compilation
 
-Use `--tforth-direct` to compile the scalar subset through a typed control-flow
+Use `--tforth-direct` to compile supported words through a typed control-flow
 graph and the CFabric netlist. It uses the same stack checker as the default
 generated-C path. Data and return stack values become function parameters,
 instruction results, and block parameters. A loop transfers all its new
@@ -59,11 +59,29 @@ Save the example as `rotate.tforth`. It returns exit status 42.
 
 Direct mode supports explicit scalar definitions, scalar constants, stack
 operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked arithmetic,
-logical shifts, wrapping arithmetic, and `i32` conversions. Hosted direct compilation
-also supports local `slice-new`, shared `borrow`, `slice-len`, and `DROP`.
-An operation outside
-this subset produces a diagnostic. The default compiler path supports the
-rest of TForth, including top-level scripts, I/O, storage, and borrowing.
+logical shifts, wrapping arithmetic, and `i32` conversions. Hosted direct
+compilation also supports local `slice-new`, shared `borrow`, `slice-len`,
+`slice@`, and `DROP`, as well as read-only slice parameters. Operations outside
+this subset produce a diagnostic. The default compiler path supports the
+full language described in this manual.
+
+## Direct slice bounds checks
+
+The direct path validates native slice arguments at entry. An indexed read
+checks its index against the descriptor's length. The optimizer can remove
+that guard for a countdown loop that starts at the slice length, reads at
+`counter - 1` only while the counter is positive, and carries the decremented
+counter and unchanged length back to the header. The sum still uses checked
+addition. Use `CF_NO_OPT=1` to emit the indexed guard for comparison.
+
+The following builds the `sum_slice` library word from the sample. The rest
+of the example uses the default compiler path for its I/O.
+
+```sh
+sed '/^: main /,$d' examples/tforth/sum.tforth > /tmp/sum_slice.tforth
+./cfabric --tforth-direct --netlist -c -o /tmp/sum_slice.o /tmp/sum_slice.tforth
+CF_NO_OPT=1 ./cfabric --tforth-direct --netlist -c -o /tmp/sum_slice-o0.o /tmp/sum_slice.tforth
+```
 
 tyForth's tagged stack values served as a design reference. [tyForth](https://github.com/rthelen/tyForth)
 

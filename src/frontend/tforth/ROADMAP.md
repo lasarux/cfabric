@@ -392,8 +392,10 @@ maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.p
   with a fixed effect. Keep runtime source evaluation as an explicit checked
   interpreter service. Compiled batch words with fixed effects need no
   interpreter or persistent operand stack.
-- [ ] Use dominating range facts and immutable extents to elide proven checks.
-  Prototype with `sum_slice` and keep any guard whose proof is missing.
+- [x] Lower bounded read-only slice inputs and indexed loads directly. Prove
+  the countdown invariant in `sum_slice` and omit its per-element bounds
+  guard with optimization enabled. Keep the guard on unproven accesses.
+- [ ] Extend guard elimination with dominating range facts and immutable extents.
   Treat traps, allocation, release, I/O, and unknown calls as effects.
   Invalidate facts on calls or mutations that can change the backing storage
   or extent. Pass alias facts to the optimizer only for the verified access

@@ -6,7 +6,8 @@
 enum {
     TF_ALIAS = 256,
     TF_SLICE_NEW,
-    TF_SLICE_DROP
+    TF_SLICE_DROP,
+    TF_SLICE_GET /* left is the pointer, right is the index, immediate is the length value ID. */
 };
 
 /* A word's typed scalar graph. Value IDs come from the TForth stack checker.

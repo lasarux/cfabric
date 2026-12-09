@@ -1095,6 +1095,55 @@ def test_direct_integer():
                     """, module, program=node)
 
 
+def test_direct_slice_bounds():
+    sum_word = SUM_EXAMPLE.read_text().split(": main", 1)[0]
+    past_end = sum_word.replace("sum_slice", "past_end").replace("slice-len swap", "slice-len 1+ swap")
+    words = sum_word + past_end + ": read_entry ( slice i64 -- i64 ) slice@ swap drop ;\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "slices.tforth"
+        source.write_text(words)
+        caller = root / "slices.c"
+        caller.write_text("""
+            extern long long sum_slice(const long long *, long long);
+            extern long long past_end(const long long *, long long);
+            extern long long read_entry(const long long *, long long, long long);
+            int main(int argc, char **argv) {
+                long long data[] = {7, 15, 20};
+                long long overflow[] = {1, 9223372036854775807LL};
+                if (argc > 1) {
+                    switch (argv[1][0]) {
+                        case 'h': return read_entry(data, 3, 3);
+                        case 'l': return read_entry(data, 3, -1);
+                        case 'p': return past_end(data, 3);
+                        case 'n': return sum_slice(0, 1);
+                        case 'a': return sum_slice(data, -1);
+                        case 'o': return sum_slice(overflow, 2);
+                    }
+                }
+                return sum_slice(data, 3) != 42 || sum_slice(data, 2) != 22 ||
+                       sum_slice(data, 1) != 7 || sum_slice(0, 0) != 0 || read_entry(data, 3, 1) != 15;
+            }
+        """)
+        binary = root / "slices"
+        obj = root / "slices.o"
+        for no_opt in (False, True):
+            result = run("--tforth-direct", "-c", "--netlist", "-o", obj, source, no_opt=no_opt)
+            summation = result.stderr.split("=== IP Core: sum_slice", 1)[1].split("=== IP Core:", 1)[0]
+            other_index = result.stderr.split("=== IP Core: read_entry", 1)[1].split("=== IP Core:", 1)[0]
+            assert "MEM_LD" in summation and "BREAKPOINT" in summation, summation
+            assert summation.count("extern=abort") == (5 if no_opt else 4), summation
+            assert other_index.count("extern=abort") == 5, other_index
+            run("--tforth-direct", "--lang=tforth", "-e", sum_word +
+                ": main ( -- i64 ) 4 slice-new borrow sum_slice swap drop ;", no_opt=no_opt)
+            run("-o", binary, caller, obj)
+            run(program=binary)
+            for mode in "hlpna":
+                run(mode, program=binary, expected=-signal.SIGABRT)
+            run("o", program=binary, expected=-signal.SIGTRAP, error="signed integer overflow in sum_slice")
+            run("--tforth-direct", "--link", caller, source, no_opt=no_opt)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1110,4 +1159,5 @@ if __name__ == "__main__":
     test_direct_scalar()
     test_loop_owner_replacement()
     test_direct_integer()
+    test_direct_slice_bounds()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")
