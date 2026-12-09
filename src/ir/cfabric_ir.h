@@ -219,7 +219,7 @@ enum CfTargetOs {
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
 #define CLI_TFORTH_UNSAFE (1u << 26) /* allow raw TForth extern declarations */
-#define CLI_TFORTH_DIRECT (1u << 27) /* lower the TForth scalar subset directly */
+#define CLI_TFORTH_DIRECT (1u << 27) /* lower supported TForth words directly */
 #define CF_TFORTH_RESULT_LENGTH "__tf_result_len" /* first parameter of a private owned result */
 
 /* ============================================================================

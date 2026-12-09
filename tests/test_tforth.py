@@ -980,7 +980,7 @@ def test_direct_scalar():
             (": f ( bool -- i64 ) if 1 then ;", "stack depth differs at 'then'"),
             (": f ( i64 -- i64 ) begin dup 0 > while drop repeat ;", "stack depth differs at 'repeat'"),
             (": f ( -- ) 1 >r ;", "return stack must be empty"),
-            (": f ( -- ) 1 bytes-new drop ;", "outside the direct scalar subset"),
+            (": f ( -- ) 1 bytes-new drop ;", "outside the direct compilation subset"),
         ):
             run(direct, "--lang=tforth", "-e", source_text, expected=1, error=error)
 
@@ -1256,6 +1256,46 @@ def test_direct_slice_bounds():
             run("--tforth-direct", "--link", caller, source, no_opt=no_opt)
 
 
+def test_direct_slice_writes():
+    sum_word = SUM_EXAMPLE.read_text().split(": main", 1)[0]
+    words = sum_word + """
+        : fill_owner ( -- i64 )
+            3 slice-new 0 7 slice! 1 15 slice! 2 20 slice!
+            borrow sum_slice swap drop
+        ;
+        : fill_view ( -- i64 )
+            3 slice-new borrow-mut
+            0 7 slice! 1 15 slice! 2 20 slice!
+            >r r> 1 slice@ 15 = >r drop
+            borrow sum_slice swap drop r> if exit then drop 1
+        ;
+        : main ( -- i64 ) fill_owner 42 = fill_view 42 = and if 42 else 1 then ;
+    """
+    rejected = (
+        ("1 slice-new borrow 0 42 slice! 2drop 0", "requires an owned-slice or mut-slice"),
+        ("1 slice-new borrow-mut dup 2drop drop 0", "cannot copy a mut-slice"),
+        ("1 slice-new borrow-mut >r r@ drop r> 2drop 0", "cannot copy a mut-slice"),
+        ("1 slice-new borrow-mut >r 0 42 slice! r> 2drop 0", "with a live borrow"),
+        ("1 slice-new borrow-mut >r 0 slice@ drop r> 2drop 0", "with a live borrow"),
+        ("1 slice-new borrow-mut >r borrow drop r> 2drop 0", "with a live borrow"),
+        ("1 slice-new borrow-mut >r drop r> drop 0", "with a live borrow"),
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "slice-writes"
+        for no_opt in (False, True):
+            for flags in ((), ("--tforth-direct",)):
+                args = (*flags, "--lang=tforth")
+                run(*args, "-e", words, expected=42, no_opt=no_opt)
+                run(*args, "--exe", "-o", binary, "-e", words, no_opt=no_opt)
+                run(program=binary, expected=42)
+                for body, error in rejected:
+                    run(*args, "-e", f": main ( -- i64 ) {body} ;", expected=1, error=error, no_opt=no_opt)
+                for length, index in ((1, -1), (1, 1), (0, 0), (1, 1 << 32)):
+                    for borrow, cleanup in (("", "drop"), ("borrow-mut", "2drop")):
+                        body = f"{length} slice-new {borrow} {index} 42 slice! {cleanup} 0"
+                        run(*args, "-e", f": main ( -- i64 ) {body} ;", expected=-signal.SIGABRT, no_opt=no_opt)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
@@ -1274,4 +1314,5 @@ if __name__ == "__main__":
     test_owned_slice_result()
     test_direct_integer()
     test_direct_slice_bounds()
+    test_direct_slice_writes()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

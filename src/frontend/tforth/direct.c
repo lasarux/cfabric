@@ -21,7 +21,7 @@ typedef struct {
 typedef struct {
     int64_t immediate;
     int line;
-    uint16_t result, left, right;
+    uint16_t result, left, right, stored;
     uint16_t op;
     uint8_t aux;
     bool checked;
@@ -123,12 +123,22 @@ void cf_tf_return(unsigned value) {
     finish_block(OP_RET, 0, value);
 }
 
+static void record_operation(TfOperation operation) {
+    if (graph.op_count == MAX_NODES) cf_die(operation.line, "tforth: too many scalar operations");
+    graph.ops[graph.op_count++] = operation;
+}
+
 void cf_tf_value(unsigned result, uint8_t type, uint16_t op, uint8_t aux,
                  unsigned left, unsigned right, int64_t immediate, bool checked, int line) {
-    if (graph.op_count == MAX_NODES) cf_die(line, "tforth: too many scalar operations");
     if (result != WIRE_NONE) graph.types[result] = type;
     graph.has_slice_reads |= op == TF_SLICE_GET;
-    graph.ops[graph.op_count++] = (TfOperation){immediate, line, result, left, right, op, aux, checked};
+    record_operation((TfOperation){.op = op, .result = result, .left = left, .right = right,
+                                   .immediate = immediate, .aux = aux, .checked = checked, .line = line});
+}
+
+void cf_tf_slice_store(unsigned pointer, unsigned length, unsigned index, unsigned value, int line) {
+    record_operation((TfOperation){.op = TF_SLICE_SET, .result = WIRE_NONE, .left = pointer, .right = index,
+                                   .immediate = length, .stored = value, .line = line});
 }
 
 static uint16_t node(uint8_t op, uint8_t flags, uint8_t aux, uint16_t left, uint16_t right, int32_t imm) {
@@ -211,6 +221,13 @@ static void check_slice_length(uint16_t length, int line) {
     abort_if(too_large, line);
 }
 
+static void check_slice_index(uint16_t index, uint16_t length, int line) {
+    /* A valid descriptor is nonnull whenever its length is positive.
+     * The unsigned comparison also rejects negative indices. */
+    uint16_t bad = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, index, length, 0);
+    abort_if(bad, line);
+}
+
 static void check_slice_parameter(uint16_t address, uint16_t length) {
     check_slice_length(length, 0);
     uint16_t zero = constant(0);
@@ -269,15 +286,13 @@ static void lower_operation(const TfOperation *op, uint16_t *wires, bool bounds_
         runtime_call("free", (CType){.base = TY_VOID}, &(CType){.base = TY_VOID, .ptr_depth = 1}, &left, 1);
         return;
     case TF_SLICE_GET:
-        if (!bounds_proven) {
-            /* A valid descriptor is nonnull whenever its length is positive.
-             * The unsigned comparison also rejects negative indices. */
-            uint16_t length = wire_for(wires, op->immediate);
-            uint16_t bad = node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, right, length, 0);
-            abort_if(bad, op->line);
-        }
+        if (!bounds_proven) check_slice_index(right, wire_for(wires, op->immediate), op->line);
         wire = node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 3), left, right, 0);
         break;
+    case TF_SLICE_SET:
+        check_slice_index(right, wire_for(wires, op->immediate), op->line);
+        store_i64(left, right, wire_for(wires, op->stored), 3);
+        return;
     case OP_CONST:
         wire = node(OP_CONST, FLAG_PURE | flags | (op->immediate >= 0 ? FLAG_NONNEG : 0), 0,
                     WIRE_NONE, WIRE_NONE, cf_add_const(op->immediate));

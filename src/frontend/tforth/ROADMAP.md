@@ -397,6 +397,9 @@ maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.p
 - [x] Lower bounded read-only slice inputs and indexed loads directly. Prove
   the countdown invariant in `sum_slice` and omit its per-element bounds
   guard with optimization enabled. Keep the guard on unproven accesses.
+- [x] Lower local exclusive slice borrows and bounded `slice!` stores directly.
+  Verify that a program can fill an owned slice and pass a shared view to
+  `sum_slice` on both compilation paths.
 - [ ] Extend guard elimination with dominating range facts and immutable extents.
   Treat traps, allocation, release, I/O, and unknown calls as effects.
   Invalidate facts on calls or mutations that can change the backing storage

@@ -60,21 +60,21 @@ Save the example as `rotate.tforth`. It returns exit status 42.
 Direct mode supports explicit scalar definitions, scalar constants, stack
 operators, direct calls, `IF` and `BEGIN` loops, comparisons, checked arithmetic,
 logical shifts, wrapping arithmetic, and `i32` conversions. Hosted direct
-compilation also supports local `slice-new`, shared `borrow`, `slice-len`,
-`slice@`, `DROP`, read-only slice parameters, and private `owned-slice`
-results. A private word with an owned result can also take an `owned-slice`
-input. Operations outside
-this subset produce a diagnostic. The default compiler path supports the
-full language described in this manual.
+compilation also supports local `slice-new`, shared and exclusive borrows,
+`slice-len`, `slice@`, `slice!`, `DROP`, read-only slice parameters, and private
+`owned-slice` results. A private word with an owned result can also take an
+`owned-slice` input. Operations outside this subset produce a diagnostic.
+The default compiler path supports the full language described in this manual.
 
 ## Direct slice bounds checks
 
 The direct path validates native slice arguments at entry. An indexed read
-checks its index against the descriptor's length. The optimizer can remove
-that guard for a countdown loop that starts at the slice length, reads at
-`counter - 1` only while the counter is positive, and carries the decremented
-counter and unchanged length back to the header. The sum still uses checked
-addition. Use `CF_NO_OPT=1` to emit the indexed guard for comparison.
+or write checks its index against the descriptor's length. The optimizer can
+remove a read guard for a countdown loop that starts at the slice length,
+reads at `counter - 1` only while the counter is positive, and carries the
+decremented counter and unchanged length back to the header. The sum still
+uses checked addition, and writes keep their bounds checks. Use `CF_NO_OPT=1`
+to emit the indexed read guard for comparison.
 
 The following builds the `sum_slice` library word from the sample. The rest
 of the example uses the default compiler path for its I/O.

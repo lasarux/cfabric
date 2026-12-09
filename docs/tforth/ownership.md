@@ -30,13 +30,28 @@ This prints `21` and `42`. After the first `.`, the stack contains the owner
 and the shared view. The following `drop` discards the view, so `slice!`
 can mutate the owner. The final `drop` releases the buffer.
 
+## Write through an exclusive view
+
+```forth
+1 slice-new borrow-mut
+0 42 slice!
+drop
+0 slice@ . drop
+```
+
+`slice!` keeps the `mut-slice` on the stack, so it can write again. The first
+`drop` ends the exclusive borrow. The owner can then read the updated value.
+Both compiler paths enforce the borrow and the bounds of each write.
+
+## Loans on the return stack
+
 ```forth
 1 slice-new borrow >r
 drop
 r> drop
 ```
 
-The second example fails at `drop`. The view on the return stack still
+This example fails at `drop`. The view on the return stack still
 borrows the allocation. A return must account for every owner and empty the
 return stack. A word can read a view supplied by its caller, consume an
 owned input, or return an owner to its caller. Borrowed results require

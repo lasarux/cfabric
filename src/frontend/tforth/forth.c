@@ -746,7 +746,7 @@ static uint8_t scalar_type(ForthType type) {
 }
 
 static void direct_unsupported(ForthToken token) {
-    cf_die(token.line, "tforth: '%.*s' is outside the direct scalar subset", CF_STR_FMT(token.text));
+    cf_die(token.line, "tforth: '%.*s' is outside the direct compilation subset", CF_STR_FMT(token.text));
 }
 
 static void direct_value(ForthValue result, uint16_t op, uint8_t aux, unsigned left,
@@ -1348,8 +1348,12 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         if (slice.type == FORTH_SLICE)
             cf_die(token.line, "tforth: 'slice!' requires an owned-slice or mut-slice");
         if (is_owner(slice.type)) check_owner_access(body, slice, token, true);
-        check_bounds(slice, index);
-        emit("__tf_p%u[__tf_v%u] = __tf_v%u;\n", slice.id, index.id, value.id);
+        if (body->direct) {
+            cf_tf_slice_store(slice.id, slice.extent, index.id, value.id, token.line);
+        } else {
+            check_bounds(slice, index);
+            emit("__tf_p%u[__tf_v%u] = __tf_v%u;\n", slice.id, index.id, value.id);
+        }
         push(stack, slice, token);
         break;
     }
@@ -2002,7 +2006,8 @@ static bool direct_primitive(ForthPrimitive primitive) {
            primitive == FORTH_NARROW || primitive == FORTH_WIDEN || primitive == FORTH_TRUE ||
            primitive == FORTH_FALSE || primitive == FORTH_CHAR_LITERAL ||
            (primitive >= FORTH_DIVMOD && primitive <= FORTH_RSHIFT) ||
-           primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_LEN || primitive == FORTH_GET ||
+           primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_BORROW_MUT ||
+           primitive == FORTH_LEN || primitive == FORTH_GET || primitive == FORTH_SET ||
            primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }
 

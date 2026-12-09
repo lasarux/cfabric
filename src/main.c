@@ -131,7 +131,7 @@ static void print_usage(void) {
         "  --checked              Verify the restricted C subset before emitting code\n"
         "  --overflow-checks      Check C integer arithmetic and conversions\n"
         "  --tforth-unsafe        Allow raw extern declarations in Typed Forth\n"
-        "  --tforth-direct        Lower the Typed Forth scalar subset directly\n"
+        "  --tforth-direct        Lower the supported Typed Forth subset directly\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.s ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
