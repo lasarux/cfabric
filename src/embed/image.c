@@ -10,6 +10,7 @@
  * ============================================================================ */
 #include "cf_image.h"
 #include "cfabric_ir.h"
+#include "embed/abi.h"
 #include "embed/embed.h"
 #include "frontend/frontend.h"
 #include "object.h"
@@ -69,6 +70,14 @@ typedef struct {
     uint64_t image_off;
 } PlacedGlobal;
 
+typedef struct {
+    bool     entry;
+    CfAbiSig sig;
+    uint8_t  kind;
+    uint32_t target;
+    uint32_t offset;          /* text offset */
+} Adapter;
+
 static struct {
     const CfImageOptions *options;
     uint8_t *code;
@@ -87,6 +96,13 @@ static struct {
     PlacedGlobal *placed;
     uint32_t placed_count;
     uint64_t static_bss;
+
+    int32_t *extern_call;     /* extern id -> frontend call adapter request, or -1 */
+    int32_t *extern_adapter;  /* extern id -> adapter, or -1 */
+    int32_t *core_adapter;    /* core id -> entry adapter (defined) or call adapter (undefined), or -1 */
+    Adapter *adapters;
+    uint64_t adapter_count, adapter_capacity;
+    CfAbiEmitter adapter_code;
 
     uint64_t text_offset, strings_offset, got_offset, data_offset;
 } s_build;
@@ -145,7 +161,13 @@ static void build_reset(void) {
     free(s_build.data);
     free(s_build.global_offset);
     free(s_build.placed);
+    free(s_build.extern_call);
+    free(s_build.extern_adapter);
+    free(s_build.core_adapter);
+    free(s_build.adapters);
+    free(s_build.adapter_code.code);
     memset(&s_build, 0, sizeof(s_build));
+    cf_embed_abi_reset();
 }
 
 /* ---- Include hooks (c_include.inc) ---------------------------------------- */
@@ -212,14 +234,120 @@ static uint32_t core_import(uint32_t id) {
     return (uint32_t)s_build.core_import[id];
 }
 
+/* ---- Aggregate adapters (abi.h) ----------------------------------------------- */
+
+static uint32_t add_adapter(bool entry, CfAbiSig sig, uint8_t kind, uint32_t target) {
+    s_build.adapters = build_grow(s_build.adapters, &s_build.adapter_capacity, s_build.adapter_count + 1u,
+                                  sizeof(Adapter));
+    Adapter *a = &s_build.adapters[s_build.adapter_count];
+    a->entry = entry;
+    a->sig = sig;
+    a->kind = kind;
+    a->target = target;
+    return (uint32_t)s_build.adapter_count++;
+}
+
+static CfAbiSig core_sig(uint32_t id) {
+    const IPCore *core = &g_cf.cores[id];
+    CfAbiSig sig = {core->ret_type, &g_cf.param_types[core->param_offset], core->num_params, core->num_params};
+    return sig;
+}
+
+static bool core_has_aggregate(uint32_t id) {
+    CfAbiSig sig = core_sig(id);
+    return cf_abi_sig_has_aggregate(&sig);
+}
+
+static bool core_is_placed(uint32_t id);
+static uint32_t core_import(uint32_t id);
+
+/* Code outside the image reaches a defined function through this. */
+static uint32_t core_entry_adapter(uint32_t id) {
+    if (s_build.core_adapter[id] < 0) {
+        const IPCore *core = &g_cf.cores[id];
+        if (core->is_variadic)
+            cf_die(0, "'%s': a variadic function with a struct or union parameter or result cannot be "
+                      "called from outside the image", core->name);
+        CfAbiSig sig = core_sig(id);
+        cf_abi_validate(&sig, 0, core->name);
+        s_build.core_adapter[id] = (int32_t)add_adapter(true, sig, CF_ABI_TARGET_CORE, id);
+    }
+    return (uint32_t)s_build.core_adapter[id];
+}
+
+/* A declared but undefined function is called through this. */
+static uint32_t core_call_adapter(uint32_t id) {
+    if (s_build.core_adapter[id] < 0) {
+        CfAbiSig sig = core_sig(id);
+        cf_abi_validate(&sig, 0, g_cf.cores[id].name);
+        s_build.core_adapter[id] = (int32_t)add_adapter(false, sig, CF_ABI_TARGET_IMPORT, core_import(id));
+    }
+    return (uint32_t)s_build.core_adapter[id];
+}
+
+static uint32_t extern_import(uint32_t id);
+
+static uint32_t extern_call_adapter(uint32_t id) {
+    if (s_build.extern_adapter[id] < 0) {
+        CfAbiSig sig;
+        uint8_t kind;
+        uint32_t target;
+        cf_embed_abi_call((uint32_t)s_build.extern_call[id], &sig, &kind, &target);
+        if (kind == CF_ABI_TARGET_IMPORT) {
+            target = extern_import(target);
+        } else if (kind == CF_ABI_TARGET_CORE && !core_is_placed(target)) {
+            kind = CF_ABI_TARGET_IMPORT;
+            target = core_import(target);
+        }
+        s_build.extern_adapter[id] = (int32_t)add_adapter(false, sig, kind, target);
+    }
+    return (uint32_t)s_build.extern_adapter[id];
+}
+
+/* A reference that is the target of a call, rather than an address taken. */
+static bool ref_is_call(const CfEmbedRef *ref) {
+    if (ref->kind == CF_EMBED_REF_ARM64_BRANCH26) return true;
+    if (ref->kind != CF_EMBED_REF_X64_LEA || ref->aux != 11 || ref->offset + 10u > g_cf.jit_len) return false;
+    const uint8_t *next = s_build.code + ref->offset + 7;
+    return next[0] == 0x41 && next[1] == 0xFF && (next[2] == 0xD3 || next[2] == 0xE3);
+}
+
+static void push_ref(const CfEmbedRef *ref) {
+    uint64_t capacity = s_build.ref_capacity;
+    s_build.refs = build_grow(s_build.refs, &capacity, s_build.ref_count + 1u, sizeof(CfEmbedRef));
+    s_build.ref_capacity = (uint32_t)capacity;
+    s_build.refs[s_build.ref_count++] = *ref;
+}
+
+static void adapter_ref(const CfEmbedRef *ref, void *user_data) {
+    (void)user_data;
+    push_ref(ref);
+}
+
 /* ---- Reference collection -------------------------------------------------- */
 
 static void collect_ref(const CfEmbedRef *ref, void *user_data) {
     (void)user_data;
-    uint64_t capacity = s_build.ref_capacity;
-    s_build.refs = build_grow(s_build.refs, &capacity, s_build.ref_count + 1u, sizeof(CfEmbedRef));
-    s_build.ref_capacity = (uint32_t)capacity;
     CfEmbedRef r = *ref;
+    if (r.target_kind == CF_EMBED_TARGET_EXTERN && s_build.extern_call[r.target] >= 0) {
+        if (r.kind != CF_EMBED_REF_X64_GOT && r.kind != CF_EMBED_REF_ARM64_BRANCH26)
+            cf_die(0, "internal error: unexpected reference to a call adapter");
+        r.target = extern_call_adapter(r.target);
+        r.target_kind = CF_EMBED_TARGET_ADAPTER;
+        if (r.kind == CF_EMBED_REF_X64_GOT) r.kind = CF_EMBED_REF_X64_LEA;
+        push_ref(&r);
+        return;
+    }
+    if (r.target_kind == CF_EMBED_TARGET_CORE && core_has_aggregate(r.target)) {
+        bool call = ref_is_call(&r);
+        bool placed = core_is_placed(r.target);
+        if (placed != call) {
+            r.target = placed ? core_entry_adapter(r.target) : core_call_adapter(r.target);
+            r.target_kind = CF_EMBED_TARGET_ADAPTER;
+            push_ref(&r);
+            return;
+        }
+    }
     if ((r.target_kind == CF_EMBED_TARGET_CORE || r.target_kind == CF_EMBED_TARGET_CORE_BODY) &&
         !core_is_placed(r.target)) {
         if (r.target_kind == CF_EMBED_TARGET_CORE_BODY)
@@ -234,6 +362,9 @@ static void collect_ref(const CfEmbedRef *ref, void *user_data) {
     } else if (r.target_kind == CF_EMBED_TARGET_EXTERN) {
         r.target = extern_import(r.target);
     }
+    uint64_t capacity = s_build.ref_capacity;
+    s_build.refs = build_grow(s_build.refs, &capacity, s_build.ref_count + 1u, sizeof(CfEmbedRef));
+    s_build.ref_capacity = (uint32_t)capacity;
     if (r.target_kind == CF_EMBED_TARGET_EXTERN && r.kind == CF_EMBED_REF_ARM64_BRANCH26)
         s_build.image->imports[r.target].called = true;
     if (r.target_kind == CF_EMBED_TARGET_EXTERN && r.kind != CF_EMBED_REF_X64_GOT &&
@@ -318,7 +449,9 @@ static void data_pointer(void *ctx, const GlobalInit *init) {
     uint64_t target = 0;
     switch (init->sym_kind) {
     case INIT_CORE:
-        if (core_is_placed(init->sym_id)) target = s_build.text_offset + g_cf.cores[init->sym_id].jit_offset;
+        if (core_is_placed(init->sym_id) && s_build.core_adapter[init->sym_id] >= 0)
+            target = s_build.adapters[s_build.core_adapter[init->sym_id]].offset;
+        else if (core_is_placed(init->sym_id)) target = s_build.text_offset + g_cf.cores[init->sym_id].jit_offset;
         else import = core_import(init->sym_id);
         break;
     case INIT_GLOBAL:
@@ -386,6 +519,7 @@ static uint64_t ref_target(const CfEmbedRef *ref) {
     case CF_EMBED_TARGET_GLOBAL:        return global_image_offset(ref->target);
     case CF_EMBED_TARGET_GLOBAL_OFFSET: return placed_global_offset(ref->target);
     case CF_EMBED_TARGET_STATIC_BSS:    return s_build.data_offset + s_build.static_bss + ref->target;
+    case CF_EMBED_TARGET_ADAPTER:       return s_build.adapters[ref->target].offset;
     case CF_EMBED_TARGET_EXTERN:
         if (ref->kind == CF_EMBED_REF_ARM64_BRANCH26) return s_build.image->imports[ref->target].veneer;
         return s_build.got_offset + 8u * ref->target;
@@ -486,6 +620,17 @@ static void build_image(void) {
     for (uint32_t i = 0; i < g_cf.extern_count; i++) s_build.extern_import[i] = -1;
     s_build.core_import = build_alloc(g_cf.core_count, sizeof(int32_t));
     for (uint32_t i = 0; i < g_cf.core_count; i++) s_build.core_import[i] = -1;
+    s_build.core_adapter = build_alloc(g_cf.core_count, sizeof(int32_t));
+    for (uint32_t i = 0; i < g_cf.core_count; i++) s_build.core_adapter[i] = -1;
+    s_build.extern_call = build_alloc(g_cf.extern_count, sizeof(int32_t));
+    s_build.extern_adapter = build_alloc(g_cf.extern_count, sizeof(int32_t));
+    for (uint32_t i = 0; i < g_cf.extern_count; i++) s_build.extern_call[i] = s_build.extern_adapter[i] = -1;
+    for (uint32_t i = 0; i < cf_embed_abi_call_count(); i++) {
+        CfAbiSig sig;
+        uint8_t kind;
+        uint32_t target;
+        s_build.extern_call[cf_embed_abi_call(i, &sig, &kind, &target)] = (int32_t)i;
+    }
 
     if (arm64) cf_embed_arm64_refs(collect_ref, NULL);
     else cf_embed_x64_refs(collect_ref, NULL);
@@ -497,9 +642,23 @@ static void build_image(void) {
     for (uint32_t i = 0; i < init_count; i++) {
         if (inits[i].sym_kind == INIT_EXTERN) extern_import(inits[i].sym_id);
         else if (inits[i].sym_kind == INIT_CORE && !core_is_placed(inits[i].sym_id)) core_import(inits[i].sym_id);
+        else if (inits[i].sym_kind == INIT_CORE && core_has_aggregate(inits[i].sym_id))
+            core_entry_adapter(inits[i].sym_id);
     }
+    for (uint32_t i = 0; i < g_cf.core_count; i++)
+        if (!g_cf.cores[i].is_static && core_is_placed(i) && core_has_aggregate(i)) core_entry_adapter(i);
 
-    uint64_t text = align_up(g_cf.jit_len, 4);
+    uint64_t text = align_up(g_cf.jit_len, 16);
+    CfAbiEmitter *emitter = &s_build.adapter_code;
+    emitter->text_offset = (uint32_t)text;
+    emitter->ref = adapter_ref;
+    for (uint64_t i = 0; i < s_build.adapter_count; i++) {
+        Adapter *a = &s_build.adapters[i];
+        a->offset = a->entry ? cf_abi_emit_entry_adapter(emitter, &a->sig, a->target)
+                             : cf_abi_emit_call_adapter(emitter, &a->sig, (enum CfAbiTarget)a->kind, a->target);
+    }
+    text += emitter->size;
+    text = align_up(text, 4);
     if (arm64) {
         for (uint32_t i = 0; i < image->import_count; i++) {
             if (!image->imports[i].called) continue;
@@ -536,6 +695,7 @@ static void build_image(void) {
     image->bytes = build_alloc((size_t)content, 1);
     image->byte_count = (size_t)content;
     memcpy(image->bytes, s_build.code, g_cf.jit_len);
+    if (emitter->size) memcpy(image->bytes + emitter->text_offset, emitter->code, emitter->size);
     memcpy(image->bytes + s_build.strings_offset, g_cf.str_pool, g_cf.str_used);
     if (s_build.data_nonzero)
         memcpy(image->bytes + s_build.data_offset, s_build.data, (size_t)s_build.data_nonzero);
@@ -551,7 +711,9 @@ static void build_image(void) {
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const IPCore *core = &g_cf.cores[i];
         if (core->is_static || !core_is_placed(i)) continue;
-        add_symbol(core->name, CF_IMAGE_SYMBOL_FUNCTION, s_build.text_offset + core->jit_offset, &symbol_capacity);
+        uint64_t entry = s_build.core_adapter[i] >= 0 ? s_build.adapters[s_build.core_adapter[i]].offset
+                                                      : s_build.text_offset + core->jit_offset;
+        add_symbol(core->name, CF_IMAGE_SYMBOL_FUNCTION, entry, &symbol_capacity);
     }
     for (uint32_t i = 0; i < g_cf.global_count; i++) {
         const GlobalVar *var = &g_cf.globals[i];

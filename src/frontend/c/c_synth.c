@@ -1459,6 +1459,10 @@ static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *
                      wire, WIRE_NONE, WIRE_NONE, (int32_t)size);
 }
 
+#ifdef CF_EMBED
+#include "embed/c_abi.inc"
+#endif
+
 static uint16_t quad_result_slot(CType type) {
     if (!ty_is_quad(type)) return WIRE_NONE;
     return emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
@@ -1672,6 +1676,11 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
+#ifdef CF_EMBED
+    if (embed_abi_wanted(sig->ret_type, ptys, (uint8_t)nargs))
+        return embed_abi_call(CF_ABI_TARGET_INDIRECT, 0, fn_ev.wire, sig->ret_type, ptys, coerced, (uint8_t)nargs,
+                              sig->is_variadic ? sig->num_params : (uint8_t)nargs, line);
+#endif
     uint16_t quad = quad_result_slot(sig->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
@@ -2601,6 +2610,11 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
             ptys[i] = i < cal->num_params ? g_cf.param_types[cal->param_offset + i] : promote_vararg(args[i].type);
             coerced[i] = convert_value(args[i].wire, args[i].type, ptys[i]);
         }
+#ifdef CF_EMBED
+        if (cal->is_variadic && embed_abi_wanted(cal->ret_type, ptys, nargs))
+            return embed_abi_call(CF_ABI_TARGET_CORE, (uint32_t)cid, WIRE_NONE, cal->ret_type, ptys, coerced, nargs,
+                                  cal->num_params, line);
+#endif
         uint16_t quad = quad_result_slot(cal->ret_type);
         uint8_t int_idx = 0, fp_idx = 0;
         uint16_t vararg_cnt = 0;
@@ -2657,6 +2671,11 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
+#ifdef CF_EMBED
+    if (embed_abi_wanted(ef->ret_type, ptys, nargs))
+        return embed_abi_call(CF_ABI_TARGET_IMPORT, (uint32_t)eid, WIRE_NONE, ef->ret_type, ptys, coerced, nargs,
+                              ef->is_variadic ? ef->num_params : nargs, line);
+#endif
     uint16_t quad = quad_result_slot(ef->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;

@@ -125,8 +125,28 @@ static const Header s_headers[] = {
     { "self.h", "#include \"self.h\"\n" },
 };
 
+static const char *s_shapes_path = "../tests/embed/abi_shapes.h";
+static char *s_shapes_text;
+
+static const char *shapes_text(size_t *length) {
+    if (!s_shapes_text) {
+        FILE *f = fopen(s_shapes_path, "rb");
+        if (!f) return NULL;
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        s_shapes_text = calloc(1, (size_t)size + 1u);
+        if (s_shapes_text && fread(s_shapes_text, 1, (size_t)size, f) != (size_t)size) s_shapes_text[0] = '\0';
+        fclose(f);
+        if (!s_shapes_text) return NULL;
+    }
+    *length = strlen(s_shapes_text);
+    return s_shapes_text;
+}
+
 static const char *load_header(const char *path, size_t *length, void *user_data) {
     (void)user_data;
+    if (!strcmp(path, "abi_shapes.h")) return shapes_text(length);
     for (size_t i = 0; i < sizeof(s_headers) / sizeof(s_headers[0]); i++) {
         if (!strcmp(s_headers[i].path, path)) {
             *length = strlen(s_headers[i].text);
@@ -508,74 +528,125 @@ static void test_tables(void) {
     unload(&m);
 }
 
-/* Structures passed and returned by value across the image boundary. */
-struct pt { int x, y; };
-struct big { long a, b, c, d; };
-struct vec3 { double x, y, z; };
+/* ---- Aggregates by value (abi_shapes.h) ---------------------------------------- */
 
-static struct pt host_pt_scale(struct pt p, int k) {
-    struct pt r = { p.x * k, p.y * k };
-    return r;
-}
+#define SELF host_
+#define OTHER host_
+#define ABI_SHAPES_VA_IN_IMAGE
+#include "abi_shapes.h"
+#undef SELF
+#undef OTHER
 
-static const char s_struct_abi[] =
-    "struct pt { int x, y; };\n"
-    "struct big { long a, b, c, d; };\n"
-    "struct vec3 { double x, y, z; };\n"
-    "struct pt pt_add(struct pt a, struct pt b) { struct pt r = { a.x + b.x, a.y + b.y }; return r; }\n"
-    "struct big big_twice(struct big v) { v.a *= 2; v.b *= 2; v.c *= 2; v.d *= 2; return v; }\n"
-    "double dot(struct vec3 a, struct vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }\n"
-    "struct vec3 cross_z(void) { struct vec3 r = { 0.5, -1.5, 2.25 }; return r; }\n"
-    "extern struct pt host_pt_scale(struct pt p, int k);\n"
-    "int call_host_pt(void) { struct pt p = { 3, 4 }; struct pt r = host_pt_scale(p, 5); return r.x * 100 + r.y; }\n"
-    "static struct pt mk(int x, int y) { struct pt r = { x, y }; return r; }\n"
-    "static int sum_pt(struct pt p) { return p.x + p.y; }\n"
-    "int internal_structs(void) { return sum_pt(mk(20, 22)); }\n";
+#define SHAPE_SYMBOLS(K, T) \
+    { "host_make_" #T, (void *)host_make_##T }, { "host_sum_" #T, (void *)host_sum_##T }, \
+    { "host_mix_" #T, (void *)host_mix_##T }, { "host_late_" #T, (void *)host_late_##T }, \
+    { "host_spill_" #T, (void *)host_spill_##T }, { "host_edge_" #T, (void *)host_edge_##T }, \
+    { "host_echo_" #T, (void *)host_echo_##T }, { "host_va_" #T, (void *)host_va_##T },
 
-static void *resolve_struct(const char *name, void *user_data) {
-    if (!strcmp(name, "host_pt_scale")) return (void *)host_pt_scale;
+static const HostSymbol s_shape_symbols[] = { ABI_SHAPES(SHAPE_SYMBOLS) };
+
+static void *resolve_shapes(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_shape_symbols) / sizeof(s_shape_symbols[0]); i++)
+        if (!strcmp(s_shape_symbols[i].name, name)) return s_shape_symbols[i].address;
     return resolve(name, user_data);
 }
 
-static void test_struct_abi(void) {
+static const char s_shapes_image[] =
+    "#define SELF img_\n"
+    "#define OTHER host_\n"
+    "#define ABI_SHAPES_DECLARE_OTHER\n"
+    "#include \"abi_shapes.h\"\n";
+
+static Mapped s_shapes;
+
+static int load_shapes(const char *source) {
     char *error = NULL;
-    CfImage *image = compile(s_struct_abi, &error);
+    CfImage *image = compile(source, &error);
     if (!image) {
-        fprintf(stderr, "compile failed: %s\n", error);
-        CHECK(!"struct image compiles");
-        return;
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        return -1;
     }
-    Mapped m;
-    s_resolve = resolve_struct;
-    int mapped = map_image(image, &m);
+    s_resolve = resolve_shapes;
+    int mapped = map_image(image, &s_shapes);
     s_resolve = resolve;
     if (mapped != 0) {
-        CHECK(!"struct image maps");
+        fprintf(stderr, "map failed: %s\n", s_last_error);
         cf_image_free(image);
+        return -1;
+    }
+    return 0;
+}
+
+/* The same work done four ways must agree with the host's own result:
+ * image to host directly and through pointers, host to image through the
+ * image's table and through pointers from the symbol table. */
+#define CHECK_SHAPE(K, T) \
+    do { \
+        Mapped *m = &s_shapes; \
+        struct ops_##T no_va = host_ops_##T; \
+        no_va.va = NULL; \
+        struct ops_##T from_symbols = { \
+            SYM(m, K T (*)(int), "img_make_" #T), SYM(m, long long (*)(K T), "img_sum_" #T), \
+            SYM(m, void *, "img_mix_" #T), SYM(m, void *, "img_late_" #T), \
+            SYM(m, void *, "img_spill_" #T), SYM(m, void *, "img_edge_" #T), \
+            SYM(m, K T (*)(int, K T, double), "img_echo_" #T), \
+            SYM(m, void *, "img_va_" #T), \
+        }; \
+        const struct ops_##T *img_ops = SYM(m, const struct ops_##T *, "img_ops_" #T); \
+        long long (*drive)(int) = SYM(m, long long (*)(int), "img_drive_" #T); \
+        long long (*drive_ptr)(int, const struct ops_##T *) = \
+            SYM(m, long long (*)(int, const struct ops_##T *), "img_drive_ptr_" #T); \
+        if (!img_ops || !drive || !drive_ptr || !from_symbols.make || !from_symbols.echo) { \
+            check(0, "image defines the " #T " functions", __LINE__); \
+            break; \
+        } \
+        for (int seed = 1; seed < 40; seed += 19) { \
+            long long all = host_drive_##T(seed), part = host_drive_ptr_##T(seed, &no_va); \
+            check(drive(seed) == all, #T ": image calls host", __LINE__); \
+            check(drive_ptr(seed, &host_ops_##T) == all, #T ": image calls host pointers", __LINE__); \
+            check(host_drive_ptr_##T(seed, img_ops) == (img_ops->va ? all : part), \
+                  #T ": host calls image table", __LINE__); \
+            check(host_drive_ptr_##T(seed, &from_symbols) == (from_symbols.va ? all : part), \
+                  #T ": host calls image symbols", __LINE__); \
+            check(drive_ptr(seed, img_ops) == (img_ops->va ? all : part), \
+                  #T ": image calls own table", __LINE__); \
+        } \
+    } while (0);
+
+static void expect_rejected(const char *source, const char *message) {
+    char *error = NULL;
+    CfImage *image = compile(source, &error);
+    check(image == NULL && error != NULL && strstr(error, message) != NULL, message, __LINE__);
+    if (error) printf("  %s\n", error);
+    cf_image_free(image);
+    cf_image_free_error(error);
+}
+
+static void test_shapes(void) {
+    if (load_shapes(s_shapes_image) != 0) {
+        CHECK(!"shapes image loads");
         return;
     }
-    const char *which = getenv("CF_TEST_STRUCT");
-    CHECK_EQ_INT(SYM(&m, int (*)(void), "internal_structs")(), 42);
-    if (!which || !strcmp(which, "pt")) {
-        struct pt a = { 1, 2 }, b = { 30, 40 };
-        struct pt r = SYM(&m, struct pt (*)(struct pt, struct pt), "pt_add")(a, b);
-        CHECK(r.x == 31 && r.y == 42);
+    ABI_SHAPES(CHECK_SHAPE)
+    unload(&s_shapes);
+
+    expect_rejected("struct s { int a; };\n"
+                    "int vf(struct s x, ...) { return x.a; }\n",
+                    "cannot be called from outside the image");
+    expect_rejected("struct s { int a; };\n"
+                    "static struct s vg(int n, ...) { struct s r = { n }; return r; }\n"
+                    "typedef struct s (*vg_fn)(int, ...);\n"
+                    "vg_fn get(void) { return vg; }\n",
+                    "cannot be called from outside the image");
+#if defined(__aarch64__) && !defined(__APPLE__)
+    {
+        expect_rejected("struct q { long double x; };\n"
+                        "extern struct q hq(struct q v);\n"
+                        "int f(void) { struct q a = { 1 }; return (int)hq(a).x; }\n",
+                        "long double");
     }
-    if (!which || !strcmp(which, "big")) {
-        struct big v = { 1, -2, 3, 1L << 40 };
-        struct big w = SYM(&m, struct big (*)(struct big), "big_twice")(v);
-        CHECK(w.a == 2 && w.b == -4 && w.c == 6 && w.d == (1L << 41));
-    }
-    if (!which || !strcmp(which, "dot")) {
-        struct vec3 p = { 1, 2, 3 }, q = { 4, 5, 6 };
-        CHECK(SYM(&m, double (*)(struct vec3, struct vec3), "dot")(p, q) == 32.0);
-    }
-    if (!which || !strcmp(which, "ret")) {
-        struct vec3 z = SYM(&m, struct vec3 (*)(void), "cross_z")();
-        CHECK(z.x == 0.5 && z.y == -1.5 && z.z == 2.25);
-    }
-    if (!which || !strcmp(which, "host")) CHECK_EQ_INT(SYM(&m, int (*)(void), "call_host_pt")(), 1520);
-    unload(&m);
+#endif
 }
 
 static void test_externs(void) {
@@ -917,10 +988,10 @@ static void test_loop(void) {
 
 int main(int argc, char **argv) {
     alarm(100);
-    if (argc > 1 && !strcmp(argv[1], "struct-abi")) {
-        test_struct_abi();
-        printf("%d checks, %d failures\n", s_checks, s_failures);
-        return s_failures ? 1 : 0;
+    if (argc > 1 && strstr(argv[1], ".h")) {
+        s_shapes_path = argv[1];
+        argc--;
+        argv++;
     }
     if (argc > 2 && !strcmp(argv[1], "threads")) {
         s_thread_stack = (size_t)strtoul(argv[2], NULL, 0);
@@ -937,6 +1008,8 @@ int main(int argc, char **argv) {
     test_tables();
     printf("externs\n");
     test_externs();
+    printf("shapes\n");
+    test_shapes();
     printf("errors\n");
     test_errors();
     printf("limits\n");

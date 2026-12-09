@@ -32,6 +32,7 @@ enum CfEmbedTargetKind {
     CF_EMBED_TARGET_GLOBAL_OFFSET, /* value = data-arena offset (x86-64) */
     CF_EMBED_TARGET_STATIC_BSS,    /* value = static BSS offset */
     CF_EMBED_TARGET_EXTERN,        /* value = extern id */
+    CF_EMBED_TARGET_ADAPTER,       /* value = adapter index (image.c) */
 };
 
 typedef struct {
@@ -49,5 +50,9 @@ typedef void (*CfEmbedRefFunc)(const CfEmbedRef *ref, void *user_data);
 void     cf_embed_arm64_refs(CfEmbedRefFunc func, void *user_data);
 uint32_t cf_embed_arm64_label_offset(uint32_t label);
 void     cf_embed_x64_refs(CfEmbedRefFunc func, void *user_data);
+
+/* Call adapters the C frontend asked for (c_abi.inc, abi.h). */
+void     cf_embed_abi_reset(void);
+uint32_t cf_embed_abi_call_count(void);
 
 #endif

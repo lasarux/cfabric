@@ -52,6 +52,7 @@ c_args += cc.get_supported_arguments(
 )
 
 sources = files(
+  'src/embed/abi.c',
   'src/embed/embed_runtime.c',
   'src/embed/image.c',
   'src/frontend/frontend.c',
@@ -110,9 +111,9 @@ meson.override_dependency('libcfabric', cfabric_dep)
 
 if get_option('tests').allowed() and not meson.is_subproject()
   test_image = executable('test-image', 'tests/embed/test_image.c',
-    include_directories: include_directories('include'),
+    include_directories: include_directories('include', 'tests/embed'),
     link_with: cfabric,
     dependencies: [dependency('threads')],
   )
-  test('image', test_image, timeout: 120)
+  test('image', test_image, args: [files('tests/embed/abi_shapes.h')], timeout: 120)
 endif
