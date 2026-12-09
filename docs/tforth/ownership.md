@@ -1,0 +1,92 @@
+# Ownership and safety
+
+[TForth manual](README.md)
+
+An owner represents responsibility for releasing one resource. `slice-new`
+puts an `owned-slice` on the stack. `SWAP` and `>R` move that value. `DUP`,
+`OVER`, and `R@` can copy ordinary values and shared views, and reject
+copying an owner or an exclusive view. Passing an owner to a word with an
+`owned-slice` input transfers responsibility to that word. `DROP` releases
+an owned buffer or closes an owned file.
+
+A borrow is a bounded view derived from an owner. `borrow` leaves the owner
+underneath a shared read-only view. `borrow-mut` creates an exclusive view.
+A shared view prevents writes through the owner. An exclusive view prevents
+both reads and writes through the owner. Both prevent releasing or
+transferring the owner while a view is live. A view keeps its origin when
+copied, offset, or moved to the return stack.
+
+## Read, end the borrow, and write
+
+```forth
+1 slice-new
+0 21 slice!
+borrow 0 slice@ . drop
+0 42 slice!
+0 slice@ . drop
+```
+
+This prints `21` and `42`. After the first `.`, the stack contains the owner
+and the shared view. The following `drop` discards the view, so `slice!`
+can mutate the owner. The final `drop` releases the buffer.
+
+```forth
+1 slice-new borrow >r
+drop
+r> drop
+```
+
+The second example fails at `drop`. The view on the return stack still
+borrows the allocation. A return must account for every owner and empty the
+return stack. The current signature types allow a word to take ownership or
+read a view supplied by its caller. Word results are scalars, so a word
+cannot return a view into an allocation it created.
+
+## What the checks cover
+
+| Check | When it happens |
+| --- | --- |
+| Stack depth, type, and declared result | During compilation at word uses, control-flow joins, and exits. |
+| Copying, transferring, or releasing an owner with a live view | During compilation, including uses of either stack. |
+| Index, length, and UTF-8 boundary checks | During execution where the value depends on input. |
+| Integer overflow, narrowing, and invalid division | During execution for checked arithmetic. Wrapping words have explicit modulo behavior. |
+| Imported native behavior and exported buffer lifetime | The caller and callee must uphold the [C boundary contract](interop.md). |
+
+The compiler rejects a program when the control-flow paths disagree about
+owners or live views. General lifetime-parameterized results and last-use
+inference are future work. TForth permits checked console and filesystem
+operations available to the process.
+
+## Slices and ownership
+
+| Word | Stack effect |
+| --- | --- |
+| `slice-new` | `( i64 -- owned-slice )` |
+| `borrow` | `( owned-slice -- owned-slice slice )` |
+| `borrow-mut` | `( owned-slice -- owned-slice mut-slice )` |
+| `slice-len` | `( S -- S i64 )` |
+| `slice@` | `( S i64 -- S i64 )` |
+| `slice!` | `( W i64 i64 -- W )` |
+| `bytes-new` | `( i64 -- owned-bytes )` |
+| `borrow` | `( owned-bytes -- owned-bytes c-addr )` |
+| `borrow-mut` | `( owned-bytes -- owned-bytes mut-c-addr )` |
+| `bytes-len` | `( B -- B i64 )` |
+| `C!` | `( i64 mut-c-addr -- )` |
+| `drop` | Releases an owned buffer or discards other values. |
+
+`S` is any slice type, `W` is `owned-slice` or `mut-slice`, and `B` is a byte
+buffer or byte view. Indices start at zero. `slice!` takes the index below
+the value. The allocation words return zero-filled buffers and abort on an
+invalid length or allocation failure. `C!` consumes an exclusive byte view
+and writes the first byte. It checks for a nonempty view and a value in
+0 through 255. `C@`, `CHAR+`, and byte offsets also work with exclusive
+byte views. Buffer words require a hosted native target.
+
+Owned buffers can move around the stack or transfer to a word that takes
+ownership. Each normal path must consume or transfer its owners.
+A shared borrow permits reads until every copy of the view is consumed.
+An exclusive borrow grants access through one noncopyable view and blocks
+owner reads as well as writes and other borrows. Both kinds block releasing
+or transferring the owner. Offsetting a view preserves its borrow origin.
+Exclusive views are local to the word. Branches and loop back-edges check
+the types, owners, and borrow origins they carry.

@@ -8,7 +8,7 @@ while any shared view of the owner is live. Each normal path must consume or
 transfer its owners. Slice allocation and indexing have runtime guards.
 Compiled `S"` pushes a bounded, read-only character address and a byte count.
 `TYPE` accepts that pair, `."` prints a literal, and `CR` starts a new line.
-[Typed Forth guide](../../../docs/tforth.md#slices-and-ownership) ·
+[Typed Forth guide](../../../docs/tforth/ownership.md) ·
 [String example](../../../examples/tforth/strings.tforth) · [Frontend](forth.c)
 
 ## 1. Make common Core definitions portable
@@ -101,7 +101,7 @@ Native entry guards check slice and character address extents and overlapping
 argument ranges. C callers still establish allocation extent, lifetime, allocator
 compatibility, and aliasing outside the argument list. A TForth `extern`
 declaration also trusts the resolved symbol to match its stated ABI and
-preserve the lifetime of passed values. [C interop contract](../../../docs/tforth.md#calling-c)
+preserve the lifetime of passed values. [C interop contract](../../../docs/tforth/interop.md#calling-c)
 
 - [x] Require host opt-in and an `unsafe :` caller for raw imports. Propagate
   the unsafe requirement through word calls, including forward references.
@@ -255,7 +255,7 @@ vocabularies as the model for explicit file-local imports.
 - [x] Parse complete JSON from a bounded character address and length. Expose
   byte offsets for syntax errors, source spans, and value kinds. Check UTF-8,
   escaped surrogates, and nesting depth. Run the same parser source in Gforth.
-  [JSON library example](../../../docs/tforth.md#json)
+  [JSON library example](../../../docs/tforth/io.md#json)
 - [ ] Build an owned document parser over length-delimited bytes. It should
   return a recoverable error with a byte offset and error kind. Parse full
   number tokens and preserve their decimal text for checked integer or
@@ -375,7 +375,7 @@ maintains a runtime stack. [RAFTS](https://bernsteinbear.com/assets/img/ertl92.p
 - [x] Add an opt-in direct scalar path with wrapping and checked add,
   subtract, and multiply, comparisons, branches, loop back-edges, narrowing,
   and direct calls. Report the TForth source line on native arithmetic traps.
-  [Direct scalar compilation](../../../docs/tforth.md#direct-scalar-compilation)
+  [Direct scalar compilation](../../../docs/tforth/build.md#direct-scalar-compilation)
 - [ ] Add direct division, remainder, and shifts with explicit fault checks.
 - [ ] Keep internal calls typed. Use the existing scalar ABI initially and
   represent multiple results in the graph before choosing their machine ABI.
@@ -410,7 +410,7 @@ runtime-issued handles for that boundary. Apply the same rules to AOT, JIT,
 and checked REPL definitions before admitting them for execution. Safe
 concurrency requires verified ownership transfer and synchronization rules
 before it can expose mutable state across threads.
-[C interop contract](../../../docs/tforth.md#calling-c)
+[C interop contract](../../../docs/tforth/interop.md#calling-c)
 
 | Model | What to use in TForth |
 | --- | --- |

@@ -68,7 +68,7 @@ It uses the ordinary C lowering for integer traps. C-ABI entry guards check
 slice lengths, alignment, address overflow, conflicting argument ranges, and
 null string arguments. The trusted caller still supplies valid storage and
 preserves alias and lifetime contracts beyond the stated arguments.
-[TForth safety and C ABI](../tforth.md#slices-and-ownership) ·
+[TForth safety and C ABI](../tforth/ownership.md) ·
 [TForth regression tests](../../tests/test_tforth.py)
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
