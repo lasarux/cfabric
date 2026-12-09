@@ -146,6 +146,8 @@ enum CfTargetOs {
 
 #if defined(__APPLE__)
 #define HOST_OS CF_OS_DARWIN
+#elif defined(_WIN32)
+#define HOST_OS CF_OS_WINDOWS
 #else
 #define HOST_OS CF_OS_LINUX
 #endif

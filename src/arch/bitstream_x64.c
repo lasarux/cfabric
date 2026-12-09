@@ -322,7 +322,11 @@ static void x_mov_ri64(int dst, uint64_t val) {
 }
 
 static bool x64_native_object(void) {
+#ifdef CF_EMBED
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0; /* position-independent images, Windows too */
+#else
     return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_target_windows();
+#endif
 }
 
 static void x_object_addr(int dst, enum CfObjectTarget kind, uint32_t target) {
@@ -1444,7 +1448,7 @@ static void emit_one_core_x64(IPCore *core) {
                       !core->uses_va_start && !core->dynamic_stack &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
-                      (!s_win64 || core->num_params <= 4));
+                      (!s_win64 || core->num_params == 0)); /* Win64 stages parameters through rbp */
     s_cur_x64_core_idx  = (uint32_t)(core - g_cf.cores);
     s_cur_x64_frameless = frameless;
 
@@ -1467,6 +1471,13 @@ static void emit_one_core_x64(IPCore *core) {
             x_str_rbp(X64_ARG_GPR[k], s_va_off - 8 * k);
         for (int k = 0; k < 8; k++)
             x_str_xmm16_rbp(k, s_va_off - (48 + 16 * k));
+    }
+
+    /* Windows x64: home the register arguments in the caller's shadow space,
+     * where va_arg finds them followed by the stack arguments. */
+    if (core->uses_va_start && s_win64) {
+        for (int k = 0; k < 4; k++)
+            x_str_rbp(X64_WIN_ARG_GPR[k], -(16 + 8 * k));
     }
 
     /* Tail-call re-entry lands right here (before parameter moves!) */
@@ -2405,9 +2416,23 @@ static void emit_one_core_x64(IPCore *core) {
             if (count != X_RAX) x_mov_rr(X_RAX, count);
             rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(0, X_RAX); eb(0x0F); /* add rax, 15 */
             rex(true, 0, 0, X_RAX); eb(0x83); modrm_rr(4, X_RAX); eb(0xF0); /* and rax, -16 */
+            /* Calls after the alloca put their stack arguments (and on
+             * Windows the shadow space) at rsp: keep that area below the block. */
+            if (s_stage_base) { eb(0x48); eb(0x05); e32(s_stage_base); }    /* add rax, stage */
+            if (s_win64) {
+                /* Windows grows the stack through a guard page: step down one
+                 * page at a time, touching each. */
+                eb(0x48); eb(0x3D); e32(4096);                              /* cmp rax, 4096 */
+                eb(0x72); eb(0x13);                                         /* jb  done */
+                eb(0x48); eb(0x81); eb(0xEC); e32(4096);                    /* sub rsp, 4096 */
+                eb(0xC6); eb(0x04); eb(0x24); eb(0x00);                     /* mov byte [rsp], 0 */
+                eb(0x48); eb(0x2D); e32(4096);                              /* sub rax, 4096 */
+                eb(0xEB); eb(0xE5);                                         /* jmp cmp */
+            }
             rex(true, X_RAX, 0, X_RSP); eb(0x29); modrm_rr(X_RAX, X_RSP);    /* sub rsp, rax */
             int rd = dst_xint(n, X_RAX);
-            x_mov_rr(rd, X_RSP);
+            rex(true, rd, 0, X_RSP); eb(0x8D);
+            modrm_mem(rd, X_RSP, -1, 0, (int32_t)s_stage_base);             /* lea rd, [rsp + stage] */
             store_xint(n, rd);
             break;
         }
@@ -2420,7 +2445,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64) {
+            if (s_win64 && !x64_native_object()) {
                 uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
                 x_mov_fixup64(rd, XFIX_ABS_DATA, off);
             } else if (x64_native_object()) {
@@ -2434,7 +2459,7 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_STR_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            if (s_win64) {
+            if (s_win64 && !x64_native_object()) {
                 uint32_t off = (uint32_t)n->imm;
                 if (cf_link_active())
                     off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
@@ -3010,7 +3035,7 @@ void cf_x64_emit_finish(void) {
             s_fixups[i].target_id = g_cf.cores[s_fixups[i].target_id].jit_offset;
             continue;
         }
-        if (s_win64 && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
+        if (s_win64 && !x64_native_object() && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
                         s_fixups[i].kind == XFIX_ABS_DATA ||
                         s_fixups[i].kind == XFIX_ABS_STRING ||
                         s_fixups[i].kind == XFIX_ABS_EXTERN ||

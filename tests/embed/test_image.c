@@ -219,6 +219,17 @@ static long host_apply_big(Big (*f)(long), long x) {
     return big.a + big.b + big.c;
 }
 
+/* 1 when the stack pointer was 16-byte aligned at the call to this function. */
+static int host_aligned(void) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    return ((uintptr_t)_AddressOfReturnAddress() + 8) % 16 == 0;
+#elif defined(__x86_64__)
+    return (uintptr_t)__builtin_frame_address(0) % 16 == 0;
+#else
+    return 1;
+#endif
+}
+
 typedef struct {
     const char *name;
     void *address;
@@ -238,6 +249,7 @@ static const HostSymbol s_host_symbols[] = {
     { "malloc", (void *)malloc },
     { "free", (void *)free },
     { "qsort", (void *)qsort },
+    { "host_aligned", (void *)host_aligned },
 #ifndef _WIN32
     { "setjmp", (void *)setjmp },
     { "longjmp", (void *)longjmp },
@@ -1229,6 +1241,179 @@ static int cpu_has_popcnt_and_sse41(void) {
 }
 #endif
 
+/* ---- Platform ABI details ----------------------------------------------- */
+
+static const char s_platform[] =
+    "#include <stddef.h>\n"
+    "extern int host_aligned(void);\n"
+    "extern double host_dsum(int n, ...);\n"
+    "extern int host_mul(int a, int b);\n"
+    "int aligned_plain(void) { return host_aligned(); }\n"
+    "int aligned_live(int a, int b) { int x = a * 3, y = b * 5; int r = host_aligned(); return r + (x + y == a * 3 + b * 5); }\n"
+    "int aligned_alloca(int n) { char *p = __builtin_alloca(n); p[0] = 1; return host_aligned() + p[0]; }\n"
+    "int aligned_va(void) { return (int)host_dsum(3, 1.0, 2.0, 3.0) + host_aligned(); }\n"
+    "int big_frame(int i) { volatile char big[300000]; big[0] = 1; big[i] = 2; return big[0] + big[i]; }\n"
+    "int big_alloca(int n) { char *p = __builtin_alloca(n); p[0] = 1; p[n - 1] = 2; return p[0] + p[n - 1]; }\n"
+    "int alloca_then_call(int n) { char *p = __builtin_alloca(n); for (int i = 0; i < n; i++) p[i] = (char)i;\n"
+    "    int m = host_mul(n, 2) + (int)host_dsum(6, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0);\n"
+    "    int sum = 0; for (int i = 0; i < n; i++) sum += p[i]; return sum + m; }\n"
+    "int sizes(void) { return (int)(sizeof(long) * 100 + sizeof(wchar_t) * 10 + sizeof(void *)); }\n"
+    "int long_double_size(void) { return (int)sizeof(long double); }\n"
+    "double g_fp;\n"
+    "long long g_gp;\n"
+    "static double poly(double x, int n) { double r = 0; for (int i = 0; i < n; i++) r = r * x + i; return r; }\n"
+    "void fp_pressure(void) { double a = poly(1.5, 7), b = poly(2.5, 5), c = poly(0.5, 9);\n"
+    "    long long s = 0; for (int i = 0; i < 50; i++) s += i * i;\n"
+    "    g_fp = a + b * c + (double)s + host_dsum(2, a, b); }\n"
+    "void gp_pressure(void) { long long a = g_gp + 1, b = a * 3, c = b ^ 5, d = c + a, e = d * b, f = e - c;\n"
+    "    int t = host_mul((int)a, (int)b); g_gp = a + b + c + d + e + f + t; }\n";
+
+typedef struct {
+    const Mapped *m;
+    int frame, alloca_sum;
+} StackRun;
+
+static void *stack_main(void *arg) {
+    StackRun *run = arg;
+    run->frame = SYM(run->m, int (*)(int), "big_frame")(299999);
+    run->alloca_sum = SYM(run->m, int (*)(int), "big_alloca")(500000);
+    return NULL;
+}
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+/* Calls fn with known values in every Win64 non-volatile register (xmm6-15
+ * in both lanes) and stores what they hold afterwards in out[0..28). */
+typedef void (*PreserveThunk)(void (*fn)(void), uint64_t *out);
+
+#define SENTINEL UINT64_C(0x5A5A5A5A00000000)
+
+static size_t put_bytes(uint8_t *code, size_t at, const char *bytes, size_t n) {
+    memcpy(code + at, bytes, n);
+    return at + n;
+}
+
+static PreserveThunk make_preserve_thunk(void) {
+    static const uint8_t gprs[8] = { 3, 5, 6, 7, 12, 13, 14, 15 };
+    uint8_t *code = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    size_t n = 0;
+    for (int i = 0; i < 8; i++) {                                   /* push rbx..r15 */
+        if (gprs[i] >= 8) code[n++] = 0x41;
+        code[n++] = (uint8_t)(0x50 + (gprs[i] & 7));
+    }
+    n = put_bytes(code, n, "\x48\x81\xEC\xD8\x00\x00\x00", 7);         /* sub rsp, 0xD8 */
+    n = put_bytes(code, n, "\x48\x89\x94\x24\xC0\x00\x00\x00", 8);     /* mov [rsp+0xC0], rdx */
+    for (int i = 0; i < 10; i++) {                                  /* movdqu [rsp+0x20+16i], xmm(6+i) */
+        int x = 6 + i;
+        code[n++] = 0xF3;
+        if (x >= 8) code[n++] = 0x44;
+        code[n++] = 0x0F; code[n++] = 0x7F;
+        code[n++] = (uint8_t)(0x84 | ((x & 7) << 3)); code[n++] = 0x24;
+        uint32_t d = 0x20u + 16u * (uint32_t)i;
+        memcpy(code + n, &d, 4); n += 4;
+    }
+    n = put_bytes(code, n, "\x49\x89\xCB", 3);                           /* mov r11, rcx */
+    code[n++] = 0x48; code[n++] = 0xB8;                             /* mov rax, SENTINEL */
+    uint64_t sentinel = SENTINEL;
+    memcpy(code + n, &sentinel, 8); n += 8;
+    for (int i = 0; i < 8; i++) {                                   /* lea gpr, [rax + 1 + i] */
+        code[n++] = (uint8_t)(0x48 | (gprs[i] >= 8 ? 4 : 0));
+        code[n++] = 0x8D;
+        code[n++] = (uint8_t)(0x40 | ((gprs[i] & 7) << 3));
+        code[n++] = (uint8_t)(1 + i);
+    }
+    for (int i = 0; i < 10; i++) {
+        int x = 6 + i;
+        code[n++] = 0x48; code[n++] = 0x8D; code[n++] = 0x48; code[n++] = (uint8_t)(16 + x);   /* lea rcx, [rax+16+x] */
+        code[n++] = 0x66; code[n++] = (uint8_t)(x >= 8 ? 0x4C : 0x48); code[n++] = 0x0F; code[n++] = 0x6E;
+        code[n++] = (uint8_t)(0xC1 | ((x & 7) << 3));                                          /* movq xmmx, rcx */
+        code[n++] = 0x66; if (x >= 8) code[n++] = 0x45; code[n++] = 0x0F; code[n++] = 0x6C;
+        code[n++] = (uint8_t)(0xC0 | ((x & 7) << 3) | (x & 7));                               /* punpcklqdq xmmx, xmmx */
+    }
+    n = put_bytes(code, n, "\x41\xFF\xD3", 3);                           /* call r11 */
+    n = put_bytes(code, n, "\x48\x8B\x8C\x24\xC0\x00\x00\x00", 8);     /* mov rcx, [rsp+0xC0] */
+    for (int i = 0; i < 8; i++) {                                   /* mov [rcx+8i], gpr */
+        code[n++] = (uint8_t)(0x48 | (gprs[i] >= 8 ? 4 : 0));
+        code[n++] = 0x89;
+        code[n++] = (uint8_t)(0x41 | ((gprs[i] & 7) << 3));
+        code[n++] = (uint8_t)(8 * i);
+    }
+    for (int i = 0; i < 10; i++) {                                  /* movdqu [rcx+64+16i], xmm(6+i) */
+        int x = 6 + i;
+        code[n++] = 0xF3;
+        if (x >= 8) code[n++] = 0x44;
+        code[n++] = 0x0F; code[n++] = 0x7F;
+        code[n++] = (uint8_t)(0x81 | ((x & 7) << 3));
+        uint32_t d = 64u + 16u * (uint32_t)i;
+        memcpy(code + n, &d, 4); n += 4;
+    }
+    for (int i = 0; i < 10; i++) {                                  /* movdqu xmm(6+i), [rsp+0x20+16i] */
+        int x = 6 + i;
+        code[n++] = 0xF3;
+        if (x >= 8) code[n++] = 0x44;
+        code[n++] = 0x0F; code[n++] = 0x6F;
+        code[n++] = (uint8_t)(0x84 | ((x & 7) << 3)); code[n++] = 0x24;
+        uint32_t d = 0x20u + 16u * (uint32_t)i;
+        memcpy(code + n, &d, 4); n += 4;
+    }
+    n = put_bytes(code, n, "\x48\x81\xC4\xD8\x00\x00\x00", 7);         /* add rsp, 0xD8 */
+    for (int i = 7; i >= 0; i--) {                                  /* pop r15..rbx */
+        if (gprs[i] >= 8) code[n++] = 0x41;
+        code[n++] = (uint8_t)(0x58 + (gprs[i] & 7));
+    }
+    code[n++] = 0xC3;
+    DWORD old;
+    VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), code, n);
+    return (PreserveThunk)(void *)code;
+}
+
+static void check_preserved(PreserveThunk thunk, const Mapped *m, const char *name) {
+    uint64_t out[28];
+    memset(out, 0, sizeof(out));
+    thunk(SYM(m, void (*)(void), name), out);
+    int bad = 0;
+    for (int i = 0; i < 8; i++) bad += out[i] != SENTINEL + 1 + (uint64_t)i;
+    for (int i = 0; i < 10; i++)
+        bad += out[8 + 2 * i] != SENTINEL + 22 + (uint64_t)i || out[9 + 2 * i] != SENTINEL + 22 + (uint64_t)i;
+    if (bad) fprintf(stderr, "  %s clobbered %d non-volatile registers\n", name, bad);
+    CHECK_EQ_INT(bad, 0);
+}
+#endif
+
+static void test_platform_abi(void) {
+    Mapped m;
+    if (load(s_platform, &m) != 0) {
+        CHECK(!"platform image loads");
+        return;
+    }
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "aligned_plain")(), 1);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "aligned_live")(3, 4), 2);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "aligned_alloca")(24), 2);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "aligned_va")(), 7);
+    int n = 100, want = 0;
+    for (int i = 0; i < n; i++) want += (signed char)i;
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "alloca_then_call")(n), want + 200 + 21);
+    StackRun run = { &m, 0, 0 };
+    Thread thread;
+    CHECK(start_thread(&thread, stack_main, &run, 1u << 20) == 0);
+    join_thread(thread);
+    CHECK_EQ_INT(run.frame, 3);
+    CHECK_EQ_INT(run.alloca_sum, 3);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "sizes")(), (int)(sizeof(long) * 100 + sizeof(wchar_t) * 10 + sizeof(void *)));
+#ifdef _WIN32
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "long_double_size")(), 8); /* as MSVC has it, unlike MinGW */
+#endif
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    PreserveThunk thunk = make_preserve_thunk();
+    *SYM(&m, long long *, "g_gp") = 41;
+    check_preserved(thunk, &m, "fp_pressure");
+    check_preserved(thunk, &m, "gp_pressure");
+    CHECK(*SYM(&m, double *, "g_fp") > 0);
+    VirtualFree((void *)thunk, 0, MEM_RELEASE);
+#endif
+    unload(&m);
+}
+
 static void test_isa(void) {
     Mapped native, baseline;
     if (load_with_flags(s_isa, 0, &native) != 0 ||
@@ -1878,6 +2063,8 @@ int main(int argc, char **argv) {
     test_narrow();
     printf("code pointers\n");
     test_code_pointers();
+    printf("platform ABI\n");
+    test_platform_abi();
     printf("isa\n");
     test_isa();
     printf("errors\n");

@@ -1147,7 +1147,11 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
         if (!cf_str_eq(hdr, CF_STR_LIT("float.h")) &&
             !cf_str_eq(hdr, CF_STR_LIT("stdalign.h")) &&
             !cf_str_eq(hdr, CF_STR_LIT("stdnoreturn.h")))
+#ifdef CF_EMBED
+            return false; /* reported, with its line, as a header nobody provides */
+#else
             cf_die(0, "header <%.*s> is not available for the Windows target", CF_STR_FMT(hdr));
+#endif
     }
     if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
         const CfStr expr = CF_STR_LIT("condition");

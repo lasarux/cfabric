@@ -1,8 +1,8 @@
 /* ============================================================================
  * CFabric — Embeddable compiler: aggregate calling-convention adapters
  *
- * Classifies signatures under AAPCS64 (Apple and generic) and SysV x86-64,
- * and emits the adapters described in abi.h.  An adapter first spills every
+ * Classifies signatures under AAPCS64 (Apple and generic), SysV x86-64 and
+ * Windows x64, and emits the adapters described in abi.h.  An adapter first spills every
  * argument register to its frame, so that all of its moves go from memory to
  * the place an argument is due, and never clobber a value still to be read.
  * ============================================================================ */
@@ -368,6 +368,58 @@ static void assign_x64(const Val *vals, uint32_t count, Val ret, Assignment *a) 
     a->fprs = sse;
 }
 
+/* Windows x64: an aggregate of 1, 2, 4 or 8 bytes travels as an integer;
+ * any other is copied by the caller and passed by reference. */
+static bool win64_by_value(uint32_t size) {
+    return size == 1 || size == 2 || size == 4 || size == 8;
+}
+
+static bool win64_abi(void) {
+    return g_cf.target_arch == ARCH_X64 && cf_target_windows();
+}
+
+/* Windows x64: every argument takes the next 8-byte slot; slots 0-3 are
+ * rcx/rdx/r8/r9 or xmm0-3 and the rest follow the 32-byte shadow space, so
+ * slot k is 8*k bytes up the outgoing area either way.  A variadic double
+ * goes in both its xmm and its integer register. */
+static void assign_win64(const Val *vals, uint32_t count, uint32_t fixed, Val ret, Assignment *a) {
+    uint32_t slot = 0;
+    memset(&a->ret, 0, sizeof(a->ret));
+    if (ret.kind == VAL_AGG) {
+        if (win64_by_value(ret.size)) {
+            a->ret_kind = RET_AGG_REGS;
+            a->ret.pieces[a->ret.count++] = piece(LOC_GPR, 0, 8, 0, 0);
+        } else {
+            a->ret_kind = RET_AGG_MEMORY;
+            slot = 1;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++, slot++) {
+        const Val *v = &vals[i];
+        Place *p = &a->args[i];
+        memset(p, 0, sizeof(*p));
+        p->is_signed = v->is_signed;
+        uint32_t size = v->size;
+        bool fp = v->kind == VAL_FP;
+        if (v->kind == VAL_AGG) {
+            p->kind = win64_by_value(v->size) ? ARG_AGG : ARG_AGG_REF;
+            if (p->kind == ARG_AGG_REF) size = 8;
+        } else {
+            p->kind = ARG_SCALAR;
+        }
+        if (slot >= 4) {
+            p->pieces[p->count++] = piece(LOC_STACK, 0, size, 0, 8u * slot);
+        } else if (fp) {
+            p->pieces[p->count++] = piece(LOC_FPR, (uint8_t)slot, size, 0, 0);
+            if (i >= fixed) p->pieces[p->count++] = piece(LOC_GPR, (uint8_t)slot, 8, 0, 0);
+        } else {
+            p->pieces[p->count++] = piece(LOC_GPR, (uint8_t)slot, p->kind == ARG_AGG ? 8u : size, 0, 0);
+        }
+    }
+    a->stack_size = align_to(8u * (slot > 4 ? slot : 4u), 16);
+    a->fprs = slot < 4 ? slot : 4u;
+}
+
 static Val s_vals[MAX_PLACES];
 
 /* scalarize: cfabric's own convention, aggregates travel as addresses.
@@ -390,6 +442,7 @@ static void assign(const CfAbiSig *sig, bool scalarize, bool hidden_target, Assi
         a->ret_kind = RET_SCALAR;
     }
     if (g_cf.target_arch == ARCH_ARM64) assign_arm64(s_vals, count, fixed, ret, a);
+    else if (win64_abi()) assign_win64(s_vals, count, fixed, ret, a);
     else assign_x64(s_vals, count, ret, a);
 }
 
@@ -433,6 +486,12 @@ void cf_abi_va_layout(CType t, CfAbiVaLayout *l) {
         }
         return;
     }
+    if (win64_abi()) {
+        l->kind = win64_by_value(l->size) ? CF_ABI_VA_STACK : CF_ABI_VA_REF;
+        l->stack_size = 8;
+        l->stack_align = 8;
+        return;
+    }
     uint8_t cls[2];
     if (!sysv_classify(t, cls, &n)) {
         l->kind = CF_ABI_VA_STACK;
@@ -452,12 +511,14 @@ void cf_abi_va_layout(CType t, CfAbiVaLayout *l) {
 /* ---- Machine code ------------------------------------------------------------------- */
 
 static bool s_arm64;
+static bool s_win64;
 
 /* Registers.  ARM64: x9/x11 pointers, x10 data, x16 call target, x17
  * address scratch.  x86-64: r10/r11 pointers, rax data, r11 call target. */
 enum { B_SP, B_FP, B_P1, B_P2 };
 
 static const uint8_t X64_ARG_GPRS[6] = {7, 6, 2, 1, 8, 9};
+static const uint8_t WIN64_ARG_GPRS[4] = {1, 2, 8, 9};
 static const uint8_t X64_RET_GPRS[2] = {0, 2};
 
 static int base_reg(int base) {
@@ -470,7 +531,7 @@ static int base_reg(int base) {
 }
 
 static int data_reg(void) { return s_arm64 ? 10 : 0; }
-static int arg_gpr(uint8_t k) { return s_arm64 ? k : X64_ARG_GPRS[k]; }
+static int arg_gpr(uint8_t k) { return s_arm64 ? k : s_win64 ? WIN64_ARG_GPRS[k] : X64_ARG_GPRS[k]; }
 static int ret_gpr(uint8_t k) { return s_arm64 ? k : X64_RET_GPRS[k]; }
 
 static void emit_byte(CfAbiEmitter *e, uint8_t b) {
@@ -637,6 +698,12 @@ static void prologue(CfAbiEmitter *e, uint32_t frame) {
     }
     emit_byte(e, 0x55);                            /* push rbp */
     emit_byte(e, 0x48); emit_byte(e, 0x89); emit_byte(e, 0xE5);   /* mov rbp, rsp */
+    /* Windows grows the stack through a guard page: touch every page. */
+    while (s_win64 && frame > 4096u) {
+        emit_byte(e, 0x48); emit_byte(e, 0x81); emit_byte(e, 0xEC); emit32(e, 4096u);   /* sub rsp, 4096 */
+        emit_byte(e, 0xC6); emit_byte(e, 0x04); emit_byte(e, 0x24); emit_byte(e, 0x00); /* mov byte [rsp], 0 */
+        frame -= 4096u;
+    }
     emit_byte(e, 0x48); emit_byte(e, 0x81); emit_byte(e, 0xEC);   /* sub rsp, imm32 */
     emit32(e, frame);
 }
@@ -655,16 +722,14 @@ static void epilogue(CfAbiEmitter *e) {
 /* Save area: every argument register, 8 bytes each. */
 #define ARM64_SAVED_GPRS 9u    /* x0-x8 */
 #define X64_SAVED_GPRS   6u
+#define WIN64_SAVED_GPRS 4u
 #define SAVED_FPRS       8u
 
-static uint32_t saved_gprs(void) { return s_arm64 ? ARM64_SAVED_GPRS : X64_SAVED_GPRS; }
+static uint32_t saved_gprs(void) { return s_arm64 ? ARM64_SAVED_GPRS : s_win64 ? WIN64_SAVED_GPRS : X64_SAVED_GPRS; }
 static uint32_t save_bytes(void) { return align_to((saved_gprs() + SAVED_FPRS) * 8u, 16); }
 
 static void save_arguments(CfAbiEmitter *e, uint32_t save) {
-    for (uint32_t k = 0; k < saved_gprs(); k++) {
-        int reg = s_arm64 ? (int)k : X64_ARG_GPRS[k];
-        store_gpr(e, reg, B_SP, save + 8u * k, 8);
-    }
+    for (uint32_t k = 0; k < saved_gprs(); k++) store_gpr(e, arg_gpr((uint8_t)k), B_SP, save + 8u * k, 8);
     for (uint32_t k = 0; k < SAVED_FPRS; k++) store_fpr(e, (int)k, B_SP, save + 8u * (saved_gprs() + k), 8);
 }
 
@@ -687,6 +752,8 @@ static void move_scalar(CfAbiEmitter *e, const Place *from, const Place *to, boo
     if (fp) {
         if (dst->loc == LOC_FPR) load_fpr(e, dst->reg, base, off, dst->size);
         else copy_bytes(e, B_SP, dst->stack_off, base, off, dst->size < size ? dst->size : size);
+        if (to->count > 1 && to->pieces[1].loc == LOC_GPR)
+            load_gpr(e, arg_gpr(to->pieces[1].reg), base, off, 8, false);
         return;
     }
     if (dst->loc == LOC_GPR) {
@@ -767,6 +834,7 @@ static Assignment s_native, s_internal;
 
 static uint32_t begin(CfAbiEmitter *e) {
     s_arm64 = g_cf.target_arch == ARCH_ARM64;
+    s_win64 = win64_abi();
     while (e->size % 16u) {
         if (s_arm64) emit32(e, 0xD503201Fu);       /* nop */
         else emit_byte(e, 0xCC);
@@ -818,7 +886,7 @@ uint32_t cf_abi_emit_call_adapter(CfAbiEmitter *e, const CfAbiSig *sig, enum CfA
             }
         }
     }
-    if (s_native.ret_kind == RET_AGG_MEMORY) lea(e, s_arm64 ? 8 : X64_ARG_GPRS[0], B_SP, ret_off);
+    if (s_native.ret_kind == RET_AGG_MEMORY) lea(e, s_arm64 ? 8 : arg_gpr(0), B_SP, ret_off);
     base = B_SP;
     off = 0;
     if (indirect) incoming(&s_internal.args[sig->count].pieces[0], save, &base, &off);

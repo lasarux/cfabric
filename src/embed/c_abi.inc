@@ -166,7 +166,7 @@ static void embed_va_copy_pieces(const CfAbiVaLayout *l, uint16_t dst, uint16_t 
     }
 }
 
-/* Darwin arm64: va_list points at 8-byte stack slots. */
+/* Darwin arm64 and Windows: va_list points at 8-byte argument slots. */
 static uint16_t embed_va_bump(LVal lv, uint32_t bytes) {
     uint16_t ap = lval_to_rval(lv).wire;
     uint16_t next = embed_add(ap, bytes);
@@ -187,7 +187,7 @@ static ExprVal embed_va_arg_aggregate(LVal lv, CType type, uint32_t line) {
         CType pointer = addr_of_type(make_type(TY_VOID));
         uint16_t slot = uses_arm_va_record() ? arm_va_arg_address(lv, pointer, line) : embed_va_bump(lv, 8);
         src = emit_mem_load(va_member(slot, 0, TY_U64));
-    } else if (g_cf.target_arch == ARCH_ARM64 && !uses_arm_va_record()) {
+    } else if ((g_cf.target_arch == ARCH_ARM64 && !uses_arm_va_record()) || cf_target_windows()) {
         src = embed_va_bump(lv, l.stack_size);
     } else if (g_cf.target_arch == ARCH_ARM64) {
         bool fp = l.fprs != 0;

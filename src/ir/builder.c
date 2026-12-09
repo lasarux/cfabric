@@ -38,7 +38,7 @@ bool cf_ir_uses_arm_va_record(void) {
 }
 
 static uint32_t va_record_size(void) {
-    if (g_cf.target_arch == ARCH_X64) return 24;
+    if (g_cf.target_arch == ARCH_X64 && !cf_target_windows()) return 24;
     return cf_ir_uses_arm_va_record() ? sizeof(ArmVaList) : 0;
 }
 
@@ -82,6 +82,12 @@ static uint16_t va_storage(IPCore *core, uint16_t storage, uint32_t size, int li
 
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
     check_va_space(13, line);
+    if (g_cf.target_arch == ARCH_X64 && cf_target_windows()) {
+        /* Windows x64: va_list points at 8-byte argument slots, the homed
+         * register arguments first; the named parameters take the first. */
+        core->uses_va_start = true;
+        return va_base(VA_STACK, 8u * core->num_params);
+    }
     unsigned gp = 0, fp = 0, on_stack = 0;
     bool x64 = g_cf.target_arch == ARCH_X64;
     unsigned gp_limit = x64 ? 6 : 8;
