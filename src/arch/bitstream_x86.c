@@ -59,6 +59,7 @@ static int32_t  s_frame;
 static uint32_t s_extra_base;
 static uint32_t s_spill_base;
 static uint32_t s_local_base;
+static uint32_t s_local_top;   /* local_base + local_mem_bytes: the region's low end */
 
 typedef struct {
     uint16_t wire;
@@ -192,8 +193,11 @@ static int32_t extra_disp(uint32_t slot) {
 static int32_t spill_disp(uint32_t slot) {
     return -(int32_t)(s_spill_base + slot * 4u);
 }
+/* Local objects are laid out upward from the low end of the local region, so
+ * the object at `off` starts at [ebp - local_top + off].  Addressing them from
+ * the high end instead would let an 8-byte object overlap the slot above it. */
 static int32_t local_disp(uint32_t off) {
-    return -(int32_t)(s_local_base + off);
+    return (int32_t)off - (int32_t)s_local_top;
 }
 
 /* --- Operand loading / result storing --------------------------------------- */
@@ -271,6 +275,7 @@ static void emit_prologue(IPCore *core) {
     s_extra_base = 16u;
     s_spill_base = s_extra_base + (uint32_t)core->num_extra_flops * 4u;
     s_local_base = s_spill_base + (uint32_t)core->num_spills * 4u;
+    s_local_top  = s_local_base + core->local_mem_bytes;
 
     if (getenv("CF_PNR_CHECK") != NULL &&
         s_local_base + core->local_mem_bytes > (uint32_t)s_frame)
