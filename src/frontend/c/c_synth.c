@@ -855,6 +855,7 @@ static void emit_shift_check(uint16_t lhs, uint16_t count, CType ct, bool left) 
 
 static CType usual_arith_type(CType a, CType b) {
     if (ty_is_quad(a) || ty_is_quad(b)) return make_type(TY_F128);
+    if (a.x87_long_double || b.x87_long_double) return long_double_type();
     if (a.base == TY_F64 || b.base == TY_F64) return make_type(TY_F64);
     if (a.base == TY_F32 || b.base == TY_F32) return make_type(TY_F32);
     if (a.base == TY_U64 || b.base == TY_U64) return make_type(TY_U64);
@@ -1484,6 +1485,11 @@ static CType promote_vararg(CType type) {
     return type;
 }
 
+static CType variadic_arg_type(CType type) {
+    reject_x87_long_double(type, "variadic argument");
+    return promote_vararg(type);
+}
+
 static uint16_t external_arg(ExprVal arg, CType type) {
     uint16_t wire = convert_value(arg.wire, arg.type, type);
     if (uses_arm_va_record() && is_va_list(type)) {
@@ -1761,7 +1767,7 @@ static CF_NOINLINE ExprVal finish_indirect_call(ExprVal fn_ev, uint32_t line, co
         if (!is_vas[i] && i < sig->num_params) {
             ptys[i] = g_cf.param_types[sig->param_offset + i];
         } else {
-            ptys[i] = promote_vararg(args[i].type);
+            ptys[i] = variadic_arg_type(args[i].type);
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
@@ -1962,7 +1968,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
             ev.type = make_type(TY_F32);
         } else {
             ev.wire = emit_const_f64(t->val);
-            ev.type = make_type(TY_F64);
+            ev.type = t->len == TOKEN_FLOAT_X87 ? long_double_type() : make_type(TY_F64);
         }
     } else if (is_string_token(t)) {
         cf_token_pos++;
@@ -2267,6 +2273,7 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     } else if (cf_str_eq(name, CF_STR_LIT("va_arg"))) {
         expect_tok(TOK_COMMA, "',' before the va_arg type");
         CType type = cf_parse_type_name();
+        reject_x87_long_double(type, "va_arg type");
         expect_tok(TOK_RPAREN, "')' after va_arg");
 #ifdef CF_EMBED
         if (cf_abi_is_aggregate(type)) return embed_va_arg_aggregate(list, type, line);
@@ -2705,7 +2712,7 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
         uint16_t coerced[MAX_CALL_ARGS];
         CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
-            ptys[i] = i < cal->num_params ? g_cf.param_types[cal->param_offset + i] : promote_vararg(args[i].type);
+            ptys[i] = i < cal->num_params ? g_cf.param_types[cal->param_offset + i] : variadic_arg_type(args[i].type);
             coerced[i] = convert_value(args[i].wire, args[i].type, ptys[i]);
         }
 #ifdef CF_EMBED
@@ -2765,7 +2772,7 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
         if (!is_vas[i] && i < ef->num_params) {
             ptys[i] = g_cf.param_types[ef->param_offset + i];
         } else {
-            ptys[i] = promote_vararg(args[i].type);
+            ptys[i] = variadic_arg_type(args[i].type);
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
@@ -7109,7 +7116,7 @@ static CF_NOINLINE bool synth_self_tail_call(void) {
     CType ptypes[MAX_CALL_ARGS];
     for (uint16_t i = 0; i < nargs; i++) {
         CType pty = (i < s_cur_core->num_params)
-                    ? g_cf.param_types[s_cur_core->param_offset + i] : promote_vararg(args[i].type);
+                    ? g_cf.param_types[s_cur_core->param_offset + i] : variadic_arg_type(args[i].type);
         ptypes[i] = pty;
         coerced[i] = convert_value(args[i].wire, args[i].type, pty);
     }

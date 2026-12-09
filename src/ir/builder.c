@@ -137,14 +137,17 @@ uint16_t cf_ir_va_copy(IPCore *core, uint16_t storage, uint16_t source, int line
 }
 
 uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) {
-    check_va_space(18, line);
+    check_va_space(22, line);
     *next_list = WIRE_NONE;
     if (!va_record_size()) {
         *next_list = va_add(list, va_int(8));
         return list;
     }
-    bool fp = ty_is_float(type);
     bool arm = cf_ir_uses_arm_va_record();
+    /* AAPCS64 passes binary128 in the vector registers, and 16-aligned on
+     * the stack. */
+    bool quad = arm && ty_is_quad(type);
+    bool fp = ty_is_float(type) || quad;
     uint32_t stack_at = arm ? offsetof(ArmVaList, stack) : 8;
     if (g_cf.target_arch == ARCH_X64 && ty_is_quad(type)) {
         /* SysV x87 arguments always occupy an aligned overflow slot. */
@@ -162,11 +165,14 @@ uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) 
     uint16_t bound = va_int(arm ? 0 : fp ? 160 : 40);
     uint16_t from_reg = cf_ir_append(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE,
                                     arm ? next : offset, bound, WIRE_NONE, 0);
-    uint16_t stack = va_load(list, stack_at, MEM_I64);
-    uint32_t stride = arm ? 8 : ((cf_type_size(type) + 7u) & ~7u);
+    uint16_t cursor = va_load(list, stack_at, MEM_I64);
+    uint16_t stack = cursor;
+    if (quad)
+        stack = cf_ir_append(OP_AND, FLAG_PURE, 0, va_add(cursor, va_int(15)), va_int(-16), WIRE_NONE, 0);
+    uint32_t stride = quad ? 16 : arm ? 8 : ((cf_type_size(type) + 7u) & ~7u);
     uint16_t advanced = va_add(stack, va_int(stride));
     va_store(list, offset_at, offset_type, va_mux(next, offset, from_reg));
-    va_store(list, stack_at, MEM_I64, va_mux(stack, advanced, from_reg));
+    va_store(list, stack_at, MEM_I64, va_mux(cursor, advanced, from_reg));
     uint16_t reg = va_add(va_load(list, reg_at, MEM_I64), offset);
     return va_mux(reg, stack, from_reg);
 }

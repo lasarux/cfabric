@@ -5,6 +5,7 @@
 #ifndef CFABRIC_IR_H
 #define CFABRIC_IR_H
 
+#include <float.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -74,7 +75,15 @@
 #define CF_NATIVE_X87_QUAD 0
 #endif
 
+/* The host's long double is x87's 80-bit format: x86-64 SysV, and MinGW. */
+#if LDBL_MANT_DIG == 64
+#define CF_HOST_X87_LONG_DOUBLE 1
+#else
+#define CF_HOST_X87_LONG_DOUBLE 0
+#endif
+
 #define TOKEN_FLOAT128 2
+#define TOKEN_FLOAT_X87 3
 #define ARG_QUAD 0x80u
 /* OP_ARG.next: a named argument that goes in the integer registers even if
  * it is floating point (a variadic callee on Windows arm64).  Variadic
@@ -589,7 +598,9 @@ typedef struct {
     uint16_t base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
     uint16_t fn_sig;      /* 0 = ordinary type, otherwise function signature index + 1 */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
-    uint8_t  is_array:4;  /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  is_array:1;  /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  x87_long_double:1; /* long double computed as double, its x87 format being unsupported */
+    uint8_t  :2;
     uint8_t  ptr_to_arr:4;/* Pointer layers outside the array shape */
     uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
     uint8_t  atomic_level; /* atomic qualifier at pointer depth + 1, or zero */
@@ -1081,6 +1092,13 @@ static inline bool cf_uses_quad(void) {
     if (g_cf.target_arch == ARCH_ARM64) return CF_NATIVE_ARM_QUAD != 0;
     if (g_cf.target_arch == ARCH_X64) return CF_NATIVE_X87_QUAD != 0;
     return false;
+}
+
+/* Whether long double is x87's 80-bit format but computed as double, which
+ * keeps it out of the ABI: on x86-64 without native x87 support (see
+ * CF_NATIVE_X87_QUAD), except where Windows hosts use MSVC's format. */
+static inline bool cf_long_double_is_x87(void) {
+    return g_cf.target_arch == ARCH_X64 && !cf_uses_quad() && (!cf_target_windows() || CF_HOST_X87_LONG_DOUBLE);
 }
 
 static inline bool cf_uses_arm_quad(void) {

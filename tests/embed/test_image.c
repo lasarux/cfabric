@@ -8,6 +8,7 @@
 #include "narrow.h"
 #include "types.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <setjmp.h>
@@ -1383,6 +1384,191 @@ static void test_wide(void) {
     expect_rejected("const void *p = L\"\\x\";", "no following hex digits");
     expect_rejected("const void *p = L\"\xff\";", "invalid UTF-8");
 }
+
+/* ---- long double --------------------------------------------------------------- */
+
+#if LDBL_MANT_DIG == 64 && defined(_WIN32)
+
+static void test_long_double(void) {
+    static const char *const rejected[][2] = {
+        { "long double f(void) { return 1; }\n", "long double return value" },
+        { "double f(long double x) { return (double)x; }\n", "long double parameter" },
+        { "typedef long double ld;\nextern void f(ld *p);\n", "long double parameter" },
+        { "typedef long double (*fn)(int);\n", "long double return value" },
+        { "struct s { char c; long double x; };\n", "long double struct or union member" },
+        { "union u { long double x[2]; };\n", "long double struct or union member" },
+        { "extern int printf(const char *, ...);\nvoid f(void) { long double x = 1; printf(\"%Lf\", x); }\n",
+          "long double variadic argument" },
+        { "extern int printf(const char *, ...);\nvoid f(void) { printf(\"%Lf\", 2.5L); }\n",
+          "long double variadic argument" },
+        { "extern int printf(const char *, ...);\nvoid f(double d) { long double x = d; printf(\"%Lf\", x * d); }\n",
+          "long double variadic argument" },
+        { "#include <stdarg.h>\ndouble f(int n, ...) { va_list ap; va_start(ap, n); double d = (double)va_arg(ap, long double); va_end(ap); return d; }\n",
+          "long double va_arg type" },
+    };
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++)
+        expect_rejected(rejected[i][0], rejected[i][1]);
+
+    char *error = NULL;
+    CfImage *image = compile("double local(double x) { long double a = x, b = a * 3.0L; long double *p = &b; return (double)(*p + 1); }\n"
+                             "struct s { char c; long double *p; };\n"
+                             "int size(void) { return (int)sizeof(long double); }\n", &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"local long double compiles");
+        return;
+    }
+    Mapped m;
+    if (map_image(image, &m) != 0) {
+        CHECK(!"local long double image maps");
+        cf_image_free(image);
+        return;
+    }
+    CHECK(SYM(&m, double (*)(double), "local")(2.5) == 8.5);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "size")(), 8);
+    unload(&m);
+}
+
+#else
+
+typedef struct {
+    char c;
+    long double x;
+    int i;
+} LongDoubleRecord;
+
+static long double host_ld_scale(long double a, int n, long double b) {
+    return a * n + b;
+}
+
+static long double host_ld_digits(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long double sum = 0;
+    for (int i = 0; i < n; i++) sum = sum * 10 + va_arg(ap, long double);
+    va_end(ap);
+    return sum;
+}
+
+static long double host_ld_nine(long double a, long double b, long double c, long double d, long double e,
+                                long double f, long double g, long double h, long double i) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i;
+}
+
+static long double host_ld_record(const LongDoubleRecord *r) {
+    return r->c + r->x * 10 + r->i * 100;
+}
+
+#if LDBL_MANT_DIG == 113
+/* The binary128 runtime that images call for long double arithmetic, from
+ * libgcc; only their addresses are taken. */
+#define QUAD_RUNTIME(X) \
+    X(__addtf3) X(__subtf3) X(__multf3) X(__divtf3) X(__negtf2) X(__eqtf2) X(__netf2) X(__letf2) X(__getf2) \
+    X(__extendsftf2) X(__extenddftf2) X(__trunctfsf2) X(__trunctfdf2) X(__fixtfdi) X(__fixunstfdi) \
+    X(__floatditf) X(__floatunditf)
+#define DECLARE_QUAD_RUNTIME(name) extern void name(void);
+QUAD_RUNTIME(DECLARE_QUAD_RUNTIME)
+#define QUAD_RUNTIME_SYMBOL(name) { #name, (void *)name },
+#else
+#define QUAD_RUNTIME(X)
+#endif
+
+static const HostSymbol s_long_double_symbols[] = {
+    { "host_ld_scale", (void *)host_ld_scale },
+    { "host_ld_digits", (void *)host_ld_digits },
+    { "host_ld_nine", (void *)host_ld_nine },
+    { "host_ld_record", (void *)host_ld_record },
+    QUAD_RUNTIME(QUAD_RUNTIME_SYMBOL)
+};
+
+static void *resolve_long_double(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_long_double_symbols) / sizeof(s_long_double_symbols[0]); i++)
+        if (!strcmp(s_long_double_symbols[i].name, name)) return s_long_double_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+static const char s_long_double[] =
+    "#include <stdarg.h>\n"
+    "typedef struct { char c; long double x; int i; } LongDoubleRecord;\n"
+    "extern long double host_ld_scale(long double a, int n, long double b);\n"
+    "extern long double host_ld_digits(int n, ...);\n"
+    "extern long double host_ld_nine(long double a, long double b, long double c, long double d, long double e,\n"
+    "                                long double f, long double g, long double h, long double i);\n"
+    "extern long double host_ld_record(const LongDoubleRecord *r);\n"
+    "long double scale(long double a, int n, long double b) { return a * n + b; }\n"
+    "long double call_scale(void) { return host_ld_scale(1.5L, 3, 0.25L) + 1; }\n"
+    "long double digits(int n, ...) {\n"
+    "    va_list ap;\n"
+    "    va_start(ap, n);\n"
+    "    long double sum = 0;\n"
+    "    for (int i = 0; i < n; i++) sum = sum * 10 + va_arg(ap, long double);\n"
+    "    va_end(ap);\n"
+    "    return sum;\n"
+    "}\n"
+    "long double mixed(int n, ...) {\n"
+    "    va_list ap;\n"
+    "    va_start(ap, n);\n"
+    "    long double sum = 0;\n"
+    "    for (int i = 0; i < n; i++) {\n"
+    "        sum = sum * 10 + va_arg(ap, int);\n"
+    "        sum = sum * 10 + va_arg(ap, long double);\n"
+    "        sum = sum * 10 + va_arg(ap, double);\n"
+    "    }\n"
+    "    va_end(ap);\n"
+    "    return sum;\n"
+    "}\n"
+    "long double call_digits(void) { return host_ld_digits(10, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 1.0L); }\n"
+    "long double nine(long double a, long double b, long double c, long double d, long double e,\n"
+    "                 long double f, long double g, long double h, long double i) {\n"
+    "    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i;\n"
+    "}\n"
+    "long double call_nine(void) { return host_ld_nine(1, 2, 3, 4, 5, 6, 7, 8, 9); }\n"
+    "long double call_record(void) { LongDoubleRecord r = { 3, 4.5L, 6 }; return host_ld_record(&r); }\n"
+    "void fill_record(LongDoubleRecord *r, long double x) { r->c = 7; r->x = x; r->i = 9; }\n"
+    "long double precision(long double one) { return (one + 1e-25L) - one; }\n"
+    "int size(void) { return (int)sizeof(long double); }\n";
+
+static void test_long_double(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_long_double, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"long double image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_long_double;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"long double image maps");
+        cf_image_free(image);
+        return;
+    }
+    volatile long double one = 1;
+    CHECK(SYM(&m, long double (*)(long double, int, long double), "scale")(1.25L, 5, 0.5L) == 6.75L);
+    CHECK(SYM(&m, long double (*)(void), "call_scale")() == 5.75L);
+#if LDBL_MANT_DIG != 64
+    CHECK(SYM(&m, long double (*)(int, ...), "digits")(10, 1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0L, 1.0L) ==
+          1234567891.0L);
+    CHECK(SYM(&m, long double (*)(int, ...), "mixed")(3, 1, 2.0L, 3.0, 4, 5.0L, 6.0, 7, 8.0L, 9.0) == 123456789.0L);
+#endif
+    CHECK(SYM(&m, long double (*)(void), "call_digits")() == 1234567891.0L);
+    CHECK(SYM(&m, long double (*)(long double, long double, long double, long double, long double, long double,
+                                  long double, long double, long double), "nine")(1, 2, 3, 4, 5, 6, 7, 8, 9) == 285);
+    CHECK(SYM(&m, long double (*)(void), "call_nine")() == 285);
+    CHECK(SYM(&m, long double (*)(void), "call_record")() == 3 + 45 + 600);
+    LongDoubleRecord record = { 0, 0, 0 };
+    SYM(&m, void (*)(LongDoubleRecord *, long double), "fill_record")(&record, 0.125L);
+    CHECK(record.c == 7 && record.x == 0.125L && record.i == 9);
+    CHECK(SYM(&m, long double (*)(long double), "precision")(one) == (one + 1e-25L) - one);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "size")(), (int)sizeof(long double));
+    unload(&m);
+}
+
+#endif
 
 /* ---- Instruction set baseline ------------------------------------------------------ */
 
@@ -2918,6 +3104,8 @@ int main(int argc, char **argv) {
     test_types();
     printf("wide\n");
     test_wide();
+    printf("long double\n");
+    test_long_double();
     printf("code pointers\n");
     test_code_pointers();
     printf("platform ABI\n");

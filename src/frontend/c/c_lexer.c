@@ -2506,10 +2506,12 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 }
                 uint16_t is_f32 = *p == 'f' || *p == 'F';
                 double dv = is_f32 ? (double)strtof(num_st, NULL) : strtod(num_st, NULL);
+                uint16_t kind = is_f32;
+                if ((*p == 'l' || *p == 'L') && cf_long_double_is_x87()) kind = TOKEN_FLOAT_X87;
                 if (is_f32 || *p == 'l' || *p == 'L') p++;
                 int64_t bits = 0;
                 memcpy(&bits, &dv, sizeof(double));
-                emit_tok(TOK_FLOAT, is_f32, line, bits);
+                emit_tok(TOK_FLOAT, kind, line, bits);
             } else {
                 uint64_t uv = 0;
                 if (st[0] == '0' && (st[1] == 'b' || st[1] == 'B')) {

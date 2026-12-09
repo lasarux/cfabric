@@ -430,7 +430,7 @@ static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
     if (spec.base < TY_STRUCT_BASE) {
         *type = make_type(spec.base);
     } else if (spec.base == VTYPE_LONG_DOUBLE) {
-        *type = make_type(cf_uses_quad() ? TY_F128 : TY_F64);
+        *type = long_double_type();
     } else {
         if (!lookup_typedef(aliases[spec.base - VTYPE_SIZE], type)) return false;
         if (type->is_array || type->fn_sig || type->atomic_level ||
@@ -518,6 +518,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                                                                     : "function type alias is only allowed in a function declaration");
         return g_cf.fn_sigs[ret_ty.fn_sig - 1];
     }
+    reject_x87_long_double(ret_ty, "return value");
     expect_tok(TOK_LPAREN, "'(' before parameters");
     FnSig sig = {.ret_type = ret_ty};
     CType params[MAX_CALL_ARGS];
@@ -559,6 +560,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                                CF_STR_FMT(name));
             }
             if (names) names[sig.num_params] = name;
+            reject_x87_long_double(pt, "parameter");
             params[sig.num_params++] = pt;
             if (peek_kind() != TOK_COMMA) break;
             cf_token_pos++;
@@ -721,6 +723,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                 flexible = peek_kind() == TOK_LBRACK && g_cf.tokens[cf_token_pos + 1].kind == TOK_RBRACK;
                 cf_parse_array_dimensions(&ft, false);
             }
+            if (!ft.ptr_depth) reject_x87_long_double(ft, "struct or union member");
             uint8_t bit_size = 0;
             if (peek_kind() == TOK_COLON) {
                 cf_token_pos++;
@@ -1084,7 +1087,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     if (is_void)        res = make_type(TY_VOID);
     else if (is_bool)   res = make_type(TY_BOOL);
     else if (is_float)  res = make_type(TY_F32);
-    else if (is_double) res = make_type(long_cnt && cf_uses_quad() ? TY_F128 : TY_F64);
+    else if (is_double) res = long_cnt ? long_double_type() : make_type(TY_F64);
     else if (is_char)   res = make_type((is_unsigned || (!is_signed && cf_char_is_unsigned())) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) {
