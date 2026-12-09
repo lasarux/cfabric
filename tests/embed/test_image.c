@@ -5,6 +5,7 @@
  * the same pages, as an embedder on a W^X system would do. */
 #define _GNU_SOURCE
 #include "cf_image.h"
+#include "narrow.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -125,28 +126,38 @@ static const Header s_headers[] = {
     { "self.h", "#include \"self.h\"\n" },
 };
 
-static const char *s_shapes_path = "../tests/embed/abi_shapes.h";
-static char *s_shapes_text;
+/* Headers shared with the test program are read from its source tree. */
+static const char *s_shared_dir = "../tests/embed";
 
-static const char *shapes_text(size_t *length) {
-    if (!s_shapes_text) {
-        FILE *f = fopen(s_shapes_path, "rb");
+typedef struct {
+    const char *name;
+    char *text;
+} SharedHeader;
+
+static SharedHeader s_shared_headers[] = { { "abi_shapes.h", NULL }, { "narrow.h", NULL } };
+
+static const char *shared_header(SharedHeader *h, size_t *length) {
+    if (!h->text) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", s_shared_dir, h->name);
+        FILE *f = fopen(path, "rb");
         if (!f) return NULL;
         fseek(f, 0, SEEK_END);
         long size = ftell(f);
         fseek(f, 0, SEEK_SET);
-        s_shapes_text = calloc(1, (size_t)size + 1u);
-        if (s_shapes_text && fread(s_shapes_text, 1, (size_t)size, f) != (size_t)size) s_shapes_text[0] = '\0';
+        h->text = calloc(1, (size_t)size + 1u);
+        if (h->text && fread(h->text, 1, (size_t)size, f) != (size_t)size) h->text[0] = '\0';
         fclose(f);
-        if (!s_shapes_text) return NULL;
+        if (!h->text) return NULL;
     }
-    *length = strlen(s_shapes_text);
-    return s_shapes_text;
+    *length = strlen(h->text);
+    return h->text;
 }
 
 static const char *load_header(const char *path, size_t *length, void *user_data) {
     (void)user_data;
-    if (!strcmp(path, "abi_shapes.h")) return shapes_text(length);
+    for (size_t i = 0; i < sizeof(s_shared_headers) / sizeof(s_shared_headers[0]); i++)
+        if (!strcmp(path, s_shared_headers[i].name)) return shared_header(&s_shared_headers[i], length);
     for (size_t i = 0; i < sizeof(s_headers) / sizeof(s_headers[0]); i++) {
         if (!strcmp(s_headers[i].path, path)) {
             *length = strlen(s_headers[i].text);
@@ -649,6 +660,107 @@ static void test_shapes(void) {
 #endif
 }
 
+/* ---- Narrow integers (narrow.h) ------------------------------------------------- */
+
+#define NARROW_SYMBOLS(name, type, size, value, bits) \
+    { "host_take_" #name, (void *)host_take_##name }, { "host_ret_" #name, (void *)host_ret_##name }, \
+    { "host_dirty_" #name, (void *)host_dirty_##name }, { "host_garbage_" #name, (void *)host_dirty_##name }, \
+    { "host_va_" #name, (void *)host_va_##name },
+
+static const HostSymbol s_narrow_symbols[] = { NARROW_TYPES(NARROW_SYMBOLS) };
+
+static void *resolve_narrow(const char *name, void *user_data) {
+    for (size_t i = 0; i < sizeof(s_narrow_symbols) / sizeof(s_narrow_symbols[0]); i++)
+        if (!strcmp(s_narrow_symbols[i].name, name)) return s_narrow_symbols[i].address;
+    return resolve(name, user_data);
+}
+
+static const char s_narrow[] =
+    "#include <stdarg.h>\n"
+    "#include \"narrow.h\"\n"
+    "int apply(int i, int x) { if (i < 0) return 100; return x; }\n"
+    "int is_neg(int i) { return i < 0; }\n"
+    "int gt(int x, int i) { return x > i; }\n"
+    "int zero_gt(int i) { return 0 > i; }\n"
+    "int le_m1(int i) { return i <= -1; }\n"
+    "static long long op0(void) { return 10; }\n"
+    "static long long op1(void) { return 11; }\n"
+    "static long long op2(void) { return 12; }\n"
+    "static long long (*const ops[3])(void) = { op0, op1, op2 };\n"
+    "long long pick(int i) { return ops[i + 1](); }\n"
+    "long long index_neg(int i) { static const long long t[4] = { 1, 2, 3, 4 }; return t[i + 2]; }\n"
+    "#define IMG(name, type, size, value, bits) \\\n"
+    "    type host_garbage_##name(void); \\\n"
+    "    long long take_##name(type v) { return v; } \\\n"
+    "    int neg_##name(type v) { return v < 0; } \\\n"
+    "    long long ret_##name(void) { return host_ret_##name(); } \\\n"
+    "    long long garbage_##name(void) { return host_garbage_##name(); } \\\n"
+    "    long long dirty_##name(void) { return ((type (*)(void))host_dirty_##name)(); } \\\n"
+    "    long long via_##name(type (*f)(void)) { return f(); } \\\n"
+    "    long long pass_##name(void) { return host_take_##name((type)(value)); } \\\n"
+    "    long long va_out_##name(void) { return host_va_##name(2, (type)(value), (type)(value)); } \\\n"
+    "    long long va_in_##name(int n, ...) { \\\n"
+    "        va_list ap; long long sum = 0; va_start(ap, n); \\\n"
+    "        for (int i = 0; i < n; i++) sum = sum * 1000 + (long long)(type)va_arg(ap, int); \\\n"
+    "        va_end(ap); return sum; }\n"
+    "NARROW_TYPES(IMG)\n";
+
+#define CHECK_NARROW(name, type, size, value, bits) \
+    do { \
+        uint64_t dirty = NARROW_DIRTY(size, bits); \
+        long long want = (long long)(type)(value); \
+        check(SYM(&m, long long (*)(type), "take_" #name)((type)(value)) == want, #name ": typed argument", \
+              __LINE__); \
+        check(SYM(&m, long long (*)(uint64_t), "take_" #name)(dirty) == want, #name ": dirty argument", \
+              __LINE__); \
+        check(SYM(&m, int (*)(uint64_t), "neg_" #name)(dirty) == (want < 0), #name ": dirty compare", __LINE__); \
+        check(SYM(&m, long long (*)(void), "ret_" #name)() == want, #name ": host result", __LINE__); \
+        check(SYM(&m, long long (*)(void), "garbage_" #name)() == want, #name ": dirty host result", __LINE__); \
+        check(SYM(&m, long long (*)(void), "dirty_" #name)() == want, #name ": dirty pointer result", __LINE__); \
+        check(SYM(&m, long long (*)(void *), "via_" #name)((void *)host_dirty_##name) == want, \
+              #name ": dirty callback result", __LINE__); \
+        check(SYM(&m, long long (*)(void *), "via_" #name)((void *)host_ret_##name) == want, \
+              #name ": callback result", __LINE__); \
+        check(SYM(&m, long long (*)(void), "pass_" #name)() == want, #name ": argument to host", __LINE__); \
+        check(SYM(&m, long long (*)(void), "va_out_" #name)() == want * 1000 + want, #name ": variadic to host", \
+              __LINE__); \
+        check(SYM(&m, long long (*)(int, ...), "va_in_" #name)(2, (type)(value), (type)(value)) == \
+                  want * 1000 + want, #name ": variadic from host", __LINE__); \
+        check(SYM(&m, long long (*)(int, ...), "va_in_" #name)(2, dirty, dirty) == want * 1000 + want, \
+              #name ": dirty variadic from host", __LINE__); \
+    } while (0);
+
+static void test_narrow(void) {
+    char *error = NULL;
+    CfImage *image = compile(s_narrow, &error);
+    if (!image) {
+        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
+        cf_image_free_error(error);
+        CHECK(!"narrow image compiles");
+        return;
+    }
+    Mapped m;
+    s_resolve = resolve_narrow;
+    int mapped = map_image(image, &m);
+    s_resolve = resolve;
+    if (mapped != 0) {
+        CHECK(!"narrow image maps");
+        cf_image_free(image);
+        return;
+    }
+    uint64_t minus_one = UINT64_C(0xFFFFFFFF);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "apply")(-1, 3), 100);
+    CHECK_EQ_INT(SYM(&m, int (*)(uint64_t, int), "apply")(minus_one, 3), 100);
+    CHECK_EQ_INT(SYM(&m, int (*)(uint64_t), "is_neg")(minus_one), 1);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, uint64_t), "gt")(3, minus_one), 1);
+    CHECK_EQ_INT(SYM(&m, int (*)(uint64_t), "zero_gt")(minus_one), 1);
+    CHECK_EQ_INT(SYM(&m, int (*)(uint64_t), "le_m1")(minus_one), 1);
+    CHECK_EQ_INT(SYM(&m, long long (*)(uint64_t), "pick")(minus_one), 10);
+    CHECK_EQ_INT(SYM(&m, long long (*)(uint64_t), "index_neg")(minus_one), 2);
+    NARROW_TYPES(CHECK_NARROW)
+    unload(&m);
+}
+
 static void test_externs(void) {
     Mapped m;
     if (load(s_externs, &m) != 0) {
@@ -988,8 +1100,8 @@ static void test_loop(void) {
 
 int main(int argc, char **argv) {
     alarm(100);
-    if (argc > 1 && strstr(argv[1], ".h")) {
-        s_shapes_path = argv[1];
+    if (argc > 1 && strchr(argv[1], '/')) {
+        s_shared_dir = argv[1];
         argc--;
         argv++;
     }
@@ -1010,6 +1122,8 @@ int main(int argc, char **argv) {
     test_externs();
     printf("shapes\n");
     test_shapes();
+    printf("narrow\n");
+    test_narrow();
     printf("errors\n");
     test_errors();
     printf("limits\n");

@@ -110,10 +110,13 @@ pkg.generate(cfabric,
 meson.override_dependency('libcfabric', cfabric_dep)
 
 if get_option('tests').allowed() and not meson.is_subproject()
+  narrow_host = static_library('narrow-host', 'tests/embed/narrow_host.c',
+    override_options: ['optimization=2'],
+  )
   test_image = executable('test-image', 'tests/embed/test_image.c',
     include_directories: include_directories('include', 'tests/embed'),
-    link_with: cfabric,
+    link_with: [cfabric, narrow_host],
     dependencies: [dependency('threads')],
   )
-  test('image', test_image, args: [files('tests/embed/abi_shapes.h')], timeout: 120)
+  test('image', test_image, args: [meson.current_source_dir() / 'tests/embed'], timeout: 120)
 endif

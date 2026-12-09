@@ -1415,13 +1415,19 @@ static void check_call_arity(int line, CfStr name, unsigned nargs,
  * < 0` used to answer differently depending only on which strcmp got bound.
  * CFabric compared the raw wire, so normalise it to the declared width.
  * 64-bit integers, pointers, floats, void and struct returns are left alone. */
-static uint16_t normalize_call_result(uint16_t w, CType t) {
+/* Integers narrower than 64 bits arrive from other code with their upper
+ * bits unspecified: AAPCS64 and SysV x86-64 leave them so for arguments and
+ * results alike. */
+static uint16_t normalize_incoming(uint16_t w, CType t) {
     if (t.base == TY_VOID && t.ptr_depth == 0) return w;
     if (ty_is_float(t) || ty_is_struct(t)) return w;
     if (t.ptr_depth > 0 || t.is_array) return w;
-    if (cf_type_size(t) >= 8) return w;
-    return emit_node(ty_is_unsigned(t) ? OP_UXTW : OP_SXTW,
-                     FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    uint32_t size = cf_type_size(t);
+    if (size >= 8) return w;
+    bool uns = ty_is_unsigned(t);
+    uint16_t op = size == 1 ? (uns ? OP_UXTB : OP_SXTB) : size == 2 ? (uns ? OP_UXTH : OP_SXTH)
+                                                                    : (uns ? OP_UXTW : OP_SXTW);
+    return emit_node(op, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
 }
 
 static CType promote_vararg(CType type) {
@@ -1500,7 +1506,7 @@ static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *ar
     uint16_t call = emit_node(OP_EXTERN_CALL, type_wire_flags(result), count,
                               WIRE_NONE, WIRE_NONE, quad, id);
     g_cf.nodes[call].next = 0;
-    return quad != WIRE_NONE ? quad : normalize_call_result(call, result);
+    return quad != WIRE_NONE ? quad : normalize_incoming(call, result);
 }
 
 static uint16_t quad_half(uint16_t address, int32_t offset) {
@@ -1698,7 +1704,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     g_cf.nodes[call_w].imm = (sig->ret_type.base == TY_VOID) ? 0
                            : ty_is_f32(sig->ret_type) ? 3
                            : ty_is_float(sig->ret_type) ? 2 : 1;
-    ExprVal r = { quad != WIRE_NONE ? quad : normalize_call_result(call_w, sig->ret_type), sig->ret_type };
+    ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, sig->ret_type), sig->ret_type };
     return r;
 }
 
@@ -2627,7 +2633,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)nargs,
                                     WIRE_NONE, WIRE_NONE, quad, cid);
         g_cf.nodes[call_w].next = vararg_cnt;   /* nvarargs, not an operand */
-        ExprVal r = { quad != WIRE_NONE ? quad : call_w, cal->ret_type };
+        ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, cal->ret_type), cal->ret_type };
         if (ty_is_struct(cal->ret_type)) {
             /* The callee returns the address of its own frame object. Copy it into a
              * caller temp immediately: the next callee's prologue reuses that memory,
@@ -2687,7 +2693,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)nargs,
                                 WIRE_NONE, WIRE_NONE, quad, eid);
     g_cf.nodes[call_w].next = vararg_cnt;
-    ExprVal r = { quad != WIRE_NONE ? quad : normalize_call_result(call_w, ef->ret_type), ef->ret_type };
+    ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, ef->ret_type), ef->ret_type };
     return r;
 }
 
@@ -9365,6 +9371,12 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
             } else {
                 lv->on_stack = 0;
                 lv->slot     = slot;
+                if (!is_fp && !ty_is_ptr_or_arr(pty) && cf_type_size(pty) < 8) {
+                    uint16_t pw = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                            (int32_t)slot);
+                    s_var_wire[slot] = normalize_incoming(pw, pty);
+                    s_var_dirty[slot] = 1;
+                }
             }
         }
 

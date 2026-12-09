@@ -98,7 +98,7 @@ static ExprVal embed_abi_call(uint8_t target_kind, uint32_t target, uint16_t fn_
     uint16_t call_w = emit_node(OP_EXTERN_CALL, type_wire_flags(fn->ret_type), fn->num_params,
                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)eid);
     g_cf.nodes[call_w].next = 0;
-    if (!cf_abi_is_aggregate(ret)) return (ExprVal){normalize_call_result(call_w, ret), ret};
+    if (!cf_abi_is_aggregate(ret)) return (ExprVal){normalize_incoming(call_w, ret), ret};
 
     uint32_t al = cf_type_align(ret);
     uint32_t sz = cf_type_size(ret);
