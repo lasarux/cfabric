@@ -960,6 +960,8 @@ static void test_errors(void) {
 
     error = NULL;
     image = compile("#include <does_not_exist.h>\nint f(void) { return 1; }\n", &error);
+    CHECK(image == NULL);
+    CHECK(error != NULL && strstr(error, "line 1") != NULL && strstr(error, "<does_not_exist.h>") != NULL);
     printf("  missing system header: %s\n", error ? error : "ACCEPTED");
     cf_image_free_error(error);
     cf_image_free(image);

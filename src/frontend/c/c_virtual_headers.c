@@ -2356,6 +2356,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int mach_timebase_info(mach_timebase_info_data_t *);\n"
             );
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdarg.h"))) {
+        /* va_list, va_start and va_arg are compiler builtins. */
     } else if (cf_str_eq(hdr, CF_STR_LIT("libkern/OSCacheControl.h"))) {
         if (!s_vhdr_seen[16]) {
             s_vhdr_seen[16] = 1;

@@ -1659,9 +1659,14 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 while (q < end && *q != delimiter) q++;
                 if (q == start || q == end) cf_die(line - 1, "invalid #include header name");
                 CfStr name = cf_str_between(start, q);
+                bool required = quoted;
+#ifdef CF_EMBED
+                required = true;
+#endif
                 if (!include_file(name, dir, quoted, depth, line - 1) &&
-                    !cf_pp_inject_virtual_header(name) && quoted)
-                    cf_die(line - 1, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
+                    !cf_pp_inject_virtual_header(name) && required)
+                    cf_die(line - 1, quoted ? "cannot open included file \"%.*s\""
+                                            : "cannot open included file <%.*s>", CF_STR_FMT(name));
             } else if (active && cf_str_eq(directive, CF_STR_LIT("error"))) {
                 /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
                  * fall through to the blank-line emit below, so a translation
