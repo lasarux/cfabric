@@ -39,6 +39,8 @@ enum CfEmbedRefKind {
     CF_EMBED_REF_ARM64_PAGE_ADD,   /* adrp + add */
     CF_EMBED_REF_ARM64_PAGE_LDST,  /* adrp + ldr/str, aux = log2 access size */
     CF_EMBED_REF_ARM64_PAGE_GOT,   /* adrp + ldr from a GOT slot */
+    CF_EMBED_REF_ARM64_PAGE_ADD_PAC, /* adrp + add + paciza: a function's address */
+    CF_EMBED_REF_ARM64_PAGE_GOT_PAC, /* adrp + ldr + a nop in place of the paciza */
     CF_EMBED_REF_ARM64_BRANCH26,   /* bl or b */
     CF_EMBED_REF_X64_LEA,          /* 7-byte lea reg, [rip + disp32] */
     CF_EMBED_REF_X64_GOT,          /* the lea, rewritten to mov reg, [rip + GOT slot] */

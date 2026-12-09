@@ -25,6 +25,10 @@ void cf_embed_check_stack(void);
 #define CF_EMBED_X64_SSE41  2u
 unsigned cf_embed_x64_features(void);
 
+/* Non-zero when arm64 code signs and authenticates code pointers the arm64e
+ * way: by default when the library itself is built for arm64e; image.c. */
+int cf_embed_arm64_ptrauth(void);
+
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>

@@ -40,9 +40,10 @@ void cf_embed_arm64_refs(CfEmbedRefFunc func, void *user_data) {
             break;
         case RELOC_CORE:
         case RELOC_PUBLIC_CORE:
+            if (reloc->reg & ARM_RELOC_PAC) ref.kind = CF_EMBED_REF_ARM64_PAGE_ADD_PAC;
             ref.target_kind = CF_EMBED_TARGET_CORE;
             ref.target = reloc->target;
-            ref.aux = reloc->reg;
+            ref.aux = reloc->reg & 31u;
             break;
         case RELOC_LABEL:
             ref.target_kind = CF_EMBED_TARGET_CODE;

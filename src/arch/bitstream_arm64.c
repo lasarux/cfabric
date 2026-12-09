@@ -265,6 +265,14 @@ static void reserve_relocations(uint32_t required) {
     s_reloc_capacity = capacity;
 }
 
+#ifdef CF_EMBED
+#define ARM_PTRAUTH() (cf_embed_arm64_ptrauth() != 0)
+#else
+#define ARM_PTRAUTH() false
+#endif
+/* An ArmReloc register flag: a paciza of the register follows the pair. */
+#define ARM_RELOC_PAC 0x40u
+
 static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
     reserve_relocations(s_reloc_count + 1);
     s_relocs[s_reloc_count++] = (ArmReloc){s_off, target, (uint8_t)rd, (uint8_t)kind};
@@ -1245,6 +1253,7 @@ static void emit_one_core_arm64(IPCore *core) {
     if (!arm_frameless) {
         uint32_t shrink_lbl = try_emit_arm64_shrink_wrap(core, &shrink_skip_end);
         if (shrink_lbl != UINT32_MAX) s_lbl_off[shrink_lbl] = s_off;
+        if (ARM_PTRAUTH()) emit32(0xD503237Fu); /* pacibsp */
         if (arm_merged) {
             uint32_t neg_imm7 = (uint32_t)(-(int32_t)(s_frame_size >> 3)) & 0x7Fu;
             emit32(0xA9807BFDu | (neg_imm7 << 15)); /* stp x29, x30, [sp, #-total]! */
@@ -2263,6 +2272,10 @@ static void emit_one_core_arm64(IPCore *core) {
                 if (n->aux == 1) kind = RELOC_EXTERN;
                 else if (cf_preemptible_function(&g_cf.cores[n->imm])) kind = RELOC_PUBLIC_CORE;
                 a_reloc(rd, kind, (uint32_t)n->imm);
+                if (kind != RELOC_EXTERN && ARM_PTRAUTH()) {
+                    s_relocs[s_reloc_count - 1].reg |= ARM_RELOC_PAC;
+                    emit32(0xDAC123E0u | rd); /* paciza rd */
+                }
             } else if (n->aux == 1) {
                 ExternFn *ef = &g_cf.externs[n->imm];
                 bool link = cf_link_active();
@@ -2843,7 +2856,13 @@ static void emit_one_core_arm64(IPCore *core) {
                 /* A same-object branch to a weak definition can be resolved
                  * by the assembler before the linker chooses its definition. */
                 a_reloc(16, RELOC_PUBLIC_CORE, (uint32_t)n->imm);
-                emit32(0xD63F0200u); /* blr x16 */
+                if (ARM_PTRAUTH()) {
+                    s_relocs[s_reloc_count - 1].reg |= ARM_RELOC_PAC;
+                    emit32(0xDAC123F0u); /* paciza x16 */
+                    emit32(0xD63F0A1Fu); /* blraaz x16 */
+                } else {
+                    emit32(0xD63F0200u); /* blr x16 */
+                }
             } else if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
                        (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) {
                 a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
@@ -2866,7 +2885,10 @@ static void emit_one_core_arm64(IPCore *core) {
                 add_fixup(AFIX_CORE_TAIL26, (uint32_t)n->imm);
                 emit32(0x14000000u); /* b body_offset */
             } else {
-                if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
+                if (!arm_frameless) {
+                    emit_arm64_epilogue_restore(arm_merged);
+                    if (ARM_PTRAUTH()) emit32(0xD50323FFu); /* autibsp */
+                }
                 if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
                     (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) {
                     a_reloc(0, RELOC_TAIL, (uint32_t)n->imm);
@@ -2926,7 +2948,7 @@ static void emit_one_core_arm64(IPCore *core) {
             if (g_cf.cli_flags & CLI_HOSTED) {
                 if (ef->weak) {
                     a_reloc(16, RELOC_EXTERN, (uint32_t)n->imm);
-                    emit32(0xD63F0200u); /* blr x16 */
+                    emit32(ARM_PTRAUTH() ? 0xD63F0A1Fu : 0xD63F0200u); /* blraaz x16 / blr x16 */
                 } else {
                     a_reloc(0, RELOC_CALL_EXTERN, (uint32_t)n->imm);
                 }
@@ -2965,7 +2987,7 @@ static void emit_one_core_arm64(IPCore *core) {
             } else {
                 a_mov_reg(17, src->reg);
             }
-            emit32(0xD63F0000u | (17u << 5)); /* blr x17 */
+            emit32((ARM_PTRAUTH() ? 0xD63F081Fu : 0xD63F0000u) | (17u << 5)); /* blraaz x17 / blr x17 */
             if (s_vararg_stack > 0) { a_add_imm(31, 31, s_vararg_stack); s_vararg_stack = 0; }
             a_store_call_result(n);
             break;
@@ -3197,7 +3219,7 @@ static void emit_one_core_arm64(IPCore *core) {
 
     if (epi_referenced || (last_emitted_op != OP_CORE_TAIL && last_emitted_op != OP_JMP)) {
         if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-        emit32(0xD65F03C0u); /* ret */
+        emit32(!arm_frameless && ARM_PTRAUTH() ? 0xD65F0FFFu : 0xD65F03C0u); /* retab / ret */
     }
 
     /* Flush and locally patch per-core inline FP literal pool in object mode */

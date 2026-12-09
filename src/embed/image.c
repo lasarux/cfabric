@@ -18,6 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#define IMAGE_PTRAUTH_DEFAULT 1
+#endif
+#if __has_feature(ptrauth_intrinsics)
+#include <ptrauth.h>
+#define IMAGE_PTRAUTH_INTRINSICS 1
+#endif
+#endif
+
 #define IMAGE_DEFAULT_PAGE_SIZE 16384u
 #define ARM64_VENEER_SIZE 12u
 
@@ -35,6 +45,7 @@ typedef struct {
     uint64_t target;
     int64_t  addend;
     uint32_t import;
+    bool     sign;      /* a function pointer, signed for arm64e */
 } ImageFixup;
 
 typedef struct {
@@ -57,6 +68,7 @@ struct CfImage {
     uint32_t import_count;
     ImageSymbol *symbols;
     uint32_t symbol_count;
+    bool ptrauth;             /* arm64e: code pointers are signed */
 };
 
 /* ---- Compile-time state -------------------------------------------------
@@ -457,9 +469,10 @@ static void collect_ref(const CfEmbedRef *ref, void *user_data) {
         r.target_kind = CF_EMBED_TARGET_EXTERN;
         r.target = core_import(r.target);
         r.kind = r.kind == CF_EMBED_REF_X64_LEA ? CF_EMBED_REF_X64_GOT :
-                 r.kind == CF_EMBED_REF_ARM64_PAGE_ADD ? CF_EMBED_REF_ARM64_PAGE_GOT : r.kind;
+                 r.kind == CF_EMBED_REF_ARM64_PAGE_ADD ? CF_EMBED_REF_ARM64_PAGE_GOT :
+                 r.kind == CF_EMBED_REF_ARM64_PAGE_ADD_PAC ? CF_EMBED_REF_ARM64_PAGE_GOT_PAC : r.kind;
         if (r.kind != CF_EMBED_REF_X64_GOT && r.kind != CF_EMBED_REF_ARM64_PAGE_GOT &&
-            r.kind != CF_EMBED_REF_ARM64_BRANCH26)
+            r.kind != CF_EMBED_REF_ARM64_PAGE_GOT_PAC && r.kind != CF_EMBED_REF_ARM64_BRANCH26)
             cf_die(0, "unsupported reference to undefined function '%s'", g_cf.cores[ref->target].name);
     } else if (r.target_kind == CF_EMBED_TARGET_EXTERN) {
         r.target = extern_import(r.target);
@@ -470,7 +483,8 @@ static void collect_ref(const CfEmbedRef *ref, void *user_data) {
     if (r.target_kind == CF_EMBED_TARGET_EXTERN && r.kind == CF_EMBED_REF_ARM64_BRANCH26)
         s_build.image->imports[r.target].called = true;
     if (r.target_kind == CF_EMBED_TARGET_EXTERN && r.kind != CF_EMBED_REF_X64_GOT &&
-        r.kind != CF_EMBED_REF_ARM64_PAGE_GOT && r.kind != CF_EMBED_REF_ARM64_BRANCH26)
+        r.kind != CF_EMBED_REF_ARM64_PAGE_GOT && r.kind != CF_EMBED_REF_ARM64_PAGE_GOT_PAC &&
+        r.kind != CF_EMBED_REF_ARM64_BRANCH26)
         cf_die(0, "unsupported reference to external symbol '%s'",
                s_build.image->imports[r.target].name);
     s_build.refs[s_build.ref_count++] = r;
@@ -492,12 +506,12 @@ static void data_align(uint32_t align) {
     data_reserve(pad);
 }
 
-static void add_fixup(uint64_t offset, uint32_t import, uint64_t target, int64_t addend) {
+static void add_fixup(uint64_t offset, uint32_t import, uint64_t target, int64_t addend, bool sign) {
     CfImage *image = s_build.image;
     uint64_t capacity = s_build.fixup_capacity;
     image->fixups = build_grow(image->fixups, &capacity, image->fixup_count + 1u, sizeof(ImageFixup));
     s_build.fixup_capacity = (uint32_t)capacity;
-    image->fixups[image->fixup_count++] = (ImageFixup){offset, target, addend, import};
+    image->fixups[image->fixup_count++] = (ImageFixup){offset, target, addend, import, sign};
 }
 
 static void data_static_bss(void *ctx, uint32_t size) {
@@ -549,12 +563,14 @@ static void data_pointer(void *ctx, const GlobalInit *init) {
     s_build.data_nonzero = s_build.data_size;
     uint32_t import = UINT32_MAX;
     uint64_t target = 0;
+    bool sign = false;
     switch (init->sym_kind) {
     case INIT_CORE:
         if (core_is_placed(init->sym_id) && s_build.core_adapter[init->sym_id] >= 0)
             target = s_build.adapters[s_build.core_adapter[init->sym_id]].offset;
         else if (core_is_placed(init->sym_id)) target = s_build.text_offset + g_cf.cores[init->sym_id].jit_offset;
         else import = core_import(init->sym_id);
+        sign = import == UINT32_MAX && init->val == 0 && s_build.image->ptrauth;
         break;
     case INIT_GLOBAL:
         target = global_image_offset(init->sym_id);
@@ -571,7 +587,7 @@ static void data_pointer(void *ctx, const GlobalInit *init) {
     default:
         cf_die(0, "unsupported initializer kind %u", (unsigned)init->sym_kind);
     }
-    add_fixup(at, import, target, init->val);
+    add_fixup(at, import, target, init->val, sign);
 }
 
 static const CfObjectGlobals s_data_writer = {
@@ -642,16 +658,19 @@ static void apply_ref(uint8_t *bytes, const CfEmbedRef *ref) {
     uint64_t place = s_build.text_offset + ref->offset;
     uint64_t target = ref_target(ref) + (uint64_t)ref->addend;
     switch (ref->kind) {
-    case CF_EMBED_REF_ARM64_PAGE_ADD: {
+    case CF_EMBED_REF_ARM64_PAGE_ADD:
+    case CF_EMBED_REF_ARM64_PAGE_ADD_PAC: {
         patch_adrp(bytes, place, target);
         uint32_t insn = read32(bytes + place + 4);
         write32(bytes + place + 4, insn | ((uint32_t)(target & 0xFFFu) << 10));
         break;
     }
-    case CF_EMBED_REF_ARM64_PAGE_GOT: {
+    case CF_EMBED_REF_ARM64_PAGE_GOT:
+    case CF_EMBED_REF_ARM64_PAGE_GOT_PAC: {
         patch_adrp(bytes, place, target);
         uint32_t rd = ref->aux & 31u;
         write32(bytes + place + 4, 0xF9400000u | ((uint32_t)((target & 0xFFFu) >> 3) << 10) | (rd << 5) | rd);
+        if (ref->kind == CF_EMBED_REF_ARM64_PAGE_GOT_PAC) write32(bytes + place + 8, 0xD503201Fu); /* nop */
         break;
     }
     case CF_EMBED_REF_ARM64_PAGE_LDST: {
@@ -691,7 +710,7 @@ static void write_veneer(uint8_t *bytes, uint64_t place, uint64_t got_slot) {
     write32(bytes + place, 0x90000010u);                 /* adrp x16, slot */
     patch_adrp(bytes, place, got_slot);
     write32(bytes + place + 4, 0xF9400210u | (uint32_t)(((got_slot & 0xFFFu) >> 3) << 10)); /* ldr x16, [x16, #slot] */
-    write32(bytes + place + 8, 0xD61F0200u);             /* br x16 */
+    write32(bytes + place + 8, s_build.image->ptrauth ? 0xD61F0A1Fu : 0xD61F0200u); /* braaz x16 / br x16 */
 }
 
 /* ---- Image construction --------------------------------------------------------- */
@@ -804,7 +823,7 @@ static void build_image(void) {
 
     for (uint32_t i = 0; i < image->import_count; i++) {
         uint64_t slot = s_build.got_offset + 8u * i;
-        add_fixup(slot, i, 0, 0);
+        add_fixup(slot, i, 0, 0, false);
         if (image->imports[i].called) write_veneer(image->bytes, image->imports[i].veneer, slot);
     }
     for (uint32_t i = 0; i < s_build.ref_count; i++) apply_ref(image->bytes, &s_build.refs[i]);
@@ -881,6 +900,44 @@ unsigned cf_embed_x64_features(void) {
     return s_x64_features;
 }
 
+/* ---- Pointer authentication (arm64e) ---------------------------------------------- */
+
+#if defined(IMAGE_PTRAUTH_INTRINSICS) || (defined(__aarch64__) && defined(__GNUC__))
+#define IMAGE_CAN_SIGN 1
+#endif
+
+static int s_ptrauth;
+
+int cf_embed_arm64_ptrauth(void) {
+    return s_ptrauth;
+}
+
+/* Signs a code address with the IA key and discriminator 0, as arm64e does
+ * for C function pointers: paciza. */
+static uint64_t sign_code_pointer(uint64_t address) {
+#if defined(IMAGE_PTRAUTH_INTRINSICS)
+    return (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated((void *)(uintptr_t)address,
+                                                             ptrauth_key_function_pointer, 0);
+#elif defined(IMAGE_CAN_SIGN)
+    register uint64_t x16 __asm__("x16") = address;
+    __asm__ volatile(".inst 0xdac123f0" : "+r"(x16)); /* paciza x16 */
+    return x16;
+#else
+    return address;
+#endif
+}
+
+static bool choose_ptrauth(const CfImageOptions *options) {
+    unsigned flags = options ? options->flags : 0;
+    if (flags & CF_IMAGE_COMPILE_NO_PTRAUTH) return false;
+    if (flags & CF_IMAGE_COMPILE_PTRAUTH) return true;
+#ifdef IMAGE_PTRAUTH_DEFAULT
+    return true;
+#else
+    return false;
+#endif
+}
+
 /* ---- Public API ------------------------------------------------------------------- */
 
 static char *make_error(const char *message) {
@@ -935,6 +992,13 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
     s_stack_budget = stack - IMAGE_STACK_RESERVE;
 
     s_x64_features = options && (options->flags & CF_IMAGE_COMPILE_BASELINE_ISA) ? 0 : detect_x64_features();
+    s_ptrauth = HOST_ARCH == ARCH_ARM64 && choose_ptrauth(options);
+#ifndef IMAGE_CAN_SIGN
+    if (s_ptrauth) {
+        if (error) *error = make_error("pointer authentication is not supported by this build");
+        return NULL;
+    }
+#endif
     build_reset();
     diag_reset();
     if (!cf_embed_acquire_state()) {
@@ -970,6 +1034,7 @@ CfImage *cf_image_compile(const char *source, const CfImageOptions *options, cha
 
     s_build.image = build_alloc(1, sizeof(CfImage));
     s_build.image->page_size = page;
+    s_build.image->ptrauth = s_ptrauth != 0;
     s_build.code = cf_embed_pages_alloc(JIT_BUF_SIZE);
     if (!s_build.code) cf_die(0, "out of memory");
     g_cf.jit_buf = g_cf.jit_slab_base = g_cf.jit_slab_cur = s_build.code;
@@ -1043,6 +1108,7 @@ int cf_image_relocate(CfImage *image, void *writable, uintptr_t executable,
         uint64_t value = fixup->import != UINT32_MAX ? (uint64_t)(uintptr_t)addresses[fixup->import]
                                                      : (uint64_t)executable + fixup->target;
         value += (uint64_t)fixup->addend;
+        if (fixup->sign) value = sign_code_pointer(value);
         memcpy(out + fixup->offset, &value, 8);
     }
     free(addresses);
@@ -1050,17 +1116,24 @@ int cf_image_relocate(CfImage *image, void *writable, uintptr_t executable,
     return 0;
 }
 
+static void *symbol_address(const CfImage *image, const ImageSymbol *symbol) {
+    uint64_t address = (uint64_t)image->base + symbol->offset;
+    if (image->ptrauth && image->base && symbol->kind == CF_IMAGE_SYMBOL_FUNCTION)
+        address = sign_code_pointer(address);
+    return (void *)(uintptr_t)address;
+}
+
 void cf_image_enumerate_symbols(const CfImage *image, CfImageSymbolFunc func, void *user_data) {
     for (uint32_t i = 0; i < image->symbol_count; i++) {
         const ImageSymbol *symbol = &image->symbols[i];
-        func(symbol->name, symbol->kind, (void *)(image->base + (uintptr_t)symbol->offset), user_data);
+        func(symbol->name, symbol->kind, symbol_address(image, symbol), user_data);
     }
 }
 
 void *cf_image_find_symbol(const CfImage *image, const char *name) {
     for (uint32_t i = 0; i < image->symbol_count; i++)
         if (!strcmp(image->symbols[i].name, name))
-            return (void *)(image->base + (uintptr_t)image->symbols[i].offset);
+            return symbol_address(image, &image->symbols[i]);
     return NULL;
 }
 

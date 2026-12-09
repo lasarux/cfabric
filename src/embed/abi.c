@@ -726,7 +726,7 @@ static void call_target(CfAbiEmitter *e, enum CfAbiTarget kind, uint32_t target,
             emit_ref(e, CF_EMBED_REF_ARM64_PAGE_GOT, 16, CF_EMBED_TARGET_EXTERN, target);
             emit32(e, 0x90000010u);                /* adrp x16, slot */
             emit32(e, 0xF9400210u);                /* ldr x16, [x16, #slot] */
-            emit32(e, 0xD63F0200u);                /* blr x16 */
+            emit32(e, cf_embed_arm64_ptrauth() ? 0xD63F0A1Fu : 0xD63F0200u); /* blraaz x16 / blr x16 */
             break;
         case CF_ABI_TARGET_CORE:
             emit_ref(e, CF_EMBED_REF_ARM64_BRANCH26, 0, CF_EMBED_TARGET_CORE, target);
@@ -734,7 +734,7 @@ static void call_target(CfAbiEmitter *e, enum CfAbiTarget kind, uint32_t target,
             break;
         default:
             load_gpr(e, 16, base, off, 8, false);
-            emit32(e, 0xD63F0200u);
+            emit32(e, cf_embed_arm64_ptrauth() ? 0xD63F0A1Fu : 0xD63F0200u); /* blraaz x16 / blr x16 */
             break;
         }
         return;

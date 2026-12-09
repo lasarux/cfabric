@@ -63,7 +63,31 @@ typedef enum {
     /* x86-64: use only the instruction set extensions every x86-64 CPU has
      * (up to SSE2).  By default the code may use POPCNT and SSE4.1 where the
      * CPU that compiles it has them, so it is meant to run on that machine. */
-    CF_IMAGE_COMPILE_BASELINE_ISA = 1 << 0
+    CF_IMAGE_COMPILE_BASELINE_ISA = 1 << 0,
+
+    /* arm64: sign and authenticate code pointers the arm64e way, or don't.
+     * By default an image does so when this library is built for arm64e
+     * (with pointer authentication), so it suits the process that compiles
+     * it.  With signing:
+     *   - Function pointers are signed with the IA key and discriminator 0
+     *     (paciza), as arm64e C code signs them, wherever the image creates
+     *     one: taking a function's address, function pointers in
+     *     initialized data (signed by cf_image_relocate() for the address
+     *     the image executes at), and the function symbols that
+     *     cf_image_find_symbol() and cf_image_enumerate_symbols() return
+     *     after relocation.  Data symbols are not signed.
+     *   - Calls through function pointers, and calls to imports through
+     *     their GOT slots, authenticate the pointer (blraaz, braaz).  So
+     *     the address the resolver returns for an imported function must be
+     *     signed that way, as one taken in arm64e C is; the address of
+     *     imported data is used as is.
+     *   - Functions with a frame sign their return address (pacibsp,
+     *     retab).
+     * Other code addresses, of labels and jump table entries, stay plain.
+     * Ignored on other architectures.  Forcing it on fails in a build of
+     * this library that cannot sign pointers. */
+    CF_IMAGE_COMPILE_PTRAUTH = 1 << 1,
+    CF_IMAGE_COMPILE_NO_PTRAUTH = 1 << 2
 } CfImageCompileFlags;
 
 typedef struct {

@@ -8,6 +8,7 @@
 #include "narrow.h"
 
 #include <math.h>
+#include <setjmp.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,6 +27,22 @@
 #elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
+
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#define HAVE_PTRAUTH 1
+#endif
+#endif
+
+/* The address a code pointer refers to, without its arm64e signature. */
+static uint8_t *code_address(const void *p) {
+#ifdef HAVE_PTRAUTH
+    return ptrauth_strip((void *)p, ptrauth_key_function_pointer);
+#else
+    return (uint8_t *)p;
+#endif
+}
 
 static int s_failures, s_checks;
 static uintptr_t s_nest_stack_low;
@@ -88,6 +105,19 @@ static long long host_mixed(const char *tag, ...) {
     return (long long)strlen(tag) * 100000 + a * 1000 + (long long)(b * 10) + c + (long long)strlen(d);
 }
 
+static int host_apply(int (*f)(int, int), int a, int b) {
+    return f(a, b);
+}
+
+typedef struct {
+    long a, b, c;
+} Big;
+
+static long host_apply_big(Big (*f)(long), long x) {
+    Big big = f(x);
+    return big.a + big.b + big.c;
+}
+
 typedef struct {
     const char *name;
     void *address;
@@ -106,6 +136,11 @@ static const HostSymbol s_host_symbols[] = {
     { "memset", (void *)memset },
     { "malloc", (void *)malloc },
     { "free", (void *)free },
+    { "qsort", (void *)qsort },
+    { "setjmp", (void *)setjmp },
+    { "longjmp", (void *)longjmp },
+    { "host_apply", (void *)host_apply },
+    { "host_apply_big", (void *)host_apply_big },
 };
 
 static void *resolve(const char *name, void *user_data) {
@@ -300,7 +335,7 @@ static int map_image(CfImage *image, Mapped *out) {
     return 0;
 }
 
-static CfImage *compile(const char *source, char **error) {
+static CfImage *compile_with_flags(const char *source, unsigned flags, char **error) {
     static const CfImageDefine defines[] = { { "VALUE", "77" }, { "FLAG", NULL } };
     static const char *const dirs[] = { "", "sys" };
     CfImageOptions options = {
@@ -308,13 +343,18 @@ static CfImage *compile(const char *source, char **error) {
         .include_dirs = dirs, .include_dir_count = 2,
         .load_header = load_header, .load_header_data = NULL,
         .page_size = page_size() > 16384 ? page_size() : 16384,
+        .flags = flags,
     };
     return cf_image_compile(source, &options, error);
 }
 
-static int load(const char *source, Mapped *out) {
+static CfImage *compile(const char *source, char **error) {
+    return compile_with_flags(source, 0, error);
+}
+
+static int load_with_flags(const char *source, unsigned flags, Mapped *out) {
     char *error = NULL;
-    CfImage *image = compile(source, &error);
+    CfImage *image = compile_with_flags(source, flags, &error);
     if (!image) {
         fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
         cf_image_free_error(error);
@@ -326,6 +366,10 @@ static int load(const char *source, Mapped *out) {
         return -1;
     }
     return 0;
+}
+
+static int load(const char *source, Mapped *out) {
+    return load_with_flags(source, 0, out);
 }
 
 static void unload(Mapped *m) {
@@ -467,7 +511,7 @@ static void test_basic(void) {
     CHECK(s[2].offset >= s[1].offset + s[1].size && s[2].protection == (CF_IMAGE_PROT_READ | CF_IMAGE_PROT_WRITE));
     CHECK(s[2].offset + s[2].size == m.size);
     CHECK((uint8_t *)counter >= m.exec + s[2].offset && (uint8_t *)counter < m.exec + m.size);
-    CHECK((uint8_t *)bump >= m.exec && (uint8_t *)bump < m.exec + s[0].size);
+    CHECK(code_address(bump) >= m.exec && code_address(bump) < m.exec + s[0].size);
     unload(&m);
 }
 
@@ -484,7 +528,7 @@ static void count_symbol(const char *name, CfImageSymbolKind kind, void *address
         fprintf(stderr, "  unexpected symbol %s\n", name);
         c->bad++;
     }
-    if ((uint8_t *)address < c->m->exec || (uint8_t *)address >= c->m->exec + c->m->size) c->bad++;
+    if (code_address(address) < c->m->exec || code_address(address) >= c->m->exec + c->m->size) c->bad++;
 }
 
 static void test_symbols(void) {
@@ -832,22 +876,6 @@ static int count_extensions(const Mapped *m) {
 }
 #endif
 
-static int load_with_flags(const char *source, unsigned flags, Mapped *out) {
-    CfImageOptions options = { .page_size = page_size() > 16384 ? page_size() : 16384, .flags = flags };
-    char *error = NULL;
-    CfImage *image = cf_image_compile(source, &options, &error);
-    if (!image) {
-        fprintf(stderr, "compile failed: %s\n", error ? error : "(no message)");
-        cf_image_free_error(error);
-        return -1;
-    }
-    if (map_image(image, out) != 0) {
-        cf_image_free(image);
-        return -1;
-    }
-    return 0;
-}
-
 static void check_isa_results(const Mapped *m) {
     static const unsigned long long words[] = { 0, 1, 0x8000000000000000ULL, 0xFFFFFFFFFFFFFFFFULL,
                                                 0x0123456789ABCDEFULL, 0xF0F0F0F00F0F0F0FULL };
@@ -879,6 +907,162 @@ static void check_isa_results(const Mapped *m) {
         SYM(m, void (*)(int *, const int *), op == 0 ? "vmul" : op == 1 ? "vmin" : "vmax")(d, s);
         check(memcmp(d, want, sizeof(d)) == 0, op == 0 ? "vmul" : op == 1 ? "vmin" : "vmax", __LINE__);
     }
+}
+
+/* ---- Code pointers (signed on arm64e) ------------------------------------- */
+
+static const char s_code_pointers[] =
+    "typedef int (*binop)(int, int);\n"
+    "typedef struct { long a, b, c; } Big;\n"
+    "typedef Big (*maker)(long);\n"
+    "int host_apply(binop f, int a, int b);\n"
+    "long host_apply_big(Big (*f)(long), long x);\n"
+    "int host_mul(int a, int b);\n"
+    "void qsort(void *base, unsigned long n, unsigned long size,\n"
+    "           int (*compare)(const void *, const void *));\n"
+    "static int add(int a, int b) { return a + b; }\n"
+    "static int sub(int a, int b) { return a - b; }\n"
+    "static int mul(int a, int b) { return a * b; }\n"
+    "static Big make_big(long x) { Big big = { x, 2 * x, 3 * x }; return big; }\n"
+    "binop table[] = { add, sub, mul, host_mul };\n"
+    "struct { int tag; binop f; Big (*g)(long); } entry = { 7, sub, make_big };\n"
+    "int pass_to_host(int a, int b) { return host_apply(sub, a, b); }\n"
+    "long pass_big_to_host(long x) { return host_apply_big(make_big, x); }\n"
+    "int call_pointer(binop f, int a, int b) { return f(a, b); }\n"
+    "long call_big_pointer(Big (*f)(long), long x) { Big big = f(x); return big.a + big.b + big.c; }\n"
+    "int call_table(int i, int a, int b) { return table[i](a, b); }\n"
+    "int call_entry(int a, int b) { return entry.f(a, b); }\n"
+    "binop get_mul(void) { return mul; }\n"
+    "binop get_host_mul(void) { return host_mul; }\n"
+    "maker get_make_big(void) { return make_big; }\n"
+    "int via_import(int a, int b) { return host_mul(a, b); }\n"
+    "static int compare(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }\n"
+    "int sorted(void) {\n"
+    "    int v[5] = { 5, 3, 1, 4, 2 };\n"
+    "    qsort(v, 5, sizeof(int), compare);\n"
+    "    return v[0] * 10000 + v[1] * 1000 + v[2] * 100 + v[3] * 10 + v[4];\n"
+    "}\n"
+    "int dispatch(int op, int x) {\n"
+    "    switch (op) {\n"
+    "    case 0: return x + 1; case 1: return x * 2; case 2: return x - 3; case 3: return x ^ 5;\n"
+    "    case 4: return x << 2; case 5: return x >> 1; case 6: return -x; case 7: return x * x;\n"
+    "    default: return 0;\n"
+    "    }\n"
+    "}\n"
+    "int threaded(int n) {\n"
+    "    static void *labels[] = { &&inc, &&dbl, &&done };\n"
+    "    static const int program[] = { 0, 1, 0, 1, 2 };\n"
+    "    int x = 1, pc = 0;\n"
+    "    goto *labels[program[pc]];\n"
+    "inc:\n"
+    "    x++;\n"
+    "    goto *labels[program[++pc]];\n"
+    "dbl:\n"
+    "    x *= 2;\n"
+    "    goto *labels[program[++pc]];\n"
+    "done:\n"
+    "    return x + n;\n"
+    "}\n"
+    "__attribute__((weak)) int host_apply(binop f, int a, int b);\n"
+    "__attribute__((weak)) int not_provided(int x);\n"
+    "int call_weak(int a, int b) { return host_apply(add, a, b); }\n"
+    "int call_missing(int x) { return not_provided ? not_provided(x) : -x; }\n"
+    "typedef long jump_buffer[64];\n"
+    "int setjmp(jump_buffer env);\n"
+    "void longjmp(jump_buffer env, int value);\n"
+    "static jump_buffer env;\n"
+    "static void throw_value(int value) { longjmp(env, value); }\n"
+    "int catch_value(int value) {\n"
+    "    volatile int caught = setjmp(env);\n"
+    "    if (caught) return caught * 10;\n"
+    "    throw_value(value);\n"
+    "    return -1;\n"
+    "}\n";
+
+static Big host_make_big(long x) {
+    Big big = { x, x, x };
+    return big;
+}
+
+#ifdef HAVE_PTRAUTH
+/* Whether p carries an arm64e signature for the IA key and discriminator 0. */
+static int is_signed_code_pointer(const void *p) {
+    void *plain = ptrauth_strip((void *)p, ptrauth_key_function_pointer);
+    return p != plain && ptrauth_sign_unauthenticated(plain, ptrauth_key_function_pointer, 0) == p;
+}
+#endif
+
+typedef int (*BinOp)(int, int);
+
+static void test_code_pointers(void) {
+    Mapped m;
+    if (load(s_code_pointers, &m) != 0) {
+        CHECK(!"code pointers image loads");
+        return;
+    }
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "pass_to_host")(9, 4), 5);
+    CHECK_EQ_INT(SYM(&m, long (*)(long), "pass_big_to_host")(5), 30);
+    CHECK_EQ_INT(SYM(&m, int (*)(BinOp, int, int), "call_pointer")(host_mul, 6, 7), 42);
+    CHECK_EQ_INT(SYM(&m, long (*)(Big (*)(long), long), "call_big_pointer")(host_make_big, 4), 12);
+    int (*call_table)(int, int, int) = SYM(&m, int (*)(int, int, int), "call_table");
+    CHECK_EQ_INT(call_table(0, 6, 3), 9);
+    CHECK_EQ_INT(call_table(1, 6, 3), 3);
+    CHECK_EQ_INT(call_table(2, 6, 3), 18);
+    CHECK_EQ_INT(call_table(3, 6, 3), 18);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "call_entry")(6, 3), 3);
+    BinOp *table = SYM(&m, BinOp *, "table");
+    CHECK_EQ_INT(table[0](2, 5), 7);
+    CHECK_EQ_INT(table[2](2, 5), 10);
+    CHECK(table[3] == host_mul);
+    struct { int tag; BinOp f; Big (*g)(long); } *entry = SYM(&m, void *, "entry");
+    CHECK_EQ_INT(entry->tag, 7);
+    CHECK_EQ_INT(entry->f(2, 5), -3);
+    CHECK_EQ_INT(entry->g(3).c, 9);
+    BinOp mul = SYM(&m, BinOp (*)(void), "get_mul")();
+    CHECK_EQ_INT(mul(4, 5), 20);
+    CHECK(SYM(&m, BinOp (*)(void), "get_host_mul")() == host_mul);
+    CHECK_EQ_INT(SYM(&m, Big (*(*)(void))(long), "get_make_big")()(2).b, 4);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "via_import")(3, 5), 15);
+    CHECK_EQ_INT(SYM(&m, int (*)(void), "sorted")(), 12345);
+    int (*dispatch)(int, int) = SYM(&m, int (*)(int, int), "dispatch");
+    static const int dispatched[] = { 8, 14, 4, 2, 28, 3, -7, 49, 0 };
+    for (int op = 0; op < 9; op++)
+        CHECK_EQ_INT(dispatch(op, 7), dispatched[op]);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "threaded")(100), 110);
+    CHECK_EQ_INT(SYM(&m, int (*)(int, int), "call_weak")(20, 3), 23);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "call_missing")(8), -8);
+    CHECK_EQ_INT(SYM(&m, int (*)(int), "catch_value")(4), 40);
+#ifdef HAVE_PTRAUTH
+    CHECK(is_signed_code_pointer(mul));
+    CHECK(is_signed_code_pointer(table[0]));
+    CHECK(is_signed_code_pointer(entry->g));
+    CHECK(is_signed_code_pointer(cf_image_find_symbol(m.image, "call_table")));
+    CHECK(!is_signed_code_pointer(table));
+    CHECK(code_address(table) == (uint8_t *)table);
+#endif
+    unload(&m);
+
+    /* Forcing signing off: the image then hands out plain code pointers,
+     * which arm64e callers cannot use. */
+    if (load_with_flags(s_code_pointers, CF_IMAGE_COMPILE_NO_PTRAUTH, &m) != 0) {
+        CHECK(!"unsigned code pointers image loads");
+        return;
+    }
+    void *get_mul = cf_image_find_symbol(m.image, "get_mul");
+    table = SYM(&m, BinOp *, "table");
+#ifdef HAVE_PTRAUTH
+    CHECK(!is_signed_code_pointer(get_mul));
+    get_mul = ptrauth_sign_unauthenticated(get_mul, ptrauth_key_function_pointer, 0);
+    BinOp plain = ((BinOp (*)(void))get_mul)();
+    CHECK(!is_signed_code_pointer(plain));
+    CHECK(code_address(plain) == (uint8_t *)plain);
+    CHECK(!is_signed_code_pointer(table[0]));
+    CHECK(code_address(table[0]) == (uint8_t *)table[0]);
+#else
+    CHECK_EQ_INT(((BinOp (*)(void))get_mul)()(4, 5), 20);
+    CHECK_EQ_INT(table[2](6, 3), 18);
+#endif
+    unload(&m);
 }
 
 static void test_isa(void) {
@@ -1497,6 +1681,8 @@ int main(int argc, char **argv) {
     test_shapes();
     printf("narrow\n");
     test_narrow();
+    printf("code pointers\n");
+    test_code_pointers();
     printf("isa\n");
     test_isa();
     printf("errors\n");
