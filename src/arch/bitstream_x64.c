@@ -2314,18 +2314,55 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
-        case OP_ITOF: case OP_UTOF: {
+        case OP_ITOF: {
             int rn = load_xint(n->in0, X_RAX);
             int xd = dst_xfp(n, 0);
-            /* cvtsi2sd/ss xd, rn (for UTOF with high bit set, standard signed handles 0..2^63-1 cleanly) */
-            eb(is_f32 ? 0xF3 : 0xF2); rex(true, xd, 0, rn); eb(0x0F); eb(0x2A); modrm_rr(xd, rn);
+            eb(is_f32 ? 0xF3 : 0xF2); rex(true, xd, 0, rn); eb(0x0F); eb(0x2A); modrm_rr(xd, rn); /* cvtsi2sd/ss */
             store_xfp(n, xd);
             break;
         }
-        case OP_FTOI: case OP_FTOU: {
+        case OP_UTOF: {
+            /* cvtsi2sd/ss is signed.  With the top bit set, convert
+             * (x >> 1) | (x & 1) and double it: the low bit keeps the
+             * rounding of the halved value the same as that of x. */
+            uint8_t prefix = is_f32 ? 0xF3 : 0xF2;
+            int rn = load_xint(n->in0, X_RAX);
+            int xd = dst_xfp(n, 0);
+            rex(true, rn, 0, rn); eb(0x85); modrm_rr(rn, rn);                  /* test rn, rn */
+            eb(0x78); uint32_t high = s_off; eb(0);                           /* js high */
+            eb(prefix); rex(true, xd, 0, rn); eb(0x0F); eb(0x2A); modrm_rr(xd, rn);
+            eb(0xEB); uint32_t done = s_off; eb(0);                           /* jmp done */
+            x64_patch_rel8(high, s_off);
+            x_mov_rr(X_RCX, rn);
+            x_mov_rr(X_RDX, rn);
+            x_shr_imm(X_RCX, 1);
+            rex(true, 0, 0, X_RDX); eb(0x83); modrm_rr(4, X_RDX); eb(1);       /* and rdx, 1 */
+            x_alu_rr(0x09, X_RCX, X_RDX);                                     /* or rcx, rdx */
+            eb(prefix); rex(true, xd, 0, X_RCX); eb(0x0F); eb(0x2A); modrm_rr(xd, X_RCX);
+            eb(prefix); rex(false, xd, 0, xd); eb(0x0F); eb(0x58); modrm_rr(xd, xd);  /* addsd/ss xd, xd */
+            x64_patch_rel8(done, s_off);
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FTOI: {
             int xn = load_xfp(n->in0, 0);
             int rd = dst_xint(n, X_RAX);
+            eb(is_f32 ? 0xF3 : 0xF2); rex(true, rd, 0, xn); eb(0x0F); eb(0x2C); modrm_rr(rd, xn); /* cvttsd2si/ss */
+            store_xint(n, rd);
+            break;
+        }
+        case OP_FTOU: {
+            /* cvttsd2si/ss is signed and gives 0x8000000000000000 from
+             * 2^63 up.  There the exponent is 63, so the integer is the
+             * significand with its implicit bit, shifted to the top. */
+            int xn = load_xfp(n->in0, 0);
+            int rd = dst_xint(n, X_RAX);
+            x_movq_xr(X_RCX, xn);
+            rex(true, 0, 0, X_RCX); eb(0xC1); modrm_rr(4, X_RCX); eb(is_f32 ? 40 : 11);  /* shl rcx */
+            rex(true, 0, 0, X_RCX); eb(0x0F); eb(0xBA); modrm_rr(5, X_RCX); eb(63);      /* bts rcx, 63 */
             eb(is_f32 ? 0xF3 : 0xF2); rex(true, rd, 0, xn); eb(0x0F); eb(0x2C); modrm_rr(rd, xn);
+            rex(true, 0, 0, rd); eb(0x83); modrm_rr(7, rd); eb(1);            /* cmp rd, 1: OF only for INT64_MIN */
+            rex(true, rd, 0, X_RCX); eb(0x0F); eb(0x40); modrm_rr(rd, X_RCX);  /* cmovo rd, rcx */
             store_xint(n, rd);
             break;
         }

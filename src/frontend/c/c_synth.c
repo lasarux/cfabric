@@ -626,27 +626,6 @@ static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
         }
         uint8_t op = ty_is_unsigned(to) ? OP_FTOU : OP_FTOI;
         uint16_t iw = emit_node(op, FLAG_PURE | (ty_is_f32(from) ? FLAG_F32 : 0), 0, w, WIRE_NONE, WIRE_NONE, 0);
-        if (op == OP_FTOU && from.base == TY_F64 && to.base == TY_U64 &&
-            g_cf.target_arch == ARCH_X64) {
-            /* x86-64 has no unsigned cvttsd2si: the single signed instruction
-             * saturates at 2^63-1, so [2^63, 2^64) converts to
-             * 0x8000000000000000 (found by the shiftdiv fuzzer on
-             * (uint64_t)(h * 1e6) ~= 1.15e19).  Split the range with ops the
-             * backend already lowers: x < 2^63 ? cvtt(x) : cvtt(x - 2^63) with
-             * the top bit set.  ARM64 is untouched (real FCVTZU); the other
-             * backends do not reach this path with F64->U64 in practice.
-             * Per-arch selection at synthesis follows the SWITCH_TBL
-             * precedent (ARM64-only table there, compare-tree elsewhere). */
-            uint16_t c63 = emit_const_f64(0x43E0000000000000LL);
-            uint16_t is_lo = emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL, CC_LO,
-                                        w, c63, WIRE_NONE, 0);
-            uint16_t diff = emit_node(OP_FSUB, FLAG_PURE | FLAG_FLOAT, 0, w, c63, WIRE_NONE, 0);
-            uint16_t lo = iw;
-            uint16_t hi = emit_node(OP_FTOI, FLAG_PURE, 0, diff, WIRE_NONE, WIRE_NONE, 0);
-            hi = emit_node(OP_OR, FLAG_PURE, 0, hi,
-                           emit_const_int((int64_t)0x8000000000000000LL), WIRE_NONE, 0);
-            iw = emit_node(OP_MUX, FLAG_PURE, 0, lo, hi, is_lo, 0);
-        }
         if (to.base == TY_I8)  return emit_node(OP_SXTB, FLAG_PURE, 0, iw, WIRE_NONE, WIRE_NONE, 0);
         if (to.base == TY_U8)  return emit_node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, iw, WIRE_NONE, WIRE_NONE, 0);
         if (to.base == TY_I16) return emit_node(OP_SXTH, FLAG_PURE, 0, iw, WIRE_NONE, WIRE_NONE, 0);

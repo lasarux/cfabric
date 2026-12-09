@@ -419,9 +419,6 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
             if (src_flags) {
                 if (!explicit_cast) cf_die(vala_line(p), "Vala: floating-point to integer conversion requires a cast");
                 uint8_t op = ty_is_unsigned(vala_abi_type(type)) ? OP_FTOU : OP_FTOI;
-                /* x64's backend has no unsigned 64-bit truncation opcode. */
-                if (!p->constant_context && op == OP_FTOU && type.base == TY_U64 && g_cf.target_arch == ARCH_X64)
-                    cf_die(vala_line(p), "Vala: floating-point to uint64 conversion is unsupported on x64");
                 wire = vala_node(p, op, FLAG_PURE | (src_flags & FLAG_F32), 0, wire, V_NONE, V_NONE, 0);
             }
             wire = integer_width(p, wire, type);
