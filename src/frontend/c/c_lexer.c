@@ -547,6 +547,36 @@ typedef struct MacroExpansion {
 
 enum MacroExpandFlags { EXPAND_SEPARATE = 1, EXPAND_CONDITION = 2 };
 
+/* Arguments of the macro invocations and parameters of the #defines being
+ * processed, one block each, innermost first.  Expansion and #include
+ * recurse, so the blocks are kept off the stack, and spare ones are reused. */
+typedef struct MacroArgBlock {
+    struct MacroArgBlock *next;
+    CfStr args[MAX_MACRO_PARAMS + 1];
+} MacroArgBlock;
+
+static MacroArgBlock *s_macro_arg_blocks, *s_spare_macro_arg_blocks;
+
+static CfStr *acquire_macro_args(void) {
+    MacroArgBlock *block = s_spare_macro_arg_blocks;
+    if (block) {
+        s_spare_macro_arg_blocks = block->next;
+    } else {
+        block = malloc(sizeof(*block));
+        if (!block) cf_die(0, "cannot allocate macro arguments");
+    }
+    block->next = s_macro_arg_blocks;
+    s_macro_arg_blocks = block;
+    return block->args;
+}
+
+static void release_macro_args(void) {
+    MacroArgBlock *block = s_macro_arg_blocks;
+    s_macro_arg_blocks = block->next;
+    block->next = s_spare_macro_arg_blocks;
+    s_spare_macro_arg_blocks = block;
+}
+
 static bool expand_to_buf(CfStr input, int depth, PpBuffer *out, MacroTail *tail,
                           const MacroExpansion *active, unsigned flags);
 
@@ -694,6 +724,7 @@ static const char *pp_defined_operand(const char *p, const char *end, CfStr *ope
 /* A top-level condition without substitutions can keep its source slice. */
 static bool expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *tail,
                           const MacroExpansion *active, unsigned flags) {
+    CF_CHECK_STACK();
     if (exp_depth == MAX_MACRO_EXP_DEPTH) cf_die(0, "macro expansion is too deep");
     bool separate = flags & EXPAND_SEPARATE;
     unsigned condition = flags & EXPAND_CONDITION;
@@ -737,12 +768,13 @@ static bool expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
                         args_end = caller->end;
                     }
                     if (q == args_end || *q != '(') continue;
-                    CfStr args[MAX_MACRO_PARAMS + 1];
+                    CfStr *args = acquire_macro_args();
                     int nargs = 0;
                     q = macro_args(q + 1, args_end, m, args, &nargs);
                     if (caller) caller->pos = q;
                     else p = q;
                     text = substitute_macro(m, text, args, nargs, exp_depth, active, condition);
+                    release_macro_args();
                 }
                 append_macro_chunk(out, cf_str_between(segment, start), separate);
                 MacroTail next = {p, end, tail};
@@ -999,6 +1031,7 @@ static PpInt pe_prec(PpExpr *expr, unsigned min_prec, unsigned depth, bool evalu
 }
 
 static PpInt pe_cond(PpExpr *expr, unsigned depth, bool evaluate) {
+    CF_CHECK_STACK();
     if (depth == MAX_PP_EXPR_DEPTH) cf_die(s_source_line, "preprocessor expression is too deeply nested");
     PpInt condition = pe_prec(expr, 1, depth, evaluate);
     if (!pe_take(expr, '?')) return condition;
@@ -1494,6 +1527,7 @@ static CfStr collect_line(const char **src, const char *end, int *line, bool *in
 }
 
 static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) {
+    CF_CHECK_STACK();
     const char *p = src;
     const char *src_end = src + strlen(src);
 #ifdef CF_LEX_PREFIX
@@ -1636,7 +1670,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 const char *id = q;
                 while (q < end && is_ident_char(*q)) q++;
                 CfStr name = cf_str_clip(cf_str_between(id, q), sizeof(s_macros[0].name));
-                CfStr params[MAX_MACRO_PARAMS];
+                CfStr *params = acquire_macro_args();
                 int nparams = -1;
                 bool variadic = false;
                 if (q < end && *q == '(') {
@@ -1667,6 +1701,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 const char *tail = end;
                 while (tail > q && (is_pp_space(tail[-1]) || tail[-1] == '\r')) tail--;
                 cf_pp_define_macro(name, cf_str_between(q, tail), params, nparams, variadic, stable && !scratch->len);
+                release_macro_args();
             } else if (active && cf_str_eq(directive, CF_STR_LIT("undef"))) {
                 const char *id = q;
                 while (q < end && is_ident_char(*q)) q++;
@@ -1966,6 +2001,7 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
 }
 
 static void preprocess_source(const char *src, bool use_cli_defines) {
+    while (s_macro_arg_blocks) release_macro_args();
     if (g_cf.allow_buffer_growth) {
         if (s_macros == s_static_macros) {
             s_macros = NULL;
@@ -2465,6 +2501,12 @@ void cf_embed_lexer_release(void) {
     s_macros = NULL;
     s_macro_capacity = 0;
     s_token_capacity = 0;   /* g_cf.tokens goes with the compiler state */
+    while (s_macro_arg_blocks) release_macro_args();
+    while (s_spare_macro_arg_blocks) {
+        MacroArgBlock *block = s_spare_macro_arg_blocks;
+        s_spare_macro_arg_blocks = block->next;
+        free(block);
+    }
 }
 #endif
 

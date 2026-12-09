@@ -152,6 +152,7 @@ bool cf_type_compatible(CType a, CType b) {
     if (!a.is_array) return true;
     if (a.array_len && b.array_len && a.array_len != b.array_len) return false;
     if (a.inner_shape == b.inner_shape) return true;
+    CF_CHECK_STACK();
     return cf_type_compatible(cf_array_element(a), cf_array_element(b));
 }
 
@@ -457,6 +458,7 @@ CfStr cf_parse_declarator_name(void) {
 }
 
 FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
+    CF_CHECK_STACK();
     if (is_function_type(ret_ty)) {
         if (peek_kind() != TOK_SEMI)
             cf_die((int)cur_line(), "function type alias is only allowed in a function declaration");
@@ -744,6 +746,7 @@ static void parse_enum_body(void) {
 }
 
 CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs) {
+    CF_CHECK_STACK();
     if (out_is_extern) *out_is_extern = false;
     if (out_is_static) *out_is_static = false;
 

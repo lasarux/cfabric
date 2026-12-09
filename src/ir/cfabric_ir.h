@@ -926,6 +926,24 @@ typedef struct {
     char      cli_defs_val[64][128];
 } CFState;
 
+/* Called on entry to each function of a recursive cycle, so source that nests
+ * too deeply for the embedder's stack is rejected instead of overflowing it. */
+#ifdef CF_EMBED
+#define CF_CHECK_STACK() cf_embed_check_stack()
+#else
+#define CF_CHECK_STACK() ((void)0)
+#endif
+
+/* Keeps a helper's locals out of its callers' frames, which stay on the
+ * stack for the whole of a recursive descent. */
+#if defined(_MSC_VER)
+#define CF_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define CF_NOINLINE __attribute__((noinline))
+#else
+#define CF_NOINLINE
+#endif
+
 /* Large working tables.  The embedded build allocates them for each compile
  * and returns them after it (embed_runtime.c), so they take no space in the
  * binary and leave no dirty pages behind; each file lists its own in a

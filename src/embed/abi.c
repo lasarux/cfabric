@@ -52,6 +52,7 @@ static void add_leaf(Leaves *out, uint32_t offset, uint32_t size, uint8_t kind) 
 }
 
 static void flatten(CType t, uint32_t base, Leaves *out) {
+    CF_CHECK_STACK();
     if (out->overflow) return;
     if (t.is_array && !t.ptr_to_arr) {
         CType elem = cf_array_element(t);

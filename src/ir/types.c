@@ -12,6 +12,7 @@ static const StructDef *type_record(CType type) {
 uint32_t cf_type_align(CType t) {
     if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
     if (t.is_array) {
+        CF_CHECK_STACK();
         CType elem = cf_array_element(t);
         return cf_type_align(elem);
     }
@@ -38,6 +39,7 @@ uint32_t cf_type_align(CType t) {
 uint32_t cf_type_size(CType t) {
     if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
     if (t.is_array) {
+        CF_CHECK_STACK();
         CType elem = cf_array_element(t);
         /* 64-bit intermediate: `int big[0x40000000]` used to wrap to 0 in
          * uint32_t arithmetic, which then passed the data-arena check and the

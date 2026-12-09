@@ -108,6 +108,40 @@ static uint32_t s_escaped_count;
 static uint16_t s_var_wire[MAX_LOCALS];
 static uint8_t  s_var_dirty[MAX_LOCALS];
 
+/* Copies of the cache taken by the speculative parses in progress, innermost
+ * last.  Those parses nest, so the copies are kept off the stack. */
+typedef struct {
+    uint16_t wire[MAX_LOCALS];
+    uint8_t  dirty[MAX_LOCALS];
+} VarSnapshot;
+
+static VarSnapshot *s_var_snapshots;
+static uint32_t s_var_snapshot_count, s_var_snapshot_capacity;
+
+static uint32_t save_var_cache(void) {
+    if (s_var_snapshot_count == s_var_snapshot_capacity) {
+        uint32_t capacity = s_var_snapshot_capacity ? 2 * s_var_snapshot_capacity : 16;
+        VarSnapshot *snapshots = realloc(s_var_snapshots, (size_t)capacity * sizeof(*snapshots));
+        if (!snapshots) cf_die(0, "cannot save variable state");
+        s_var_snapshots = snapshots;
+        s_var_snapshot_capacity = capacity;
+    }
+    VarSnapshot *snapshot = &s_var_snapshots[s_var_snapshot_count];
+    memcpy(snapshot->wire, s_var_wire, sizeof(snapshot->wire));
+    memcpy(snapshot->dirty, s_var_dirty, sizeof(snapshot->dirty));
+    return s_var_snapshot_count++;
+}
+
+/* Drops the copy taken by save_var_cache() and those taken after it,
+ * restoring the cache from it if asked. */
+static void drop_var_cache(uint32_t index, bool restore) {
+    if (restore) {
+        memcpy(s_var_wire, s_var_snapshots[index].wire, sizeof(s_var_snapshots[index].wire));
+        memcpy(s_var_dirty, s_var_snapshots[index].dirty, sizeof(s_var_snapshots[index].dirty));
+    }
+    s_var_snapshot_count = index;
+}
+
 /* Loop / switch break & continue stacks */
 static uint32_t s_break_lbl[32];
 static uint32_t s_cont_lbl[32];
@@ -367,6 +401,7 @@ typedef struct {
 } RecordMember;
 
 static RecordMember find_field(const StructDef *sd, CfStr name) {
+    CF_CHECK_STACK();
     for (uint16_t i = 0; i < sd->num_fields; i++) {
         const StructField *field = &sd->fields[i];
         if (cf_str_eq(field->name, name)) return (RecordMember){field, field->offset, i};
@@ -947,6 +982,7 @@ bool cf_const_expr_in_array_bound(bool enable) {
 }
 
 static ConstInt parse_const_primary(bool evaluate) {
+    CF_CHECK_STACK();
     Token *t = cur_tok();
     CType int_type = make_type(TY_I32);
     switch (t->kind) {
@@ -1095,6 +1131,7 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
 }
 
 static ConstInt parse_const_cond(bool evaluate) {
+    CF_CHECK_STACK();
     ConstInt condition = parse_const_prec(1, evaluate);
     if (peek_kind() != TOK_QUEST) return condition;
     cf_token_pos++;
@@ -1368,7 +1405,9 @@ static ExprVal lval_to_rval(LVal lv) {
     return ev;
 }
 
-static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket);
+static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket);
+static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32_t bucket, const ExprVal *args,
+                                               uint8_t nargs);
 
 /* Parse postfix / primary returning either LVal (if out_lv != NULL and lvalue) or ExprVal */
 static CType fn_ptr_type_for_core(int cid) {
@@ -1651,22 +1690,52 @@ static ExprVal quad_increment(LVal lv, bool subtract, bool updated) {
     return updated ? value : old;
 }
 
-static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
-    expect_tok(TOK_LPAREN, "'('");
-    if (fn_ev.type.fn_sig == 0) {
-        cf_die((int)line, "called object is not a function or function pointer");
-    }
-    ExprVal args[MAX_CALL_ARGS];
-    uint16_t nargs = 0;
+/* Arguments of the calls being parsed, innermost last.  Nested calls share
+ * this array instead of each keeping MAX_CALL_ARGS of them on the stack. */
+static ExprVal *s_call_args;
+static uint32_t s_call_arg_count, s_call_arg_capacity;
+
+/* Parses `args)` onto s_call_args, from the returned index on. */
+static uint32_t parse_call_args(uint32_t line, uint8_t *count) {
+    uint32_t base = s_call_arg_count;
+    uint8_t nargs = 0;
     if (peek_kind() != TOK_RPAREN) {
         for (;;) {
             if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
-            args[nargs++] = synth_assign();
+            ExprVal arg = synth_assign();
+            if (s_call_arg_count == s_call_arg_capacity) {
+                uint32_t capacity = s_call_arg_capacity ? 2 * s_call_arg_capacity : 64;
+                ExprVal *args = realloc(s_call_args, (size_t)capacity * sizeof(*args));
+                if (!args) cf_die((int)line, "cannot grow call argument stack");
+                s_call_args = args;
+                s_call_arg_capacity = capacity;
+            }
+            s_call_args[s_call_arg_count++] = arg;
+            nargs++;
             if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
             break;
         }
     }
     expect_tok(TOK_RPAREN, "')'");
+    *count = nargs;
+    return base;
+}
+
+static CF_NOINLINE ExprVal finish_indirect_call(ExprVal fn_ev, uint32_t line, const ExprVal *args, uint8_t nargs);
+
+static CF_NOINLINE ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
+    expect_tok(TOK_LPAREN, "'('");
+    if (fn_ev.type.fn_sig == 0) {
+        cf_die((int)line, "called object is not a function or function pointer");
+    }
+    uint8_t nargs;
+    uint32_t base = parse_call_args(line, &nargs);
+    ExprVal result = finish_indirect_call(fn_ev, line, s_call_args + base, nargs);
+    s_call_arg_count = base;
+    return result;
+}
+
+static CF_NOINLINE ExprVal finish_indirect_call(ExprVal fn_ev, uint32_t line, const ExprVal *args, uint8_t nargs) {
     const FnSig *sig = &g_cf.fn_sigs[fn_ev.type.fn_sig - 1];
     check_call_arity((int)line, CF_STR_LIT("indirect call"), (unsigned)nargs,
                      sig->num_params, sig->is_variadic != 0);
@@ -1747,9 +1816,7 @@ static bool is_compound_literal(uint32_t pos) {
 /* Recognize the grouped postfix chains for which the caller needs an lvalue.
  * Subscripts and grouped bases can contain arbitrary expressions. */
 static bool paren_group_is_lvalue(uint32_t lp) {
-#ifdef CF_EMBED
-    cf_embed_check_stack();
-#endif
+    CF_CHECK_STACK();
     uint32_t p = lp + 1;
     if (p >= g_cf.tok_count || cf_is_type_start(p)) return false;
     bool dereference = g_cf.tokens[p].kind == TOK_STAR;
@@ -1839,6 +1906,7 @@ static ExprVal synth_paren_lvalue(LVal *out_lv) {
 }
 
 static ExprVal synth_postfix(LVal *out_lv) {
+    CF_CHECK_STACK();
     if (out_lv) out_lv->kind = LV_NONE;
     Token *t = cur_tok();
     ExprVal ev = { WIRE_NONE, make_type(TY_I32) };
@@ -2386,7 +2454,7 @@ static bool fold_string_builtin(CfStr name, const ExprVal *args, uint8_t nargs,
     return true;
 }
 
-static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
+static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     expect_tok(TOK_LPAREN, "'('");
 
     if (s_generated_source && cf_str_eq(name, CF_STR_LIT("__cf_i64_from_bits"))) {
@@ -2590,18 +2658,15 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     }
 
     /* Evaluate argument expressions first (so all OP_ARG nodes are contiguous!) */
-    ExprVal args[MAX_CALL_ARGS];
-    uint8_t nargs = 0;
-    if (peek_kind() != TOK_RPAREN) {
-        for (;;) {
-            if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
-            args[nargs++] = synth_assign();
-            if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
-            break;
-        }
-    }
-    expect_tok(TOK_RPAREN, "')'");
+    uint8_t nargs;
+    uint32_t base = parse_call_args(line, &nargs);
+    ExprVal result = finish_call_by_name(name, line, bucket, s_call_args + base, nargs);
+    s_call_arg_count = base;
+    return result;
+}
 
+static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32_t bucket, const ExprVal *args,
+                                               uint8_t nargs) {
     {
         ExprVal folded;
         if (fold_string_builtin(name, args, nargs, bucket, &folded)) return folded;
@@ -2739,10 +2804,7 @@ static uint32_t parse_sizeof(void) {
     uint32_t saved_labels  = g_cf.label_count;
     uint16_t saved_locals  = s_cur_core->num_locals;
     uint32_t saved_storage = s_cur_core->local_mem_bytes;
-    uint16_t save_vw[MAX_LOCALS];
-    uint8_t  save_vd[MAX_LOCALS];
-    memcpy(save_vw, s_var_wire, sizeof(save_vw));
-    memcpy(save_vd, s_var_dirty, sizeof(save_vd));
+    uint32_t saved_vars = save_var_cache();
     CType ty;
     uint16_t operand = peek_kind();
     if (parens && !paren_group_is_lvalue(cf_token_pos - 1) && !is_compound_literal(cf_token_pos)) {
@@ -2765,8 +2827,7 @@ static uint32_t parse_sizeof(void) {
     s_cur_core->num_locals = saved_locals;
     s_cur_core->local_mem_bytes = saved_storage;
     s_cur_core = core;
-    memcpy(s_var_wire, save_vw, sizeof(save_vw));
-    memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+    drop_var_cache(saved_vars, true);
     return cf_type_size(ty);
 }
 
@@ -2830,9 +2891,7 @@ static ExprVal synth_generic(void) {
 }
 
 static ExprVal synth_unary(void) {
-#ifdef CF_EMBED
-    cf_embed_check_stack();
-#endif
+    CF_CHECK_STACK();
     uint16_t k = peek_kind();
 
     if (k == TOK_IDENT && tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Generic"))) {
@@ -3246,6 +3305,7 @@ static CType merge_volatile_pointee(CType type, CType other) {
 }
 
 static ExprVal synth_cond(void) {
+    CF_CHECK_STACK();
     ExprVal c = synth_prec(1);
     if (peek_kind() != TOK_QUEST) return c;
     cf_token_pos++;
@@ -3407,6 +3467,7 @@ static bool identifier_starts_assignment(uint32_t position) {
 }
 
 static ExprVal synth_assign(void) {
+    CF_CHECK_STACK();
     uint16_t token = peek_kind();
     if (token == TOK_LPAREN) {
         uint32_t close = paren_group_close(cf_token_pos);
@@ -3429,10 +3490,7 @@ static ExprVal synth_assign(void) {
     uint16_t save_locals = s_cur_core->num_locals;
     uint16_t save_int_flops = s_cur_core->num_int_flops;
     uint16_t save_fp_flops = s_cur_core->num_fp_flops;
-    uint16_t save_vw[MAX_LOCALS];
-    uint8_t  save_vd[MAX_LOCALS];
-    memcpy(save_vw, s_var_wire, sizeof(save_vw));
-    memcpy(save_vd, s_var_dirty, sizeof(save_vd));
+    uint32_t saved_vars = save_var_cache();
 
     LVal lv;
     lv.kind = LV_NONE;
@@ -3452,6 +3510,7 @@ static ExprVal synth_assign(void) {
     }
 
     if (lv.kind != LV_NONE && is_assign_op(peek_kind())) {
+        drop_var_cache(saved_vars, false);
         uint16_t aop = peek_kind();
         cf_token_pos++;
         ExprVal rhs = synth_assign();
@@ -3491,8 +3550,7 @@ static ExprVal synth_assign(void) {
     s_cur_core->num_locals = save_locals;
     s_cur_core->num_int_flops = save_int_flops;
     s_cur_core->num_fp_flops = save_fp_flops;
-    memcpy(s_var_wire, save_vw, sizeof(save_vw));
-    memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+    drop_var_cache(saved_vars, true);
     return synth_cond();
 }
 
@@ -3586,12 +3644,49 @@ typedef struct {
     uint32_t next;
 } InitFrame;
 
+#define INIT_MAX_FRAMES 64
+
 typedef struct {
-    InitFrame frames[64];
+    InitFrame *frames;   /* INIT_MAX_FRAMES of them */
     unsigned depth;
     uint32_t count;
     bool allow_flexible;
 } InitCursor;
+
+/* Frames for the cursors of the initializers being parsed, one block per
+ * cursor, innermost first.  Nested initializers recurse, so the blocks are
+ * kept off the stack, and spare ones are reused. */
+typedef struct InitFrameBlock {
+    struct InitFrameBlock *next;
+    InitFrame frames[INIT_MAX_FRAMES];
+} InitFrameBlock;
+
+static InitFrameBlock *s_init_blocks, *s_spare_init_blocks;
+
+static InitCursor open_init_cursor(CType type, uint32_t offset) {
+    InitFrameBlock *block = s_spare_init_blocks;
+    if (block) {
+        s_spare_init_blocks = block->next;
+    } else {
+        block = malloc(sizeof(*block));
+        if (!block) cf_die((int)cur_line(), "cannot allocate initializer state");
+    }
+    block->next = s_init_blocks;
+    s_init_blocks = block;
+    block->frames[0] = (InitFrame){type, offset, 0};
+    return (InitCursor){.frames = block->frames, .depth = 1};
+}
+
+static void close_init_cursor(void) {
+    InitFrameBlock *block = s_init_blocks;
+    s_init_blocks = block->next;
+    block->next = s_spare_init_blocks;
+    s_spare_init_blocks = block;
+}
+
+static void close_all_init_cursors(void) {
+    while (s_init_blocks) close_init_cursor();
+}
 
 typedef struct {
     CType type;
@@ -3626,7 +3721,7 @@ static InitSlot init_field_slot(InitCursor *cursor, const StructDef *record, uin
 }
 
 static void init_enter(InitCursor *cursor, InitSlot slot) {
-    if (cursor->depth == sizeof(cursor->frames) / sizeof(cursor->frames[0]))
+    if (cursor->depth == INIT_MAX_FRAMES)
         cf_die((int)cur_line(), "too many nested initializer designators");
     cursor->frames[cursor->depth++] = (InitFrame){slot.type, slot.offset, 0};
 }
@@ -3734,6 +3829,7 @@ static ExprVal synth_scalar_initializer(void) {
 }
 
 static void parse_local_aggregate(uint32_t off, CType type) {
+    CF_CHECK_STACK();
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
     const Token *string = array_init_string(type);
     if (string) {
@@ -3745,7 +3841,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
             emit_mem_store(byte, emit_const_int((unsigned char)bytes[i]));
         return;
     }
-    InitCursor cursor = {.frames = {{type, off, 0}}, .depth = 1};
+    InitCursor cursor = open_init_cursor(type, off);
     expect_tok(TOK_LBRACE, "'{' in aggregate initializer");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         InitSlot slot = init_next_slot(&cursor);
@@ -3779,6 +3875,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
         cf_token_pos++;
     }
     expect_tok(TOK_RBRACE, "'}'");
+    close_init_cursor();
 }
 
 /* During array sizing, an unbraced expression may initialize a whole record
@@ -3786,10 +3883,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
 static CType initializer_value_type(void) {
     IPCore saved_core = *s_cur_core;
     uint32_t nodes = g_cf.node_count, constants = g_cf.const_count, labels = g_cf.label_count;
-    uint16_t wires[MAX_LOCALS];
-    uint8_t dirty[MAX_LOCALS];
-    memcpy(wires, s_var_wire, sizeof(wires));
-    memcpy(dirty, s_var_dirty, sizeof(dirty));
+    uint32_t saved_vars = save_var_cache();
     CType result = synth_assign().type;
     /* The probe may have grown the slot buffer. Only its new slots are discarded. */
     saved_core.slots = s_cur_core->slots;
@@ -3798,15 +3892,14 @@ static CType initializer_value_type(void) {
     g_cf.node_count = nodes;
     g_cf.const_count = constants;
     g_cf.label_count = labels > s_user_lbl_highwater ? labels : s_user_lbl_highwater;
-    memcpy(s_var_wire, wires, sizeof(wires));
-    memcpy(s_var_dirty, dirty, sizeof(dirty));
+    drop_var_cache(saved_vars, true);
     return result;
 }
 
 /* Size an unsized array before reserving storage. The cursor accounts for
  * explicit indices and continuation within a designated nested subobject. */
 static uint32_t count_brace_elements(CType type) {
-    InitCursor cursor = {.frames = {{type, 0, 0}}, .depth = 1};
+    InitCursor cursor = open_init_cursor(type, 0);
     uint32_t saved = cf_token_pos++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         InitSlot slot = init_next_slot(&cursor);
@@ -3831,6 +3924,7 @@ static uint32_t count_brace_elements(CType type) {
         cf_token_pos++;
     }
     cf_token_pos = saved;
+    close_init_cursor();
     return cursor.count;
 }
 
@@ -6744,6 +6838,7 @@ static void synth_branch_false_or(uint32_t false_lbl);
 static void synth_branch_true_or(uint32_t true_lbl);
 
 static void synth_branch_atom(bool jump_if_true, uint32_t target_lbl) {
+    CF_CHECK_STACK();
     if (peek_kind() == TOK_LPAREN && expr_has_short_circuit(cf_token_pos + 1, TOK_RPAREN)) {
         uint32_t p = cf_token_pos + 1;
         int depth = 0;
@@ -6942,10 +7037,99 @@ static void synth_stmt(void) {
     synth_stmt_value(NULL);
 }
 
+/* return f(args); in f itself, as a jump back to the body when the arguments
+ * fit in registers.  Emits nothing and returns false otherwise. */
+static CF_NOINLINE bool synth_self_tail_call(void) {
+    uint32_t tail_pos = cf_token_pos;  /* the function name: bail-out point */
+    /* The whole tail-call attempt is speculative: the arguments are
+     * parsed (and may emit calls with real side effects) before we
+     * discover whether the call can actually be a tail call.  If it
+     * cannot, everything it emitted has to come back out, or the
+     * ordinary `return expr;` path would emit the argument
+     * evaluation a second time.  Same snapshot shape as sizeof(). */
+    uint32_t saved_nodes   = g_cf.node_count;
+    uint32_t saved_consts  = g_cf.const_count;
+    uint32_t saved_labels  = g_cf.label_count;
+    uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
+    uint16_t save_vw[MAX_LOCALS];
+    uint8_t  save_vd[MAX_LOCALS];
+    memcpy(save_vw, s_var_wire, sizeof(save_vw));
+    memcpy(save_vd, s_var_dirty, sizeof(save_vd));
+    cf_token_pos += 2; /* skip name and '(' */
+    ExprVal args[MAX_CALL_ARGS];
+    uint16_t nargs = 0;
+    if (peek_kind() != TOK_RPAREN) {
+        for (;;) {
+            if (nargs >= MAX_CALL_ARGS) cf_die((int)cur_line(), "too many call arguments (max %d)", MAX_CALL_ARGS);
+            args[nargs++] = synth_assign();
+            if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
+            break;
+        }
+    }
+    expect_tok(TOK_RPAREN, "')'");
+    expect_tok(TOK_SEMI, "';'");
+    check_call_arity((int)cur_line(), symbol_name(SYM_CORE, s_cur_core_id), (unsigned)nargs,
+                     s_cur_core->num_params, s_cur_core->is_variadic != 0);
+    uint16_t coerced[MAX_CALL_ARGS];
+    CType ptypes[MAX_CALL_ARGS];
+    for (uint16_t i = 0; i < nargs; i++) {
+        CType pty = (i < s_cur_core->num_params)
+                    ? g_cf.param_types[s_cur_core->param_offset + i] : promote_vararg(args[i].type);
+        ptypes[i] = pty;
+        coerced[i] = convert_value(args[i].wire, args[i].type, pty);
+    }
+    /* Does any argument miss the register file?  A self-tail-call
+     * lowers to a bare `b` to the callee's body, but OP_ARG has
+     * already subtracted an outgoing stack area from sp for the
+     * arguments past x0-x7/d0-d7 -- and OP_CORE_TAIL, unlike
+     * OP_CORE_CALL and OP_EXTERN_CALL, neither releases it nor
+     * places the arguments where the callee will look for them.
+     * `return f(12 int args)` therefore crashed with SIGBUS on
+     * every backend, while the identical call written as
+     * `int r = f(...); return r;` was correct.  Rather than try to
+     * build a real stack-argument tail call, fall back to the
+     * normal call+return path.  x86-64 has only 6 integer regs. */
+    int int_regs = (g_cf.target_arch == ARCH_X64) ? 6 : 8;
+    int n_int = 0, n_fp = 0;
+    bool stack_args = s_cur_core->local_mem_bytes || s_cur_core->dynamic_stack;
+    for (uint16_t i = 0; i < nargs; i++) {
+        if (ty_is_float(ptypes[i])) {
+            if (n_fp++ >= 8) stack_args = true;
+        } else {
+            if (n_int++ >= int_regs) stack_args = true;
+        }
+    }
+    if (!stack_args) {
+        uint8_t int_idx = 0, fp_idx = 0;
+        for (uint16_t i = 0; i < nargs; i++) {
+            uint8_t fl = type_wire_flags(ptypes[i]);
+            uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+            uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+            g_cf.nodes[an].next = 0xFFFFu;
+        }
+        emit_node(OP_CORE_TAIL, 0, (uint8_t)nargs,
+                  WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
+        s_cur_core->has_tail_call = 1;
+        g_cf.stat_tail_calls++;
+        flush_and_invalidate_flops();
+        return true;
+    }
+    /* Rewind so the ordinary `return expr;` path re-parses the
+     * statement, and discard everything the speculative attempt
+     * emitted. */
+    g_cf.node_count  = saved_nodes;
+    g_cf.const_count = saved_consts;
+    g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
+    s_cur_core->local_mem_bytes = 0;
+    if (s_cur_core) s_cur_core->num_locals = saved_locals;
+    memcpy(s_var_wire, save_vw, sizeof(save_vw));
+    memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+    cf_token_pos = tail_pos;
+    return false;
+}
+
 static void synth_stmt_value(ExprVal *value) {
-#ifdef CF_EMBED
-    cf_embed_check_stack();
-#endif
+    CF_CHECK_STACK();
     uint16_t k = peek_kind();
     if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
         do {
@@ -7048,93 +7232,7 @@ static void synth_stmt_value(ExprVal *value) {
                 else if (g_cf.tokens[p].kind == TOK_RPAREN) depth--;
                 p++;
             }
-            if (g_cf.tokens[p].kind == TOK_SEMI) {
-                uint32_t tail_pos = cf_token_pos;  /* the function name: bail-out point */
-                /* The whole tail-call attempt is speculative: the arguments are
-                 * parsed (and may emit calls with real side effects) before we
-                 * discover whether the call can actually be a tail call.  If it
-                 * cannot, everything it emitted has to come back out, or the
-                 * ordinary `return expr;` path would emit the argument
-                 * evaluation a second time.  Same snapshot shape as sizeof(). */
-                uint32_t saved_nodes   = g_cf.node_count;
-                uint32_t saved_consts  = g_cf.const_count;
-                uint32_t saved_labels  = g_cf.label_count;
-                uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
-                uint16_t save_vw[MAX_LOCALS];
-                uint8_t  save_vd[MAX_LOCALS];
-                memcpy(save_vw, s_var_wire, sizeof(save_vw));
-                memcpy(save_vd, s_var_dirty, sizeof(save_vd));
-                cf_token_pos += 2; /* skip name and '(' */
-                ExprVal args[MAX_CALL_ARGS];
-                uint16_t nargs = 0;
-                if (peek_kind() != TOK_RPAREN) {
-                    for (;;) {
-                        if (nargs >= MAX_CALL_ARGS) cf_die((int)cur_line(), "too many call arguments (max %d)", MAX_CALL_ARGS);
-                        args[nargs++] = synth_assign();
-                        if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
-                        break;
-                    }
-                }
-                expect_tok(TOK_RPAREN, "')'");
-                expect_tok(TOK_SEMI, "';'");
-                check_call_arity((int)cur_line(), symbol_name(SYM_CORE, s_cur_core_id), (unsigned)nargs,
-                                 s_cur_core->num_params, s_cur_core->is_variadic != 0);
-                uint16_t coerced[MAX_CALL_ARGS];
-                CType ptypes[MAX_CALL_ARGS];
-                for (uint16_t i = 0; i < nargs; i++) {
-                    CType pty = (i < s_cur_core->num_params)
-                                ? g_cf.param_types[s_cur_core->param_offset + i] : promote_vararg(args[i].type);
-                    ptypes[i] = pty;
-                    coerced[i] = convert_value(args[i].wire, args[i].type, pty);
-                }
-                /* Does any argument miss the register file?  A self-tail-call
-                 * lowers to a bare `b` to the callee's body, but OP_ARG has
-                 * already subtracted an outgoing stack area from sp for the
-                 * arguments past x0-x7/d0-d7 -- and OP_CORE_TAIL, unlike
-                 * OP_CORE_CALL and OP_EXTERN_CALL, neither releases it nor
-                 * places the arguments where the callee will look for them.
-                 * `return f(12 int args)` therefore crashed with SIGBUS on
-                 * every backend, while the identical call written as
-                 * `int r = f(...); return r;` was correct.  Rather than try to
-                 * build a real stack-argument tail call, fall back to the
-                 * normal call+return path.  x86-64 has only 6 integer regs. */
-                int int_regs = (g_cf.target_arch == ARCH_X64) ? 6 : 8;
-                int n_int = 0, n_fp = 0;
-                bool stack_args = s_cur_core->local_mem_bytes || s_cur_core->dynamic_stack;
-                for (uint16_t i = 0; i < nargs; i++) {
-                    if (ty_is_float(ptypes[i])) {
-                        if (n_fp++ >= 8) stack_args = true;
-                    } else {
-                        if (n_int++ >= int_regs) stack_args = true;
-                    }
-                }
-                if (!stack_args) {
-                    uint8_t int_idx = 0, fp_idx = 0;
-                    for (uint16_t i = 0; i < nargs; i++) {
-                        uint8_t fl = type_wire_flags(ptypes[i]);
-                        uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
-                        uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
-                        g_cf.nodes[an].next = 0xFFFFu;
-                    }
-                    emit_node(OP_CORE_TAIL, 0, (uint8_t)nargs,
-                              WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
-                    s_cur_core->has_tail_call = 1;
-                    g_cf.stat_tail_calls++;
-                    flush_and_invalidate_flops();
-                    return;
-                }
-                /* Rewind so the ordinary `return expr;` path re-parses the
-                 * statement, and discard everything the speculative attempt
-                 * emitted. */
-                g_cf.node_count  = saved_nodes;
-                g_cf.const_count = saved_consts;
-                g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
-                s_cur_core->local_mem_bytes = 0;
-                if (s_cur_core) s_cur_core->num_locals = saved_locals;
-                memcpy(s_var_wire, save_vw, sizeof(save_vw));
-                memcpy(s_var_dirty, save_vd, sizeof(save_vd));
-                cf_token_pos = tail_pos;
-            }
+            if (g_cf.tokens[p].kind == TOK_SEMI && synth_self_tail_call()) return;
         }
         ExprVal rv = synth_expr();
         expect_tok(TOK_SEMI, "';' after return");
@@ -8771,6 +8869,7 @@ static bool has_static_conditional(void) {
 }
 
 static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, bool unary) {
+    CF_CHECK_STACK();
     uint32_t start = cf_token_pos;
     if (!unary && !addressed && has_static_conditional()) {
         bool take_yes = parse_const_prec(1, true).bits != 0;
@@ -8895,6 +8994,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
 }
 
 static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalone) {
+    CF_CHECK_STACK();
     bool flexible = standalone && ty_is_struct(*ty);
     uint32_t extent = 0;
     if (ty_is_struct(*ty) && is_compound_literal(cf_token_pos)) {
@@ -8914,7 +9014,8 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
         for (uint32_t i = 0; i < count && i < ty->array_len; i++)
             record_glob_init(data_off + i, MEM_U8, (unsigned char)bytes[i]);
     } else if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
-        InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1, .allow_flexible = flexible};
+        InitCursor cursor = open_init_cursor(*ty, data_off);
+        cursor.allow_flexible = flexible;
         cf_token_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             InitSlot slot = init_next_slot(&cursor);
@@ -8953,6 +9054,7 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
             cf_token_pos++;
         }
         expect_tok(TOK_RBRACE, "'}'");
+        close_init_cursor();
         if (is_init_array(*ty) && !ty->array_len) ty->array_len = cursor.count;
     } else if (peek_kind() == TOK_LBRACE) {
         cf_token_pos++;
@@ -8999,24 +9101,25 @@ static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {
     queue[(*count)++] = index;
 }
 
-static void find_object_bodies(void) {
-    uint16_t by_core[MAX_CORES];
-    uint16_t queue[MAX_CORES];
+static CF_SCRATCH(uint16_t, s_object_by_core, MAX_CORES);
+static CF_SCRATCH(uint16_t, s_object_queue, MAX_CORES);
+
+static CF_NOINLINE void find_object_bodies(void) {
     uint64_t static_names[256] = {0};
     uint32_t count = 0;
-    memset(by_core, 0xff, sizeof(by_core));
+    memset(s_object_by_core, 0xff, MAX_CORES * sizeof(*s_object_by_core));
     for (uint32_t i = 0; i < s_func_body_count; i++) {
         FuncBodyInfo *body = &s_func_bodies[i];
-        by_core[body->core_id] = (uint16_t)i;
+        s_object_by_core[body->core_id] = (uint16_t)i;
         if (!g_cf.cores[body->core_id].is_static || body->core_id == g_cf.main_core_id) {
-            retain_body((uint16_t)i, queue, &count);
+            retain_body((uint16_t)i, s_object_queue, &count);
             continue;
         }
         /* Retain definitions with static locals as their initialization also
          * emits data and may refer to other internal symbols. */
         for (uint32_t j = body->body_tok; j < body->body_end; j++) {
             if (g_cf.tokens[j].kind == TOK_KW_STATIC) {
-                retain_body((uint16_t)i, queue, &count);
+                retain_body((uint16_t)i, s_object_queue, &count);
                 break;
             }
         }
@@ -9027,12 +9130,12 @@ static void find_object_bodies(void) {
     }
     for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
         const GlobalInit *init = &g_cf.global_inits[i];
-        if (init->sym_kind == INIT_CORE) retain_body(by_core[init->sym_id], queue, &count);
+        if (init->sym_kind == INIT_CORE) retain_body(s_object_by_core[init->sym_id], s_object_queue, &count);
     }
     /* A matching identifier is enough to retain an internal definition. This
      * includes taking its address as well as a direct call. */
     for (uint32_t i = 0; i < count && count < s_func_body_count; i++) {
-        const FuncBodyInfo *body = &s_func_bodies[queue[i]];
+        const FuncBodyInfo *body = &s_func_bodies[s_object_queue[i]];
         for (uint32_t j = body->body_tok; j < body->body_end; j++) {
             const Token *token = &g_cf.tokens[j];
             if (token->kind != TOK_IDENT) continue;
@@ -9040,7 +9143,7 @@ static void find_object_bodies(void) {
             /* Most names cannot refer to an unvisited static definition. */
             if (!(static_names[(uint8_t)name.ptr[0]] & (UINT64_C(1) << (name.len % 64)))) continue;
             int cid = cf_synth_find_symbol(SYM_CORE, name);
-            if (cid >= 0) retain_body(by_core[cid], queue, &count);
+            if (cid >= 0) retain_body(s_object_by_core[cid], s_object_queue, &count);
         }
     }
 }
@@ -9113,6 +9216,9 @@ bool cf_load_object_batch(void) {
 }
 
 static void reset_synthesis(void) {
+    s_call_arg_count   = 0;
+    s_var_snapshot_count = 0;
+    close_all_init_cursors();
     s_switch_body      = NULL;
     s_switch_label_count = 0;
     s_enum_count       = 0;
@@ -9495,7 +9601,7 @@ static void dispatch_source_spans(ObjectSourceSpan *spans, unsigned count) {
         cf_arm64_object_source_span(spans[i].first, spans[i].end, false);
 }
 
-static bool synth_object_source_spans(void) {
+static CF_NOINLINE bool synth_object_source_spans(void) {
     unsigned jobs = cf_arm64_object_source_jobs();
     if (!jobs || cf_decl_warned_about_attributes()) return false;
     for (uint32_t i = 0; i < g_cf.global_count; i++)
@@ -9926,7 +10032,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
     if (compact_object) find_object_bodies();
     bool parallel_source = false;
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
-    if (batch_object) parallel_source = synth_object_source_spans();
+    if (batch_object && cf_arm64_object_source_jobs()) parallel_source = synth_object_source_spans();
 #endif
     if (!parallel_source)
         synth_body_range(0, s_func_body_count, compact_object, batch_object);
@@ -10061,6 +10167,18 @@ void cf_embed_synth_release(void) {
     free(s_object_ir);
     s_object_ir = NULL;
     s_object_ir_capacity = 0;
+    free(s_call_args);
+    s_call_args = NULL;
+    s_call_arg_capacity = 0;
+    free(s_var_snapshots);
+    s_var_snapshots = NULL;
+    s_var_snapshot_count = s_var_snapshot_capacity = 0;
+    close_all_init_cursors();
+    while (s_spare_init_blocks) {
+        InitFrameBlock *block = s_spare_init_blocks;
+        s_spare_init_blocks = block->next;
+        free(block);
+    }
 }
 #endif
 
@@ -10075,6 +10193,8 @@ const CfScratch cf_scratch_c_synth[] = {
     CF_SCRATCH_ENTRY(s_switch_sorted),
     CF_SCRATCH_ENTRY(s_static_literals),
     CF_SCRATCH_ENTRY(s_symbols),
+    CF_SCRATCH_ENTRY(s_object_by_core),
+    CF_SCRATCH_ENTRY(s_object_queue),
     {NULL, 0}
 };
 #endif

@@ -828,10 +828,12 @@ static void build_image(void) {
 /* ---- Stack budget ------------------------------------------------------------------ */
 
 #define IMAGE_DEFAULT_STACK_SIZE (512u * 1024u)
-#define IMAGE_MIN_STACK_SIZE     (256u * 1024u)
-/* Kept free for the deepest non-recursive work: the parser's own large
- * frames below the check, and the optimizer and backends after it. */
-#define IMAGE_STACK_RESERVE      (192u * 1024u)
+#define IMAGE_MIN_STACK_SIZE     (160u * 1024u)
+/* Kept free for the work below the deepest check: the rest of one recursive
+ * cycle, and the optimizer and backends, which run on top of a function's
+ * declaration rather than inside its body.  That path takes about 40 KiB in
+ * optimized builds and 105 KiB in unoptimized ones. */
+#define IMAGE_STACK_RESERVE      (128u * 1024u)
 
 static uintptr_t s_stack_base;
 static size_t    s_stack_budget;

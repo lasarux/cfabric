@@ -28,6 +28,7 @@
 #endif
 
 static int s_failures, s_checks;
+static uintptr_t s_nest_stack_low;
 
 #define CHECK(cond) check((cond), #cond, __LINE__)
 #define CHECK_EQ_INT(actual, expected) check_int((long long)(actual), (long long)(expected), #actual, __LINE__)
@@ -1111,22 +1112,143 @@ static void test_limits(void) {
     cf_image_free_error(error);
 }
 
-static void *deep_main(void *arg) {
-    int *ok = arg;
-    static const struct { const char *open, *close; } shapes[] = { { "(", ")" }, { "- ", "" }, { "{", "}" } };
-    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
-        size_t n = 20000, len = 64 + n * 4;
-        char *src = malloc(len), *p = src;
-        p += sprintf(p, "int f(int x) { %s", k == 2 ? "" : "return ");
-        for (size_t i = 0; i < n; i++) p += sprintf(p, "%s", shapes[k].open);
-        p += sprintf(p, "%s", k == 2 ? "x++;" : "x");
-        for (size_t i = 0; i < n; i++) p += sprintf(p, "%s", shapes[k].close);
-        sprintf(p, "%s }\n", k == 2 ? " return x;" : ";");
+/* Source text with one construct nested `depth` times. */
+typedef struct {
+    char *text;
+    size_t len, cap;
+} Source;
+
+static void put(Source *src, const char *fmt, ...) {
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int n = vsnprintf(src->text + src->len, src->cap - src->len, fmt, ap);
+        va_end(ap);
+        if (n >= 0 && (size_t)n < src->cap - src->len) {
+            src->len += (size_t)n;
+            return;
+        }
+        src->cap = src->cap ? 2 * src->cap : 65536;
+        src->text = realloc(src->text, src->cap);
+    }
+}
+
+static void repeat(Source *src, int depth, const char *text) {
+    for (int i = 0; i < depth; i++) put(src, "%s", text);
+}
+
+static void nest(Source *src, int depth, const char *open, const char *inner, const char *close) {
+    repeat(src, depth, open);
+    put(src, "%s", inner);
+    repeat(src, depth, close);
+}
+
+/* One per recursive cycle of the compiler that the stack check guards. */
+enum NestFamily {
+    NEST_PARENS, NEST_UNARY, NEST_CASTS, NEST_TERNARY, NEST_ASSIGN, NEST_CALLS, NEST_SIZEOF, NEST_CONDITION,
+    NEST_BLOCKS, NEST_IFS, NEST_STMT_EXPR, NEST_CONST_EXPR, NEST_STATIC_ADDRESS, NEST_LOCAL_INIT, NEST_GLOBAL_INIT,
+    NEST_STRUCTS, NEST_FN_POINTERS, NEST_MACROS, NEST_PP_IF, NEST_LONG_EXPR, NEST_COUNT
+};
+
+static const char *const s_nest_names[NEST_COUNT] = {
+    "parentheses", "unary operators", "casts", "conditional operators", "assignments", "calls", "sizeof",
+    "&& and || conditions", "blocks", "if statements", "statement expressions", "constant expressions",
+    "static initializer addresses", "local initializers", "global initializers", "struct definitions",
+    "function pointer parameters", "macro expansions", "#if expressions", "a long expression",
+};
+
+static char *nested_source(enum NestFamily family, int depth) {
+    Source src = { 0 };
+    put(&src, "int g (int a) { return a; }\n");
+    switch (family) {
+    case NEST_PARENS:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "(", "x", ")"); put(&src, "; }\n"); break;
+    case NEST_UNARY:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "- ", "x", ""); put(&src, "; }\n"); break;
+    case NEST_CASTS:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "(int) ", "x", ""); put(&src, "; }\n"); break;
+    case NEST_TERNARY:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "x ? x : ", "0", ""); put(&src, "; }\n"); break;
+    case NEST_ASSIGN:
+        put(&src, "int f (int x) { int y; return "); nest(&src, depth, "y = ", "x", ""); put(&src, "; }\n"); break;
+    case NEST_CALLS:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "g (", "x", ")"); put(&src, "; }\n"); break;
+    case NEST_SIZEOF:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "sizeof (", "x", ")"); put(&src, "; }\n"); break;
+    case NEST_CONDITION:
+        put(&src, "int f (int x) { if ("); nest(&src, depth, "(", "x && x", ")"); put(&src, ") x++; return x; }\n");
+        break;
+    case NEST_BLOCKS:
+        put(&src, "int f (int x) { "); nest(&src, depth, "{ ", "x++;", " }"); put(&src, " return x; }\n"); break;
+    case NEST_IFS:
+        put(&src, "int f (int x) { "); nest(&src, depth, "if (x) ", "x++;", ""); put(&src, " return x; }\n"); break;
+    case NEST_STMT_EXPR:
+        put(&src, "int f (int x) { return "); nest(&src, depth, "({ ", "x;", " });"); put(&src, " }\n"); break;
+    case NEST_CONST_EXPR:
+        put(&src, "int a["); nest(&src, depth, "(+ ", "1", ")"); put(&src, "];\nint f (int x) { return x; }\n"); break;
+    case NEST_STATIC_ADDRESS:
+        put(&src, "int v;\nint *p = "); nest(&src, depth, "(", "&v", ")"); put(&src, ";\nint f (int x) { return x; }\n");
+        break;
+    case NEST_LOCAL_INIT:
+    case NEST_GLOBAL_INIT:
+        if (depth > 4000) depth = 4000;   /* the typedef limit */
+        put(&src, "typedef int A0[1];\n");
+        for (int i = 1; i <= depth; i++) put(&src, "typedef A%d A%d[1];\n", i - 1, i);
+        if (family == NEST_GLOBAL_INIT) {
+            put(&src, "A%d a = ", depth); nest(&src, depth + 1, "{", "1", "}");
+            put(&src, ";\nint f (int x) { return x; }\n");
+        } else {
+            put(&src, "int f (int x) { A%d a = ", depth); nest(&src, depth + 1, "{", "x", "}");
+            put(&src, "; return x; }\n");
+        }
+        break;
+    case NEST_STRUCTS:
+        for (int i = 0; i < depth; i++) put(&src, "struct S%d { int v; ", i);
+        for (int i = depth - 1; i >= 0; i--) put(&src, "} m%d; ", i);
+        put(&src, "\nint f (int x) { return x; }\n");
+        break;
+    case NEST_FN_POINTERS:
+        put(&src, "void h ("); nest(&src, depth, "void (*) (", "int", ")"); put(&src, ");\nint f (int x) { return x; }\n");
+        break;
+    case NEST_MACROS:
+        put(&src, "#define M0(x) (x)\n");
+        for (int i = 1; i < depth; i++) put(&src, "#define M%d(x) M%d(x)\n", i, i - 1);
+        put(&src, "int f (int x) { return M%d(x); }\n", depth - 1);
+        break;
+    case NEST_PP_IF:
+        put(&src, "#if "); nest(&src, depth, "(", "1", ")"); put(&src, "\nint f (int x) { return x; }\n#endif\n"); break;
+    case NEST_LONG_EXPR:
+        put(&src, "int f (int x) { return x"); repeat(&src, depth < 10000 ? depth * 4 : 10000, " + x * 3"); put(&src, "; }\n"); break;
+    case NEST_COUNT:
+        break;
+    }
+    return src.text;
+}
+
+typedef struct {
+    int depth;
+    int failures;
+} NestRun;
+
+/* The compile gets exactly the stack left on a thread whose stack ends in a
+ * guard page: an unchecked recursion faults instead of passing unnoticed. */
+static void *nest_main(void *arg) {
+    NestRun *run = arg;
+    char marker;
+    for (int family = 0; family < NEST_COUNT; family++) {
+        char *src = nested_source((enum NestFamily)family, run->depth);
         char *error = NULL;
-        CfImageOptions options = { .stack_size = 512 * 1024 };
+        CfImageOptions options = { .stack_size = (size_t)((uintptr_t)&marker - s_nest_stack_low) };
         CfImage *image = cf_image_compile(src, &options, &error);
-        printf("  %zu nested '%s': %s\n", n, shapes[k].open, image ? "accepted" : error);
-        if (!image && (!error || !strstr(error, "nests too deeply"))) *ok = 0;
+        int deep = run->depth > 1000;
+        if (deep) {
+            printf("  %d nested %s: %s\n", run->depth, s_nest_names[family], image ? "accepted" : error);
+            if (!image && (!error || (!strstr(error, "nests too deeply") && !strstr(error, "too deep"))))
+                run->failures++;
+        } else if (!image) {
+            printf("  %d nested %s rejected: %s\n", run->depth, s_nest_names[family], error);
+            run->failures++;
+        }
         cf_image_free(image);
         cf_image_free_error(error);
         free(src);
@@ -1134,17 +1256,37 @@ static void *deep_main(void *arg) {
     return NULL;
 }
 
-/* Deep nesting must fail cleanly on a thread with the stack size it claims. */
-static void test_deep_nesting(void) {
-    pthread_t thread;
+static void run_nesting(int depth, size_t stack_size) {
+    size_t page = page_size();
+    uint8_t *stack = mmap(NULL, stack_size + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(stack != MAP_FAILED);
+    if (stack == MAP_FAILED) return;
+    CHECK(mprotect(stack, page, PROT_NONE) == 0);
+    s_nest_stack_low = (uintptr_t)stack + page;
+    NestRun run = { depth, 0 };
     pthread_attr_t attr;
-    int ok = 1;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 512 * 1024);
-    pthread_create(&thread, &attr, deep_main, &ok);
+    pthread_attr_setstack(&attr, stack + page, stack_size);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, &attr, nest_main, &run) == 0);
     pthread_join(thread, NULL);
     pthread_attr_destroy(&attr);
-    CHECK(ok);
+    munmap(stack, stack_size + page);
+    CHECK_EQ_INT(run.failures, 0);
+}
+
+/* Nesting the stack allows compiles; nesting past it fails cleanly. */
+static void test_deep_nesting(void) {
+    run_nesting(32, 1024 * 1024);
+    run_nesting(20000, 1024 * 1024);
+    run_nesting(8, 256 * 1024);
+    run_nesting(20000, 256 * 1024);
+
+    char *error = NULL;
+    CfImageOptions options = { .stack_size = 64 * 1024 };
+    CHECK(cf_image_compile("int f (void) { return 0; }\n", &options, &error) == NULL);
+    CHECK(error && strstr(error, "stack size too small"));
+    cf_image_free_error(error);
 }
 
 static void test_two_images(void) {

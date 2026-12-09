@@ -169,6 +169,8 @@ static void add_external(const GcUnit *unit, uint32_t source, uint32_t id, bool 
     add_edge(source, vertex);
 }
 
+static CF_SCRATCH(bool, s_extern_seen, MAX_EXTERNS);
+
 static void collect_unit(bool c_initializers) {
     GcUnit *unit = &s_units[s_unit];
     unit->first = (uint32_t)s_vertex_count;
@@ -182,7 +184,8 @@ static void collect_unit(bool c_initializers) {
     s_vertices[unit->unowned].live = true;
 
     bool module = g_cf.target_arch == ARCH_WASM || (g_cf.cli_flags & CLI_VERILOG);
-    bool seen[MAX_EXTERNS] = {0};
+    bool *seen = s_extern_seen;
+    memset(seen, 0, MAX_EXTERNS * sizeof(*seen));
     uint32_t *labels = calloc(g_cf.label_count ? g_cf.label_count : 1, sizeof(*labels));
     if (!labels) cf_die(0, "cannot index labels for function collection");
     for (uint32_t id = 0; id < g_cf.core_count; id++) {
@@ -343,6 +346,7 @@ bool cf_function_gc_init_live(uint32_t offset) {
 const CfScratch cf_scratch_function_gc[] = {
     CF_SCRATCH_ENTRY(s_ranges),
     CF_SCRATCH_ENTRY(s_roots),
+    CF_SCRATCH_ENTRY(s_extern_seen),
     {NULL, 0}
 };
 #endif

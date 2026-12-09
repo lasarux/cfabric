@@ -3213,8 +3213,14 @@ static void refine_integer_test(IntRangeState *state, uint16_t slot, uint8_t cc,
 /* Preserve the current path's slot ranges through branches with a single
  * forward predecessor. At joins and loop headers, start with unknown slots.
  * A read that predates a join or a write cannot use the slot's current range. */
+static CF_NOINLINE void contract_ranges(const IPCore *core);
+
 static void pass_contract_ranges(const IPCore *core) {
     if (!core->has_contract_checks || core->label_addresses || core->has_tail_call || cf_ptr_size() != 8) return;
+    contract_ranges(core);
+}
+
+static CF_NOINLINE void contract_ranges(const IPCore *core) {
     uint32_t start = core->start_node, end = core->end_node;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];

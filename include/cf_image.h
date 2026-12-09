@@ -85,9 +85,15 @@ typedef struct {
      * system page size.  0 selects 16384. */
     size_t               page_size;
 
-    /* Bytes of stack the calling thread has left for cf_image_compile(), at
-     * least 256 KiB; 0 selects 512 KiB.  Source that nests too deeply for it
-     * is rejected with an error instead of overflowing the stack. */
+    /* Bytes of stack available to cf_image_compile(): the distance from the
+     * stack pointer at the call down to the lowest usable address of the
+     * calling thread's stack, above any guard page.  An embedder that knows
+     * its thread's stack bounds passes what is left of it.  At least 160 KiB;
+     * 0 selects 512 KiB.  The compiler keeps 128 KiB of it for work that does
+     * not recurse, and rejects source whose nesting would need more than the
+     * rest, with "source nests too deeply", instead of overflowing the stack.
+     * Nesting costs roughly 1-3 KiB of stack per level in optimized builds
+     * and several times that in unoptimized ones. */
     size_t               stack_size;
 
     /* CfImageCompileFlags. */
