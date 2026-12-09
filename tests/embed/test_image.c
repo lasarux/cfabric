@@ -566,6 +566,7 @@ static const char s_shapes_image[] =
     "#define SELF img_\n"
     "#define OTHER host_\n"
     "#define ABI_SHAPES_DECLARE_OTHER\n"
+    "#define ABI_SHAPES_VA_IN_IMAGE\n"
     "#include \"abi_shapes.h\"\n";
 
 static Mapped s_shapes;
@@ -612,7 +613,10 @@ static int load_shapes(const char *source) {
             check(0, "image defines the " #T " functions", __LINE__); \
             break; \
         } \
+        long long (*self_va)(int) = SYM(m, long long (*)(int), "img_self_va_" #T); \
+        check(self_va != NULL && from_symbols.va != NULL, #T ": image defines va", __LINE__); \
         for (int seed = 1; seed < 40; seed += 19) { \
+            if (self_va) check(self_va(seed) == host_self_va_##T(seed), #T ": image va_arg", __LINE__); \
             long long all = host_drive_##T(seed), part = host_drive_ptr_##T(seed, &no_va); \
             check(drive(seed) == all, #T ": image calls host", __LINE__); \
             check(drive_ptr(seed, &host_ops_##T) == all, #T ": image calls host pointers", __LINE__); \
@@ -624,6 +628,22 @@ static int load_shapes(const char *source) {
                   #T ": image calls own table", __LINE__); \
         } \
     } while (0);
+
+/* Gum's cmodule_should_support_varargs, reduced: a static variadic
+ * function that only its own image calls, with struct variadic arguments. */
+static const char s_static_va[] =
+    "#include <stdarg.h>\n"
+    "struct m { unsigned long long a, b; };\n"
+    "struct l { unsigned long long a, b; unsigned char c; };\n"
+    "static long long special(const char *f, ...) {\n"
+    "    va_list ap; long long h = 0; va_start(ap, f);\n"
+    "    for (; *f; f++) {\n"
+    "        if (*f == 's') { h = h * 1000 + (unsigned char)va_arg(ap, int); }\n"
+    "        else if (*f == 'l') { struct l v = va_arg(ap, struct l); h = h * 1000000 + v.a * 10000 + v.b * 100 + v.c; }\n"
+    "        else { struct m v = va_arg(ap, struct m); h = h * 10000 + v.a * 100 + v.b; }\n"
+    "    }\n"
+    "    va_end(ap); return h; }\n"
+    "long long say(void) { struct m m = { 1, 2 }; struct l l = { 3, 4, 5 }; return special(\"slsm\", 42, l, 24, m); }\n";
 
 static void expect_rejected(const char *source, const char *message) {
     char *error = NULL;
@@ -642,6 +662,17 @@ static void test_shapes(void) {
     ABI_SHAPES(CHECK_SHAPE)
     unload(&s_shapes);
 
+    Mapped m;
+    if (load(s_static_va, &m) == 0) {
+        CHECK_EQ_INT(SYM(&m, long long (*)(void), "say")(), 420304050240102LL);
+        unload(&m);
+    } else {
+        CHECK(!"static variadic image loads");
+    }
+    expect_rejected("struct s { int a; };\n"
+                    "static int vs(struct s x, ...) { return x.a; }\n"
+                    "int g(void) { struct s v = { 1 }; return vs(v, v); }\n",
+                    "are not supported");
     expect_rejected("struct s { int a; };\n"
                     "int vf(struct s x, ...) { return x.a; }\n",
                     "cannot be called from outside the image");

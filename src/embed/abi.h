@@ -54,22 +54,23 @@ uint32_t cf_abi_emit_entry_adapter(CfAbiEmitter *e, const CfAbiSig *sig, uint32_
  * through a synthetic extern, whose id this returns. */
 uint32_t cf_embed_abi_call(uint32_t index, CfAbiSig *sig, uint8_t *target_kind, uint32_t *target);
 
-/* va_arg (ap, T) for an aggregate T: how the bytes of T are found. */
+/* va_arg (ap, T) for an aggregate T: where the bytes of T are. */
 typedef struct {
     uint8_t  kind;            /* CF_ABI_VA_* */
-    uint8_t  count;           /* register pieces (GPR then FPR for SysV) */
-    uint8_t  gprs, fprs;      /* registers consumed when passed in registers */
-    uint8_t  piece_fpr[4];    /* per piece: 1 if from the FP/SIMD save area */
+    uint8_t  count;           /* register pieces */
+    uint8_t  gprs, fprs;      /* registers the pieces take */
+    uint8_t  piece_fpr[4];    /* per piece: 1 if in the FP/SIMD save area */
     uint8_t  piece_size[4];
+    uint8_t  piece_off[4];    /* per piece: offset within T */
     uint32_t size;            /* bytes of T */
     uint32_t stack_size;      /* bytes taken from the stack area */
     uint32_t stack_align;
 } CfAbiVaLayout;
 
 enum {
-    CF_ABI_VA_STACK,          /* bytes on the stack area (or Darwin slots) */
+    CF_ABI_VA_STACK,          /* the bytes, in the stack area */
     CF_ABI_VA_REF,            /* a pointer to the bytes, in an integer slot */
-    CF_ABI_VA_REGS,           /* register pieces, or the stack if they do not fit */
+    CF_ABI_VA_REGS,           /* register pieces, or the stack area if they do not all fit */
 };
 
 void cf_abi_va_layout(CType type, CfAbiVaLayout *layout);

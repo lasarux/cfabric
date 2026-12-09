@@ -2176,6 +2176,9 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
         expect_tok(TOK_COMMA, "',' before the va_arg type");
         CType type = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' after va_arg");
+#ifdef CF_EMBED
+        if (cf_abi_is_aggregate(type)) return embed_va_arg_aggregate(list, type, line);
+#endif
         if (type.is_array || ty_is_struct(type) || (!type.ptr_depth && type.base == TY_VOID))
             cf_die((int)line, "va_arg requires a scalar type");
         uint16_t next;
@@ -2618,8 +2621,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         }
 #ifdef CF_EMBED
         if (cal->is_variadic && embed_abi_wanted(cal->ret_type, ptys, nargs))
-            return embed_abi_call(CF_ABI_TARGET_CORE, (uint32_t)cid, WIRE_NONE, cal->ret_type, ptys, coerced, nargs,
-                                  cal->num_params, line);
+            return embed_abi_variadic_core_call((uint32_t)cid, ptys, coerced, nargs, line);
 #endif
         uint16_t quad = quad_result_slot(cal->ret_type);
         uint8_t int_idx = 0, fp_idx = 0;

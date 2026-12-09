@@ -392,6 +392,62 @@ static void assign(const CfAbiSig *sig, bool scalarize, bool hidden_target, Assi
     else assign_x64(s_vals, count, ret, a);
 }
 
+/* ---- va_arg ------------------------------------------------------------------------ */
+
+void cf_abi_va_layout(CType t, CfAbiVaLayout *l) {
+    memset(l, 0, sizeof(*l));
+    l->size = cf_type_size(t);
+    l->stack_size = align_to(l->size, 8);
+    l->stack_align = cf_type_align(t) > 8 ? 16u : 8u;
+    uint32_t n, es;
+    if (g_cf.target_arch == ARCH_ARM64) {
+        bool hfa = arm_hfa(t, &n, &es);
+        if (l->size > 16 && !hfa) {
+            l->kind = CF_ABI_VA_REF;
+            l->stack_size = 8;
+            l->stack_align = 8;
+            return;
+        }
+        if (CF_ABI_DARWIN) {
+            l->kind = CF_ABI_VA_STACK;
+            l->stack_align = 8;
+            return;
+        }
+        l->kind = CF_ABI_VA_REGS;
+        if (hfa) {
+            l->count = (uint8_t)n;
+            l->fprs = (uint8_t)n;
+            for (uint32_t k = 0; k < n; k++) {
+                l->piece_fpr[k] = 1;
+                l->piece_size[k] = (uint8_t)es;
+                l->piece_off[k] = (uint8_t)(k * es);
+            }
+        } else {
+            l->count = (uint8_t)((l->size + 7u) / 8u);
+            l->gprs = l->count;
+            for (uint32_t k = 0; k < l->count; k++) {
+                l->piece_size[k] = (uint8_t)(l->size - 8u * k < 8u ? l->size - 8u * k : 8u);
+                l->piece_off[k] = (uint8_t)(8u * k);
+            }
+        }
+        return;
+    }
+    uint8_t cls[2];
+    if (!sysv_classify(t, cls, &n)) {
+        l->kind = CF_ABI_VA_STACK;
+        return;
+    }
+    l->kind = CF_ABI_VA_REGS;
+    l->count = (uint8_t)n;
+    for (uint32_t k = 0; k < n; k++) {
+        l->piece_fpr[k] = cls[k] == CLS_SSE;
+        if (cls[k] == CLS_SSE) l->fprs++;
+        else l->gprs++;
+        l->piece_size[k] = (uint8_t)(l->size - 8u * k < 8u ? l->size - 8u * k : 8u);
+        l->piece_off[k] = (uint8_t)(8u * k);
+    }
+}
+
 /* ---- Machine code ------------------------------------------------------------------- */
 
 static bool s_arm64;

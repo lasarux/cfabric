@@ -172,7 +172,14 @@ ABI_SHAPES(ABI_OPS)
     }
 
 #ifdef ABI_SHAPES_VA_IN_IMAGE
-#define ABI_VA_DEFINITION(K, T) long long ABI_SELF(va_##T)(int n, ...) ABI_VA_BODY(K, T)
+#define ABI_VA_DEFINITION(K, T) \
+    long long ABI_SELF(va_##T)(int n, ...) ABI_VA_BODY(K, T) \
+    long long ABI_SELF(self_va_##T)(int seed) { \
+        K T v = ABI_SELF(make_##T)(seed); \
+        K T w = ABI_SELF(make_##T)(seed + 100); \
+        long long h = ABI_SELF(va_##T)(2, v, 7, 2.5f, w, -1); \
+        return h * 31 + ABI_SELF(va_##T)(1, w, 1, -3.5); \
+    }
 #define ABI_VA_POINTER(T) ABI_SELF(va_##T)
 #else
 #define ABI_VA_DEFINITION(K, T)
