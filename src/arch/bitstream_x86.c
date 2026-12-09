@@ -81,6 +81,12 @@ static inline void eb(uint8_t b) {
     g_cf.jit_buf[s_off++] = b;
 }
 
+static inline void e16(uint16_t v) {
+    if (s_off + 2 > s_end) cf_die(0, "IA-32 JIT buffer overflow");
+    memcpy(g_cf.jit_buf + s_off, &v, 2);
+    s_off += 2;
+}
+
 static inline void e32(uint32_t v) {
     if (s_off + 4 > s_end) cf_die(0, "IA-32 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &v, 4);
@@ -194,8 +200,10 @@ static void mov_fix32(uint8_t rd, uint32_t kind, uint32_t target_id) {
 }
 
 /* --- Frame slots ------------------------------------------------------------ */
+/* Extra Flip-Flop slots are 8 bytes apart: a spilled double needs a full
+ * 8-byte home and the integer slots simply waste the upper half. */
 static int32_t extra_disp(uint32_t slot) {
-    return -(int32_t)(s_extra_base + slot * 4u);
+    return -(int32_t)(s_extra_base + slot * 8u);
 }
 static int32_t spill_disp(uint32_t slot) {
     return -(int32_t)(s_spill_base + slot * 4u);
@@ -265,7 +273,7 @@ static void patch_short(uint32_t at) {
 /* --- Prologue / epilogue ---------------------------------------------------- */
 static void emit_prologue(IPCore *core) {
     /* [ebp-4..-12] hold ebx/esi/edi, so frame slots start below them. */
-    uint32_t raw = 16u + (uint32_t)core->num_extra_flops * 4u +
+    uint32_t raw = 16u + (uint32_t)core->num_extra_flops * 8u +
                    (uint32_t)core->num_spills * 4u + core->local_mem_bytes;
     /* After `push ebp` esp is 8 mod 16.  A frame of 8 mod 16 bytes leaves
      * esp 16-byte aligned in the body, which is what call sites need. */
@@ -280,7 +288,7 @@ static void emit_prologue(IPCore *core) {
     mov_mr(X_EBP, -1, 0, -12, X_EDI);
 
     s_extra_base = 16u;
-    s_spill_base = s_extra_base + (uint32_t)core->num_extra_flops * 4u;
+    s_spill_base = s_extra_base + (uint32_t)core->num_extra_flops * 8u;
     s_local_base = s_spill_base + (uint32_t)core->num_spills * 4u;
     s_local_top  = s_local_base + core->local_mem_bytes;
 
@@ -330,6 +338,36 @@ static void byte_store(int base, int index, int scale, int32_t disp, uint8_t val
     }
 }
 
+/* --- x87 floating point -----------------------------------------------------
+ * Every FP value is spilled by PnR, so operands are memory operands and each
+ * operation is a short x87 sequence: load, compute, store.  The x87 stack is
+ * never relied on across IR nodes.
+ */
+static int32_t fp_disp(const Node *m) {
+    if (m->reg == REG_SPILLED) return extra_disp(m->next);
+    cf_die(0, "IA-32: floating-point value is not in a spill slot (reg=%u)", m->reg);
+    return 0;
+}
+
+static int32_t dst_fp_disp(const Node *n) {
+    if (n->reg == REG_SPILLED) return extra_disp(n->next);
+    if (n->reg == REG_NONE) return INT32_MIN;
+    cf_die(0, "IA-32: floating-point result is not in a spill slot (reg=%u)", n->reg);
+    return INT32_MIN;
+}
+
+static bool node_f32(const Node *n) { return (n->flags & FLAG_F32) != 0; }
+
+static void x87_mem(uint8_t opcode, uint8_t reg, int32_t disp) {
+    eb(opcode); modrm_mem(reg, X_EBP, -1, 0, disp);
+}
+static void fp_load(int32_t disp, bool f32)  { x87_mem(f32 ? 0xD9 : 0xDD, 0, disp); } /* fld  */
+static void fp_store(int32_t disp, bool f32) { x87_mem(f32 ? 0xD9 : 0xDD, 3, disp); } /* fstp */
+static void fp_arith(uint8_t sub, int32_t disp, bool f32) {
+    /* sub: 0 add, 1 mul, 4 sub, 6 div */
+    eb(f32 ? 0xD8 : 0xDC); modrm_mem(sub, X_EBP, -1, 0, disp);
+}
+
 /* Load `kind` from [base + index*scale + disp] into `dst`. */
 static void emit_load_mem(uint32_t dst, uint8_t kind, uint16_t base_w,
                           uint16_t index_w, uint8_t scale, int32_t disp) {
@@ -376,6 +414,20 @@ static void emit_store_mem(uint8_t kind, uint16_t value_w, uint16_t base_w,
     }
 }
 
+/* Opcodes whose FLAG_FLOAT form this backend lowers. */
+static bool x86_handles_fp(uint8_t op) {
+    switch (op) {
+    case OP_CONST: case OP_FFLOP_RD: case OP_FFLOP_WR: case OP_RET:
+    case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV:
+    case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FCMP:
+    case OP_ITOF: case OP_UTOF: case OP_FTOI: case OP_FTOU:
+    case OP_F32_TO_F64: case OP_F64_TO_F32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* --- Per-core emission ------------------------------------------------------ */
 static void emit_core_code(IPCore *core) {
     emit_prologue(core);
@@ -385,16 +437,25 @@ static void emit_core_code(IPCore *core) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
         uint8_t op = n->op;
-        if ((n->flags & FLAG_FLOAT) && op != OP_ARG)
-            cf_die(0, "IA-32: floating point is not implemented yet (core=%s node=%u op=%s flags=%02x reg=%u aux=%u slot_fp=%u slot_f32=%u)",
-                   core->name, i, cf_op_name(op), n->flags, n->reg, n->aux,
-                   op == OP_FFLOP_RD || op == OP_FFLOP_WR ? core->slots[n->imm].is_fp : 0u,
-                   op == OP_FFLOP_RD || op == OP_FFLOP_WR ? core->slots[n->imm].is_f32 : 0u);
+        if ((n->flags & FLAG_FLOAT) && op != OP_ARG && !x86_handles_fp(op))
+            cf_die(0, "IA-32: floating point op %s is not implemented yet (core=%s node=%u)",
+                   cf_op_name(op), core->name, i);
 
         switch (op) {
         case OP_NOP: break;
 
         case OP_CONST: {
+            if (n->flags & FLAG_FLOAT) {
+                int32_t d = fp_disp(n);
+                uint64_t bits = (uint64_t)g_cf.consts[n->imm];
+                if (node_f32(n)) {
+                    eb(0xC7); modrm_mem(0, X_EBP, -1, 0, d); e32((uint32_t)bits);
+                } else {
+                    eb(0xC7); modrm_mem(0, X_EBP, -1, 0, d);     e32((uint32_t)bits);
+                    eb(0xC7); modrm_mem(0, X_EBP, -1, 0, d + 4); e32((uint32_t)(bits >> 32));
+                }
+                break;
+            }
             uint32_t rd = dst_int_reg(n, X_EAX);
             mov_ri((uint8_t)rd, (uint32_t)g_cf.consts[n->imm]);
             store_int_dst(n, rd);
@@ -579,8 +640,130 @@ static void emit_core_code(IPCore *core) {
             break;
         }
 
+
+        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: {
+            bool f32 = node_f32(n);
+            uint8_t sub = op == OP_FADD ? 0 : op == OP_FMUL ? 1 : op == OP_FSUB ? 4 : 6;
+            fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
+            fp_arith(sub, fp_disp(&g_cf.nodes[n->in1]), f32);
+            int32_t dd = dst_fp_disp(n);
+            if (dd != INT32_MIN) fp_store(dd, f32);
+            break;
+        }
+        case OP_FNEG: case OP_FABS: case OP_FSQRT: {
+            bool f32 = node_f32(n);
+            fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
+            eb(0xD9);
+            eb(op == OP_FNEG ? 0xE0 : op == OP_FABS ? 0xE1 : 0xFA);
+            int32_t dd = dst_fp_disp(n);
+            if (dd != INT32_MIN) fp_store(dd, f32);
+            break;
+        }
+        case OP_FCMP: {
+            bool f32 = node_f32(n);
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            push_r(X_EAX);
+            fp_load(fp_disp(&g_cf.nodes[n->in0]), f32);
+            x87_mem(f32 ? 0xD8 : 0xDC, 3, fp_disp(&g_cf.nodes[n->in1])); /* fcomp */
+            eb(0xDF); eb(0xE0); /* fnstsw ax */
+            eb(0x9E);           /* sahf */
+            switch (n->aux) {
+            case CC_EQ:
+                eb(0x0F); eb(0x94); modrm_rr(0, X_ECX); /* sete cl */
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX); /* setnp dl */
+                eb(0x20); modrm_rr(X_EDX, X_ECX);       /* and cl, dl */
+                break;
+            case CC_NE:
+                eb(0x0F); eb(0x95); modrm_rr(0, X_ECX); /* setne cl */
+                eb(0x0F); eb(0x9A); modrm_rr(0, X_EDX); /* setp dl */
+                eb(0x08); modrm_rr(X_EDX, X_ECX);       /* or cl, dl */
+                break;
+            case CC_LT:
+                eb(0x0F); eb(0x92); modrm_rr(0, X_ECX); /* setb cl */
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX); /* setnp dl */
+                eb(0x20); modrm_rr(X_EDX, X_ECX);
+                break;
+            case CC_LE:
+                eb(0x0F); eb(0x96); modrm_rr(0, X_ECX); /* setbe cl */
+                eb(0x0F); eb(0x9B); modrm_rr(0, X_EDX); /* setnp dl */
+                eb(0x20); modrm_rr(X_EDX, X_ECX);
+                break;
+            case CC_GT:
+                eb(0x0F); eb(0x97); modrm_rr(0, X_ECX); /* seta cl */
+                break;
+            case CC_GE:
+                eb(0x0F); eb(0x93); modrm_rr(0, X_ECX); /* setae cl */
+                break;
+            default: cf_die(0, "IA-32: bad FP condition %u", n->aux);
+            }
+            eb(0x0F); eb(0xB6); modrm_rr((uint8_t)rd, X_ECX); /* movzx rd, cl */
+            pop_r(X_EAX);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_F32_TO_F64: case OP_F64_TO_F32: {
+            int32_t src = fp_disp(&g_cf.nodes[n->in0]);
+            int32_t dst = dst_fp_disp(n);
+            bool to_f32 = op == OP_F64_TO_F32;
+            if (dst == INT32_MIN) { x87_mem(to_f32 ? 0xDD : 0xD9, 0, src); eb(0xDD); eb(0xD8); break; }
+            x87_mem(to_f32 ? 0xDD : 0xD9, 0, src); /* fld */
+            x87_mem(to_f32 ? 0xD9 : 0xDD, 3, dst); /* fstp */
+            break;
+        }
+        case OP_ITOF: case OP_UTOF: {
+            bool f32 = node_f32(n);
+            uint32_t r = load_int_op(n->in0, X_EAX);
+            if (op == OP_ITOF) {
+                push_r((uint8_t)r);
+                eb(0xDB); modrm_mem(0, X_ESP, -1, 0, 0); /* fild dword [esp] */
+                eb(0x83); eb(0xC4); eb(4);
+            } else {
+                eb(0x6A); eb(0);                          /* push 0 (high word) */
+                push_r((uint8_t)r);
+                eb(0xDF); modrm_mem(5, X_ESP, -1, 0, 0);  /* fild qword [esp] */
+                eb(0x83); eb(0xC4); eb(8);
+            }
+            int32_t dd = dst_fp_disp(n);
+            if (dd != INT32_MIN) fp_store(dd, f32);
+            else { eb(0xDD); eb(0xD8); }                  /* fstp st(0) */
+            break;
+        }
+        case OP_FTOI: case OP_FTOU: {
+            /* C casts truncate; x87 rounds by default, so switch the control
+             * word to round-toward-zero around the store. */
+            bool f32 = node_f32(n);
+            int32_t src = fp_disp(&g_cf.nodes[n->in0]);
+            push_r(X_EAX);
+            eb(0x83); eb(0xEC); eb(12);                       /* sub esp, 12 */
+            eb(0xD9); modrm_mem(7, X_ESP, -1, 0, 4);          /* fnstcw [esp+4] */
+            eb(0x66); eb(0x8B); modrm_mem(0, X_ESP, -1, 0, 4);/* mov ax, [esp+4] */
+            eb(0x66); eb(0x0D); e16(0x0C00);                  /* or ax, 0x0C00 */
+            eb(0x66); eb(0x89); modrm_mem(0, X_ESP, -1, 0, 0);/* mov [esp], ax */
+            eb(0xD9); modrm_mem(5, X_ESP, -1, 0, 0);          /* fldcw [esp] */
+            x87_mem(f32 ? 0xD9 : 0xDD, 0, src);               /* fld */
+            if (op == OP_FTOI) { eb(0xDB); modrm_mem(3, X_ESP, -1, 0, 8); } /* fistp dword */
+            else               { eb(0xDF); modrm_mem(7, X_ESP, -1, 0, 8); } /* fistp qword */
+            eb(0xD9); modrm_mem(5, X_ESP, -1, 0, 4);          /* fldcw [esp+4] */
+            eb(0x8B); modrm_mem(X_ECX, X_ESP, -1, 0, 8);      /* mov ecx, [esp+8] */
+            eb(0x83); eb(0xC4); eb(12);                       /* add esp, 12 */
+            pop_r(X_EAX);
+            store_int_dst(n, X_ECX);
+            break;
+        }
+
         case OP_FFLOP_RD: {
             int slot = n->imm;
+            if (n->flags & FLAG_FLOAT) {
+                int32_t src = extra_disp(core->slots[slot].spill_idx);
+                int32_t dst = dst_fp_disp(n);
+                if (dst != INT32_MIN) {
+                    mov_rm(X_EAX, X_EBP, -1, 0, src);
+                    mov_mr(X_EBP, -1, 0, dst, X_EAX);
+                    mov_rm(X_EAX, X_EBP, -1, 0, src + 4);
+                    mov_mr(X_EBP, -1, 0, dst + 4, X_EAX);
+                }
+                break;
+            }
             uint32_t rd = dst_int_reg(n, X_EAX);
             uint8_t phys = core->slots[slot].phys;
             if (!(n->flags & FLAG_PINNED)) {
@@ -595,6 +778,15 @@ static void emit_core_code(IPCore *core) {
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
+            if (n->flags & FLAG_FLOAT) {
+                int32_t src = fp_disp(&g_cf.nodes[n->in0]);
+                int32_t dst = extra_disp(core->slots[slot].spill_idx);
+                mov_rm(X_EAX, X_EBP, -1, 0, src);
+                mov_mr(X_EBP, -1, 0, dst, X_EAX);
+                mov_rm(X_EAX, X_EBP, -1, 0, src + 4);
+                mov_mr(X_EBP, -1, 0, dst + 4, X_EAX);
+                break;
+            }
             uint32_t rs = load_int_op(n->in0, X_EAX);
             uint8_t phys = core->slots[slot].phys;
             if (is_gpr(phys)) {
@@ -711,8 +903,12 @@ static void emit_core_code(IPCore *core) {
 
         case OP_RET:
             if (n->in0 != WIRE_NONE) {
-                uint32_t r = load_int_op(n->in0, X_EAX);
-                if (r != X_EAX) mov_rr(X_EAX, (uint8_t)r);
+                if (n->flags & FLAG_FLOAT) {
+                    fp_load(fp_disp(&g_cf.nodes[n->in0]), node_f32(n));
+                } else {
+                    uint32_t r = load_int_op(n->in0, X_EAX);
+                    if (r != X_EAX) mov_rr(X_EAX, (uint8_t)r);
+                }
             }
             emit_epilogue();
             break;
@@ -860,9 +1056,15 @@ static void emit_core_code(IPCore *core) {
             break;
         }
 
-        case OP_VA_BASE:
-            cf_die(0, "IA-32: va_list is not implemented yet");
+        case OP_VA_BASE: {
+            if (n->aux != VA_STACK)
+                cf_die(0, "IA-32: only the stack va_list area is supported");
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            /* First variadic argument: right after the named ones. */
+            eb(0x8D); modrm_mem((uint8_t)rd, X_EBP, -1, 0, 8 + n->imm);
+            store_int_dst(n, rd);
             break;
+        }
         case OP_X87:
             cf_die(0, "IA-32: x87 lowering is not implemented yet");
             break;

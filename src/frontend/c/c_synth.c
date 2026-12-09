@@ -2358,8 +2358,9 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     bool start = cf_str_eq(name, CF_STR_LIT("va_start"));
     if (start && (!s_cur_core || !s_cur_core->is_variadic))
         cf_die((int)line, "va_start used in a non-variadic function");
-    if (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64)
-        cf_die((int)line, "variadic definitions and va_list operations require ARM64 or x86-64");
+    if (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
+        g_cf.target_arch != ARCH_X86)
+        cf_die((int)line, "variadic definitions and va_list operations require ARM64, x86-64 or IA-32");
 
     LVal list = synth_operand_lvalue();
     if (list.kind == LV_NONE || !is_va_list(list.type))

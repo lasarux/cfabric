@@ -216,6 +216,40 @@ def test_bare_metal_x86():
             return sum & 0x7f;
         }
         """, 100),
+        ("""
+        int kmain(void) {
+            double a = 1.5, b = 2.25;
+            double c = a * b + 1.0;
+            return (int)(c * 8.0);
+        }
+        """, 35),
+        ("""
+        int kmain(void) {
+            double a = 3.5, b = 2.0;
+            int r = 0;
+            if (a > b) r += 1;
+            if (a < b) r += 2;
+            if (a == 3.5) r += 4;
+            if (a != b) r += 8;
+            float f = 1.25f;
+            double d = f;
+            r += (int)(d * 8.0);
+            r += (int)(10.0 / 4.0);
+            return r;
+        }
+        """, 25),
+        ("""
+        typedef __builtin_va_list va_list;
+        int sum(int n, ...) {
+            va_list ap;
+            va_start(ap, n);
+            int s = 0;
+            for (int i = 0; i < n; i++) s += va_arg(ap, int);
+            va_end(ap);
+            return s;
+        }
+        int kmain(void) { return sum(3, 10, 20, 12); }
+        """, 42),
     )
     qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:
