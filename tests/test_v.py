@@ -58,6 +58,11 @@ fn main() {
     overridden = run(CFABRIC, "--lang=v", "-Dtimeout=0x10", "-Dlabel=two words", "-Dtrace=true", "-e", source)
     assert overridden.stdout == "16\ntwo words\ntrue\n"
 
+    required = "struct Box { value int @[required] }\nstruct Outer { box Box }\n"
+    run(CFABRIC, "--lang=v", "-e", required + "fn main() { assert Box{value: 42}.value == 42 }")
+    failed = run(CFABRIC, "--lang=v", "-e", required + "fn main() { _ = Outer{} }", check=False)
+    assert failed.returncode == 1 and "field 'Box.value' must be initialized" in failed.stderr, failed
+
     attrs = "@[inline; unsafe; manualfree]\nfn value() int { return 42 }\n"
     unsafe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert value() == 42 }")
     assert "warning: V: call to 'value' requires an unsafe block" in unsafe_call.stderr, unsafe_call

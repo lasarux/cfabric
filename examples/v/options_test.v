@@ -4,7 +4,7 @@ struct WalkEntry {
 
 struct CloseState {
 mut:
-	failure IError = none
+	failure IError = none @[json: '-']
 }
 
 const error_code_not_set = int(-1)

@@ -103,8 +103,11 @@ elements that are structs use their native layout and can be indexed, sliced,
 and iterated over. Struct update literals can copy a base with `...base`
 and override named fields. A struct-valued field can use a typed struct literal
 as its default. The literal is evaluated in the declaring module whenever
-construction omits the field. Arrays can be passed to functions and stored in local
-structs. Array slices borrow the original elements. Local array literals
+construction omits the field. Struct literals enforce `@[required]` fields,
+including those in implicitly constructed nested structs. JSON field
+annotations can appear without affecting native layout.
+Arrays can be passed to functions and stored in local structs. Array slices
+borrow the original elements. Local array literals
 use the creating frame for storage. Returning an array or an array-bearing
 value copies the active data into storage owned by the caller. The caller
 releases that storage at function exit after its defers. This also applies

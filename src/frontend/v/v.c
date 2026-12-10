@@ -183,7 +183,7 @@ typedef struct {
     uint32_t offset;
     VType type;
     uint16_t default_expression;
-    bool public, mutable, embedded, inline_array;
+    bool public, mutable, embedded, inline_array, required;
     bool has_default;
     VScalar initial;
 } VField;
@@ -2056,6 +2056,27 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
     return value;
 }
 
+static void check_required_fields(VParser *p, VType type, const bool *initialized, int at) {
+    if (array_type(type)) {
+        const VArrayType *array = array_of(type);
+        if (array->length) check_required_fields(p, array->element, NULL, at);
+        return;
+    }
+    if (!record_type(type) || option_type(type)) return;
+    const VRecord *record = record_of(type);
+    if (record->is_union) return;
+    enter(p);
+    uint8_t count = record->is_sum ? 1 : record->field_count;
+    for (uint8_t i = 0; i < count; i++) {
+        if (initialized && initialized[i]) continue;
+        const VField *field = &record->fields[i];
+        if (field->required)
+            cf_die(at, "V: field '%s.%.*s' must be initialized", record->name, CF_STR_FMT(field->name));
+        if (!field->default_expression) check_required_fields(p, field->type, NULL, at);
+    }
+    p->depth--;
+}
+
 static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized) {
     for (uint8_t i = 0; i < record->field_count; i++) {
         if (initialized && initialized[i]) continue;
@@ -2157,7 +2178,10 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (record->is_union) return value;
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
-    if (!spread) initialize_fields(p, record, value, initialized);
+    if (!spread) {
+        check_required_fields(p, value.type, initialized, opening_line);
+        initialize_fields(p, record, value, initialized);
+    }
     return value;
 }
 
@@ -5064,6 +5088,7 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
         cf_die(at, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     expect(p, '{', "'{' in constant struct literal");
     VStaticValue fields[V_MAX_FIELDS] = {0};
+    bool initialized[V_MAX_FIELDS] = {0};
     bool named = kind(p) == V_NAME && peek(p) == ':';
     uint8_t position = 0;
     enter(p);
@@ -5080,7 +5105,8 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
         }
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, field_at);
-        if (fields[index].type) cf_die(field_at, "V: duplicate field in '%s' literal", record->name);
+        if (initialized[index]) cf_die(field_at, "V: duplicate field in '%s' literal", record->name);
+        initialized[index] = true;
         VType expected = p->expected_enum;
         p->expected_enum = enum_type(field->type) ? field->type : VT_VOID;
         fields[index] = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
@@ -5091,6 +5117,7 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
     p->depth--;
     if (position && position != record->field_count)
         cf_die(at, "V: positional '%s' literal requires all fields", record->name);
+    check_required_fields(p, type, initialized, at);
     size_t base = static_array_items.count;
     if (record->field_count) collect_static_items(fields, record->field_count, at);
     uint32_t first = finish_static_items(base, true, at);
@@ -5892,6 +5919,24 @@ static void layout_interface(VParser *p, VRecord *record) {
     }
 }
 
+static void parse_field_attributes(VParser *p, VField *field) {
+    while (take(p, '@')) {
+        expect(p, '[', "'[' in field attribute");
+        do {
+            VToken attr = expect(p, V_NAME, "a field attribute name");
+            if (cf_str_eq(attr.text, CF_STR_LIT("required"))) {
+                field->required = true;
+            } else if (cf_str_eq(attr.text, CF_STR_LIT("json"))) {
+                expect(p, ':', "':' after json field attribute");
+                expect(p, V_STRING, "a JSON field name");
+            } else {
+                cf_die(attr.line, "V: unsupported field attribute '%.*s'", CF_STR_FMT(attr.text));
+            }
+        } while (take(p, ';') && kind(p) != ']');
+        expect(p, ']', "']' after field attributes");
+    }
+}
+
 static void layout_fields(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
@@ -5977,6 +6022,7 @@ static void layout_fields(VParser *p, VRecord *record) {
                 register_field_default(p, member);
             }
         }
+        parse_field_attributes(p, member);
         size += (uint32_t)offset;
         if (size > record->size) record->size = size;
         record->alignment = record_alignment;
