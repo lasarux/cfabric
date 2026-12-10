@@ -46,6 +46,7 @@ static CfLanguage input_language(const char *path) {
 #define CF_HOSTED_POSIX 1
 #include <limits.h>
 #include <spawn.h>
+#include <sys/wait.h>
 
 extern char **environ;
 #endif
@@ -747,6 +748,11 @@ static int link_hosted(char *const base[], const char *dir) {
     if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
+    size_t artifacts = 0;
+    char *const *v_inputs = NULL;
+#if CF_FRONTEND_V
+    v_inputs = v_link_artifacts(&artifacts);
+#endif
     char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
 #if CF_FRONTEND_TS
     if ((g_cf.required_libraries & CF_RUNTIME_TS) &&
@@ -758,12 +764,17 @@ static int link_hosted(char *const base[], const char *dir) {
     (void)dir;
 #endif
     unsigned roots = native_root_count();
-    if (!count && !roots && !ts_archive[0]) return run_cc(base, "link executable");
+    if (!count && !roots && !artifacts && !ts_archive[0]) return run_cc(base, "link executable");
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + count + roots + 2, sizeof(*args));
+    char **args = calloc(argc + artifacts + count + roots + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
-    memcpy(args, base, argc * sizeof(*args));
+    size_t first_lib = 0;
+    while (first_lib < argc && strcmp(base[first_lib], "-lm")) first_lib++;
+    memcpy(args, base, first_lib * sizeof(*args));
+    if (artifacts) memcpy(args + first_lib, v_inputs, artifacts * sizeof(*args));
+    memcpy(args + first_lib + artifacts, base + first_lib, (argc - first_lib) * sizeof(*args));
+    argc += artifacts;
     native_root_flags(args + argc, roots);
     if (count) memcpy(args + argc + roots, libs, count * sizeof(*args));
     if (ts_archive[0]) args[argc + roots + count] = ts_archive;
@@ -926,6 +937,43 @@ static int write_hosted(const char *input, const char *output, bool object,
     rmdir(temp_dir);
     return rc;
 }
+
+#if CF_FRONTEND_V
+static int run_v_linked(const char *input, int argc, char **argv, int prog_arg_start) {
+    char directory[] = "/tmp/cfabric-v-run.XXXXXX";
+    if (!mkdtemp(directory)) cf_die(0, "cannot create V executable staging directory: %s", strerror(errno));
+    char binary[sizeof(directory) + sizeof("/program")];
+    snprintf(binary, sizeof(binary), "%s/program", directory);
+    int result = write_hosted(input, binary, false, NULL);
+    if (!result) {
+        size_t count = (size_t)(argc - prog_arg_start);
+        char **args = calloc(count + 2, sizeof(*args));
+        if (!args) cf_die(0, "cannot allocate V program arguments");
+        args[0] = (char *)input;
+        memcpy(args + 1, argv + prog_arg_start, count * sizeof(*args));
+        pid_t pid;
+        int error = posix_spawn(&pid, binary, NULL, NULL, args, environ);
+        free(args);
+        result = 1;
+        if (error) {
+            fprintf(stderr, "cfabric: cannot run the linked V program: %s\n", strerror(error));
+        } else {
+            int status;
+            pid_t waited;
+            do {
+                waited = waitpid(pid, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            if (waited == pid) {
+                if (WIFEXITED(status)) result = WEXITSTATUS(status);
+                else if (WIFSIGNALED(status)) result = 128 + WTERMSIG(status);
+            }
+        }
+    }
+    unlink(binary);
+    rmdir(directory);
+    return result;
+}
+#endif
 
 static pid_t start_link_input(const char *source, const char *object, bool parallel,
                               const char *const *vala_paths, int vala_count) {
@@ -2014,7 +2062,7 @@ int main(int argc, char **argv) {
     HostedPending pending;
     hosted_pending_begin(&pending, input_arg, out_path, lang, object);
 #if CF_FRONTEND_V
-    if (lang == CF_LANG_V) v_set_output_path(out_path);
+    if (lang == CF_LANG_V) v_set_output_path(out_path, object);
 #endif
 #if CF_FRONTEND_VALA
     if (vala_input_count) {
@@ -2049,6 +2097,12 @@ int main(int argc, char **argv) {
         return rc;
     }
 #ifdef CF_HOSTED_POSIX
+#if CF_FRONTEND_V
+    if (lang == CF_LANG_V && (g_cf.cli_flags & CLI_HOSTED) && !out_path) {
+        if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
+        return run_v_linked(input_arg, argc, argv, prog_arg_start);
+    }
+#endif
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object, &pending);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))

@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <sys/ioctl.h>
@@ -70,7 +71,7 @@ typedef struct {
 typedef struct {
     VLexer lex;
     IPCore *core;
-    const VProgram *program;
+    VProgram *program;
     uint16_t file;
     VLocal locals[MAX_LOCALS];
     int local;
@@ -207,8 +208,19 @@ static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) callbacks_to_lower;
 static uint32_t empty_array_offset;
 static const char *output_path;
+static bool cli_input, cli_object;
+static CF_VEC(char *) link_artifacts;
 
-void v_set_output_path(const char *path) { output_path = path; }
+void v_set_output_path(const char *path, bool object) {
+    output_path = path;
+    cli_input = true;
+    cli_object = object;
+}
+
+char *const *v_link_artifacts(size_t *count) {
+    *count = link_artifacts.count;
+    return link_artifacts.data;
+}
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
@@ -3155,10 +3167,102 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     skip_block(&p->lex);
 }
 
+static CfStr directive_word(CfStr *line, int at) {
+    while (line->len && isspace((unsigned char)*line->ptr)) {
+        line->ptr++;
+        line->len--;
+    }
+    if (!line->len) return *line;
+    bool quoted = *line->ptr == '"' || *line->ptr == '\'';
+    const char *start = line->ptr + quoted, *end = line->ptr + line->len;
+    const char *stop = start;
+    while (stop < end && (quoted ? *stop != *line->ptr : !isspace((unsigned char)*stop))) stop++;
+    if (quoted && stop == end) cf_die(at, "V: unterminated quoted linker input");
+    CfStr word = cf_str_between(start, stop);
+    *line = cf_str_between(stop + quoted, end);
+    return word;
+}
+
+static int directive_platform(CfStr word) {
+    static const char *const platforms[] = {
+        "linux", "windows", "macos", "darwin", "ios", "freebsd", "openbsd", "netbsd", "dragonfly",
+        "android", "termux", "solaris", "qnx", "haiku", "serenity", "vinix", "wasm32_emscripten",
+    };
+    for (size_t i = 0; i < sizeof(platforms) / sizeof(*platforms); i++) {
+        const char *name = platforms[i];
+        if (cf_str_eq(word, cf_str_cstr(name)))
+            return strcmp(v_target_platform(), !strcmp(name, "darwin") ? "macos" : name) == 0;
+    }
+    return -1;
+}
+
+static void add_link_artifact(VParser *p, CfStr input, int at) {
+    static const CfStr vexeroot = CF_STR_INIT("@VEXEROOT/");
+    static const CfStr vmodroot = CF_STR_INIT("@VMODROOT/");
+    const char *root = p->program->root;
+    if (input.len >= vexeroot.len && !memcmp(input.ptr, vexeroot.ptr, vexeroot.len)) {
+        root = v_library_root(p->program);
+        input = cf_str(input.ptr + vexeroot.len, input.len - vexeroot.len);
+        if (!*root) cf_die(at, "V: cannot expand @VEXEROOT for linker input");
+    } else if (input.len >= vmodroot.len && !memcmp(input.ptr, vmodroot.ptr, vmodroot.len)) {
+        input = cf_str(input.ptr + vmodroot.len, input.len - vmodroot.len);
+    } else if (input.len && *input.ptr == '/') {
+        root = "";
+    }
+    if (!input.len) cf_die(at, "V: #flag requires a linker input");
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s%s%.*s", root, *root ? "/" : "", CF_STR_FMT(input));
+    if (n < 0 || (size_t)n >= sizeof(path)) cf_die(at, "V: linker input path is too long");
+    char *extension = strrchr(path, '.');
+    bool object = extension && !strcmp(extension, ".o");
+    if (!extension || (!object && strcmp(extension, ".a") && strcmp(extension, ".so") &&
+                       strcmp(extension, ".dylib") && strcmp(extension, ".c")))
+        cf_die(at, "V: unsupported #flag linker input '%s'", path);
+    struct stat status;
+    if (object && stat(path, &status) != 0 && errno == ENOENT) extension[1] = 'c';
+    if (stat(path, &status) != 0 || !S_ISREG(status.st_mode))
+        cf_die(at, "V: cannot open #flag linker input '%s'", path);
+    for (size_t i = 0; i < link_artifacts.count; i++)
+        if (!strcmp(link_artifacts.data[i], path)) return;
+    char **data = cf_vec_reserve(link_artifacts.data, &link_artifacts.capacity, link_artifacts.count + 1,
+                                 sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate linker inputs");
+    link_artifacts.data = data;
+    char *copy = strdup(path);
+    if (!copy) cf_die(at, "V: cannot allocate linker input path");
+    data[link_artifacts.count++] = copy;
+}
+
+static void register_directive(VParser *p) {
+    int at = line(p);
+    const char *start = p->lex.next;
+    const char *end = start + strcspn(start, "\r\n");
+    CfStr text = cf_str_between(start, end);
+    p->lex.next = end;
+    v_advance(&p->lex);
+    CfStr directive = directive_word(&text, at);
+    if (!cf_str_eq(directive, CF_STR_LIT("flag")))
+        cf_die(at, "V: unsupported directive '#%.*s'", CF_STR_FMT(directive));
+    if (!p->declaring_records) return;
+    CfStr input = directive_word(&text, at);
+    int platform = directive_platform(input);
+    if (platform == 0) return;
+    if (platform > 0) input = directive_word(&text, at);
+    if (directive_word(&text, at).len) cf_die(at, "V: #flag expects one linker input path");
+    if (!cli_input || cli_object || g_cf.target_arch != HOST_ARCH ||
+        strcmp(v_target_platform(), v_host_platform()) != 0)
+        cf_die(at, "V: #flag linker inputs require a hosted executable build for this host");
+    add_link_artifact(p, input, at);
+}
+
 static void register_declarations(VParser *p) {
     while (kind(p) && kind(p) != '}') {
         if (take(p, V_CT_IF)) {
             comptime_control(p, NULL, true);
+            continue;
+        }
+        if (kind(p) == '#') {
+            register_directive(p);
             continue;
         }
         VAttributes attrs = declaration_attributes(p);
@@ -3553,6 +3657,8 @@ void v_compile_pipeline(const char *source, const char *path) {
         cf_die(0, "V: the frontend requires a hosted ARM64 or x86-64 target");
 
     v_free_program(&program);
+    for (size_t i = 0; i < link_artifacts.count; i++) free(link_artifacts.data[i]);
+    link_artifacts.count = 0;
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
@@ -3583,6 +3689,7 @@ void v_compile_pipeline(const char *source, const char *path) {
             for (uint8_t i = 0; i < record_count; i++) layout_record(&p, &records[i]);
         }
     }
+    if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
     for (size_t i = 0; i < constants.count; i++) resolve_constant_reference(&p, &constants.data[i]);

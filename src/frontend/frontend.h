@@ -2,6 +2,7 @@
 #define CF_FRONTEND_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include "config.h"
 
 typedef enum {
@@ -60,7 +61,8 @@ void vala_prepare_bindings(bool posix);
 #endif
 #if CF_FRONTEND_V
 bool v_is_source_directory(const char *path);
-void v_set_output_path(const char *path);
+void v_set_output_path(const char *path, bool object);
+char *const *v_link_artifacts(size_t *count);
 void v_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_FRONTEND_TS

@@ -219,6 +219,11 @@ static void discover_vlib(VProgram *program) {
     strcpy(program->vlib_project_root, vroot);
 }
 
+const char *v_library_root(VProgram *program) {
+    discover_vlib(program);
+    return program->vlib_project_root;
+}
+
 static bool take(VLexer *lex, int kind) {
     if (lex->token.kind != kind) return false;
     v_advance(lex);

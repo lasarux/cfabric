@@ -534,6 +534,30 @@ fn main() {
         assert run(exe, *argv).stdout == "hello there\n"
 
 
+def test_source_linker_inputs():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = root / "main.v"
+        (root / "c helper.c").write_text("int answer(void) { return 42; }\n")
+        main.write_text("""
+#flag windows @VMODROOT/missing.o
+#flag "@VMODROOT/c helper.o"
+fn C.answer() int
+
+fn main() {
+    assert arguments()[1] == 'argument'
+    println(C.answer())
+    exit(7)
+}
+""")
+        exe = root / "app"
+        direct = run(CFABRIC, main, "argument", check=False)
+        assert direct.returncode == 7 and direct.stdout == "42\n", direct
+        run(CFABRIC, "-o", exe, main)
+        hosted = run(exe, "argument", check=False)
+        assert hosted.returncode == 7 and hosted.stdout == "42\n", hosted
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -740,6 +764,7 @@ def main():
     test_array_fields()
     test_constant_initialization()
     test_program_arguments()
+    test_source_linker_inputs()
     test_c_imports()
     test_c_exports()
     if args.v3d:
