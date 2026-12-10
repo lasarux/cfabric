@@ -68,6 +68,23 @@ fn main() {
 '''
     assert run(CFABRIC, "--lang=vlang", "-e", source).stdout == "café\nnext\na tab:\t$5\n\n"
 
+    multiline = r"""
+fn template[T](value T) string {
+    return 'value ${if true {
+        /* braces in comments: } */ 'inner ${value}'
+    } else { '}' }}'
+}
+
+fn main() {
+    println('first
+second')
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", multiline).stdout == "first\nsecond\n"
+    bad_line = run(CFABRIC, "--lang=v", "-e", multiline.replace("second')", "second')\n    missing()"),
+                   check=False)
+    assert bad_line.returncode and "line 11: V: unknown function 'missing'" in bad_line.stderr, bad_line
+
     run(CFABRIC, "--lang=v", "-e", r"""
 fn main() {
     assert `'` == 39 && `"` == 34 && `\t` == 9

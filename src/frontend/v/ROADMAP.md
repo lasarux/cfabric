@@ -254,8 +254,9 @@ It evaluates `sizeof(int)` in the `int_size` initializer in
 `vlib/strconv/atoi.v` and accepts the sum-type declarations in
 `vlib/strconv/format_thousands.v`. It also accepts floating-point literal
 casts to `u64` in `vlib/strconv/tables.v` and infers `u8` for the elements
-of the constant tables in `vlib/math/bits/bits.v`. The next diagnostic is
-multiline string interpolation in `vlib/time/parse.c.v`.
+of the constant tables in `vlib/math/bits/bits.v`. The lexer scans multiline
+interpolation in `vlib/time/parse.c.v`. The next diagnostic is the C type
+alias `type C.time_t = i64` in `vlib/time/time.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

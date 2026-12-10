@@ -38,6 +38,44 @@ static void v_skip_trivia(VLexer *p) {
 
 static bool v_name_char(unsigned char ch) { return isalnum(ch) || ch == '_'; }
 
+static void scan_token(VLexer *lex, unsigned depth);
+
+static const char *scan_interpolation(const char *start, int *line, unsigned depth) {
+    if (depth >= 128) cf_die(*line, "V: string interpolation is nested too deeply");
+    VLexer inner = {.next = start, .token.line = *line};
+    unsigned braces = 1;
+    while (braces) {
+        scan_token(&inner, depth + 1);
+        if (!inner.token.kind) cf_die(*line, "V: unterminated string interpolation");
+        if (inner.token.kind == '{') braces++;
+        if (inner.token.kind == '}') braces--;
+    }
+    *line = inner.token.line;
+    return inner.next;
+}
+
+static const char *scan_quote(const char *quote, int *line, unsigned depth, bool *interpolated) {
+    int start_line = *line;
+    for (const char *s = quote + 1; *s; s++) {
+        if (*s == *quote) return s + 1;
+        if (*s == '\\' && s[1]) {
+            s++;
+        } else if (interpolated && *s == '$') {
+            if (s[1] == '{') {
+                *interpolated = true;
+                s = scan_interpolation(s + 2, line, depth) - 1;
+            } else if (isalpha((unsigned char)s[1]) || s[1] == '_') {
+                *interpolated = true;
+            }
+        }
+        if (*s == '\n' || (*s == '\r' && s[1] != '\n')) {
+            if (*quote == '`') cf_die(start_line, "V: expected a single-line rune literal");
+            (*line)++;
+        }
+    }
+    cf_die(start_line, *quote == '`' ? "V: unterminated rune literal" : "V: unterminated string literal");
+}
+
 static const char *scan_number(const char *s, int *kind) {
     *kind = V_INTEGER;
     if (*s == '0' && s[1] && strchr("xXoObB", s[1])) {
@@ -59,7 +97,7 @@ static const char *scan_number(const char *s, int *kind) {
     return s;
 }
 
-void v_advance(VLexer *lex) {
+static void scan_token(VLexer *lex, unsigned depth) {
     static const struct { const char *text; int kind; } words[] = {
         {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN},
         {"struct", V_STRUCT}, {"union", V_UNION}, {"type", V_TYPE}, {"enum", V_ENUM},
@@ -75,6 +113,8 @@ void v_advance(VLexer *lex) {
         {"<<", V_SHL}, {">>", V_SHR}, {"+=", V_ADD_ASSIGN}, {"-=", V_SUB_ASSIGN}, {"*=", V_MUL_ASSIGN},
         {"/=", V_DIV_ASSIGN}, {"%=", V_MOD_ASSIGN}, {"&=", V_AND_ASSIGN}, {"|=", V_OR_ASSIGN}, {"^=", V_XOR_ASSIGN},
     };
+    lex->token.line += lex->trailing_lines;
+    lex->trailing_lines = 0;
     v_skip_trivia(lex);
     const char *start = lex->next, *end = start;
     int kind = (unsigned char)*start;
@@ -85,14 +125,11 @@ void v_advance(VLexer *lex) {
         bool c_string = *start == 'c';
         const char *quote = start + c_string;
         kind = *start == '`' ? V_RUNE : (c_string ? V_CSTRING : V_STRING);
-        end = quote + 1;
-        while (*end != *quote) {
-            if (*end == '\\' && end[1]) end++;
-            if (!*end || *end == '\n' || *end == '\r')
-                cf_die(lex->token.line, "V: expected a single-line %s literal", kind == V_RUNE ? "rune" : "string");
-            end++;
-        }
-        end++;
+        bool interpolated = false;
+        int end_line = lex->token.line;
+        end = scan_quote(quote, &end_line, depth, kind == V_STRING ? &interpolated : NULL);
+        if (interpolated) kind = V_INTERPOLATED_STRING;
+        lex->trailing_lines = end_line - lex->token.line;
     } else if (v_name_char((unsigned char)*start)) {
         kind = V_NAME;
         do { end++; } while (v_name_char((unsigned char)*end));
@@ -130,6 +167,10 @@ void v_advance(VLexer *lex) {
     }
     lex->next = end;
     lex->token = (VToken){cf_str_between(start, end), kind, lex->token.line};
+}
+
+void v_advance(VLexer *lex) {
+    scan_token(lex, 0);
 }
 
 static int digit_value(char ch) {
@@ -203,22 +244,23 @@ uint32_t v_rune_value(VToken token) {
     return code;
 }
 
-uint32_t v_store_string(VToken token) {
-    const char *start = token.text.ptr + 1, *end = start + token.text.len - 2;
+uint32_t v_store_string_text(CfStr text, int line) {
+    const char *start = text.ptr, *end = start + text.len;
     /* Reserve space for the literal and its terminating NUL. */
     uint32_t offset = cf_reserve_literal((size_t)(end - start) + 1);
     char *out = g_cf.str_pool + offset;
     for (const char *s = start; s < end; s++) {
         char ch = *s;
-        if (ch == '$' && (isalpha((unsigned char)s[1]) || s[1] == '_' || s[1] == '{'))
-            cf_die(token.line, "V: string interpolation is unsupported");
+        if (ch == '$' && s + 1 < end && (isalpha((unsigned char)s[1]) || s[1] == '_' || s[1] == '{'))
+            cf_die(line, "V: string interpolation is unsupported here");
         if (ch == '\\') {
+            if (s + 1 == end) cf_die(line, "V: incomplete string escape");
             switch (ch = *++s) {
             case 'n': ch = '\n'; break;
             case 'r': ch = '\r'; break;
             case 't': ch = '\t'; break;
             case '\\': case '\'': case '"': case '$': break;
-            default: cf_die(token.line, "V: unsupported string escape \\%c", ch);
+            default: cf_die(line, "V: unsupported string escape \\%c", ch);
             }
         }
         *out++ = ch;
@@ -226,4 +268,8 @@ uint32_t v_store_string(VToken token) {
     *out = '\0';
     g_cf.str_used = (uint32_t)(out - g_cf.str_pool) + 1;
     return offset;
+}
+
+uint32_t v_store_string(VToken token) {
+    return v_store_string_text(cf_str(token.text.ptr + 1, token.text.len - 2), token.line);
 }
