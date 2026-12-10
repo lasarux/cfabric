@@ -162,7 +162,7 @@ typedef struct {
     CfStr name;
     uint32_t offset;
     VType type;
-    bool public, mutable;
+    bool public, mutable, embedded;
     bool has_default;
     VScalar initial;
 } VField;
@@ -282,6 +282,15 @@ static uint16_t current_module(const VParser *p) { return p->program->files[p->f
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
 static bool sum_type(VType type) { return record_type(type) && record_of(type)->is_sum; }
+static bool embeds_error(VType type) {
+    if (!record_type(type)) return false;
+    const VRecord *record = record_of(type);
+    if (record == &records[0]) return true;
+    for (uint8_t i = 0; i < record->field_count; i++)
+        if (record->fields[i].embedded && embeds_error(record->fields[i].type)) return true;
+    return false;
+}
+
 static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_RESULT_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
@@ -1439,6 +1448,28 @@ static int field_index(const VRecord *record, CfStr name) {
     return -1;
 }
 
+static const VRecord *select_field(const VRecord *record, VToken name, VField *field) {
+    int direct = field_index(record, name.text);
+    if (direct >= 0) {
+        *field = record->fields[direct];
+        return record;
+    }
+    if (record->is_sum) return NULL;
+    const VRecord *owner = NULL;
+    for (uint8_t i = 0; i < record->field_count; i++) {
+        const VField *embedded = &record->fields[i];
+        if (!embedded->embedded) continue;
+        VField promoted;
+        const VRecord *origin = select_field(record_of(embedded->type), name, &promoted);
+        if (!origin) continue;
+        if (owner) cf_die(name.line, "V: ambiguous embedded field '%.*s'", CF_STR_FMT(name.text));
+        owner = origin;
+        promoted.offset += embedded->offset;
+        *field = promoted;
+    }
+    return owner;
+}
+
 static void check_field_access(VParser *p, const VRecord *record, const VField *field, int at) {
     if (!field->public && record->module != current_module(p))
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
@@ -1545,7 +1576,8 @@ static VRecord *unqualified_record(VParser *p, VToken name) {
     VRecord *record = find_record(current_module(p), name.text);
     if (record) return record;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
-    return module >= 0 ? accessible_record(p, (uint16_t)module, name) : NULL;
+    if (module >= 0) return accessible_record(p, (uint16_t)module, name);
+    return cf_str_eq(name.text, CF_STR_LIT("Error")) ? &records[0] : NULL;
 }
 
 static int unqualified_generic_record(VParser *p, CfStr name) {
@@ -2303,20 +2335,28 @@ static VValue prefix(VParser *p) {
                 value.type = VT_STRING;
                 continue;
             }
+            bool message = cf_str_eq(member.text, CF_STR_LIT("msg"));
+            if (method < 0 && (message || cf_str_eq(member.text, CF_STR_LIT("code"))) &&
+                embeds_error(value.type) &&
+                find_function(p, record_of(value.type)->module, member.text, value.type) < 0) {
+                expect(p, ')', "')' after Error method");
+                value = message ? string_constant(p, "") : constant(p, VT_INT, 0);
+                continue;
+            }
             if (method < 0) method = find_method(p, value, member);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
-            int index = field_index(record, member.text);
-            if (index < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-            const VField *field = &record->fields[index];
-            check_field_access(p, record, field, member.line);
-            if (record->is_union && !p->unsafe) {
+            VField field;
+            const VRecord *owner = select_field(record, member, &field);
+            if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+            check_field_access(p, owner, &field, member.line);
+            if (owner->is_union && !p->unsafe) {
                 warning_prefix(p, member.line);
                 fputs("reading a union field requires unsafe\n", stderr);
             }
-            value = load_field(p, value, field);
+            value = load_field(p, value, &field);
         } else {
             if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
             value = collection_length(p, value, member.line);
@@ -2457,14 +2497,14 @@ static void assignment(VParser *p, VAssignment context) {
         if (!local && !global) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
         if (local && !local->mutable)
             cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
-        VField global_storage = {0};
+        VField storage = {0};
         const VField *field = NULL;
         VValue base = {0};
         if (global) {
             if (array_type(global->type) || has_fields)
                 cf_die(name.line, "V: global assignment requires a scalar variable");
-            global_storage.type = global->type;
-            field = &global_storage;
+            storage.type = global->type;
+            field = &storage;
             base = global_address(p, global);
         } else if (has_fields) {
             base = local_value(p, index);
@@ -2475,11 +2515,11 @@ static void assignment(VParser *p, VAssignment context) {
                 VToken member = expect(p, V_NAME, "an assigned field name");
                 if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
                 const VRecord *record = record_of(base.type);
-                int field_id = field_index(record, member.text);
-                if (field_id < 0)
+                const VRecord *owner = select_field(record, member, &storage);
+                if (!owner)
                     cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-                field = &record->fields[field_id];
-                check_field_access(p, record, field, member.line);
+                field = &storage;
+                check_field_access(p, owner, field, member.line);
                 if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
             }
             p->lex = after;
@@ -4192,6 +4232,7 @@ static void layout_fields(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
     bool mutable_fields = false;
+    bool named_fields = false;
     while (!take(p, '}')) {
         if (kind(p) == V_PUB || kind(p) == V_MUT) {
             public_fields = take(p, V_PUB);
@@ -4199,14 +4240,26 @@ static void layout_fields(VParser *p, VRecord *record) {
             expect(p, ':', "':' after field visibility");
             continue;
         }
+        VLexer start = p->lex;
         VToken field = expect(p, V_NAME, "a struct field name");
+        bool embedded = kind(p) == '.' || (isupper((unsigned char)field.text.ptr[0]) &&
+            (line(p) != field.line || kind(p) == '}' || kind(p) == ';' || kind(p) == '['));
+        if (embedded) p->lex = start;
+        VType type = parse_type(p);
+        VRecord *nested = record_type(type) ? record_of(type) : NULL;
+        if (embedded) {
+            if (named_fields) cf_die(field.line, "V: embedded types must precede named fields");
+            if (!nested || nested->is_sum || nested->is_union || record->is_union)
+                cf_die(field.line, "V: an embedded type must be a struct");
+            field.text = nested->generic ? generic_records.data[nested->generic - 1].name
+                                         : cf_str_cstr(nested->name);
+        }
+        named_fields |= !embedded;
         if (record->field_count == V_MAX_FIELDS) cf_die(field.line, "V: too many fields in '%s'", record->name);
         if (field_index(record, field.text) >= 0)
             cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
-        VType type = parse_type(p);
         if (record->is_union && !c_abi_scalar(underlying(type)) && !c_pointer(type))
             cf_die(field.line, "V: union fields require a scalar or pointer type");
-        VRecord *nested = record_type(type) ? record_of(type) : NULL;
         if (nested) layout_record(p, nested);
         record->has_array |= borrows_array(type);
         CType abi = abi_type(type);
@@ -4218,7 +4271,7 @@ static void layout_fields(VParser *p, VRecord *record) {
             cf_die(field.line, "V: struct layout is too large");
         VField *member = &record->fields[record->field_count++];
         *member = (VField){.name = field.text, .offset = (uint32_t)offset, .type = type, .public = public_fields,
-                           .mutable = mutable_fields};
+                           .mutable = mutable_fields || embedded, .embedded = embedded};
         if (take(p, '=')) {
             if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
             if (nested) cf_die(field.line, "V: explicit defaults for struct-valued fields are unsupported");
@@ -4233,6 +4286,7 @@ static void layout_fields(VParser *p, VRecord *record) {
         size += (uint32_t)offset;
         if (size > record->size) record->size = size;
         record->alignment = record_alignment;
+        take(p, ';');
     }
 }
 
@@ -5220,11 +5274,11 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         VToken member = expect(p, V_NAME, "a constant field name");
         if (!record_type(type)) cf_die(member.line, "V: constant field access requires a struct");
         const VRecord *record = record_of(type);
-        int id = field_index(record, member.text);
-        if (id < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-        const VField *field = &record->fields[id];
-        check_field_access(p, record, field, member.line);
-        type = field->type;
+        VField field;
+        const VRecord *owner = select_field(record, member, &field);
+        if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+        check_field_access(p, owner, &field, member.line);
+        type = field.type;
     }
     value->type = type;
     value->resolving = false;
@@ -5578,7 +5632,9 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
                  .arguments_offset = UINT32_MAX};
-    record_count = 0;
+    records[0] = (VRecord){.name = "Error", .module = V_MAX_MODULES, .public = true, .laid_out = true,
+                           .size = 1, .alignment = 1};
+    record_count = 1;
     generic_records.count = 0;
     type_bindings.count = 0;
     named_types.count = 0;

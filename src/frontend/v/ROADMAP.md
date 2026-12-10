@@ -102,6 +102,8 @@ Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Mutable parameters and receivers borrow structs without array fields from callers.
+Anonymous embedded structs promote their fields. The built-in empty `Error`
+struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Sum types store a tag and the active variant inline. A variant converts to

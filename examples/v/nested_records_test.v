@@ -10,6 +10,12 @@ mut:
 	item Item
 }
 
+struct Envelope {
+	Error
+	Box
+	marker bool
+}
+
 fn (mut item Item) increment() {
 	item.count++
 }
@@ -34,4 +40,15 @@ fn test_nested_records() {
 
 	box.item = Item{ count: 5 }
 	assert box.item.count == 5 && before.item.count == 40
+}
+
+fn test_embedded_records() {
+	mut value := Envelope{
+		marker: true
+		Box:    make_box()
+	}
+	assert value.marker && value.index == u8(3)
+	value.item.count++
+	assert value.Box.item.count == 41
+	assert value.msg() == '' && value.code() == 0
 }
