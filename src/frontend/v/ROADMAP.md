@@ -94,6 +94,8 @@ normal native linker. The accepted C ABI types include `int` or `i32`,
 `bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), and pointers
 such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 Variadic C calls apply the default C argument promotions.
+Foreign `struct C.Name` and `@[typedef]` declarations can be used through
+opaque pointers.
 `#flag` accepts a C source, object, archive, or shared library in hosted
 executable builds. A missing `.o` can use its neighboring `.c` source. When
 running a V app directly, CFabric links and runs a temporary native executable
@@ -154,8 +156,9 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
-On macOS ARM64, compilation reaches the foreign C struct declaration in
-`vlib/os/fd.c.v`. The app also needs mutable structs with owned array storage.
+On macOS ARM64, compilation reaches `#include` in `vlib/os/fd.c.v`.
+The app also needs C layout information and mutable structs with owned
+array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

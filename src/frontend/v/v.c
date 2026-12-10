@@ -3007,6 +3007,26 @@ static void register_record(VParser *p, bool public, bool params) {
     skip_block(&p->lex);
 }
 
+static bool foreign_record_declaration(VLexer lex) {
+    if (lex.token.kind != V_STRUCT) return false;
+    v_advance(&lex);
+    if (lex.token.kind != V_NAME || !cf_str_eq(lex.token.text, CF_STR_LIT("C"))) return false;
+    v_advance(&lex);
+    return lex.token.kind == '.';
+}
+
+static void register_foreign_record(VParser *p) {
+    expect(p, V_STRUCT, "'struct'");
+    expect(p, V_NAME, "'C' before foreign type name");
+    expect(p, '.', "'.' before foreign type name");
+    VToken name = expect(p, V_NAME, "a foreign type name");
+    if (!c_symbol(name.text)) cf_die(name.line, "V: invalid foreign type name");
+    if (kind(p) != '{') cf_die(line(p), "V: expected '{' after foreign type name");
+    /* A declaration makes the C type visible behind a pointer. Its by-value
+     * layout belongs to the target C ABI and is outside this representation. */
+    skip_block(&p->lex);
+}
+
 static void layout_record(VParser *p, VRecord *record) {
     p->file = record->file;
     p->lex = record->body;
@@ -3051,7 +3071,7 @@ static void layout_record(VParser *p, VRecord *record) {
 
 typedef struct {
     CfStr export_name;
-    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap;
+    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3094,6 +3114,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
                 attrs.heap = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("typedef"))) {
+                attrs.c_typedef = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("deprecated"))) {
                 attrs.deprecated.present = true;
                 if (take(p, ':')) attrs.deprecated.message = attribute_string(p);
@@ -3349,17 +3371,21 @@ static void register_declarations(VParser *p) {
         VAttributes attrs = declaration_attributes(p);
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
+        bool foreign_record = foreign_record_declaration(p->lex);
         if (attrs.params && kind(p) != V_STRUCT)
             cf_die(line(p), "V: params attribute requires a struct");
         /* Our supported by-value structs never expose their backing address,
          * so their @heap allocation can be elided. */
         if (attrs.heap && kind(p) != V_STRUCT)
             cf_die(line(p), "V: heap attribute requires a struct");
+        if (attrs.c_typedef && !foreign_record)
+            cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
+        else if (foreign_record) register_foreign_record(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
         else if (take(p, V_CONST)) register_constant(p, public);

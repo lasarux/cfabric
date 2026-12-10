@@ -615,14 +615,22 @@ fn main() {
             "static unsigned short word = 42;\n"
             "unsigned short *borrow_word(void) { return &word; }\n"
             "int read_word(unsigned short *value) { return *value; }\n"
+            "typedef struct { int value; } Box;\n"
+            "Box *borrow_box(void) { static Box box = {42}; return &box; }\n"
+            "int read_box(Box *value) { return value->value; }\n"
         )
         main = root / "typed.v"
         main.write_text("""
 fn C.borrow_word() &u16
 fn C.read_word(value &u16) int
+@[typedef]
+struct C.Box {}
+fn C.borrow_box() &C.Box
+fn C.read_box(value &C.Box) int
 
 fn main() {
     assert C.read_word(C.borrow_word()) == 42
+    assert C.read_box(C.borrow_box()) == 42
 }
 """)
         obj, exe = root / "typed.o", root / "typed"
