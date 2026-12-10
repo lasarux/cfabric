@@ -12,6 +12,7 @@ mut:
     named ByteRow = [0, 7, 0, 0]
     fixed [2]u8 = [1, 2]!
     zeros [2]u8 = [2]u8{}
+    pending []u8 = []u8{cap: 1024}
 }
 
 fn (row ByteRow) checksum() int {
@@ -82,4 +83,31 @@ fn test_array_literal_field_defaults() {
     assert second.small.len == 2 && second.named.checksum() == 7
     assert second.fixed[1] == 2 && second.zeros[1] == 0
     assert Scratch{small: [u8(9)]}.small.len == 1
+    assert second.pending.len == 0 && second.pending.cap == 1024
+}
+
+fn reserve_bytes(length int, capacity int) []u8 {
+    return []u8{
+        len: length
+        cap: capacity
+    }
+}
+
+fn reserve_scratch() Scratch {
+    return Scratch{}
+}
+
+fn test_array_length_and_capacity() {
+    scratch := reserve_scratch()
+    assert scratch.pending.len == 0 && scratch.pending.cap == 1024
+
+    mut bytes := reserve_bytes(3, 8)
+    assert bytes.len == 3 && bytes.cap == 8
+    assert bytes[0] == 0 && bytes[2] == 0
+    bytes[1] = 42
+    assert bytes[1] == 42 && bytes[1..].cap == 2
+
+    minimum := reserve_bytes(3, 1)
+    assert minimum.len == 3 && minimum.cap == 3
+    assert ([]string{len: 1})[0] == ''
 }

@@ -42,7 +42,7 @@ enum {
 enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
-    V_ARRAY_LENGTH = 8, V_ARRAY_HEADER = 16,
+    V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
     V_C_NAMESPACE = V_MAX_MODULES + 1,
 };
 typedef uint32_t VType;
@@ -1659,13 +1659,24 @@ static VValue array_length(VParser *p, VValue array) {
     return (VValue){.type = VT_INT, .wire = wire};
 }
 
+static VValue array_capacity(VParser *p, VValue array) {
+    uint32_t length = array_of(array.type).length;
+    if (length) return constant(p, VT_INT, length);
+    return load_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_CAPACITY});
+}
+
 static uint16_t array_data(VParser *p, VValue array) {
     return emit(p, OP_MEM_LD, FLAG_PURE, MEM_I64, array.wire, WIRE_NONE, WIRE_NONE, 0);
 }
 
-static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
+static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue length, VValue capacity) {
     emit(p, OP_MEM_ST, 0, MEM_I64, array.wire, WIRE_NONE, data, 0);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
+    emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, capacity.wire, V_ARRAY_CAPACITY);
+}
+
+static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
+    init_array_capacity(p, array, data, length, length);
 }
 
 static const VGlobal *find_global(uint16_t module, CfStr name) {
@@ -1700,6 +1711,17 @@ static uint32_t element_stride(VType element) {
     return record_type(element) ? record_of(element)->size : cf_type_size(abi_type(element));
 }
 
+static VValue allocate_array(VParser *p, VType type, VValue length, VValue capacity, VValue owner) {
+    uint16_t stride = constant(p, VT_USIZE, element_stride(array_of(type).element)).wire;
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, capacity.wire, stride)};
+    VValue size = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_ARRAY_HEADER));
+    VValue array = allocate_linked(p, owner, size, "cannot allocate V array", false);
+    VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
+    array.type = type;
+    init_array_capacity(p, array, data.wire, length, capacity);
+    return array;
+}
+
 static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
     uint32_t stride = element_stride(array_of(type).element);
     if (count > (INT32_MAX - V_ARRAY_HEADER) / stride)
@@ -1721,7 +1743,10 @@ static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType e
     return op(p, OP_ADD, data, bytes);
 }
 
+static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
+
 static void fill_array(VParser *p, VValue array, VValue element) {
+    VType type = array_of(array.type).element;
     uint16_t data = array_data(p, array), counter = slot(p);
     VValue limit = array_length(p, array), one = constant(p, VT_INT, 1);
     write_slot(p, counter, constant(p, VT_INT, 0));
@@ -1729,8 +1754,15 @@ static void fill_array(VParser *p, VValue array, VValue element) {
     mark(p, head);
     VValue index = read_slot(p, VT_INT, counter);
     branch(p, OP_BRNZ, compare(p, CC_GE, index, limit).wire, done);
-    VValue address = {.type = VT_POINTER, .wire = offset_elements(p, data, index, element.type)};
-    store_field(p, address, &(VField){.type = element.type}, element);
+    if (!element.type) {
+        element = default_value(p, type);
+        if (borrows_array(type)) {
+            element = transfer_array_value(p, element, p->array_scope);
+            p->array_scope_used = true;
+        }
+    }
+    VValue address = {.type = VT_POINTER, .wire = offset_elements(p, data, index, type)};
+    store_field(p, address, &(VField){.type = type}, element);
     write_slot(p, counter, int_op(p, OP_ADD, index, one));
     jump(p, head);
     mark(p, done);
@@ -1798,23 +1830,18 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
     return load_field(p, address, &(VField){.type = array_of(list.type).element, .mutable = true});
 }
 
-static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
-
 static VValue transfer_array(VParser *p, VValue source, VValue owner) {
     VType element = array_of(source.type).element;
-    VValue length = array_length(p, source);
+    VValue length = array_length(p, source), capacity = array_capacity(p, source);
     uint16_t result = typed_slot(p, source.type);
     uint32_t done = label(p);
     write_slot(p, result, empty_array(p, source.type));
-    branch(p, OP_BRZ, length.wire, done);
-    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire,
-                                               constant(p, VT_USIZE, element_stride(element)).wire)};
-    VValue capacity = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_ARRAY_HEADER));
-    VValue array = allocate_linked(p, owner, capacity, "cannot allocate V array", false);
+    branch(p, OP_BRZ, capacity.wire, done);
+    VValue array = allocate_array(p, source.type, length, capacity, owner);
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
-    array.type = source.type;
-    init_array(p, array, data.wire, length);
     if (!borrows_array(element)) {
+        uint16_t stride = constant(p, VT_USIZE, element_stride(element)).wire;
+        VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride)};
         VValue input = {.type = VT_POINTER, .wire = array_data(p, source)};
         VValue args[] = {data, input, bytes};
         native_call(p, "memcpy", VT_POINTER, args, 3, 3);
@@ -1886,12 +1913,43 @@ static VValue array_index_of(VParser *p, VValue value, VValue list) {
     return read_slot(p, VT_INT, found);
 }
 
+static VValue sized_array_literal(VParser *p, VType type) {
+    expect(p, '{', "'{' after array type");
+    if (take(p, '}')) return empty_array(p, type);
+    VValue length = {0}, capacity = {0};
+    do {
+        VToken field = expect(p, V_NAME, "len or cap in array constructor");
+        VValue *size;
+        if (cf_str_eq(field.text, CF_STR_LIT("len"))) size = &length;
+        else if (cf_str_eq(field.text, CF_STR_LIT("cap"))) size = &capacity;
+        else cf_die(field.line, "V: expected len or cap in array constructor");
+        if (size->type) cf_die(field.line, "V: duplicate array size field '%.*s'", CF_STR_FMT(field.text));
+        expect(p, ':', "':' after array size field");
+        *size = expression(p, 1);
+        require_type(field.line, VT_INT, *size);
+        guard_or_panic(p, compare(p, CC_GE, *size, constant(p, VT_INT, 0)).wire, "negative array length or capacity");
+        if (!take(p, ',') && kind(p) != '}' && line(p) == field.line)
+            cf_die(line(p), "V: expected ',' or '}' after array size");
+    } while (!take(p, '}'));
+    bool initialize = length.type != VT_VOID;
+    if (!initialize) length = constant(p, VT_INT, 0);
+    if (!capacity.type) {
+        capacity = length;
+    } else if (initialize) {
+        uint16_t enough = compare(p, CC_GE, capacity, length).wire;
+        capacity.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, length.wire, enough, 0);
+    }
+    VValue array = allocate_array(p, type, length, capacity, p->array_scope);
+    p->array_scope_used = true;
+    if (initialize) fill_array(p, array, (VValue){0});
+    return array;
+}
+
 static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']') {
         VType type = parse_type(p);
-        expect(p, '{', "'{' after array type");
-        expect(p, '}', "'}' for an empty array literal");
-        return empty_array(p, type);
+        if (expected && type == underlying(expected)) type = expected;
+        return sized_array_literal(p, type);
     }
     int at = line(p);
     expect(p, '[', "'['");
@@ -3439,6 +3497,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (method < 0) method = find_method(p, value, member, true);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
+        } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("cap"))) {
+            value = array_capacity(p, value);
         } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
             value = collection_length(p, value, member.line);
         } else if (record_type(value.type)) {
@@ -6178,6 +6238,26 @@ static void parse_field_attributes(VParser *p, VField *field) {
     }
 }
 
+static void register_array_field_default(VParser *p, VField *field, int at) {
+    VLexer start = p->lex;
+    bool dynamic_constructor = kind(p) == '[' && peek(p) == ']';
+    if (kind(p) == '[' && !dynamic_constructor && !fixed_array_initializer(start)) {
+        save_field_default(field, start);
+        if (!skip_bracket_group(&p->lex)) cf_die(at, "V: unterminated array default");
+        take(p, '!');
+        return;
+    }
+    if (underlying(parse_type(p)) != underlying(field->type))
+        cf_die(at, "V: array default must match the field type");
+    if (dynamic_constructor && kind(p) == '{' && peek(p) != '}') {
+        save_field_default(field, start);
+        skip_block(&p->lex);
+        return;
+    }
+    expect(p, '{', "'{' after array type");
+    expect(p, '}', "'}' for an empty array default");
+}
+
 static void layout_fields(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
@@ -6257,15 +6337,7 @@ static void layout_fields(VParser *p, VRecord *record) {
                     save_field_default(member, p->lex);
                     skip_block(&p->lex);
                 } else if (array_type(type)) {
-                    if (kind(p) == '[' && peek(p) != ']' && !fixed_array_initializer(p->lex)) {
-                        save_field_default(member, p->lex);
-                        if (!skip_bracket_group(&p->lex)) cf_die(field.line, "V: unterminated array default");
-                        take(p, '!');
-                    } else {
-                        if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
-                        expect(p, '{', "'{' after array type");
-                        expect(p, '}', "'}' for an empty array default");
-                    }
+                    register_array_field_default(p, member, field.line);
                 } else {
                     register_field_default(p, member);
                 }

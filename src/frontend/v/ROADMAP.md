@@ -175,6 +175,8 @@ Scalar, array, and struct-valued field defaults can call a function, and
 struct-valued defaults can refer to a named constant.
 Array fields can use literals whose elements take the declared field's
 element type.
+Dynamic array constructors accept `len` and `cap`, including in field
+defaults. Returned arrays retain their capacity in caller-owned storage.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
 Function values can reference named functions or noncapturing function

@@ -799,6 +799,10 @@ fn main() {}
     )
     assert failed.returncode and "index out of range" in failed.stderr, failed
     failed = run(
+        CFABRIC, "--lang=v", "-e", "fn main() { bytes := []u8{cap: -1}\nassert bytes.len == 0 }", check=False,
+    )
+    assert failed.returncode and "negative array length or capacity" in failed.stderr, failed
+    failed = run(
         CFABRIC, "--lang=v", "-e", """
 interface IntReader { read() int }
 interface TextReader { read() string }
