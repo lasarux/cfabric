@@ -227,6 +227,10 @@ calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
 opaque pointers. Typed declarations such as `pub const C.memory_order_relaxed i32`
 read C macro or enum values through the host bridge when used in V expressions.
+On the host target, pthread synchronization types and `C.atomic_uintptr_t`
+can also be embedded as opaque storage inside V structs. Their size and
+alignment come from the host C headers, and their addresses can be passed
+to C.
 `@[cinit]` can declare foreign global storage initialized by a C macro,
 such as `PTHREAD_MUTEX_INITIALIZER`. V accesses this storage through a
 pointer. The host C compiler supplies its layout and initializer.
@@ -350,6 +354,7 @@ The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.
 The frontend accepts the `chan Time` and `chan bool` fields in `time.Ticker`.
+The host layout accepts `sync.Mutex` and the atomic fields in `sync.Channel`.
 The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 

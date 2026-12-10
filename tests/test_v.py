@@ -1487,7 +1487,69 @@ fn main() {
         run(exe)
 
 
+def test_c_opaque_storage():
+    if sys.platform == "win32":
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "layout.h").write_text("""
+#include <pthread.h>
+#include <stdint.h>
+#include <stdatomic.h>
+struct Embedded { uint8_t prefix; pthread_mutex_t mutex; uint32_t tail; atomic_uintptr_t flag; };
+static int correct_layout(void *address, pthread_mutex_t *mutex, size_t size) {
+    struct Embedded *value = address;
+    return &value->mutex == mutex && size == sizeof(*value) && value->prefix == 7 && value->tail == 42;
+}
+static uintptr_t update_flag(atomic_uintptr_t *flag) {
+    atomic_init(flag, 41);
+    return atomic_fetch_add(flag, 1) + 1;
+}
+""")
+        source = root / "layout.c.v"
+        source.write_text("""
+#flag -lpthread
+#include "@DIR/layout.h"
+@[typedef]
+pub struct C.pthread_mutex_t {}
+@[typedef]
+pub struct C.atomic_uintptr_t {}
+fn C.correct_layout(voidptr, &C.pthread_mutex_t, usize) int
+fn C.update_flag(&C.atomic_uintptr_t) usize
+fn C.pthread_mutex_init(&C.pthread_mutex_t, voidptr) int
+fn C.pthread_mutex_lock(&C.pthread_mutex_t) int
+fn C.pthread_mutex_unlock(&C.pthread_mutex_t) int
+fn C.pthread_mutex_destroy(&C.pthread_mutex_t) int
+
+struct Embedded {
+    prefix u8 = 7
+    mutex C.pthread_mutex_t
+    tail u32 = 42
+    flag C.atomic_uintptr_t
+}
+
+fn main() {
+    value := Embedded{}
+    unsafe {
+        mutex := &value.mutex
+        assert C.correct_layout(&value, mutex, usize(sizeof(Embedded))) == 1
+        assert C.pthread_mutex_init(mutex, nil) == 0
+        assert C.pthread_mutex_lock(mutex) == 0
+        assert C.pthread_mutex_unlock(mutex) == 0
+        assert C.pthread_mutex_destroy(mutex) == 0
+        assert C.update_flag(&value.flag) == usize(42)
+    }
+}
+""")
+        run(CFABRIC, source)
+        exe = root / "layout"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+
 def test_channel_handoff():
+    if sys.platform == "win32":
+        return
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "handoff.h").write_text("""
@@ -1758,6 +1820,7 @@ def main():
     test_c_imports()
     test_c_headers()
     test_c_global_initializers()
+    test_c_opaque_storage()
     test_channel_handoff()
     test_c_callbacks()
     test_c_exports()

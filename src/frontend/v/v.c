@@ -14,7 +14,10 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -194,7 +197,7 @@ typedef struct {
     uint16_t module, file, generic, bindings;
     uint8_t field_count, pack;
     bool public, has_array, params, noinit, laid_out, laying_out;
-    bool is_union, is_sum, is_option, is_interface, is_map, is_tuple;
+    bool is_union, is_sum, is_option, is_interface, is_map, is_tuple, opaque_c;
 } VRecord;
 
 typedef struct {
@@ -654,6 +657,13 @@ static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType recor
 }
 
 static VType record_pointer_tag(VType record, unsigned depth, int at) {
+    const VRecord *shape = record_of(record);
+    if (shape->opaque_c) {
+        VToken target = {cf_str_cstr(shape->name + 2), V_NAME, at};
+        VType pointer = pointer_tag(target, depth, true, VT_VOID);
+        pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
+        return pointer;
+    }
     VToken target = {cf_str_cstr(type_name(record)), V_NAME, at};
     return pointer_tag(target, depth, false, record);
 }
@@ -935,7 +945,7 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
-    if (record->is_sum || record->is_union || record->is_interface || record->pack) {
+    if (record->is_sum || record->is_union || record->is_interface || record->opaque_c || record->pack) {
         copy_bytes(p, to, from, record->size);
         return;
     }
@@ -2043,7 +2053,7 @@ static void initialize_fields(VParser *p, const VRecord *record, VValue value, c
     }
 }
 
-static void zero_union(VParser *p, const VRecord *record, VValue value) {
+static void zero_record(VParser *p, const VRecord *record, VValue value) {
     value.type = VT_POINTER;
     VValue args[] = {value, constant(p, VT_INT, 0), constant(p, VT_USIZE, record->size)};
     native_call(p, "memset", VT_POINTER, args, 3, 3);
@@ -2059,7 +2069,7 @@ static VValue default_value(VParser *p, VType type) {
             return sum_value(p, type, default_value(p, record->fields[0].type), 0);
         VValue value = new_record(p, type);
         enter(p);
-        if (record->is_union) zero_union(p, record, value);
+        if (record->is_union || record->opaque_c) zero_record(p, record, value);
         else initialize_fields(p, record, value, NULL);
         p->depth--;
         return value;
@@ -2092,7 +2102,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
-    if (record->is_union) zero_union(p, record, value);
+    if (record->is_union) zero_record(p, record, value);
     bool spread = end == '}' && take(p, V_INCLUSIVE);
     if (spread) {
         if (record->is_union) cf_die(opening_line, "V: a union literal cannot copy a base value");
@@ -2251,6 +2261,31 @@ static VType c_alias_type(VParser *p, VToken name) {
         return underlying(alias);
     }
     return cf_str_eq(name.text, CF_STR_LIT("ptrdiff_t")) ? VT_I64 : VT_VOID;
+}
+
+static VType host_c_record_type(VToken name) {
+    if (g_cf.target_arch != HOST_ARCH || strcmp(v_target_platform(), v_host_platform())) return VT_VOID;
+#define V_C_LAYOUT(type) {CF_STR_INIT(#type), sizeof(type), _Alignof(type)}
+    static const struct { CfStr name; uint32_t size, alignment; } layouts[] = {
+        V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
+        V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
+        V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),
+        V_C_LAYOUT(pthread_attr_t), V_C_LAYOUT(sem_t), V_C_LAYOUT(atomic_uintptr_t),
+    };
+#undef V_C_LAYOUT
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); i++) {
+        if (!cf_str_eq(name.text, layouts[i].name)) continue;
+        for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+            const VRecord *record = record_of(type);
+            if (record->opaque_c && cf_str_eq(name.text, cf_str_cstr(record->name + 2))) return type;
+        }
+        VRecord *record = add_record(name.line);
+        *record = (VRecord){.type = record->type, .module = V_C_NAMESPACE, .size = layouts[i].size,
+                            .alignment = layouts[i].alignment, .public = true, .laid_out = true, .opaque_c = true};
+        snprintf(record->name, sizeof(record->name), "C.%.*s", CF_STR_FMT(name.text));
+        return record->type;
+    }
+    return VT_VOID;
 }
 
 static VValue bool_string(VParser *p, VValue value) {
@@ -2797,6 +2832,12 @@ static VValue operand(VParser *p) {
         }
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
             VToken symbol = expect(p, V_NAME, "a C symbol name");
+            if (take(p, '{')) {
+                VType type = host_c_record_type(symbol);
+                if (!type) cf_die(symbol.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(symbol.text));
+                expect(p, '}', "'}' for an opaque C initializer");
+                return default_value(p, type);
+            }
             if (take(p, '(')) {
                 VType alias = c_alias_type(p, symbol);
                 return alias ? parse_cast(p, symbol, alias) : foreign_call(p, symbol);
@@ -3029,6 +3070,15 @@ static VValue variable_address(VParser *p, int at) {
         VValue value = local_value(p, local);
         if (!p->unsafe || !record_type(value.type))
             cf_die(at, "V: taking the address of a local struct requires unsafe");
+        while (take(p, '.')) {
+            VToken member = expect(p, V_NAME, "a field name after '.'");
+            VField field;
+            const VRecord *owner = select_field(record_of(value.type), member, &field);
+            if (!owner) cf_die(member.line, "V: unknown field '%.*s'", CF_STR_FMT(member.text));
+            check_field_access(p, owner, &field, member.line);
+            if (!record_type(field.type)) cf_die(member.line, "V: address-taking requires an inline struct field");
+            value = record_at(p, value, field.type, field.offset);
+        }
         value.type = record_pointer_tag(value.type, 1, at);
         value.writable = false;
         return value;
@@ -4377,6 +4427,8 @@ static VType parse_type(VParser *p) {
             VToken type = expect(p, V_NAME, "a C type name");
             VType alias = c_alias_type(p, type);
             if (alias) return alias;
+            VType record = host_c_record_type(type);
+            if (record) return record;
             cf_die(type.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(type.text));
         }
         int imported = v_find_import(&p->program->files[p->file], name.text, false);
