@@ -5012,6 +5012,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 static VValue sort_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
+static VValue ensure_array_capacity(VParser *p, VValue array, int at);
 
 static void branch_if_array_unshared(VParser *p, VValue array, VValue flags, uint32_t unshared) {
     uint32_t shared = label(p);
@@ -5185,6 +5186,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = push_array_items(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                cf_str_eq(member.text, CF_STR_LIT("ensure_cap"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = ensure_array_capacity(p, value, member.line);
                     continue;
                 }
             }
@@ -5764,6 +5773,13 @@ static VValue copy_array_storage(VParser *p, VValue source, VValue length, VValu
     return replacement;
 }
 
+static void replace_array_storage(VParser *p, VValue array, VValue length, VValue capacity, VValue owner, VValue flags) {
+    /* Earlier views keep the old backing until its allocation owner exits. */
+    VValue replacement = copy_array_storage(p, array, length, capacity, owner);
+    init_array_capacity(p, array, array_data(p, replacement), length, capacity, constant(p, VT_USIZE, 0), flags);
+    share_array_slice_marker(p, array, replacement);
+}
+
 static void reserve_array_append(VParser *p, VValue array, VValue length, VValue next, VValue owner, uint16_t owns_data) {
     VValue capacity = array_capacity(p, array);
     uint32_t insert = label(p);
@@ -5780,10 +5796,7 @@ static void reserve_array_append(VParser *p, VValue array, VValue length, VValue
     VValue sufficient = compare(p, CC_GE, growth, next);
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, growth.wire, next.wire, sufficient.wire, 0);
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, growth.wire, space.wire, 0);
-    /* Earlier slices can still refer to the old data after the array grows. */
-    VValue replacement = copy_array_storage(p, array, length, growth, owner);
-    init_array_capacity(p, array, array_data(p, replacement), length, growth, constant(p, VT_USIZE, 0), flags);
-    share_array_slice_marker(p, array, replacement);
+    replace_array_storage(p, array, length, growth, owner, flags);
     mark(p, insert);
     if (owns_data != WIRE_NONE) store_field(p, array, &array_field_writer, array);
 }
@@ -5857,6 +5870,49 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
     return owner;
 }
 
+static VValue ensure_array_capacity(VParser *p, VValue array, int at) {
+    VType target = array_pointer_target(array.type);
+    if (target) {
+        array.type = target;
+        array.array_binding = array.wire + 1;
+        array.writable = true;
+    }
+    if (!array.writable || !array.array_binding || array_of(array.type).length)
+        cf_die(at, "V: ensure_cap requires a mutable dynamic array or a reference to one");
+    VValue required = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after ensure_cap");
+
+    array.wire = array.array_binding - 1;
+    if (target) guard_or_panic(p, array.wire, "nil array reference");
+    VValue capacity = array_capacity(p, array);
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LE, required, capacity).wire, done);
+    VValue flags = owned_array_flags(p, array);
+    uint16_t nogrow = op(p, OP_AND, flags.wire, constant(p, array_flags_type, V_ARRAY_NOGROW).wire);
+    guard_or_panic(p, op(p, OP_LNOT, nogrow, WIRE_NONE), "array cannot grow");
+
+    uint32_t double_capacity = label(p), grow = label(p);
+    uint16_t capacity_slot = typed_slot(p, VT_I64);
+    VValue two = constant(p, VT_I64, 2);
+    capacity.type = VT_I64;
+    capacity.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, two.wire, capacity.wire, 0);
+    write_slot(p, capacity_slot, capacity);
+    mark(p, double_capacity);
+    capacity = read_slot(p, VT_I64, capacity_slot);
+    branch(p, OP_BRNZ, compare(p, CC_GE, capacity, required).wire, grow);
+    write_slot(p, capacity_slot, int_op(p, OP_ADD, capacity, capacity));
+    jump(p, double_capacity);
+    mark(p, grow);
+    VValue maximum = constant(p, VT_I64, INT32_MAX);
+    uint16_t too_large = compare(p, CC_GT, capacity, maximum).wire;
+    capacity.wire = emit(p, OP_MUX, FLAG_PURE, 0, maximum.wire, capacity.wire, too_large, 0);
+    capacity.type = VT_INT;
+    replace_array_storage(p, array, array_length(p, array), capacity, array_binding_owner(p, array), flags);
+    store_field(p, array, &array_field_writer, array);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
 static VValue trim_array(VParser *p, VValue array, int at) {
     if (!array.writable || !array.array_binding || array_of(array.type).length)
         cf_die(at, "V: trim requires a mutable dynamic array");
@@ -5871,10 +5927,7 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     branch_if_array_unshared(p, array, flags, unshared);
     branch(p, OP_BRZ, size.wire, empty);
     VValue owner = array_binding_owner(p, array);
-    VValue replacement = copy_array_storage(p, array, size, size, owner);
-    init_array_capacity(p, array, array_data(p, replacement), size, size, constant(p, VT_USIZE, 0),
-                        owned_array_flags(p, array));
-    share_array_slice_marker(p, array, replacement);
+    replace_array_storage(p, array, size, size, owner, owned_array_flags(p, array));
     store_field(p, array, &array_field_writer, array);
     jump(p, done);
     mark(p, empty);

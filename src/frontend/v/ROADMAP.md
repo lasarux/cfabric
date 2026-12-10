@@ -161,6 +161,9 @@ Nested slices accumulate the offset, and a copy into fresh storage resets it.
 an array with existing slices, leaving their backing live in its owning scope.
 `trim(n)` preserves capacity for an unshared array and copies the retained
 prefix when slices exist. Negative lengths raise a runtime diagnostic.
+`ensure_cap(n)` grows a dynamic array without changing its length. It
+updates the live header through typed array references and retains the old
+backing for existing views until the allocation owner exits.
 Unsafe code can assign a mutable dynamic array's `.len` within `0..cap`
 after initializing any newly visible elements through its backing pointer.
 Unsafe `push_many` appends numeric or boolean elements from a pointer.

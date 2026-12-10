@@ -135,6 +135,31 @@ fn test_array_trim() {
 	assert view[1] == 2
 }
 
+fn (mut bytes Bytes) reserve_bytes(required int) {
+	pointer := unsafe { &[]u8(bytes) }
+	pointer.ensure_cap(required)
+}
+
+fn test_array_ensure_cap() {
+	mut bytes := Bytes([]u8{len: 1, cap: 3, init: 42})
+	data := bytes.data
+	bytes.reserve_bytes(-1)
+	bytes.reserve_bytes(3)
+	assert bytes.len == 1 && bytes.cap == 3 && bytes.data == data
+
+	view := unsafe { bytes[..] }
+	bytes.reserve_bytes(7)
+	assert bytes.len == 1 && bytes.cap == 12 && bytes.data != data
+	bytes[0] = 43
+	assert view[0] == 42 && bytes[0] == 43
+
+	mut empty := []u8{}
+	empty.ensure_cap(1)
+	assert empty.len == 0 && empty.cap == 2
+	empty << u8(4)
+	assert empty.len == 1 && empty[0] == 4 && empty.cap == 2
+}
+
 fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }
