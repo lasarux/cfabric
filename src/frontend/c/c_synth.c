@@ -1348,8 +1348,11 @@ static uint16_t access_bitfield(LVal lv, uint16_t value) {
 static uint16_t emit_atomic(uint8_t op, CType type, uint16_t addr, uint16_t value, int order) {
     uint8_t mk = type_to_mem_kind(type);
     uint16_t wire = emit_node(op, 0, mk, addr, value, WIRE_NONE, order);
+    /* The atomic result is one machine word: U64 on LP64, U32 on ILP32.
+     * Coercing from TY_U64 on IA-32 treats the 32-bit result as the low half
+     * of an 8-byte pair and materialises the bogus high half from the stack. */
     if (op != OP_ATOMIC_ST && !ty_is_unsigned(type))
-        wire = coerce_wire(wire, make_type(TY_U64), type);
+        wire = coerce_wire(wire, word_int_type(true), type);
     return wire;
 }
 
@@ -1765,8 +1768,13 @@ static uint16_t wide_slot(void) {
                      (int32_t)reserve_local_storage(make_type(TY_I64), 0));
 }
 static uint16_t wide_addr(uint16_t handle) {
-    return emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                     g_cf.nodes[handle].imm);
+    const Node *h = &g_cf.nodes[handle];
+    /* A stack slot is materialised fresh so a recycled wire can never be read
+     * back as a stale base.  Anything else is already an ordinary address
+     * value (e.g. &member for a wide lvalue): use it as-is - its `imm` field
+     * belongs to whatever node it is, not to a stack offset. */
+    if (h->op != OP_STACK_ADDR) return handle;
+    return emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, h->imm);
 }
 /* The two halves are separate 4-byte accesses to one logical 8-byte object.
  * Marking them volatile keeps the word-granular optimizer from forwarding or
@@ -3961,8 +3969,12 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
             ExprVal r = { w, make_type(TY_I32) };
             return r;
         }
+        /* Pointers compare in the target's word type: U64 on LP64, but U32 on
+         * ILP32 (IA-32), where coercing to U64 turns each operand into an
+         * 8-byte pair and the OP_CMP then compares the pair addresses instead
+         * of the pointer values. */
         CType ct = (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))
-                   ? make_type(TY_U64) : usual_arith_type(lhs.type, rhs.type);
+                   ? word_int_type(true) : usual_arith_type(lhs.type, rhs.type);
         uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
         uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
         bool u = ty_is_unsigned(ct);

@@ -2791,7 +2791,10 @@ static bool inline_into_core(uint32_t caller_id) {
                                cn.op == OP_BRNZ || cn.op == OP_BR_CMP ||
                                cn.op == OP_BR_CMP_IMM || cn.op == OP_BR_FCMP) {
                         cn.imm = s_lbl_remap[cn.imm];
-                    } else if (cn.op == OP_STACK_ADDR) {
+                    } else if (cn.op == OP_STACK_ADDR || cn.op == OP_X86_ASM_STORE) {
+                        /* Both carry a local-object offset in imm: the asm
+                         * store writes an operand home straight to the frame
+                         * (no STACK_ADDR operand to rebase for it). */
                         cn.imm += (int32_t)stack_rebase;
                     } else if (cn.op == OP_RET) {
                         if (direct_return) {

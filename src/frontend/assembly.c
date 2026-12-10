@@ -302,6 +302,8 @@ bool cf_x86_asm_encode(CfStr mnemonic, const X86AsmArg *args, unsigned nargs, X8
         if (last == 'b') { size = 1; m.len--; }
         else if (last == 'w') { size = 2; m.len--; }
         else if (last == 'l') { size = 0; m.len--; }
+        else if (m.len > 2 && last == 'l' && m.ptr[m.len - 2] == 's') { size = 0; m.len -= 2; } /* movsl */
+        else if (m.len > 2 && last == 'd' && m.ptr[m.len - 2] == 's') { size = 0; m.len -= 2; } /* movsd */
     }
     const X86AsmArg *a0 = nargs > 0 ? &args[0] : NULL;
     const X86AsmArg *a1 = nargs > 1 ? &args[1] : NULL;
@@ -329,7 +331,7 @@ bool cf_x86_asm_encode(CfStr mnemonic, const X86AsmArg *args, unsigned nargs, X8
         /* handled by the caller as a prefix; not reachable here */
         return false;
     }
-    if (x86_asm_is(m, "movs"))  { x86_emit(out, size == 1 ? 0xA4 : size == 2 ? 0x66 : 0x00); if (size == 2) x86_emit(out, 0xA5); else if (size != 1) x86_emit(out, 0xA5); return true; }
+    if (x86_asm_is(m, "movs"))  { if (size == 2) x86_emit(out, 0x66); x86_emit(out, size == 1 ? 0xA4 : 0xA5); return true; }
     if (x86_asm_is(m, "stos"))  { if (size == 2) x86_emit(out, 0x66); x86_emit(out, size == 1 ? 0xAA : 0xAB); return true; }
     if (x86_asm_is(m, "lods"))  { if (size == 2) x86_emit(out, 0x66); x86_emit(out, size == 1 ? 0xAC : 0xAD); return true; }
     if (x86_asm_is(m, "ins"))   { if (size == 2) x86_emit(out, 0x66); x86_emit(out, size == 1 ? 0x6C : 0x6D); return true; }

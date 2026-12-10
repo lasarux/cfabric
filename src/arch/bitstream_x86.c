@@ -1032,9 +1032,10 @@ static void emit_core_code(IPCore *core) {
                 if (n->in1 != WIRE_NONE)
                     idx = (int)load_int_op(n->in1, pick_scratch(base, 8, 8));
                 fp_load(fp_disp(&g_cf.nodes[n->in2]), f32);
-                x87_mem(f32 ? 0xD9 : 0xDD, 3, 0);         /* placeholder, replaced below */
-                /* fp_store emits opcode+modrm with an ebp base; re-emit by hand. */
-                s_off -= 2;
+                /* fstp [base + idx*scale + disp].  fp_store only encodes an
+                 * ebp base, so the store is emitted by hand - and it must be
+                 * the only thing emitted: a placeholder that is rewound by
+                 * the wrong length leaves a stray opcode byte in the stream. */
                 eb(f32 ? 0xD9 : 0xDD);
                 modrm_mem(3, (int)base, idx, MEM_AUX_SCALE(n->aux), n->imm);
                 break;
@@ -1142,7 +1143,8 @@ static void emit_core_code(IPCore *core) {
                  * wire's spill home (float/double only exist as spilled). */
                 if (n->reg == REG_SPILLED) fp_store(extra_disp(n->next), (n->flags & FLAG_F32) != 0);
                 else { eb(0xDD); eb(0xD8); } /* fstp st(0) */
-            } else if ((op == OP_CORE_CALL || op == OP_EXTERN_CALL) && n->reg != REG_NONE) {
+            } else if (op != OP_CORE_TAIL && n->reg != REG_NONE) {
+                /* Direct, indirect and external calls all return in eax. */
                 store_int_dst(n, X_EAX);
             }
             if (op == OP_CORE_TAIL) { emit_epilogue(); }
@@ -1233,6 +1235,14 @@ static void emit_core_code(IPCore *core) {
             if (rd != c) mov_rr((uint8_t)rd, (uint8_t)c);
             uint32_t a = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             uint32_t b = load_int_op(n->in1, pick_scratch(rd, a, 8));
+            /* imul is two-address: it writes its first operand.  A home
+             * register can still be read by a later use of the same wire,
+             * so copy it to a scratch first. */
+            if (x86_reg_is_home(a)) {
+                uint32_t t = pick_scratch(rd, b, 8);
+                mov_rr((uint8_t)t, (uint8_t)a);
+                a = t;
+            }
             imul_rr((uint8_t)a, (uint8_t)b);
             if (op == OP_DSP_MADD) alu_rr(0, (uint8_t)rd, (uint8_t)a);
             else alu_rr(5, (uint8_t)rd, (uint8_t)a); /* rd -= product */
@@ -1351,13 +1361,15 @@ static void emit_core_code(IPCore *core) {
             uint8_t kind = (uint8_t)n->aux;
             uint32_t base = load_int_op(n->in0, pick_scratch(8, 8, 8));
             uint32_t rd = dst_int_reg(n, pick_scratch(base, 8, 8));
-            emit_load_mem(rd, kind, n->in0, n->in1, 0, n->imm);
+            /* n->imm is the memory order here, not a displacement. */
+            emit_load_mem(rd, kind, n->in0, n->in1, 0, 0);
             store_int_dst(n, rd);
             break;
         }
         case OP_ATOMIC_ST: {
             uint32_t value = load_int_op(n->in1, pick_scratch(8, 8, 8));
-            emit_store_mem((uint8_t)n->aux, n->in1, n->in0, WIRE_NONE, 0, n->imm);
+            /* n->imm is the memory order here, not a displacement. */
+            emit_store_mem((uint8_t)n->aux, n->in1, n->in0, WIRE_NONE, 0, 0);
             (void)value;
             break;
         }
@@ -1452,11 +1464,14 @@ static void patch_fixups(void) {
             memcpy(g_cf.jit_buf + fx->patch_off, &abs, 4);
             break;
         case XF_ABS_CORE:
-            abs = (uint32_t)(BM_X86_CODE_BASE + g_cf.cores[fx->target_id].jit_offset);
+            /* jit_offset is relative to the code blob; the bare-metal image
+             * puts a 0x23-byte multiboot stub in front of it. */
+            abs = (uint32_t)(BM_X86_CODE_BASE + 0x23u +
+                             g_cf.cores[fx->target_id].jit_offset);
             memcpy(g_cf.jit_buf + fx->patch_off, &abs, 4);
             break;
         case XF_LBL_ABS32:
-            abs = (uint32_t)(BM_X86_CODE_BASE + s_lbl[fx->target_id]);
+            abs = (uint32_t)(BM_X86_CODE_BASE + 0x23u + s_lbl[fx->target_id]);
             memcpy(g_cf.jit_buf + fx->patch_off, &abs, 4);
             break;
         default:
@@ -1476,6 +1491,10 @@ void cf_bitstream_emit_x86(void) {
         IPCore *core = &g_cf.cores[c];
         if (cf_core_has_body(core)) emit_one_core(core);
     }
+    if (getenv("CF_FIXUP_TRACE"))
+        for (uint32_t f = 0; f < s_fix_cnt; f++)
+            fprintf(stderr, "[fixup] off=%u kind=%u target=%u\n",
+                    s_fix[f].patch_off, s_fix[f].kind, s_fix[f].target_id);
     patch_fixups();
     g_cf.jit_len = s_off;
 }

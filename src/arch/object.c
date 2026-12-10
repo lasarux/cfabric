@@ -66,8 +66,13 @@ bool cf_object_write_globals(void *ctx, const CfObjectGlobals *writer) {
                 writer->zeros(ctx, word - off);
                 off = word;
             }
+            /* One word can hold several scalars: on ILP32 two 4-byte
+             * pointers share an 8-byte word.  Emit them in source order
+             * instead of keeping only the last pointer of the word (the
+             * mons[] month table lost every other entry that way). */
             uint8_t bytes[8] = {0};
-            const GlobalInit *pointer = NULL;
+            uint32_t run = off;        /* start of the pending byte run */
+            bool have_bytes = false;
             do {
                 const GlobalInit *init = ordered[next++];
                 uint32_t width = cf_mem_width(init->mem_kind);
@@ -77,21 +82,25 @@ bool cf_object_write_globals(void *ctx, const CfObjectGlobals *writer) {
                     free(ordered);
                     return false;
                 }
-                if (init->sym_kind == INIT_VALUE) {
-                    for (uint32_t b = 0; b < width; b++)
-                        bytes[init->data_off - off + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
-                    pointer = NULL;
-                } else if (init->sym_kind == INIT_MASKED_BYTE) {
-                    uint8_t *byte = &bytes[init->data_off - off];
-                    *byte = (uint8_t)((*byte & ~init->sym_id) | init->val);
-                    pointer = NULL;
+                if (init->sym_kind == INIT_VALUE || init->sym_kind == INIT_MASKED_BYTE) {
+                    if (!have_bytes) { memset(bytes, 0, sizeof(bytes)); have_bytes = true; }
+                    if (init->sym_kind == INIT_VALUE) {
+                        for (uint32_t b = 0; b < width; b++)
+                            bytes[init->data_off - run + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
+                    } else {
+                        uint8_t *byte = &bytes[init->data_off - run];
+                        *byte = (uint8_t)((*byte & ~init->sym_id) | init->val);
+                    }
                 } else {
-                    memset(bytes, 0, sizeof(bytes));
-                    pointer = init;
+                    if (have_bytes) {
+                        writer->bytes(ctx, bytes, init->data_off - run);
+                        have_bytes = false;
+                    }
+                    writer->pointer(ctx, init);
+                    run = init->data_off + width;
                 }
             } while (next < count && ordered[next]->data_off < stop);
-            if (pointer) writer->pointer(ctx, pointer);
-            else writer->bytes(ctx, bytes, stop - off);
+            if (have_bytes) writer->bytes(ctx, bytes, stop - run);
             off = stop;
         }
         if (off < end) writer->zeros(ctx, end - off);

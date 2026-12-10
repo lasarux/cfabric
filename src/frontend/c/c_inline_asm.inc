@@ -214,6 +214,7 @@ typedef struct {
     X86AsmArg arg;          /* resolved register/immediate form */
     uint8_t  reg;           /* assigned physical register */
     bool     output;
+    bool     also_input;    /* read-modify-write ('+') constraint */
     bool     fixed_reg;     /* constraint pinned the register */
     LVal     target;        /* output lvalue */
     uint16_t wire;          /* input value */
@@ -337,8 +338,19 @@ static void synth_x86_asm(CfStr text, bool is_volatile) {
                 ops[count].target = target;
                 ops[count].type = target.type;
                 ops[count].reg = 0xFF;
+                /* A read-modify-write ("+") constraint also supplies an input:
+                 * capture its current value now, before any later stage can
+                 * overwrite the register it lands in. */
+                if (constraint.len && constraint.ptr[0] == '+') {
+                    ExprVal cur = lval_to_rval(target);
+                    ops[count].wire = cur.wire;
+                    ops[count].also_input = true;
+                }
                 /* "=a" / "=b" / "=c" / "=d" / "=S" / "=D" / "=r" / "=&r" */
                 const char *c = constraint.len ? constraint.ptr : "";
+                bool also_input = false;
+                for (const char *p = constraint.ptr; p < constraint.ptr + constraint.len; p++)
+                    if (*p == '+') also_input = true;
                 while (*c == '=' || *c == '&' || *c == '+') c++;
                 if (!strcmp(c, "a")) { ops[count].reg = 0; ops[count].fixed_reg = true; }
                 else if (!strcmp(c, "b")) { ops[count].reg = 3; ops[count].fixed_reg = true; }
@@ -348,6 +360,7 @@ static void synth_x86_asm(CfStr text, bool is_volatile) {
                 else if (!strcmp(c, "D")) { ops[count].reg = 7; ops[count].fixed_reg = true; }
                 else if (!strcmp(c, "r")) { ops[count].reg = 0xFF; }
                 else cf_die((int)cur_line(), "unsupported IA-32 assembly output constraint '%.*s'", CF_STR_FMT(constraint));
+                ops[count].also_input = also_input;
             } else {
                 if (count == X86_ASM_MAX_OPERANDS) cf_die((int)cur_line(), "too many inline assembly operands");
                 ExprVal input = synth_expr();
@@ -398,7 +411,6 @@ static void synth_x86_asm(CfStr text, bool is_volatile) {
     /* Assign the unconstrained operands physical registers.  eax/ecx/edx are
      * emitter scratch and can never hold a live value, so they are free; the
      * Flop registers ebx/esi/edi are free too once flops are flushed. */
-    flush_and_invalidate_flops();
     bool used[8] = { false };
     used[4] = used[5] = true; /* esp, ebp */
     for (unsigned i = 0; i < count; i++)
@@ -422,10 +434,33 @@ static void synth_x86_asm(CfStr text, bool is_volatile) {
         ops[i].arg.cr = false;
     }
 
-    /* Stage inputs. */
+    flush_and_invalidate_flops();
+
+    /* Stage inputs, including read-modify-write ("+") outputs whose incoming
+     * value the template reads (rep movsl's "+D"/"+S"/"+c").  Every input is
+     * first parked in its own frame temp: a stage into a fixed register must
+     * not clobber a value another operand still needs from that register. */
+    uint16_t staged[MAX_LOCALS < 64 ? MAX_LOCALS : X86_ASM_MAX_OPERANDS];
+    if (count > sizeof(staged) / sizeof(staged[0]))
+        cf_die((int)cur_line(), "too many inline assembly operands");
+    for (unsigned i = 0; i < count; i++) {
+        if (ops[i].output && !ops[i].also_input) continue;
+        int32_t off = (int32_t)reserve_local_storage(make_type(TY_U32), 0);
+        uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
+        LVal tmp = { LV_MEM, 0, addr, WIRE_NONE, 0, 0, make_type(TY_U32) };
+        emit_mem_store(tmp, ops[i].wire);
+        staged[i] = emit_mem_load(tmp);
+    }
+    /* Last operand first: a stage into a fixed register must not clobber a
+     * wire whose home that fixed register already holds (e.g. rep movsl's
+     * "+c" counter vs the "+D" destination). */
+    for (unsigned k = count; k-- > 0;) {
+        if (!ops[k].output || !ops[k].also_input) continue;
+        emit_node(OP_X86_ASM_STAGE, 0, 0, staged[k], WIRE_NONE, WIRE_NONE, (int32_t)ops[k].reg);
+    }
     for (unsigned i = 0; i < count; i++) {
         if (ops[i].output) continue;
-        emit_node(OP_X86_ASM_STAGE, 0, 0, ops[i].wire, WIRE_NONE, WIRE_NONE, (int32_t)ops[i].reg);
+        emit_node(OP_X86_ASM_STAGE, 0, 0, staged[i], WIRE_NONE, WIRE_NONE, (int32_t)ops[i].reg);
     }
 
     /* Encode and emit each statement. */

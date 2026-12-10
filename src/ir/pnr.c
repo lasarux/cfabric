@@ -378,6 +378,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     core->used_callee_fp_mask = 0;
     bool has_mem_block     = false;
     bool has_atomic_or_asm = false;
+    uint32_t asm_first     = UINT32_MAX;
+    uint32_t asm_last      = 0;
     bool has_any_tail      = core->has_tail_call != 0;
 
     for (uint32_t i = start; i < end; i++) {
@@ -418,6 +420,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->op == OP_MEM_BLOCK) has_mem_block = true;
             if (n->op == OP_CORE_TAIL) has_any_tail = true;
             if (cf_op_is_atomic(n->op) || cf_op_is_inline_asm(n->op)) has_atomic_or_asm = true;
+            if (cf_op_is_inline_asm(n->op)) {
+                if (i < asm_first) asm_first = i;
+                asm_last = i;
+            }
         }
         s_call_pref[i] = call_cnt;
     }
@@ -1135,6 +1141,15 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 core->slots[s].spill_idx = core->num_extra_flops++;
                 continue;
             }
+            /* An inline asm can clobber every GPR (its operands pin esi/edi/
+             * ecx, and eax/ecx/edx are scratch), and the asm bytes are
+             * opaque to the allocator.  A flop live across one must live in
+             * memory: its register home is not preserved by the template. */
+            if (asm_first != UINT32_MAX &&
+                slot_first[s] <= asm_last && slot_last[s] >= asm_first) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+                continue;
+            }
             bool assigned = false;
             for (int k = 0; k < 3; k++) {
                 uint8_t r = X86_INT_PIN[k];
@@ -1315,6 +1330,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         if (n->op == OP_FFLOP_RD) {
             int slot = n->imm;
             uint8_t preg = core->slots[slot].phys;
+            /* Only pin when the flop itself dies here.  A later read of the
+             * same flop needs the register intact, and the IA-32 encoder
+             * recycles input registers as scratch for two-address ops
+             * (imul a,b writes a) once this node is their last use. */
+            if (slot_last[slot] > (uint32_t)end_use) preg = REG_NONE;
             if (preg != REG_SPILLED && preg != REG_NONE) {
                 bool clobbered = false;
                 for (uint32_t k = i + 1; k < end_use; k++) {
@@ -1683,7 +1703,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 uint16_t sp_slot = 0;
                 bool reused = false;
                 for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
-                    if (spill_free_at[sp] <= ow) { sp_slot = sp; reused = true; break; }
+                    /* Same off-by-one as the fresh-slot path: at ow == free_at
+                     * the slot is still holding a live value, so it may not be
+                     * handed out for the spill we are about to write. */
+                    if (spill_free_at[sp] >= ow) continue;
+                    sp_slot = sp; reused = true; break;
                 }
                 if (!reused) {
                     sp_slot = num_spills++;
