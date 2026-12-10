@@ -3603,6 +3603,17 @@ static VType array_descriptor_type(VType type) {
 
 static void copy_array_descriptor(VParser *p, VValue to, VType to_type, VValue from, VType from_type, VValue size, int at);
 
+static void check_memory_call(VParser *p, const VValue *pointers, unsigned count, VValue size, uint32_t done) {
+    branch(p, OP_BRZ, size.wire, done);
+    /* The V builtin wrappers skip null and low addresses. */
+    VValue limit = constant(p, VT_USIZE, UINT16_MAX);
+    for (unsigned i = 0; i < count; i++) {
+        VValue address = {.type = VT_USIZE, .wire = pointers[i].wire};
+        branch(p, OP_BRNZ, compare(p, CC_LE, address, limit).wire, done);
+    }
+    guard_or_panic(p, compare(p, CC_GE, size, constant(p, VT_INT, 0)).wire, "negative byte count");
+}
+
 static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
     if (!p->unsafe) cf_die(name.line, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
     VValue dest = expression(p, 1);
@@ -3618,20 +3629,30 @@ static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
                      coerce(p, VT_POINTER, source, name.line, false), size};
 
     uint32_t done = label(p);
-    branch(p, OP_BRZ, args[2].wire, done);
-    /* The V builtin wrappers skip null and low addresses. */
-    VValue limit = constant(p, VT_USIZE, UINT16_MAX);
-    for (unsigned i = 0; i < 2; i++) {
-        VValue address = {.type = VT_USIZE, .wire = args[i].wire};
-        branch(p, OP_BRNZ, compare(p, CC_LE, address, limit).wire, done);
-    }
-    guard_or_panic(p, compare(p, CC_GE, args[2], constant(p, VT_INT, 0)).wire, "negative byte count");
+    check_memory_call(p, args, 2, size, done);
     if (dest_type) {
         copy_array_descriptor(p, args[0], dest_type, args[1], source_type, size, name.line);
     } else {
         args[2].type = VT_USIZE;
         native_call(p, symbol, VT_POINTER, args, 3, 3);
     }
+    mark(p, done);
+    return args[0];
+}
+
+static VValue set_raw_bytes(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: vmemset requires unsafe");
+    const VType params[] = {VT_POINTER, VT_INT, VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 3, (VParameterMask){0}, false, args);
+    uint32_t done = label(p);
+    check_memory_call(p, args, 1, args[2], done);
+    if (args[0].buffer_capacity) {
+        VValue capacity = {.type = VT_INT, .wire = args[0].buffer_capacity - 1};
+        guard_or_panic(p, compare(p, CC_LE, args[2], capacity).wire, "memory fill length exceeds buffer size");
+    }
+    args[2].type = VT_USIZE;
+    native_call(p, "memset", VT_POINTER, args, 3, 3);
     mark(p, done);
     return args[0];
 }
@@ -3671,6 +3692,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return copy_raw_bytes(p, name, "memmove");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
         return copy_raw_bytes(p, name, "memcpy");
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemset")))
+        return set_raw_bytes(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("tos")))
         return tos_string(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_to_str_no_malloc")))

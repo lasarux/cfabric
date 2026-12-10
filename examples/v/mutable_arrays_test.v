@@ -322,6 +322,27 @@ fn test_array_memory_moves() {
 	assert copy == bytes
 }
 
+fn (mut bytes Bytes) write_repeated_byte(byte u8, count int) {
+	bytes.ensure_cap(bytes.len + count)
+	unsafe {
+		dest := &u8(bytes.data) + bytes.len
+		assert vmemset(dest, byte, count) == voidptr(dest)
+		bytes.len += count
+	}
+}
+
+fn test_array_memory_fill() {
+	mut bytes := Bytes([u8(1), 2])
+	bytes.write_repeated_byte(u8(7), 3)
+	unsafe {
+		assert vmemset(bytes.data, 0x123, 1) == bytes.data
+		assert vmemset(bytes.data, 99, 0) == bytes.data
+		assert vmemset(nil, 99, 1) == nil
+	}
+	assert bytes.len == 5 && bytes[0] == 0x23 && bytes[1] == 2
+	assert bytes[2] == 7 && bytes[3] == 7 && bytes[4] == 7
+}
+
 @[unsafe]
 fn (mut bytes Bytes) write_in_place(src &u8, count int) {
 	before := bytes
