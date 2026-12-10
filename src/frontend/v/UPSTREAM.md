@@ -1,5 +1,24 @@
 # Reference V compatibility notes
 
+## Implicit integer overflow checks differ for scalars and arrays
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with
+`v -gc none run main.v`. It prints `8` and `2147483648`.
+
+```v
+const rounds = [0x80000000]
+
+fn main() {
+	println(sizeof(int))
+	println(rounds[0])
+}
+```
+
+Changing the declaration to `const rounds = 0x80000000` and the last
+statement to `println(rounds)` produces an overflow diagnostic for the
+implicit `int`. The uncast SHA-256 round constants in
+`vlib/crypto/sha256/sha256block_generic.v` rely on the array behavior.
+
 ## The reference checker rejects a high-bit `u64` enum value as negative
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 rejects this initializer with
