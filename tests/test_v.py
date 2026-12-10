@@ -101,6 +101,10 @@ fn main() {
         assert run(CFABRIC, assertions, env=env).stdout == ""
         for fixture in ("enums_test.v", "generics_test.v", "results_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
+        compile_time = EXAMPLES / "compile_time.v"
+        assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"
+        traced = "greet called\nHello from V\ngreet called\nTracing is enabled\n"
+        assert run(CFABRIC, "-D", "trace", compile_time, env=env).stdout == traced
 
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)

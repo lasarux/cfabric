@@ -18,6 +18,8 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/control_flow_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
+./cfabric examples/v/compile_time.v
+./cfabric -D trace examples/v/compile_time.v
 make test-v
 ```
 
@@ -96,6 +98,8 @@ arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. Methods can use the concrete receiver's type arguments
 and declare additional ones, as shown in `examples/v/generics_test.v`.
 Options structs use `@[params]` and can receive named fields or defaults.
+The `compile_time.v` example combines named options, a `$if` branch,
+and a conditional trace function.
 Function values can reference named functions or noncapturing function
 literals.
 `@[no_profile]` excludes functions from profile instrumentation, and

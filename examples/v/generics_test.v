@@ -4,7 +4,7 @@ struct Pair[A, B] {
 }
 
 fn score(label string, points int) Pair[string, int] {
-	return Pair[string, int]{first: label, second: points}
+	return Pair[string, int]{ first: label, second: points }
 }
 
 fn identity[T](value T) T {
@@ -16,7 +16,7 @@ fn (entry &Pair[A, B]) second_value() B {
 }
 
 fn (entry Pair[A, B]) replace[C](value C) Pair[A, C] {
-	return Pair[A, C]{first: entry.first, second: identity[C](value)}
+	return Pair[A, C]{ first: entry.first, second: identity[C](value) }
 }
 
 fn test_generic_struct_instances() {
