@@ -184,6 +184,19 @@ static int digit_value(char ch) {
     return -1;
 }
 
+static unsigned escape_digits(const char **cursor, const char *end, unsigned digits,
+                              unsigned base, int line, const char *literal) {
+    const char *p = *cursor;
+    unsigned value = 0;
+    for (unsigned i = 0; i < digits; i++) {
+        int digit = p < end ? digit_value(*p++) : -1;
+        if (digit < 0 || (unsigned)digit >= base) cf_die(line, "V: invalid %s escape", literal);
+        value = value * base + (unsigned)digit;
+    }
+    *cursor = p;
+    return value;
+}
+
 static unsigned rune_byte(const char **cursor, const char *end, int line, bool *unicode) {
     const char *p = *cursor;
     if (p == end) cf_die(line, "V: expected a single rune");
@@ -209,13 +222,7 @@ static unsigned rune_byte(const char **cursor, const char *end, int line, bool *
                 break;
             }
             *unicode = ch == 'u' || ch == 'U';
-            unsigned base = octal ? 8 : 16;
-            value = 0;
-            for (unsigned i = 0; i < digits; i++) {
-                int digit = p < end ? digit_value(*p++) : -1;
-                if (digit < 0 || (unsigned)digit >= base) cf_die(line, "V: invalid rune escape");
-                value = value * base + (unsigned)digit;
-            }
+            value = escape_digits(&p, end, digits, octal ? 8 : 16, line, "rune");
             if (!*unicode && value > 255) cf_die(line, "V: rune byte escape is out of range");
         }
     }
@@ -248,21 +255,25 @@ uint32_t v_rune_value(VToken token) {
     return code;
 }
 
-uint32_t v_store_string_text(CfStr text, int line) {
+static uint32_t store_string_bytes(CfStr text, int line, bool c_string) {
     const char *start = text.ptr, *end = start + text.len;
     /* Reserve space for the literal and its terminating NUL. */
     uint32_t offset = cf_reserve_literal((size_t)(end - start) + 1);
     char *out = g_cf.str_pool + offset;
-    for (const char *s = start; s < end; s++) {
-        char ch = *s;
-        if (ch == '$' && s + 1 < end && s[1] == '{')
+    for (const char *s = start; s < end;) {
+        char ch = *s++;
+        if (ch == '$' && s < end && *s == '{')
             cf_die(line, "V: string interpolation is unsupported here");
         if (ch == '\\') {
-            if (s + 1 == end) cf_die(line, "V: incomplete string escape");
-            switch (ch = *++s) {
+            if (s == end) cf_die(line, "V: incomplete string escape");
+            switch (ch = *s++) {
             case 'n': ch = '\n'; break;
             case 'r': ch = '\r'; break;
             case 't': ch = '\t'; break;
+            case 'x':
+                ch = (char)escape_digits(&s, end, 2, 16, line, "hexadecimal string");
+                if (!ch && !c_string) cf_die(line, "V: embedded NUL requires a C string");
+                break;
             case '\\': case '\'': case '"': case '$': break;
             default: cf_die(line, "V: unsupported string escape \\%c", ch);
             }
@@ -274,6 +285,10 @@ uint32_t v_store_string_text(CfStr text, int line) {
     return offset;
 }
 
+uint32_t v_store_string_text(CfStr text, int line) {
+    return store_string_bytes(text, line, false);
+}
+
 uint32_t v_store_string(VToken token) {
-    return v_store_string_text(cf_str(token.text.ptr + 1, token.text.len - 2), token.line);
+    return store_string_bytes(cf_str(token.text.ptr + 1, token.text.len - 2), token.line, token.kind == V_CSTRING);
 }

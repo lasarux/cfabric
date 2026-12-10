@@ -305,7 +305,8 @@ It accepts the `@[markused]` function in `vlib/json2/attr_utils.v` and
 the interfaces with methods in `vlib/json2/custom.v`. The record registry grows
 in blocks and holds the types required by `vlib/json2/decode.v`. It parses
 the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v` and
-the constant arrays of `RuneRange` in VTK's `lib/emoji_data.v`.
+the constant arrays of `RuneRange` in VTK's `lib/emoji_data.v`. The terminal
+setup strings in `lib/presenter.v` use two-digit `\xHH` byte escapes.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
