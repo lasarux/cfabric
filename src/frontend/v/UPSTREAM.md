@@ -1,0 +1,40 @@
+# Reference V compatibility notes
+
+## A checkout rename can break imports of its own package
+
+With reference V 0.5.3 (`3845720`) on macOS ARM64, a project that imports its
+own package can fail to build when the checkout directory is renamed. This
+was observed in VTK at `a2e66a9`. The same sources built successfully in a
+scratch directory named `vtk`.
+
+A minimal fixture uses three files.
+
+| File | Contents |
+| --- | --- |
+| `v.mod` | `Module { name: 'probe' base_url: 'lib' }` |
+| `lib/answer.v` | `module probe` followed by `pub fn answer() int { return 42 }` |
+| `app/main.v` | `module main`, `import probe`, and `fn main() { println(probe.answer()) }` |
+
+Run `v -gc none run app/main.v` from the project directory. A checkout named
+`probe` prints `42`. Rename it to `renamed` and the same command reports
+`cannot import module "probe" (not found)`. The files and working directory
+layout relative to `v.mod` are otherwise identical. CFabric resolves this
+self-import using the manifest's `name` and `base_url`.
+
+## Repeated `defer(fn)` registrations are grouped by source site
+
+With reference V 0.5.3 (`3845720`), multiple function-scope defer sites in
+one loop run in reverse source order, once per registration. They do not
+interleave in reverse registration order across sites. The blocks see the
+values of their bindings at function exit.
+
+```v
+fn main() {
+	for _ in 0 .. 2 {
+		defer(fn) { println('a') }
+		defer(fn) { println('b') }
+	}
+}
+```
+
+This prints `b`, `b`, `a`, `a`. CFabric follows the observed order.
