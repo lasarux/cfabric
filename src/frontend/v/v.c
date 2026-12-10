@@ -177,12 +177,14 @@ typedef struct {
 typedef struct {
     CfStr name;
     VScalar value;
-    VToken initializer;
+    VToken initializer, reference;
+    CfStr qualifier;
     VType type;
     uint16_t module, file, initializer_id, getter;
     uint32_t value_offset, state_offset;
     uint32_t array_first, array_count;
-    bool public, process_arguments;
+    size_t aliased_constant;
+    bool public, process_arguments, resolving;
 } VConstant;
 
 static VProgram program;
@@ -694,6 +696,7 @@ static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
 
 static VValue constant_value(VParser *p, const VConstant *value) {
+    if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->process_arguments) return program_arguments(p);
     if (value->initializer.kind)
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
@@ -2687,10 +2690,20 @@ static void register_constant(VParser *p, bool public) {
     expect(p, '=', "'=' in constant declaration");
     uint16_t module = current_module(p);
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
-    if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
-        entry.initializer = expect(p, V_NAME, "a constant initializer function");
-        expect(p, '(', "'(' after initializer name");
-        expect(p, ')', "')' after a parameterless initializer");
+    if (kind(p) == V_NAME &&
+        !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
+        !constant_cast_type(token(p))) {
+        VToken target = expect(p, V_NAME, "a constant initializer");
+        if (take(p, '(')) {
+            entry.initializer = target;
+            expect(p, ')', "')' after a parameterless initializer");
+        } else {
+            entry.reference = target;
+            if (take(p, '.')) {
+                entry.qualifier = target.text;
+                entry.reference = expect(p, V_NAME, "a qualified constant name");
+            }
+        }
     } else {
         VStaticValue value = parse_static_value(p, name.text);
         entry.type = value.type;
@@ -2708,6 +2721,36 @@ static void register_constant(VParser *p, bool public) {
     if (!data) cf_die(name.line, "V: cannot allocate constants");
     constants.data = data;
     data[constants.count++] = entry;
+}
+
+static void resolve_constant_reference(VParser *p, VConstant *value) {
+    if (!value->reference.kind || value->aliased_constant) return;
+    if (value->resolving)
+        cf_die(value->reference.line, "V: circular reference in constant '%.*s'", CF_STR_FMT(value->name));
+    value->resolving = true;
+    enter(p);
+    uint16_t file = p->file;
+    const char *path = g_cf.diagnostic_file;
+    p->file = value->file;
+    const VFile *scope = &p->program->files[value->file];
+    g_cf.diagnostic_file = scope->path;
+    const VConstant *target;
+    if (value->qualifier.len) {
+        target = accessible_constant(p, v_find_import(scope, value->qualifier, false), value->reference);
+    } else {
+        target = find_constant(value->module, value->reference.text);
+        if (!target)
+            target = accessible_constant(p, v_find_import(scope, value->reference.text, true), value->reference);
+    }
+    if (!target)
+        cf_die(value->reference.line, "V: unknown constant '%.*s'", CF_STR_FMT(value->reference.text));
+    size_t id = (size_t)(target - constants.data);
+    resolve_constant_reference(p, &constants.data[id]);
+    value->aliased_constant = target->aliased_constant ? target->aliased_constant : id + 1;
+    value->resolving = false;
+    p->file = file;
+    g_cf.diagnostic_file = path;
+    p->depth--;
 }
 
 static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
@@ -3459,6 +3502,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     }
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
+    for (size_t i = 0; i < constants.count; i++) resolve_constant_reference(&p, &constants.data[i]);
     prepare_constant_getters(&p);
     prepare_program_init(&p);
     if (p.tests) {

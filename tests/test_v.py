@@ -179,11 +179,12 @@ def test_modules():
             "app/main.v": (
                 "module main\nimport geom as g { answer, Pair, Digits, marker }\nimport probe\n"
                 "import geom.scalar as _\nimport probe.util as _\n"
+                "const public_id = g.answer_id\n"
                 "struct Bag { entries Digits }\n"
                 "fn echo(pair Pair) int { return pair.value }\n"
                 "fn main() {\n"
                 "    assert Bag{}.entries.len == 0\n"
-                "    assert g.answer_id == 42 && marker == `!`\n"
+                "    assert public_id == 42 && marker == `!`\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
@@ -444,6 +445,7 @@ def test_array_fields():
 def test_constant_initialization():
     source = """
 const saved = capture()
+const copy = saved
 const dependency = prepare()
 const chunk = (128 * (1024 + 1)) - (1 << 7)
 const words = [['desktop', 'help'], []string{}, ['version']]
@@ -465,7 +467,7 @@ fn init() {
 }
 
 fn main() {
-    assert saved == 42 && dependency == 40 && chunk == 131072
+    assert copy == 42 && saved == 42 && dependency == 40 && chunk == 131072
     assert words[0][1] == 'help' && words[1].len == 0 && words[2][0] == 'version'
     assert int(magic) == 61440
     assert missing == 2 && C.O_RDONLY == 0

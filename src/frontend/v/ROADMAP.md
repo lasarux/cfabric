@@ -78,7 +78,7 @@ literals. Callbacks use the private V calling convention.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 Scalar and array literal constants and integer constant expressions can be
-referenced locally or through imports.
+referenced locally or through imports, including from other constants.
 In applications and tests, parameterless scalar function initializers run
 once before the module initialization functions.
 
@@ -145,8 +145,9 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-constant references in `vlib/os/const_nix.c.v`. The app entry point also
-needs mutable calls.
+`#flag` for the process-capture C helper in
+`vlib/os/execute_capture_nix_flag_notd_freestanding.c.v`. The app entry
+point also needs mutable calls.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests
