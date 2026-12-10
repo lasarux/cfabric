@@ -43,6 +43,8 @@ Assertions stop a failing run with exit status 1.
   `goto` inside `unsafe`. Ordinary deferred blocks run on structured exits
   from their scope. The compiler evaluates return expressions before cleanup.
   `exit` and `panic` terminate execution, with panic recovery still pending.
+  Direct calls to functions marked `@[noreturn]` terminate their branch.
+  A V function with that attribute cannot return or fall through.
 - Compile-time `$if` and `$else` in declarations, statements, and value
   expressions. Conditions can use platform and architecture flags, the
   `test` flag, and boolean operators. A custom `name ?` query and source
@@ -217,8 +219,9 @@ its call-and-fallback form. Compilation also accepts the unsigned shift in
 Compilation accepts `#insert`, `C.ptrdiff_t` bindings, and typed C constant
 declarations in `vlib/sync/stdatomic/1.declarations.c.v` and the
 `union DataConversion` declaration in `vlib/sync/tls.v`. It also accepts
-the `u32(4294967295)` initializer in `vlib/sync/channels.c.v`. The next
-diagnostic is the `@[noreturn]` attribute in `vlib/sync/sync.c.v`.
+the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
+`@[noreturn]` declarations in `vlib/sync/sync.c.v`. The next diagnostic
+is the `@[trusted]` attribute in `vlib/sync/sync_darwin.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

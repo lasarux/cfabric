@@ -811,6 +811,64 @@ fn main() {
     assert failed.returncode and "expected int, got string" in failed.stderr, failed
 
 
+def test_noreturn_functions():
+    source = """
+struct ExitStatus {
+    code int
+}
+
+@[noreturn]
+fn C._Exit(int)
+
+@[noreturn]
+fn (status ExitStatus) stop() {
+    C._Exit(status.code)
+}
+
+@[noreturn]
+fn stop_forever() {
+    for {}
+}
+
+fn fail() !int {
+    return error('unavailable')
+}
+
+fn recoverable(ok bool) int {
+    return if ok {
+        42
+    } else {
+        fail() or { ExitStatus{23}.stop() }
+    }
+}
+
+fn required_result() int {
+    status := ExitStatus{23}
+    status.stop()
+}
+
+fn main() {
+    assert recoverable(true) == 42
+    required_result()
+}
+"""
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        result = run(CFABRIC, "--lang=v", "-e", source, check=False, env=env)
+        assert result.returncode == 23 and result.stderr == "", result
+        branch = source.replace("    required_result()\n", "    recoverable(false)\n")
+        result = run(CFABRIC, "--lang=v", "-e", branch, check=False, env=env)
+        assert result.returncode == 23 and result.stderr == "", result
+
+    for body, diagnostic in (
+        ("if flag { exit(1) }", "can reach the end"),
+        ("for { break }", "can reach the end"),
+        ("return", "functions cannot return"),
+    ):
+        invalid = f"@[noreturn]\nfn stop(flag bool) {{ {body} }}\nfn main() {{}}"
+        result = run(CFABRIC, "--lang=v", "-e", invalid, check=False)
+        assert result.returncode and diagnostic in result.stderr, result
+
+
 def test_source_linker_inputs():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1391,6 +1449,7 @@ def main():
     test_program_arguments()
     test_instrumentation_attributes()
     test_conditional_functions()
+    test_noreturn_functions()
     test_source_linker_inputs()
     test_global_array_storage()
     test_scalar_global_storage()

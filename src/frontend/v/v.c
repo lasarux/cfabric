@@ -52,7 +52,7 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t wire;
-    bool writable;
+    bool writable, terminates;
 } VValue;
 
 typedef struct {
@@ -102,7 +102,7 @@ typedef struct {
     int startup_core;
     uint32_t arguments_offset;
     VType result_type, expected_enum;
-    bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access;
+    bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
 } VParser;
 
 typedef struct {
@@ -122,7 +122,7 @@ typedef struct {
     uint16_t file, generic, bindings;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count, mutable_params;
-    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver;
+    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn;
     VDeprecation deprecated;
 } VFunction;
 
@@ -148,7 +148,7 @@ typedef struct {
     uint32_t param_offset;
     int line;
     uint8_t count;
-    bool variadic, c_extern, constant;
+    bool variadic, c_extern, constant, noreturn;
 } VForeign;
 
 typedef union {
@@ -1629,6 +1629,12 @@ static void report_deprecation(VParser *p, const VFunction *function, int at) {
     fputc('\n', stderr);
 }
 
+static VValue terminating_call(VParser *p, VValue value) {
+    emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    value.terminates = true;
+    return value;
+}
+
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
     report_deprecation(p, function, at);
@@ -1636,7 +1642,8 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
         warning_prefix(p, at);
         fprintf(stderr, "call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
     }
-    return invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
+    VValue value = invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
+    return function->noreturn && !function->inactive ? terminating_call(p, value) : value;
 }
 
 static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types);
@@ -1801,7 +1808,8 @@ static VValue foreign_call(VParser *p, VToken symbol) {
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' after C arguments");
-    return call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
+    VValue value = call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
+    return function->noreturn ? terminating_call(p, value) : value;
 }
 
 static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
@@ -1901,15 +1909,17 @@ static VValue operand(VParser *p) {
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_UNSAFE)) {
         VJoin join = {.slot = WIRE_NONE};
-        bool old_unsafe = p->unsafe;
-        if (tok.kind == V_IF) if_control(p, &join);
-        else if (tok.kind == V_MATCH) match_control(p, &join);
-        else if (tok.kind == V_CT_IF) comptime_control(p, &join, false);
+        bool terminates;
+        if (tok.kind == V_IF) terminates = if_control(p, &join);
+        else if (tok.kind == V_MATCH) terminates = match_control(p, &join);
+        else if (tok.kind == V_CT_IF) terminates = comptime_control(p, &join, false);
         else {
+            bool old_unsafe = p->unsafe;
             p->unsafe = true;
-            block(p, &join);
+            terminates = block(p, &join);
             p->unsafe = old_unsafe;
         }
+        if (terminates) return (VValue){.type = VT_VOID, .wire = WIRE_NONE, .terminates = true};
         return join_value(p, join);
     }
     if (take(p, V_NAME)) {
@@ -2439,6 +2449,7 @@ static void emit_return(VParser *p, VValue value) {
 
 static void return_result(VParser *p, VValue value, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
+    if (p->noreturn) cf_die(at, "V: @[noreturn] functions cannot return");
     VType type = p->result_type;
     VValue destination = read_slot(p, type, 0);
     if (value.type == VT_ERROR) {
@@ -2463,6 +2474,7 @@ static void return_result(VParser *p, VValue value, int at) {
 static void return_statement(VParser *p, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
     if (p->in_constant) cf_die(at, "V: return is illegal in a constant initializer");
+    if (p->noreturn) cf_die(at, "V: @[noreturn] functions cannot return");
     bool entry = g_cf.main_core_id >= 0 && p->core == &g_cf.cores[g_cf.main_core_id];
     VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
     if (entry) {
@@ -2539,6 +2551,10 @@ static bool block(VParser *p, VJoin *join) {
             bool call_statement = kind(p) == V_NAME && peek(p) == '(';
             VValue value = expression(p, 1);
             take(p, ';');
+            if (value.terminates) {
+                terminates = true;
+                continue;
+            }
             if (kind(p) != '}' && value.type != VT_VOID && !call_statement)
                 cf_die(at, "V: branch value must be the final expression");
             if (kind(p) == '}' && value.type != VT_VOID) {
@@ -2988,7 +3004,7 @@ static bool statement(VParser *p) {
     if (tok.kind == V_NAME) v_advance(&after_name);
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
     else if (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' ||
-                                  type_application_followed_by(after_name, '('))) (void)expression(p, 1);
+                                  type_application_followed_by(after_name, '('))) return expression(p, 1).terminates;
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
 }
@@ -3182,6 +3198,8 @@ static void save_foreign(VParser *p, VForeign signature, const VType *params) {
         if (previous->result != signature.result ||
             (signature.count && memcmp(previous_params, params, signature.count * sizeof(*params))))
             cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
+        previous->noreturn |= signature.noreturn;
+        signature.noreturn = previous->noreturn;
         if (previous->c_extern) return;
         signature.param_offset = previous->param_offset;
     }
@@ -3218,13 +3236,13 @@ static void save_foreign(VParser *p, VForeign signature, const VType *params) {
     }
 }
 
-static void register_foreign(VParser *p, bool c_extern) {
+static void register_foreign(VParser *p, bool c_extern, bool noreturn) {
     expect(p, V_FN, "'fn'");
     expect(p, V_NAME, "'C'");
     expect(p, '.', "'.' in C declaration");
     VToken symbol = expect(p, V_NAME, "a C function name");
     if (!c_symbol(symbol.text)) cf_die(symbol.line, "V: invalid C function name");
-    VForeign signature = {.name = symbol.text, .line = symbol.line, .c_extern = c_extern};
+    VForeign signature = {.name = symbol.text, .line = symbol.line, .c_extern = c_extern, .noreturn = noreturn};
     VType params[MAX_CALL_ARGS];
     expect(p, '(', "'(' in C declaration");
     if (kind(p) != ')') {
@@ -3911,7 +3929,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive;
+    bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3978,6 +3996,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.no_profile = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("no_trace"))) {
                 attrs.no_trace = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("noreturn"))) {
+                attrs.noreturn = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -4124,6 +4144,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     function.result = result;
     function.param_count = count;
     function.inactive = attrs.inactive;
+    function.noreturn = attrs.noreturn;
     functions[id] = function;
     skip_block(&p->lex);
     return (uint16_t)id;
@@ -4617,12 +4638,14 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: markused is currently supported on constants");
         if (attrs.c_extern && !foreign)
             cf_die(line(p), "V: c_extern is currently supported on C functions");
+        if (attrs.noreturn && kind(p) != V_FN)
+            cf_die(line(p), "V: noreturn attribute requires a function");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
              attrs.conditional || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
-        if (foreign) register_foreign(p, attrs.c_extern);
+        if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
@@ -4920,6 +4943,7 @@ static void prepare_constant_getters(VParser *p) {
 
 static void lower_constant_getter(VParser *p, const VConstant *value) {
     p->bindings = 0;
+    p->noreturn = false;
     p->file = value->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (value->expression.token.kind) p->lex = value->expression;
@@ -5066,6 +5090,7 @@ static void lower_function(VParser *p, uint32_t id) {
     p->bindings = function.bindings;
     p->result_type = function.result;
     p->direct_array_access = function.direct_array_access;
+    p->noreturn = function.noreturn && !function.inactive;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
@@ -5098,6 +5123,9 @@ static void lower_function(VParser *p, uint32_t id) {
     if ((int32_t)id == g_cf.main_core_id && p->startup_core >= 0)
         call(p, OP_CORE_CALL, p->startup_core, VT_VOID, NULL, 0, 0);
     if (function.inactive || !block(p, NULL)) {
+        if (p->noreturn)
+            cf_die(function.body.token.line, "V: @[noreturn] function '%.*s' can reach the end",
+                   CF_STR_FMT(function.name));
         bool void_result = result_type(p->result_type) && result_payload_type(p->result_type) == VT_VOID;
         if (p->result_type != VT_VOID && !void_result && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
