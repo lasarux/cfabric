@@ -6250,8 +6250,20 @@ static void par_prescan_escaped(uint32_t s, uint32_t e) {
     reset_escaped_names();
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_AMP) continue;
-        if (g_cf.tokens[p + 1].kind != TOK_IDENT) continue;
-        record_escaped_name(tok_name(&g_cf.tokens[p + 1]));
+        /* `&x` and the macro-friendly `&(x)` / `&((x))`.  A false positive
+         * here only forces the local to stack storage, so no cast/binary
+         * disambiguation is needed. */
+        uint32_t q = p + 1, open = 0;
+        while (q < e && g_cf.tokens[q].kind == TOK_LPAREN) { open++; q++; }
+        if (q >= e || g_cf.tokens[q].kind != TOK_IDENT) continue;
+        bool wrapped = true;
+        for (uint32_t k = 0; k < open; k++) {
+            if (q + 1 + k >= e || g_cf.tokens[q + 1 + k].kind != TOK_RPAREN) {
+                wrapped = false;
+                break;
+            }
+        }
+        if (wrapped) record_escaped_name(tok_name(&g_cf.tokens[q]));
     }
 }
 
@@ -9648,15 +9660,27 @@ static void prescan_escaped_locals(uint32_t body_tok) {
         else if (k == TOK_RBRACE) { depth--; if (depth == 0) break; }
         else if (tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("__builtin_alloca")) &&
                  g_cf.tokens[p + 1].kind == TOK_LPAREN) s_cur_core->dynamic_stack = true;
-        else if (k == TOK_AMP && g_cf.tokens[p + 1].kind == TOK_IDENT) {
-            /* Unary '&ident': check predecessor isn't an expression end. A
-             * preceding ')' is *either* binary `(expr) & x` *or* a cast like
-             * `(void *)&x`; decide by whether the parens enclose a type. */
+        else if (k == TOK_AMP) {
+            /* Unary '&ident' or '&(ident)' / '&((ident))': check predecessor
+             * isn't an expression end. A preceding ')' is *either* binary
+             * `(expr) & x` *or* a cast like `(void *)&x`; decide by whether the
+             * parens enclose a type.  The parenthesized forms matter because
+             * macro expansions routinely produce `&(B)`. */
             uint16_t prev = (p > 0) ? g_cf.tokens[p - 1].kind : TOK_SEMI;
             bool is_unary = (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_CHAR &&
                              prev != TOK_FLOAT && prev != TOK_RBRACK);
             if (prev == TOK_RPAREN) is_unary = parens_are_cast(p - 1);
-            if (is_unary) record_escaped_name(tok_name(&g_cf.tokens[p + 1]));
+            if (is_unary) {
+                uint32_t q = p + 1, open = 0;
+                while (g_cf.tokens[q].kind == TOK_LPAREN) { open++; q++; }
+                if (g_cf.tokens[q].kind == TOK_IDENT) {
+                    bool wrapped = true;
+                    for (uint32_t k = 0; k < open; k++) {
+                        if (g_cf.tokens[q + 1 + k].kind != TOK_RPAREN) { wrapped = false; break; }
+                    }
+                    if (wrapped) record_escaped_name(tok_name(&g_cf.tokens[q]));
+                }
+            }
         }
         p++;
     }

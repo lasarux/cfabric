@@ -36,6 +36,9 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#endif
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -121,7 +124,7 @@ enum {
     VH_FLOAT = 17,
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
-    VH_ATOMICS, VH_PTRAUTH, VH_ARM64_PTRACE, VH_SPAWN, VH_WIN_TIME_T, VH_COUNT
+    VH_ATOMICS, VH_PTRAUTH, VH_ARM64_PTRACE, VH_SPAWN, VH_WIN_TIME_T, VH_MOUNT, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -257,10 +260,14 @@ static void inject_timespec(void) {
 static void inject_sys_types(void) {
     if (s_vhdr_seen[28]) return;
     s_vhdr_seen[28] = 1;
-    char text[128];
+    char text[256];
     snprintf(text, sizeof(text),
-             "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n",
-             8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t));
+             "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n"
+             "typedef %sint%zu_t dev_t;\ntypedef %sint%zu_t ino_t;\ntypedef %sint%zu_t nlink_t;\n",
+             8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t),
+             (dev_t)-1 > 0 ? "u" : "", 8 * sizeof(dev_t),
+             (ino_t)-1 > 0 ? "u" : "", 8 * sizeof(ino_t),
+             (nlink_t)-1 > 0 ? "u" : "", 8 * sizeof(nlink_t));
     cf_pp_emit_str(text);
     EMIT_DECLS(vdecl_sys_types_types, "typedef long ssize_t;\ntypedef long off_t;\ntypedef int pid_t;\n");
 }
@@ -1629,6 +1636,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[2] = 1;
             DEFINE_MACRO("EOF", "(-1)");
             DEFINE_HOST_INT(BUFSIZ);
+            DEFINE_HOST_INT(FILENAME_MAX);
             DEFINE_HOST_INT(_IOFBF);
             DEFINE_HOST_INT(_IOLBF);
             DEFINE_HOST_INT(_IONBF);
@@ -1802,6 +1810,12 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(EADDRINUSE);
             DEFINE_HOST_INT(EACCES);
             DEFINE_HOST_INT(EEXIST);
+            DEFINE_HOST_INT(EBUSY);
+            DEFINE_HOST_INT(ENOLCK);
+            DEFINE_HOST_INT(ENOTSUP);
+            DEFINE_HOST_INT(EOPNOTSUPP);
+            DEFINE_HOST_INT(ENXIO);
+            DEFINE_HOST_INT(EOVERFLOW);
             DEFINE_HOST_INT(ENOTDIR);
             DEFINE_HOST_INT(ENOTTY);
             DEFINE_HOST_INT(EISDIR);
@@ -1872,6 +1886,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             EMIT_DECLS(vdecl_time_types,
                 "typedef long time_t;\n"
                 "extern int clock_gettime(int, struct timespec *);\n"
+                "extern int nanosleep(const struct timespec *, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
                 "extern time_t mktime(struct tm *);\n"
                 "extern struct tm *gmtime(const time_t *);\n"
@@ -1997,6 +2012,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int ftruncate(int, off_t);\n"
                 "extern int fsync(int);\n"
                 "extern void sync(void);\n"
+                "extern int fchown(int, uid_t, gid_t);\n"
                 "extern int close(int);\n"
                 "extern int dup(int);\n"
                 "extern int pipe(int *);\n"
@@ -2291,6 +2307,20 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(F_GETFD);
             DEFINE_HOST_INT(F_SETFD);
             DEFINE_HOST_INT(FD_CLOEXEC);
+            DEFINE_HOST_INT(F_GETLK);
+            DEFINE_HOST_INT(F_SETLK);
+            DEFINE_HOST_INT(F_SETLKW);
+            DEFINE_HOST_INT(F_RDLCK);
+            DEFINE_HOST_INT(F_WRLCK);
+            DEFINE_HOST_INT(F_UNLCK);
+            {
+                HostField flock_fields[] = {
+                    HOST_FIELD(flock, l_type), HOST_FIELD(flock, l_whence),
+                    HOST_FIELD(flock, l_start), HOST_FIELD(flock, l_len),
+                    HOST_FIELD(flock, l_pid),
+                };
+                EMIT_HOST_STRUCT(flock, flock_fields);
+            }
 #ifdef F_SETNOSIGPIPE
             DEFINE_HOST_INT(F_SETNOSIGPIPE);
 #endif
@@ -2327,6 +2357,29 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern mode_t umask(mode_t);\n"
             );
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mount.h"))) {
+#ifdef __APPLE__
+        if (!s_vhdr_seen[VH_MOUNT]) {
+            s_vhdr_seen[VH_MOUNT] = 1;
+            HostField fs[] = {
+                HOST_FIELD(statfs, f_bsize), HOST_FIELD(statfs, f_iosize),
+                HOST_FIELD(statfs, f_blocks), HOST_FIELD(statfs, f_bfree),
+                HOST_FIELD(statfs, f_bavail), HOST_FIELD(statfs, f_files),
+                HOST_FIELD(statfs, f_ffree), HOST_FIELD(statfs, f_owner),
+                HOST_FIELD(statfs, f_type),
+                HOST_FIELD(statfs, f_flags), HOST_FIELD(statfs, f_fssubtype),
+                HOST_ARRAY(statfs, f_fstypename, char),
+                HOST_ARRAY(statfs, f_mntonname, char),
+                HOST_ARRAY(statfs, f_mntfromname, char),
+            };
+            EMIT_HOST_STRUCT(statfs, fs);
+            DEFINE_HOST_INT(MNT_RDONLY);
+            DEFINE_HOST_INT(MNT_LOCAL);
+            EMIT_DECLS(vdecl_sys_mount_types,
+                "extern int statfs(const char *, struct statfs *);\n"
+                "extern int fstatfs(int, struct statfs *);\n");
+        }
+#endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("poll.h")) || cf_str_eq(hdr, CF_STR_LIT("sys/poll.h"))) {
         if (!s_vhdr_seen[VH_POLL]) {
             s_vhdr_seen[VH_POLL] = 1;
@@ -2362,7 +2415,9 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(ITIMER_PROF);
             EMIT_DECLS(vdecl_sys_time_types, "extern int gettimeofday(struct timeval *, void *);\n"
                         "extern int getitimer(int, struct itimerval *);\n"
-                        "extern int setitimer(int, const struct itimerval *, struct itimerval *);\n");
+                        "extern int setitimer(int, const struct itimerval *, struct itimerval *);\n"
+                        "extern int utimes(const char *, const struct timeval *);\n"
+                        "extern int futimes(int, const struct timeval *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/uio.h"))) {
         if (!s_vhdr_seen[VH_UIO]) {

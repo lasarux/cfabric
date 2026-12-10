@@ -146,7 +146,8 @@ def main():
         # Declared only on Darwin (the compiler picks platform values when it is
         # built), so including them elsewhere would make the probe fail.
         probe_lines += ["#include <mach/mach_time.h>",
-                        "#include <libkern/OSCacheControl.h>"]
+                        "#include <libkern/OSCacheControl.h>",
+                        "#include <sys/mount.h>"]
     if sys.platform == "linux":
         probe_lines += ["#include <malloc.h>", "#include <sys/ptrace.h>"]
     probe_lines.append("int main(void) {")

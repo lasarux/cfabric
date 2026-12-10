@@ -123,6 +123,11 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 | **Typed Forth** | **Experimental** | `.tforth` / `--lang=tforth` | Declared stack effects, typed C interop, and checked ownership of integer slices. [Typed Forth guide](docs/tforth/README.md) |
 | **23 Legacy Micro-Languages** | **Experimental (v1.2.0)** | **MicroPython** (`.py`), **MicroRust** (`.rs`), **MicroGo** (`.go`), **MicroJS** (`.js`), **MicroJava** (`.java`), **MicroPHP** (`.php`), **MicroBASIC** (`.bas`), **MicroForth** (`.fs`/`.fth`), **MicroJulia** (`.jl`), **MicroLua** (`.lua`), **MicroR** (`.r`), **MicroFortran** (`.f90`/`.f`), **MicroPascal** (`.pas`), **MicroC++** (`.cpp`/`.cc`), **MicroC#** (`.cs`), **MicroZig** (`.zig`), **MicroNim** (`.nim`), **MicroMATLAB** (`.m`), **MicroChapel** (`.chpl`), **MicroOdin** (`.odin`), **MicroD** (`.d`), **MicroAda** (`.adb`/`.ads`), **MicroMojo** (`.mojo`) | Statically-typed / type-inferred numeric & HLS micro-subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` (20/20) and `python3 tests/test_micro_conformance.py` (55/55 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
 
+The upstream **SQLite 3.55 amalgamation** also builds, unmodified, as a hosted
+object: `make test-sqlite` compiles the 9.8 MB `sqlite3.c`, links the smoke
+test, and requires output identical to a clang build. See
+[`docs/sqlite.md`](docs/sqlite.md).
+
 ---
 
 Build an individual frontend with `make FRONTENDS=vala`, `make FRONTENDS=v`, or `make FRONTENDS=ts`. The default build includes C, Fab, Vala, V, TypeScript, Typed Forth, and the legacy micro-language translators. [Frontend configuration and Vala usage](docs/vala.md)

@@ -22,6 +22,20 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **SQLite 3.55 amalgamation builds unmodified**
+  (`tests/test_sqlite.py`, `tests/sqlite/smoke.c`, `docs/sqlite.md`). The
+  9.8 MB single-file `sqlite3.c` (276,609 lines, 3,390 macros) now compiles to
+  a hosted Mach-O object on macOS ARM64 with `--grow-buffers` and two VFS
+  defines, links against the system libc, and passes a differential smoke test
+  (in-memory + file-backed database, prepared statements, transactions, blobs,
+  `integrity_check`) with output identical to a clang build. New opt-in
+  `make test-sqlite`. The amalgamation also exposed missing virtual-header
+  declarations that are now provided: `fchown`, host-width `dev_t`/`ino_t`/
+  `nlink_t`, `EBUSY`/`ENOLCK`/`ENOTSUP`/`EOPNOTSUPP`/`ENXIO`/`EOVERFLOW`,
+  `struct flock` + `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_RDLCK`/`F_WRLCK`/`F_UNLCK`,
+  `utimes`/`futimes`, `FILENAME_MAX`, `nanosleep`, and a Darwin
+  `<sys/mount.h>` (`struct statfs`, `statfs`, `fstatfs`, `MNT_*`).
+
 - **Universal static linker (`--linker=cfabric`)** (`src/link/`). CFabric can
   now link ELF32/ELF64 objects and `ar` archives itself instead of invoking the
   system linker, with one target-independent core and per-target relocation
@@ -169,6 +183,15 @@ All notable changes to CFabric are recorded here. The format follows
   `ld`/`sd`) instead of paying for loop setup.
 
 ### Fixed
+
+- **`&local` hidden behind a macro (`src/frontend/c/c_synth.c`)**. The
+  address-taken prescan only accepted `&ident`, so SQLite's
+  `getVarint32(&aKey[idx], serial_type)` -> `(u32 *)&(serial_type)` expansion
+  was invisible to it; the local stayed a Flip-Flop and synthesis rejected the
+  address-of with "cannot take address of non-memory expression". The prescan
+  now also accepts `&(x)` and `&((x))` (exactly the parenthesized identifier,
+  not `&(a+b)`), so the local is stack-allocated from the start. Covered by
+  `tests/programs/48_macro_address_of_local.c`.
 
 - **RV64 `OP_MEM_BLOCK` copied 8 of every 16 bytes
   (`src/arch/bitstream_rv64.c`)**. The 16-byte loop emitted one 8-byte

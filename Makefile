@@ -112,7 +112,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
-        test-windows \
+        test-windows test-sqlite \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -505,6 +505,13 @@ test-portable: all
 # Wine is installed, native execution of the generated executables.
 test-windows: all
 	python3 tests/test_windows_target.py
+
+# Opt-in: build the upstream SQLite amalgamation with CFabric and run a
+# differential smoke test.  Downloads a pinned zip into build/sqlite/ on first
+# use; exit 77 (no network) is reported as a skip.
+test-sqlite: all
+	@python3 tests/test_sqlite.py; rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "test-sqlite: skipped (no network)"; exit 0; fi; exit $$rc
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
 #   make fuzz                                  # 16 cases, native + wasm
