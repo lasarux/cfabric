@@ -4760,6 +4760,36 @@ static void save_field_default(VField *field, VLexer expression) {
 }
 
 static bool c_constant_reference(VLexer lex);
+static VType constant_cast_type(VToken token);
+static void skip_constant_args(VParser *p);
+static void skip_constant_fallback(VParser *p);
+
+static bool defer_named_field_default(VParser *p, VField *field, bool allow_reference) {
+    VLexer start = p->lex, after = start;
+    if (after.token.kind != V_NAME) return false;
+    v_advance(&after);
+    bool qualified = after.token.kind == '.';
+    if (qualified) {
+        v_advance(&after);
+        if (after.token.kind != V_NAME) return false;
+        v_advance(&after);
+    }
+    if (after.token.kind == '(') {
+        if (!qualified && (constant_cast_type(start.token) || cf_str_eq(start.token.text, CF_STR_LIT("sizeof"))))
+            return false;
+        p->lex = after;
+        v_advance(&p->lex);
+        skip_constant_args(p);
+        if (take(p, V_OR_BLOCK)) skip_constant_fallback(p);
+    } else {
+        if (!allow_reference || after.token.kind == '{' || after.token.kind == '[') return false;
+        if (after.token.line == start.token.line && after.token.kind != '}' &&
+            after.token.kind != ';' && after.token.kind != '@') return false;
+        p->lex = after;
+    }
+    save_field_default(field, start);
+    return true;
+}
 
 static void register_field_default(VParser *p, VField *field) {
     if (callback_type(field->type) && kind(p) == V_FN) {
@@ -4769,6 +4799,7 @@ static void register_field_default(VParser *p, VField *field) {
         skip_block(&p->lex);
         return;
     }
+    if (defer_named_field_default(p, field, false)) return;
     if (underlying(field->type) == VT_ERROR && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
         v_advance(&p->lex);
         field->has_default = true;
@@ -5475,7 +5506,7 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
 static void skip_constant_args(VParser *p) {
     unsigned depth = 1;
     while (depth) {
-        if (!kind(p)) cf_die(line(p), "V: unterminated constant initializer call");
+        if (!kind(p)) cf_die(line(p), "V: unterminated initializer call");
         if (kind(p) == '(') depth++;
         if (kind(p) == ')') depth--;
         v_advance(&p->lex);
@@ -6091,10 +6122,12 @@ static void layout_fields(VParser *p, VRecord *record) {
                 save_field_default(member, start);
                 skip_block(&p->lex);
             } else if (nested) {
-                if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
-                    cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
-                save_field_default(member, p->lex);
-                skip_block(&p->lex);
+                if (!defer_named_field_default(p, member, true)) {
+                    if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
+                        cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
+                    save_field_default(member, p->lex);
+                    skip_block(&p->lex);
+                }
             } else if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
                 expect(p, '{', "'{' after array type");

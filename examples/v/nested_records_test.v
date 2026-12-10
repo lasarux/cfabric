@@ -47,6 +47,26 @@ mut:
 	}
 }
 
+struct Palette {
+	title int = rgb(112, 168, 224)
+}
+
+const saved_box = Box{index: 5, item: Item{count: 19}}
+
+struct Defaults {
+	palette Palette = make_palette()
+	cached  Box     = saved_box
+}
+
+fn rgb(red int, green int, blue int) int {
+	assert red == 112 && green == 168 && blue == 224
+	return 0x1000000 | red << 16 | green << 8 | blue
+}
+
+fn make_palette() Palette {
+	return Palette{}
+}
+
 struct Envelope {
 	Error
 	Box
@@ -101,6 +121,16 @@ fn test_record_field_defaults() {
 	assert second.scale.x == 4 && second.scale.y == 2 && second.scale.z == 3
 	assert first.box.item.count == 3 && second.box.item.count == 2
 	assert second.box.item.label == 'item' && second.box.index == u8(0)
+}
+
+fn test_function_field_defaults() {
+	rgb := 12
+	saved_box := Box{index: 1}
+	first := Defaults{}
+	second := Defaults{palette: Palette{title: rgb}, cached: saved_box}
+	assert first.palette.title == 0x170a8e0
+	assert first.cached.index == 5 && first.cached.item.count == 19
+	assert second.palette.title == 12 && second.cached.index == 1
 }
 
 fn test_record_update() {
