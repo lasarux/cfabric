@@ -233,6 +233,7 @@ enum CfTargetOs {
 #if CF_FRONTEND_VALA
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
 #endif
+#define CLI_VERILOG_COMB_DIV (1u << 23) /* --verilog: keep single-cycle combinational / and % */
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
@@ -851,6 +852,12 @@ typedef struct {
     uint8_t  par_unrolled;               /* Spatial unroll factor applied (0 = none) */
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
     uint32_t par_unroll_end;
+    uint8_t  hls_kernel;                 /* #pragma cf hls kernel / #[hw] */
+    uint8_t  hls_ret_bits;               /* Return bitwidth 1..64 (0 = unspecified) */
+    uint8_t  hls_ret_unsigned;           /* 1 if unsigned return type */
+    uint8_t  hls_pipeline_ii;            /* #pragma cf hls pipeline II */
+    uint8_t  hls_param_bits[16];         /* Parameter bitwidths 1..64 (0 = unspecified) */
+    uint8_t  hls_param_unsigned[16];     /* 1 if unsigned parameter type */
 } IPCore;
 
 static inline bool cf_core_has_body(const IPCore *core) {
@@ -997,6 +1004,7 @@ typedef struct {
 
     /* Bulk storage, touched as entries are used. */
     Node      nodes[MAX_NODES];
+    uint8_t   node_bits[MAX_NODES];      /* Packed HLS width (bits[6:0] | CF_BITS_UNSIGNED) */
     StructDef structs[MAX_STRUCTS];
     GlobalVar globals[MAX_GLOBALS];
     ExternFn  externs[MAX_EXTERNS];
@@ -1365,10 +1373,31 @@ uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
 void     cf_record_global_initializer(GlobalInit init);
 uint32_t cf_add_const(int64_t value);
 
+#define CF_BITS_UNSIGNED 0x80u
+
+static inline uint8_t cf_bits_pack(uint8_t bits, bool is_unsigned) {
+    if (bits == 0 || bits > 64) bits = 64;
+    return (uint8_t)((bits & 0x7Fu) | (is_unsigned ? CF_BITS_UNSIGNED : 0u));
+}
+
+static inline uint8_t cf_bits_width(uint8_t packed) {
+    uint8_t w = (uint8_t)(packed & 0x7Fu);
+    return w ? w : 64;
+}
+
+static inline bool cf_bits_is_unsigned(uint8_t packed) {
+    return (packed & CF_BITS_UNSIGNED) != 0;
+}
+
+static inline void cf_ir_set_node_bits(uint16_t id, uint8_t bits, bool is_unsigned) {
+    if (id < MAX_NODES) g_cf.node_bits[id] = cf_bits_pack(bits, is_unsigned);
+}
+
 static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
                                     uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
     uint16_t id = (uint16_t)g_cf.node_count++;
     g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
+    g_cf.node_bits[id] = 0;
     return id;
 }
 /* Update a live, thread-confined 64-bit count and return the new value.
@@ -1668,6 +1697,15 @@ void     cf_i8086_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint3
 uint32_t cf_i8086_code_base(void);
 void     cf_verilog_emit(int out_fd);
 void     cf_verilog_emit_tb(int out_fd);
+
+enum CfHlsPragmaKind {
+    CF_HLS_PRAGMA_NONE = 0,
+    CF_HLS_PRAGMA_KERNEL,
+    CF_HLS_PRAGMA_PIPELINE,
+    CF_HLS_PRAGMA_UNROLL
+};
+void     cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value);
+bool     cf_hls_pragma_take(uint32_t max_line, uint8_t kind, uint16_t *out_value);
 
 /* Debug netlist dump (netlist_dump.c).  Shared by `--netlist` and by the
  * linker's per-TU hook (CF_LINK_NETLIST). */

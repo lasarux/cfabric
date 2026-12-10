@@ -177,5 +177,152 @@ def main():
     return 1 if failed else 0
 
 
+MICRO_HLS_KERNELS = [
+    (
+        "rust_q8_8_hw",
+        ".rs",
+        """
+        #[hw]
+        #[pipeline(1)]
+        fn q8_mac(a: i16, b: i16, acc: i16) -> i16 {
+            let p: i16 = cf_q8_8_mul(a, b);
+            return cf_q15_sat_add(p, acc);
+        }
+        fn main() {
+            let r: i16 = q8_mac(384, 640, 256);
+            println!("{}", r);
+        }
+        """,
+        "1216",
+        ["module q8_mac", "signed [15:0] arg0", "signed [15:0] result", "`ifndef SYNTHESIS"],
+    ),
+    (
+        "zig_gcd16_hw",
+        ".zig",
+        """
+        // @hls kernel
+        pub fn gcd16(a: i16, b: i16) i16 {
+            var x: i16 = a;
+            var y: i16 = b;
+            while (y != 0) {
+                var t: i16 = x % y;
+                x = y;
+                y = t;
+            }
+            return x;
+        }
+        pub fn main() void {
+            var g: i16 = gcd16(252, 105);
+            std.debug.print("{d}\\n", .{g});
+        }
+        """,
+        "21",
+        ["module gcd16", "signed [15:0] arg0", "signed [15:0] result", "ST_DIV"],
+    ),
+    (
+        "py_dot_i32_hw",
+        ".py",
+        """
+        @hw
+        def mac_i16(a: i16, b: i16, acc: i32) -> i32:
+            p: i32 = a * b
+            return acc + p
+
+        def main() -> i32:
+            r: i32 = mac_i16(12, 10, 5)
+            print(r)
+            return 0
+        """,
+        "125",
+        ["module mac_i16", "signed [15:0] arg0", "signed [31:0] arg2", "signed [31:0] result"],
+    ),
+    (
+        "matlab_fir_i16",
+        ".m",
+        """
+        % @hls kernel
+        acc = int16(0);
+        for i = 1:4
+            acc = acc + i * 2;
+        end
+        disp(acc);
+        """,
+        "20",
+        ["module main", "signed [31:0] result"],
+    ),
+]
+
+
+def run_micro_hls_tests(tmpdir):
+    passed = 0
+    failed = 0
+    for name, ext, src, expected, must_contain in MICRO_HLS_KERNELS:
+        src_path = os.path.join(tmpdir, f"{name}{ext}")
+        v_path = os.path.join(tmpdir, f"{name}.v")
+        with open(src_path, "w") as f:
+            f.write(src)
+
+        res = subprocess.run(
+            [CFABRIC, "--verilog", "--tb", "-o", v_path, src_path],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 or not os.path.exists(v_path):
+            print(f"FAIL {name}: cfabric failed: {res.stderr}")
+            failed += 1
+            continue
+
+        with open(v_path) as f:
+            verilog_text = f.read()
+        missing = [pat for pat in must_contain if pat not in verilog_text]
+        if missing:
+            print(f"FAIL {name}: missing RTL patterns {missing}")
+            failed += 1
+            continue
+
+        # Also compile & run natively to verify identical numeric result
+        exe_path = os.path.join(tmpdir, f"{name}_nat")
+        nat = subprocess.run([CFABRIC, "-o", exe_path, src_path], capture_output=True, text=True)
+        if nat.returncode != 0:
+            print(f"FAIL {name}: native compile failed: {nat.stderr}")
+            failed += 1
+            continue
+        nat_run = subprocess.run([exe_path], capture_output=True, text=True)
+        if nat_run.stdout.strip() != expected:
+            print(f"FAIL {name}: native expected {expected}, got {nat_run.stdout!r}")
+            failed += 1
+            continue
+
+        # Compile & simulate Verilog with Verilator
+        tb_match = re.search(r"module\s+(tb_\w+)\s*;", verilog_text)
+        top_mod = tb_match.group(1) if tb_match else "tb_main"
+        obj_dir = os.path.join(tmpdir, f"obj_{name}")
+        sim = subprocess.run(
+            ["verilator", "--binary", "--Wno-lint", "--top-module", top_mod,
+             "--Mdir", obj_dir, "-o", f"sim_{name}", v_path],
+            capture_output=True,
+            text=True,
+        )
+        if sim.returncode != 0:
+            print(f"FAIL {name}: verilator failed:\n{sim.stderr}")
+            failed += 1
+            continue
+        sim_run = subprocess.run([os.path.join(obj_dir, f"sim_{name}")], capture_output=True, text=True)
+        if not sim_run.stdout.strip():
+            print(f"FAIL {name}: empty verilator output")
+            failed += 1
+            continue
+        print(f"PASS {name:20s} -> native={expected} | RTL patterns={len(must_contain)}/{len(must_contain)}")
+        passed += 1
+    return passed, failed
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = main()
+    if rc == 0 and shutil.which("verilator"):
+        with tempfile.TemporaryDirectory() as td:
+            mp, mf = run_micro_hls_tests(td)
+            print(f"Micro FPGA HLS Summary: {mp}/{mp + mf} passed")
+            if mf:
+                rc = 1
+    sys.exit(rc)

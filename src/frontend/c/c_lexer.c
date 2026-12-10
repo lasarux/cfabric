@@ -1731,7 +1731,39 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
             } else if (active && cf_str_eq(directive, CF_STR_LIT("line"))) {
                 /* accepted and ignored: we have no #line support */
             } else if (active && cf_str_eq(directive, CF_STR_LIT("pragma"))) {
-                /* accepted and ignored (tigr.h uses #pragma once) */
+                const char *r = q;
+                while (r < end && (*r == ' ' || *r == '\t')) r++;
+                if ((size_t)(end - r) >= 2 && memcmp(r, "cf", 2) == 0 &&
+                    (r + 2 == end || r[2] == ' ' || r[2] == '\t')) {
+                    r += 2;
+                    while (r < end && (*r == ' ' || *r == '\t')) r++;
+                    if ((size_t)(end - r) >= 3 && memcmp(r, "hls", 3) == 0 &&
+                        (r + 3 == end || r[3] == ' ' || r[3] == '\t')) {
+                        r += 3;
+                        while (r < end && (*r == ' ' || *r == '\t')) r++;
+                        const char *kw = r;
+                        while (r < end && !(*r == ' ' || *r == '\t' || *r == '=' || *r == '(')) r++;
+                        size_t kwlen = (size_t)(r - kw);
+                        while (r < end && (*r == ' ' || *r == '\t' || *r == '=' || *r == '(')) r++;
+                        if ((size_t)(end - r) >= 2 && memcmp(r, "II", 2) == 0) {
+                            r += 2;
+                            while (r < end && (*r == ' ' || *r == '\t' || *r == '=')) r++;
+                        }
+                        uint16_t val = 0;
+                        while (r < end && *r >= '0' && *r <= '9') {
+                            val = (uint16_t)(val * 10u + (uint16_t)(*r - '0'));
+                            r++;
+                        }
+                        if (kwlen == 6 && memcmp(kw, "kernel", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_KERNEL, val);
+                        } else if (kwlen == 8 && memcmp(kw, "pipeline", 8) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_PIPELINE, val ? val : 1u);
+                        } else if (kwlen == 6 && memcmp(kw, "unroll", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_UNROLL, val ? val : 2u);
+                        }
+                    }
+                }
+                /* other pragmas accepted and ignored (tigr.h uses #pragma once) */
             } else if (active && cf_str_eq(directive, CF_STR_LIT("warning"))) {
                 /* accepted and ignored (no warning infrastructure) */
             } else if (active && directive.len) {

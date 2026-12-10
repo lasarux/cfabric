@@ -1716,8 +1716,9 @@ int main(int argc, char **argv) {
                 cf_die(0, "unknown --lang=%s", a + 7);
             continue;
         }
-        if (strcmp(a, "--verilog") == 0)    { g_cf.cli_flags |= CLI_VERILOG;      continue; }
-        if (strcmp(a, "--tb") == 0)         { g_verilog_tb = true;                continue; }
+        if (strcmp(a, "--verilog") == 0)          { g_cf.cli_flags |= CLI_VERILOG;          continue; }
+        if (strcmp(a, "--verilog-comb-div") == 0) { g_cf.cli_flags |= CLI_VERILOG_COMB_DIV; continue; }
+        if (strcmp(a, "--tb") == 0)               { g_verilog_tb = true;                    continue; }
         if (strcmp(a, "--bare-metal") == 0) { g_cf.cli_flags |= CLI_BARE_METAL;   continue; }
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }

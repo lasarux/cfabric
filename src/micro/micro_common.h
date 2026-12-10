@@ -56,6 +56,8 @@ void mb_putn(MicroBuf *b, const char *s, size_t n);
 void mb_putc(MicroBuf *b, char c);
 void mb_printf(MicroBuf *b, const char *fmt, ...);
 void mb_emit_prelude(MicroBuf *b);
+const char *micro_map_scalar_type(const char *t, size_t n, const char *fallback);
+void micro_emit_hls_directive(MicroBuf *out, const char *attr, size_t len);
 void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
                            char sigil, MicroLocals *locals);
 

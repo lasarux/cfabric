@@ -78,6 +78,72 @@ void mb_emit_prelude(MicroBuf *b) {
         "#include <stdbool.h>\n\n");
 }
 
+static void mb_emit_hls_fixedpoint_helpers(MicroBuf *b) {
+    mb_puts(b,
+        "#include <stdint.h>\n"
+        "static inline int16_t cf_q8_8_mul(int16_t a, int16_t b) {\n"
+        "    return (int16_t)(((int32_t)a * (int32_t)b) >> 8);\n"
+        "}\n"
+        "static inline int32_t cf_q16_16_mul(int32_t a, int32_t b) {\n"
+        "    return (int32_t)(((int64_t)a * (int64_t)b) >> 16);\n"
+        "}\n"
+        "static inline int16_t cf_q15_sat_add(int16_t a, int16_t b) {\n"
+        "    int32_t s = (int32_t)a + (int32_t)b;\n"
+        "    if (s > 32767) return 32767;\n"
+        "    if (s < -32768) return -32768;\n"
+        "    return (int16_t)s;\n"
+        "}\n\n");
+}
+
+const char *micro_map_scalar_type(const char *t, size_t n, const char *fallback) {
+    if (n == 2 && strncmp(t, "i8", 2) == 0) return "int8_t";
+    if (n == 2 && strncmp(t, "u8", 2) == 0) return "uint8_t";
+    if (n == 3 && strncmp(t, "i16", 3) == 0) return "int16_t";
+    if (n == 3 && strncmp(t, "u16", 3) == 0) return "uint16_t";
+    if (n == 3 && strncmp(t, "i32", 3) == 0) return "int32_t";
+    if (n == 3 && strncmp(t, "u32", 3) == 0) return "uint32_t";
+    if (n == 3 && strncmp(t, "i64", 3) == 0) return "int64_t";
+    if (n == 3 && strncmp(t, "u64", 3) == 0) return "uint64_t";
+    if (n == 5 && strncmp(t, "usize", 5) == 0) return "size_t";
+    if (n == 5 && strncmp(t, "isize", 5) == 0) return "int64_t";
+    if (n == 3 && strncmp(t, "f32", 3) == 0) return "float";
+    if (n == 3 && strncmp(t, "f64", 3) == 0) return "double";
+    if (n == 5 && strncmp(t, "float", 5) == 0) return "double";
+    if (n == 4 && strncmp(t, "bool", 4) == 0) return "bool";
+    if (n == 3 && strncmp(t, "int", 3) == 0) return "int64_t";
+    if (n == 4 && strncmp(t, "uint", 4) == 0) return "uint64_t";
+    if (n == 4 && strncmp(t, "void", 4) == 0) return "void";
+    return fallback;
+}
+
+void micro_emit_hls_directive(MicroBuf *out, const char *attr, size_t len) {
+    while (len > 0 && isspace((unsigned char)*attr)) { attr++; len--; }
+    while (len > 0 && isspace((unsigned char)attr[len - 1])) len--;
+    if (len == 0) return;
+
+    const char *kw = attr;
+    size_t kwlen = 0;
+    while (kwlen < len && (isalnum((unsigned char)kw[kwlen]) || kw[kwlen] == '_')) kwlen++;
+
+    int val = 0;
+    bool has_val = false;
+    for (size_t i = kwlen; i < len; i++) {
+        if (isdigit((unsigned char)attr[i])) {
+            has_val = true;
+            val = val * 10 + (attr[i] - '0');
+        }
+    }
+
+    if ((kwlen == 2 && strncmp(kw, "hw", 2) == 0) ||
+        (kwlen == 6 && strncmp(kw, "kernel", 6) == 0)) {
+        mb_puts(out, "#pragma cf hls kernel\n");
+    } else if (kwlen == 8 && strncmp(kw, "pipeline", 8) == 0) {
+        mb_printf(out, "#pragma cf hls pipeline %d\n", has_val && val > 0 ? val : 1);
+    } else if (kwlen == 6 && strncmp(kw, "unroll", 6) == 0) {
+        mb_printf(out, "#pragma cf hls unroll %d\n", has_val && val > 1 ? val : 2);
+    }
+}
+
 void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
                            char sigil, MicroLocals *locals) {
     bool first = true;
@@ -104,6 +170,9 @@ void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
 void micro_compile(CfLanguage lang, const char *src) {
     MicroBuf out;
     mb_init(&out);
+    if (strstr(src, "cf_q") != NULL) {
+        mb_emit_hls_fixedpoint_helpers(&out);
+    }
     switch (lang) {
         case CF_LANG_PYTHON:  micro_python_to_c(src, &out); break;
         case CF_LANG_RUST:    micro_rust_to_c(src, &out); break;

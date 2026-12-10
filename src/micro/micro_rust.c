@@ -8,19 +8,7 @@
  * #[hw] / #[pipeline] attributes. */
 
 static const char *rs_map_type(const char *t, size_t n) {
-    if (n == 2 && strncmp(t, "i8", 2) == 0) return "int8_t";
-    if (n == 3 && strncmp(t, "i16", 3) == 0) return "int16_t";
-    if (n == 3 && strncmp(t, "i32", 3) == 0) return "int32_t";
-    if (n == 3 && strncmp(t, "i64", 3) == 0) return "int64_t";
-    if (n == 2 && strncmp(t, "u8", 2) == 0) return "uint8_t";
-    if (n == 3 && strncmp(t, "u16", 3) == 0) return "uint16_t";
-    if (n == 3 && strncmp(t, "u32", 3) == 0) return "uint32_t";
-    if (n == 3 && strncmp(t, "u64", 3) == 0) return "uint64_t";
-    if (n == 5 && strncmp(t, "usize", 5) == 0) return "size_t";
-    if (n == 3 && strncmp(t, "f32", 3) == 0) return "float";
-    if (n == 3 && strncmp(t, "f64", 3) == 0) return "double";
-    if (n == 4 && strncmp(t, "bool", 4) == 0) return "bool";
-    return "int64_t";
+    return micro_map_scalar_type(t, n, "int64_t");
 }
 
 void micro_rust_to_c(const char *src, MicroBuf *out) {
@@ -31,8 +19,13 @@ void micro_rust_to_c(const char *src, MicroBuf *out) {
         const char *line = text.ptr;
         size_t len = text.len;
 
-        if (len == 0 || (len >= 2 && line[0] == '/' && line[1] == '/') || (len >= 2 && line[0] == '#' && line[1] == '[')) {
+        if (len == 0 || (len >= 2 && line[0] == '/' && line[1] == '/')) {
             if (len >= 2 && line[0] == '/' && line[1] == '/') mb_printf(out, "%.*s\n", (int)len, line);
+            continue;
+        }
+        if (len >= 3 && line[0] == '#' && line[1] == '[') {
+            const char *rb = memchr(line + 2, ']', len - 2);
+            if (rb) micro_emit_hls_directive(out, line + 2, (size_t)(rb - (line + 2)));
             continue;
         }
 

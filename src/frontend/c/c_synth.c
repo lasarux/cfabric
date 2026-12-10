@@ -507,6 +507,32 @@ static uint16_t emit_node(uint8_t op, uint8_t flags, uint8_t aux,
     return cf_ir_append(op, flags, aux, in0, in1, in2, imm);
 }
 
+static void c_type_hls_info(CType t, uint8_t *bits, bool *is_unsigned) {
+    *is_unsigned = false;
+    if (t.ptr_depth > 0 || t.is_array) { *bits = 64; *is_unsigned = true; return; }
+    switch (t.base) {
+    case TY_BOOL: *bits = 1;  *is_unsigned = true;  break;
+    case TY_I8:   *bits = 8;  *is_unsigned = false; break;
+    case TY_U8:   *bits = 8;  *is_unsigned = true;  break;
+    case TY_I16:  *bits = 16; *is_unsigned = false; break;
+    case TY_U16:  *bits = 16; *is_unsigned = true;  break;
+    case TY_I32:  *bits = 32; *is_unsigned = false; break;
+    case TY_U32:  *bits = 32; *is_unsigned = true;  break;
+    case TY_I64:  *bits = 64; *is_unsigned = false; break;
+    case TY_U64:  *bits = 64; *is_unsigned = true;  break;
+    case TY_F32:  *bits = 32; *is_unsigned = false; break;
+    case TY_F64:  *bits = 64; *is_unsigned = false; break;
+    default:      *bits = 64; *is_unsigned = false; break;
+    }
+}
+
+static inline void set_node_hls_type(uint16_t w, CType t) {
+    uint8_t bits = 64;
+    bool uns = false;
+    c_type_hls_info(t, &bits, &uns);
+    cf_ir_set_node_bits(w, bits, uns);
+}
+
 static uint16_t emit_const_int(int64_t val) {
     uint8_t fl = FLAG_PURE | (val >= 0 ? FLAG_NONNEG : 0);
     return emit_node(OP_CONST, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(val));
@@ -4074,6 +4100,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
         emit_div_zero_check(rw);
     if (shift) emit_shift_check(lw, rw, ct, nop == OP_SHL);
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
+    set_node_hls_type(w, ct);
     emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
         w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
@@ -9309,8 +9336,15 @@ static void synth_stmt_value(ExprVal *value) {
         uint32_t lbl_step = alloc_label();
         uint32_t lbl_end  = alloc_label();
 
+        uint16_t hls_unroll_uf = 0;
+        if ((g_cf.cli_flags & CLI_VERILOG) &&
+            cf_hls_pragma_take(cur_line(), CF_HLS_PRAGMA_UNROLL, &hls_unroll_uf) &&
+            hls_unroll_uf > 1) {
+            par_unroll_lanes = (int)hls_unroll_uf;
+        }
+
         /* RTL / explicit spatial unroll: N datapath lanes in one FSM state. */
-        if (par_eligible && g_cf.par_threads > 1 && par_unroll_lanes > 0 &&
+        if (par_eligible && (g_cf.par_threads > 1 || hls_unroll_uf > 1) && par_unroll_lanes > 0 &&
             !(g_cf.cli_flags & CLI_BARE_METAL) &&
             ((g_cf.cli_flags & CLI_VERILOG) || g_cf.par_unroll) &&
             try_synth_unroll_for(body_pos, body_end, par_iv_loc,
@@ -10337,6 +10371,22 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         s_cur_core->num_fp_flops    = 0;
         s_cur_core->local_mem_bytes = 0;
 
+        {
+            uint32_t fn_line = g_cf.tokens[fb->body_tok].line;
+            if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_KERNEL, NULL)) {
+                s_cur_core->hls_kernel = 1;
+            }
+            uint16_t ii_val = 0;
+            if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_PIPELINE, &ii_val)) {
+                s_cur_core->hls_pipeline_ii = (uint8_t)(ii_val ? ii_val : 1u);
+            }
+            uint8_t rbits = 64;
+            bool runs = false;
+            c_type_hls_info(s_cur_core->ret_type, &rbits, &runs);
+            s_cur_core->hls_ret_bits = rbits;
+            s_cur_core->hls_ret_unsigned = runs ? 1u : 0u;
+        }
+
         s_local_count    = 0;
         s_scope_next     = 0;
         s_scope_current  = 0;
@@ -10359,6 +10409,13 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
         for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
             CType pty = g_cf.param_types[s_cur_core->param_offset + p];
+            if (p < 16) {
+                uint8_t pbits = 64;
+                bool puns = false;
+                c_type_hls_info(pty, &pbits, &puns);
+                s_cur_core->hls_param_bits[p] = pbits;
+                s_cur_core->hls_param_unsigned[p] = puns ? 1u : 0u;
+            }
             FunctionParam *param = &g_cf.body_params[s_cur_core->body_param_offset + p];
             bool is_fp = ty_is_float(pty);
             uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){

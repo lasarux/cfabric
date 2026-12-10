@@ -9,16 +9,7 @@
  * int/i32/u32/f32/f64/bool type hints, and @hw / @pipeline decorators. */
 
 static const char *py_map_type(const char *t, size_t n) {
-    if (n == 3 && strncmp(t, "int", 3) == 0) return "int64_t";
-    if (n == 3 && strncmp(t, "i32", 3) == 0) return "int32_t";
-    if (n == 3 && strncmp(t, "i64", 3) == 0) return "int64_t";
-    if (n == 3 && strncmp(t, "u32", 3) == 0) return "uint32_t";
-    if (n == 3 && strncmp(t, "u64", 3) == 0) return "uint64_t";
-    if (n == 5 && strncmp(t, "float", 5) == 0) return "double";
-    if (n == 3 && strncmp(t, "f32", 3) == 0) return "float";
-    if (n == 3 && strncmp(t, "f64", 3) == 0) return "double";
-    if (n == 4 && strncmp(t, "bool", 4) == 0) return "bool";
-    return "int64_t";
+    return micro_map_scalar_type(t, n, "int64_t");
 }
 
 static void py_emit_expr(MicroBuf *out, const char *s, size_t n) {
@@ -75,8 +66,9 @@ void micro_python_to_c(const char *src, MicroBuf *out) {
         while (code_end > pos && isspace((unsigned char)p[code_end - 1])) code_end--;
 
         if (code_end > pos) {
-            /* Skip decorators like @hw, @pipeline */
+            /* Translate @hw, @pipeline(N), @unroll(N) decorators into HLS pragmas */
             if (p[pos] == '@') {
+                micro_emit_hls_directive(out, p + pos + 1, code_end - pos - 1);
                 continue;
             }
             while (sp > 0 && ind < indent_stack[sp]) {
@@ -209,11 +201,30 @@ void micro_python_to_c(const char *src, MicroBuf *out) {
                     }
                 }
                 if (eq && in_func) {
-                    size_t lhs_len = (size_t)(eq - line);
+                    const char *colon = memchr(line, ':', (size_t)(eq - line));
+                    size_t lhs_len = (size_t)((colon ? colon : eq) - line);
                     while (lhs_len > 0 && isspace((unsigned char)line[lhs_len - 1])) lhs_len--;
                     bool is_simple_ident = lhs_len > 0 && lhs_len < 64;
                     for (size_t k = 0; k < lhs_len && is_simple_ident; k++) {
                         if (!isalnum((unsigned char)line[k]) && line[k] != '_') is_simple_ident = false;
+                    }
+                    if (is_simple_ident && colon) {
+                        const char *ts = colon + 1;
+                        while (ts < eq && isspace((unsigned char)*ts)) ts++;
+                        const char *te = ts;
+                        while (te < eq && (isalnum((unsigned char)*te) || *te == '_')) te++;
+                        const char *ct = py_map_type(ts, (size_t)(te - ts));
+                        if (nlocals < 128) {
+                            memcpy(locals[nlocals], line, lhs_len);
+                            locals[nlocals][lhs_len] = '\0';
+                            nlocals++;
+                        }
+                        mb_printf(out, "%s %.*s = ", ct, (int)lhs_len, line);
+                        const char *rhs = eq + 1;
+                        while (rhs < line + len && isspace((unsigned char)*rhs)) rhs++;
+                        py_emit_expr(out, rhs, (size_t)(line + len - rhs));
+                        mb_puts(out, ";\n");
+                        continue;
                     }
                     if (is_simple_ident) {
                         bool known = false;
