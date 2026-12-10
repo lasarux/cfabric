@@ -549,6 +549,22 @@ fn buffer_from_pointer(address &u8, length int) &Buffer {
 	return &Buffer{bytes: unsafe { address.vbytes(length) }}
 }
 
+fn byte_argument(value u8) u8 {
+	return value
+}
+
+fn test_runes_assigned_to_bytes() {
+	mut bytes := [u8(92), 0]
+	mut separator := `\\`
+	separator = `/`
+	bytes[0] = separator
+	r := rune(0x1f641)
+	bytes[1] = r
+	assert bytes == [u8(47), 65]
+	assert byte_argument(r) == 65
+	assert byte_argument(`é`) == 233 && byte_argument(`😀`) == 0
+}
+
 fn test_vbytes_borrows_backing_storage() {
 	mut raw := [u8(10), 20, 30, 40]!
 	address := unsafe { &raw[0] }

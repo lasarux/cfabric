@@ -1097,6 +1097,10 @@ fn main() {
         ("fn main() { mut values := [1]\nvalues.trim(-1) }", "negative array trim length"),
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),
         ("fn main() { _ = [1].filter(it + 1) }", "expected bool, got int"),
+        (
+            "fn take_number(value u8) {}\nfn main() { value := 256\ntake_number(value) }",
+            "expected u8, got int",
+        ),
         ("fn main() { _ = voidptr(0).vbytes(0) }", "vbytes requires unsafe"),
         ("fn main() { mut pointer := unsafe { &u8(nil) }\npointer = nil }", "nil requires unsafe"),
         ("fn main() { _ = unsafe { voidptr(nil).vbytes(-1) } }", "negative vbytes length"),

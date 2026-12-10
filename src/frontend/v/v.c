@@ -939,6 +939,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (type == VT_INT && explicit &&
         (value.type == VT_RUNE || value.type == VT_I64 || value.type == VT_USIZE))
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
+    if (type == VT_BYTE && value.type == VT_RUNE)
+        return normalize_register(p, (VValue){.type = VT_BYTE, .wire = value.wire});
     if (narrow_integer(type) && (value.type == VT_INT || value.type == VT_RUNE ||
         (explicit && (narrow_integer(value.type) || value.type == VT_USIZE || value.type == VT_I64)))) {
         const Node *node = &g_cf.nodes[value.wire];
