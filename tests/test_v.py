@@ -840,6 +840,18 @@ static inline int16_t header_delta(int16_t input) { return input - 7; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
 static inline int64_t header_wide(int64_t input) { return input - INT64_C(0x100000000); }
 """)
+        (root / "macros.c.v").write_text(r"""
+module main
+
+#define INCREMENT(value) \
+    ((value) + 1)
+
+fn C.INCREMENT(input int) int
+
+fn macro_probe(value int) int {
+    return C.INCREMENT(value)
+}
+""")
         main = root / "main.v"
         main.write_text("""
 module main
@@ -850,6 +862,7 @@ fn main() {
     assert mode_probe(u16(u32(0x10200))) == 33280
     assert u16(-1) == 65535
     assert wide_probe(1) == i64(-4_294_967_295)
+    assert macro_probe(41) == 42
     println(poll_probe(i16(9)))
 }
 """)

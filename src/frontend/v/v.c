@@ -76,7 +76,7 @@ typedef struct {
     IPCore *core;
     VProgram *program;
     uint16_t file;
-    bool header_seen;
+    bool bridge_context;
     VLocal locals[MAX_LOCALS];
     int local;
     VLoop *loop;
@@ -2692,7 +2692,7 @@ static void register_foreign(VParser *p, bool c_extern) {
         if (previous->c_extern) return;
         signature.param_offset = previous->param_offset;
     }
-    if (p->header_seen && !signature.variadic && !c_extern) {
+    if (p->bridge_context && !signature.variadic && !c_extern) {
         if (previous && previous->header_file) return;
         const VFile *file = &p->program->files[p->file];
         char canonical[PATH_MAX];
@@ -3543,7 +3543,7 @@ static void register_c_header(VParser *p, CfStr text, int at) {
     }
     if (strpbrk(path, "\"\\<>\r\n")) cf_die(at, "V: invalid character in C header path");
     v_add_bridge_header(p->file, path, system, at);
-    p->header_seen = true;
+    p->bridge_context = true;
 }
 
 static void register_directive(VParser *p) {
@@ -3551,11 +3551,27 @@ static void register_directive(VParser *p) {
     const char *start = p->lex.next;
     const char *end = start + strcspn(start, "\r\n");
     CfStr text = cf_str_between(start, end);
+    CfStr directive = directive_word(&text, at);
+    bool define = cf_str_eq(directive, CF_STR_LIT("define"));
+    while (define && *end && end > start && end[-1] == '\\') {
+        if (*end++ == '\r' && *end == '\n') end++;
+        p->lex.token.line++;
+        end += strcspn(end, "\r\n");
+    }
+    if (define) text = cf_str_between(text.ptr, end);
     p->lex.next = end;
     v_advance(&p->lex);
-    CfStr directive = directive_word(&text, at);
     if (cf_str_eq(directive, CF_STR_LIT("include"))) {
         if (!p->declaring_records) register_c_header(p, text, at);
+        return;
+    }
+    if (define) {
+        if (!p->declaring_records) {
+            if (strspn(text.ptr, " \t") >= text.len)
+                cf_die(at, "V: expected a C macro name after #define");
+            v_add_bridge_define(p->file, text, at);
+            p->bridge_context = true;
+        }
         return;
     }
     if (!cf_str_eq(directive, CF_STR_LIT("flag")))
@@ -4043,7 +4059,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         p.declaring_records = pass == 0;
         for (uint16_t i = 0; i < program.file_count; i++) {
             p.file = i;
-            p.header_seen = false;
+            p.bridge_context = false;
             p.lex = program.files[i].declarations;
             g_cf.diagnostic_file = program.files[i].path;
             register_declarations(&p);

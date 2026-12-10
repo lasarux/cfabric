@@ -3,40 +3,52 @@
 #include "cfabric_ir.h"
 #include "module.h"
 
+typedef enum { V_QUOTED_HEADER, V_SYSTEM_HEADER, V_DEFINE } VDirectiveKind;
+
 typedef struct {
-    char *path;
+    char *text;
     uint16_t file;
-    bool system;
-} VHeader;
+    VDirectiveKind kind;
+} VDirective;
 
 typedef struct {
     char name[CF_IDENT_SIZE];
     uint16_t external, file;
 } VBridge;
 
-static CF_VEC(VHeader) headers;
+static CF_VEC(VDirective) directives;
 static CF_VEC(VBridge) bridges;
 static uint16_t units[V_MAX_FILES];
 static size_t unit_count;
 static bool linked_files[V_MAX_FILES];
 
 void v_reset_header_bridges(void) {
-    for (size_t i = 0; i < headers.count; i++) free(headers.data[i].path);
-    headers.count = bridges.count = unit_count = 0;
+    for (size_t i = 0; i < directives.count; i++) free(directives.data[i].text);
+    directives.count = bridges.count = unit_count = 0;
     memset(linked_files, 0, sizeof(linked_files));
 }
 
-void v_add_bridge_header(uint16_t file, const char *path, bool system, int line) {
-    for (size_t i = 0; i < headers.count; i++) {
-        const VHeader *header = &headers.data[i];
-        if (header->file == file && header->system == system && !strcmp(header->path, path)) return;
+static void add_directive(uint16_t file, VDirectiveKind kind, CfStr text, int line) {
+    for (size_t i = 0; i < directives.count; i++) {
+        const VDirective *directive = &directives.data[i];
+        if (directive->file == file && directive->kind == kind &&
+            cf_str_eq(cf_str_cstr(directive->text), text)) return;
     }
-    VHeader *data = cf_vec_reserve(headers.data, &headers.capacity, headers.count + 1, sizeof(*data));
-    if (!data) cf_die(line, "V: cannot allocate C header list");
-    headers.data = data;
-    char *copy = strdup(path);
-    if (!copy) cf_die(line, "V: cannot allocate C header path");
-    data[headers.count++] = (VHeader){.path = copy, .file = file, .system = system};
+    VDirective *data = cf_vec_reserve(directives.data, &directives.capacity, directives.count + 1, sizeof(*data));
+    if (!data) cf_die(line, "V: cannot allocate C directives");
+    directives.data = data;
+    char *copy = malloc(text.len + 1);
+    if (!copy) cf_die(line, "V: cannot allocate C directive");
+    cf_str_terminate(copy, text);
+    data[directives.count++] = (VDirective){.text = copy, .file = file, .kind = kind};
+}
+
+void v_add_bridge_header(uint16_t file, const char *path, bool system, int line) {
+    add_directive(file, system ? V_SYSTEM_HEADER : V_QUOTED_HEADER, cf_str_cstr(path), line);
+}
+
+void v_add_bridge_define(uint16_t file, CfStr definition, int line) {
+    add_directive(file, V_DEFINE, definition, line);
 }
 
 void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, int line) {
@@ -88,10 +100,14 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
 bool v_write_header_bridges(FILE *out, size_t unit) {
     uint16_t file = units[unit];
     fputs("#include <stdint.h>\n", out);
-    for (size_t i = 0; i < headers.count; i++) {
-        const VHeader *header = &headers.data[i];
-        if (header->file != file) continue;
-        fprintf(out, "#include %c%s%c\n", header->system ? '<' : '"', header->path, header->system ? '>' : '"');
+    for (size_t i = 0; i < directives.count; i++) {
+        const VDirective *directive = &directives.data[i];
+        if (directive->file != file) continue;
+        switch (directive->kind) {
+        case V_DEFINE: fprintf(out, "#define %s\n", directive->text); break;
+        case V_SYSTEM_HEADER: fprintf(out, "#include <%s>\n", directive->text); break;
+        case V_QUOTED_HEADER: fprintf(out, "#include \"%s\"\n", directive->text); break;
+        }
     }
     for (size_t i = 0; i < bridges.count; i++)
         if (bridges.data[i].file == file && !write_bridge(out, &bridges.data[i])) return false;

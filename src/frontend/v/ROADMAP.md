@@ -63,11 +63,11 @@ it locates the checkout with `v env VROOT` when an import needs it.
 Run `cfabric --help-v` for V frontend options.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
-On the host target, active `#include` directives provide C header bindings.
-Fixed-signature C declarations following an include in the same file can call
-header functions and macros through compiled C wrappers. The V functions still
-emit native code directly. Declarations marked `@[c_extern]` and variadic
-declarations call separately linked C symbols.
+On the host target, active `#include` and `#define` directives provide C
+bindings. Fixed-signature C declarations following a directive in the same
+file can call header functions and macros through compiled C wrappers. The V
+functions still emit native code directly. Declarations marked `@[c_extern]`
+and variadic declarations call separately linked C symbols.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar and read-only array fields, including nested arrays
@@ -175,8 +175,9 @@ and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`, the
 eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
 instrumentation and conditional function attributes on the process and race
-helpers. The next diagnostic is the function-like `#define` in
-`vlib/os/signal.c.v`.
+helpers. Compilation accepts the function-like `#define` in
+`vlib/os/signal.c.v` and reaches the `SignalHandler` callback parameter in
+the following C declaration.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
