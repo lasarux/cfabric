@@ -73,6 +73,7 @@ typedef struct {
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
     int startup_core;
+    uint32_t arguments_offset;
     VType result_type, expected_enum;
     bool in_defer, unsafe, tests, declaring_records, direct_array_access;
 } VParser;
@@ -155,7 +156,7 @@ typedef struct {
     VType type;
     uint16_t module, file, initializer_id, getter;
     uint32_t value_offset, state_offset;
-    bool public;
+    bool public, process_arguments;
 } VConstant;
 
 static VProgram program;
@@ -606,7 +607,10 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
     return normalize_register(p, (VValue){.type = result, .wire = wire});
 }
 
+static VValue program_arguments(VParser *p);
+
 static VValue constant_value(VParser *p, const VConstant *value) {
+    if (value->process_arguments) return program_arguments(p);
     if (value->initializer.kind)
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
     return scalar_value(p, value->type, value->value);
@@ -1178,6 +1182,10 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
             id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
             local = imported == current_module(p);
         }
+    }
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("arguments"))) {
+        expect(p, ')', "')' after arguments");
+        return program_arguments(p);
     }
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
@@ -2833,10 +2841,10 @@ static void lower_function_defer_exit(VParser *p) {
     if (p->return_count) jump(p, p->return_targets[p->return_count - 1]);
 }
 
-static uint32_t reserve_constant_storage(VType type, int at) {
+static uint32_t reserve_global_storage(VType type, uint32_t size, int at) {
     if (g_cf.global_count >= MAX_GLOBALS) cf_die(at, "V: too many constants requiring storage");
     CType abi = abi_type(type);
-    uint32_t alignment = cf_type_align(abi), size = cf_type_size(abi);
+    uint32_t alignment = cf_type_align(abi);
     uint32_t offset = (g_cf.data_used + alignment - 1) & ~(alignment - 1);
     if ((uint64_t)offset + size > DATA_ARENA_SIZE) cf_die(at, "V: constant storage is full");
     uint32_t id = g_cf.global_count++;
@@ -2848,6 +2856,16 @@ static uint32_t reserve_constant_storage(VType type, int at) {
     return offset;
 }
 
+static VValue program_arguments(VParser *p) {
+    if (g_cf.main_core_id < 0 && !p->tests)
+        cf_die(line(p), "V: arguments() requires a V application or test entry point");
+    VType type = array_tag(VT_STRING, line(p));
+    if (p->arguments_offset == UINT32_MAX)
+        p->arguments_offset = reserve_global_storage(type, V_ARRAY_HEADER, line(p));
+    uint16_t wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p->arguments_offset);
+    return (VValue){.type = type, .wire = wire};
+}
+
 static void prepare_constant_getters(VParser *p) {
     for (size_t i = 0; i < constants.count; i++) {
         VConstant *value = &constants.data[i];
@@ -2857,14 +2875,20 @@ static void prepare_constant_getters(VParser *p) {
         if (g_cf.main_core_id < 0 && !p->tests)
             cf_die(initializer.line, "V: runtime constants need a V application or test entry point");
         int id = find_function(p, value->module, initializer.text, VT_VOID);
+        if (id < 0 && cf_str_eq(initializer.text, CF_STR_LIT("arguments"))) {
+            value->initializer.kind = 0;
+            value->process_arguments = true;
+            value->type = array_tag(VT_STRING, initializer.line);
+            continue;
+        }
         if (id < 0 || id == g_cf.main_core_id || functions[id].param_count ||
             functions[id].result == VT_VOID || record_type(functions[id].result) ||
             array_type(functions[id].result))
             cf_die(initializer.line, "V: constant initializer must be a parameterless scalar function");
         value->initializer_id = (uint16_t)id;
         value->type = functions[id].result;
-        value->value_offset = reserve_constant_storage(value->type, initializer.line);
-        value->state_offset = reserve_constant_storage(VT_BYTE, initializer.line);
+        value->value_offset = reserve_global_storage(value->type, cf_type_size(abi_type(value->type)), initializer.line);
+        value->state_offset = reserve_global_storage(VT_BYTE, 1, initializer.line);
         if (g_cf.core_count == MAX_CORES) cf_die(initializer.line, "V: too many constant initializer functions");
         value->getter = (uint16_t)g_cf.core_count++;
         functions[value->getter] = (VFunction){0};
@@ -3073,6 +3097,34 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     p->core->is_defined = true;
 }
 
+static void wrap_entry_with_arguments(VParser *p) {
+    if (p->arguments_offset == UINT32_MAX) return;
+    if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
+    int user_main = g_cf.main_core_id;
+    IPCore *body = &g_cf.cores[user_main];
+    body->is_static = true;
+    strcpy(body->name, ".Lcf_v_main");
+    g_cf.main_core_id = (int32_t)g_cf.core_count++;
+    p->core = &g_cf.cores[g_cf.main_core_id];
+    cf_reset_core(p->core);
+    strcpy(p->core->name, "main");
+    p->core->ret_type = abi_type(VT_INT);
+    p->core->num_params = 2;
+    p->core->param_offset = cf_reserve_param_types(2);
+    g_cf.param_types[p->core->param_offset] = abi_type(VT_INT);
+    g_cf.param_types[p->core->param_offset + 1] = (CType){.base = TY_I8, .ptr_depth = 2};
+    slot(p);
+    typed_slot(p, VT_POINTER);
+    p->core->start_node = g_cf.node_count;
+    VValue argc = normalize_register(p, read_slot(p, VT_INT, 0));
+    VValue argv = read_slot(p, VT_POINTER, 1);
+    init_array(p, program_arguments(p), argv.wire, argc);
+    VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
+    emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
 void v_compile_pipeline(const char *source, const char *path) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -3085,7 +3137,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_free_program(&program);
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
-    VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1};
+    VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
+                 .arguments_offset = UINT32_MAX};
     record_count = 0;
     named_types.count = 0;
     enum_members.count = 0;
@@ -3133,6 +3186,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         if (constants.data[i].initializer.kind) lower_constant_getter(&p, &constants.data[i]);
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
+    wrap_entry_with_arguments(&p);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
     v_free_program(&program);

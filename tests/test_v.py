@@ -471,6 +471,30 @@ fn main() {
     assert failed.returncode == 1 and "circular constant initialization" in failed.stderr, failed
 
 
+def test_program_arguments():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = root / "main.v"
+        main.write_text("""
+import launch
+fn main() {
+    assert arguments().len == 3
+    flags := launch.args[1..]
+    assert flags.len == 2 && flags[0] == 'hello there'
+    assert flags[1] == ''
+    println(flags[0])
+}
+""")
+        mod = root / "launch"
+        mod.mkdir()
+        (mod / "args.v").write_text("module launch\npub const args = arguments()\n")
+        argv = ("hello there", "")
+        assert run(CFABRIC, main, *argv).stdout == "hello there\n"
+        exe = root / "app"
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe, *argv).stdout == "hello there\n"
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -638,6 +662,7 @@ def main():
     test_records()
     test_array_fields()
     test_constant_initialization()
+    test_program_arguments()
     test_c_imports()
     test_c_exports()
     if args.v3d:
