@@ -56,7 +56,7 @@ const char *cf_function_gc_root(uint32_t index) {
     return index < s_root_count ? s_roots[index] : NULL;
 }
 
-static bool explicit_root(const char *name) {
+bool cf_function_gc_is_explicit_root(const char *name) {
     for (uint32_t i = 0; i < s_root_count; i++)
         if (!strcmp(name, s_roots[i])) return true;
     return false;
@@ -202,7 +202,7 @@ static void collect_unit(bool c_initializers) {
         if (!core->is_defined) continue;
         uint32_t source = unit->first + id;
         if (id == (uint32_t)g_cf.main_core_id || id == (uint32_t)g_cf.init_core_id ||
-            (module && !core->is_static) || explicit_root(core->name))
+            (module && !core->is_static) || cf_function_gc_is_explicit_root(core->name))
             s_vertices[source].live = true;
         if (s_unit_count > 1 && !core->is_static)
             add_symbol(&s_definitions, &s_def_capacity, &s_def_count, core->name, source);

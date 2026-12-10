@@ -8282,7 +8282,7 @@ void cf_opt_netlist(void) {
             if (!cf_core_has_body(core) || !core->is_static || s_core_addr_taken[c]) continue;
             if ((int32_t)c == g_cf.main_core_id || (int32_t)c == g_cf.init_core_id) continue;
             if (strncmp(core->name, "__cf_par_", 9) == 0) continue;
-            if (s_callsite_cnt[c] == 0) {
+            if (s_callsite_cnt[c] == 0 && !cf_function_gc_is_explicit_root(core->name)) {
                 core->start_node = core->end_node = 0;
             }
         }

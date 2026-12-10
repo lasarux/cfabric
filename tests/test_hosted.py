@@ -363,6 +363,19 @@ def check_gc_functions(directory):
 
 
 def check_gc_inprocess(directory):
+    source = """
+        static __attribute__((noinline)) int dependency(void) { return 7; }
+        static int retain(void) { return dependency(); }
+        static int retain_unused(void) { return 9; }
+        int main(void) { return 0; }
+    """
+    result = run([CF, "-O2", "--gc-functions", "--keep-function=retain",
+                  "--netlist", "--emit-only", "-e", source], directory)
+    assert result.returncode == 0, result
+    assert "IP Core: retain (" in result.stderr, result
+    assert "IP Core: dependency (" in result.stderr, result
+    assert "IP Core: retain_unused (" not in result.stderr, result
+
     a = os.path.join(directory, "gc-link-main.c")
     b = os.path.join(directory, "gc-link-library.c")
     with open(a, "w") as f:

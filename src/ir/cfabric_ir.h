@@ -1646,6 +1646,7 @@ int      cf_compile_generated_c(const char *src, bool check_overflow);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
 void     cf_function_gc_add_root(const char *name);
 const char *cf_function_gc_root(uint32_t index);
+bool     cf_function_gc_is_explicit_root(const char *name);
 void     cf_function_gc_begin(int units);
 void     cf_function_gc_unit(int unit);
 bool     cf_function_gc_discovering(void);
