@@ -43,7 +43,7 @@ enum {
     VT_ARRAY_BASE = UINT16_MAX + 1,
 };
 enum {
-    V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
+    V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
     V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
@@ -53,14 +53,14 @@ typedef uint32_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
-    CfStr names[V_MAX_PARAMS];
-    VLexer constraints[V_MAX_PARAMS];
+    CfStr names[V_MAX_TYPE_PARAMS];
+    VLexer constraints[V_MAX_TYPE_PARAMS];
     uint8_t count;
 } VTypeParams;
 
 typedef struct {
     VTypeParams params;
-    VType types[V_MAX_PARAMS];
+    VType types[V_MAX_TYPE_PARAMS];
 } VTypeBindings;
 
 typedef struct {
@@ -136,19 +136,41 @@ typedef struct {
 } VDeprecation;
 
 typedef struct {
+    uint64_t words[CF_PARAM_WORDS];
+} VParameterMask;
+
+static void set_parameter_mutable(VParameterMask *mask, unsigned index) {
+    mask->words[index / 64] |= UINT64_C(1) << (index % 64);
+}
+
+static bool parameter_is_mutable(VParameterMask mask, unsigned index) {
+    return (mask.words[index / 64] & (UINT64_C(1) << (index % 64))) != 0;
+}
+
+static bool same_parameter_mask(VParameterMask a, VParameterMask b) {
+    return !memcmp(a.words, b.words, sizeof(a.words));
+}
+
+static bool has_mutable_parameters(VParameterMask mask) {
+    return !same_parameter_mask(mask, (VParameterMask){0});
+}
+
+typedef struct {
     CfStr name, owner;
     VLexer body;
     uint16_t file, generic, bindings;
-    VType result, receiver, params[V_MAX_PARAMS];
-    uint8_t param_count, mutable_params;
+    VType result, receiver, params[MAX_CALL_ARGS];
+    VParameterMask mutable_params;
+    uint8_t param_count;
     bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn, variadic;
     VDeprecation deprecated;
 } VFunction;
 
 typedef struct {
-    VType result, params[V_MAX_PARAMS];
+    VType result, params[MAX_CALL_ARGS];
+    VParameterMask mutable_params;
     uint16_t c_signature;
-    uint8_t count, mutable_params;
+    uint8_t count;
     bool variadic;
 } VCallback;
 
@@ -427,6 +449,12 @@ static bool owns_array_result(VType type) {
     return borrows_array(result_type(type) ? result_payload_type(type) : type);
 }
 
+static uint8_t native_parameter_count(VType result, uint8_t count, int at) {
+    unsigned total = count + indirect_result(result) + owns_array_result(result);
+    if (total > MAX_CALL_ARGS) cf_die(at, "V: too many parameters with implicit return storage");
+    return (uint8_t)total;
+}
+
 static VRecord *find_record(uint16_t module, CfStr name) {
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
         VRecord *record = record_of(type);
@@ -473,11 +501,11 @@ static VType find_alias(uint16_t module, CfStr name) {
     return VT_VOID;
 }
 
-static VType callback_tag(VType result, const VType *params, uint8_t count, uint8_t mutable_params,
+static VType callback_tag(VType result, const VType *params, uint8_t count, VParameterMask mutable_params,
                           bool variadic, int at) {
     for (size_t i = 0; i < callbacks.count; i++) {
         const VCallback *type = &callbacks.data[i];
-        if (type->result == result && type->count == count && type->mutable_params == mutable_params &&
+        if (type->result == result && type->count == count && same_parameter_mask(type->mutable_params, mutable_params) &&
             type->variadic == variadic &&
             !memcmp(type->params, params, count * sizeof(*params)))
             return (VType)(VT_CALLBACK_BASE + i);
@@ -1089,9 +1117,11 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         int id = find_function(p, record_of(tag)->module, method->name, tag);
         const VCallback *signature = callback_of(method->type);
         const VFunction *function = id < 0 ? NULL : &functions[id];
+        VParameterMask expected = signature->mutable_params;
+        if (method->mutable) set_parameter_mutable(&expected, 0);
         if (!function || function->result != signature->result || function->param_count != signature->count ||
             function->variadic != signature->variadic ||
-            function->mutable_params != (signature->mutable_params | (method->mutable ? 1u : 0u)) ||
+            !same_parameter_mask(function->mutable_params, expected) ||
             function->inactive || function->unsafe_call ||
             memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
             cf_die(at, "V: '%s' does not implement %s.%.*s", type_name(payload.type), interface->name,
@@ -1446,7 +1476,7 @@ static uint16_t declare_external(VParser *p, CfStr name, VType result,
 
 static VValue native_call(VParser *p, const char *name, VType result,
                           const VValue *args, uint8_t count, uint8_t fixed) {
-    VType params[V_MAX_PARAMS];
+    VType params[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < fixed; i++) params[i] = args[i].type;
     uint16_t id = declare_external(p, cf_str_cstr(name), result, params, fixed, fixed != count);
     return call(p, OP_EXTERN_CALL, id, result, args, count, fixed);
@@ -2758,18 +2788,18 @@ static VValue math_call(VParser *p, VToken name) {
 static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {
     bool indirect = indirect_result(type), owns = owns_array_result(type);
     if (!indirect && !owns) return call(p, op_code, target, type, args, count, count);
-    VValue abi_args[V_MAX_PARAMS + 2], result = {0};
+    uint8_t abi_count = native_parameter_count(type, count, line(p));
+    VValue abi_args[MAX_CALL_ARGS], result = {0};
     if (indirect) {
         result = result_type(type) ? new_result(p, type) : new_record(p, type);
         abi_args[0] = result;
     }
     if (count) memcpy(abi_args + indirect, args, count * sizeof(*args));
-    count += indirect;
     if (owns) {
-        abi_args[count++] = p->array_scope;
+        abi_args[abi_count - 1] = p->array_scope;
         p->array_scope_used = true;
     }
-    VValue returned = call(p, op_code, target, indirect ? VT_VOID : type, abi_args, count, count);
+    VValue returned = call(p, op_code, target, indirect ? VT_VOID : type, abi_args, abi_count, abi_count);
     return indirect ? result : returned;
 }
 
@@ -2888,12 +2918,12 @@ static VValue parse_variadic_args(VParser *p, VType type) {
     return finish_array_items(p, type, base);
 }
 
-static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, uint8_t mutable_params,
-                       bool variadic, VValue args[V_MAX_PARAMS]) {
+static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
+                       bool variadic, VValue args[MAX_CALL_ARGS]) {
     uint8_t fixed = count - variadic;
     for (uint8_t i = first; i < fixed; i++) {
         VType type = params[i];
-        bool mutable = (mutable_params & (1u << i)) != 0;
+        bool mutable = parameter_is_mutable(mutable_params, i);
         const VRecord *options = !mutable && i + 1 == count && record_type(type) &&
             record_of(type)->params ? record_of(type) : NULL;
         if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
@@ -2920,9 +2950,9 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     const VFunction *function = &functions[id];
     uint32_t first_arg = g_cf.node_count;
     int at = line(p);
-    VValue args[V_MAX_PARAMS];
+    VValue args[MAX_CALL_ARGS];
     if (receiver) {
-        if ((function->mutable_params & 1u) && !receiver->writable)
+        if (parameter_is_mutable(function->mutable_params, 0) && !receiver->writable)
             cf_die(at, "V: method requires a mutable receiver");
         args[0] = *receiver;
     }
@@ -2941,7 +2971,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     if (!callback_type(callable.type)) cf_die(at, "V: value is not a function");
     /* Parsing a nested function literal in an argument may grow the type table. */
     VCallback signature = *callback_of(callable.type);
-    VValue args[V_MAX_PARAMS];
+    VValue args[MAX_CALL_ARGS];
     parse_args(p, signature.params, 0, signature.count, signature.mutable_params, signature.variadic, args);
     uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
     guard_or_panic(p, valid, "cannot call a nil function");
@@ -2955,7 +2985,7 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
     const VField *method = &interface->fields[index];
     if (method->mutable && !receiver.writable) cf_die(name.line, "V: method requires a mutable receiver");
     VCallback signature = *callback_of(method->type);
-    VValue args[V_MAX_PARAMS];
+    VValue args[MAX_CALL_ARGS];
     args[0] = load_field(p, receiver, &interface_data_field);
     parse_args(p, signature.params, 1, signature.count, signature.mutable_params, signature.variadic, args);
     VValue tag = load_field(p, receiver, &sum_tag_field);
@@ -4014,12 +4044,12 @@ static bool assignment_start(const VParser *p) {
 }
 
 static void assignment(VParser *p, VAssignment context) {
-    VToken names[V_MAX_PARAMS];
-    VLexer paths[V_MAX_PARAMS] = {0};
-    bool mutable[V_MAX_PARAMS];
+    VToken names[V_MAX_TUPLE_ITEMS];
+    VLexer paths[V_MAX_TUPLE_ITEMS] = {0};
+    bool mutable[V_MAX_TUPLE_ITEMS];
     unsigned count = 0;
     do {
-        if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many assignment targets");
+        if (count == V_MAX_TUPLE_ITEMS) cf_die(line(p), "V: too many assignment targets");
         mutable[count] = take(p, V_MUT);
         names[count] = expect(p, V_NAME, "a variable name");
         paths[count] = p->lex;
@@ -4035,7 +4065,7 @@ static void assignment(VParser *p, VAssignment context) {
                         (oper.kind >= V_ADD_ASSIGN && oper.kind <= V_USHR_ASSIGN))))
         cf_die(oper.line, "V: expected an assignment or update");
     v_advance(&p->lex);
-    VValue values[V_MAX_PARAMS];
+    VValue values[V_MAX_TUPLE_ITEMS];
     VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
     const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
     if (tuple && count != tuple->field_count) cf_die(oper.line, "V: assignment needs %u targets", tuple->field_count);
@@ -4956,12 +4986,13 @@ static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
     return type;
 }
 
-static VCallback parse_callback_signature(VParser *p, CfStr *names) {
+static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interface_method) {
     VCallback signature = {0};
+    if (interface_method) signature.params[signature.count++] = VT_POINTER;
     expect(p, '(', "'(' in callback signature");
     if (kind(p) != ')') {
         do {
-            if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many callback parameters");
+            if (signature.count == MAX_CALL_ARGS) cf_die(line(p), "V: too many callback parameters");
             bool mutable = take(p, V_MUT);
             if (names) {
                 names[signature.count] = expect(p, V_NAME, "a callback parameter name").text;
@@ -4969,13 +5000,14 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
                 v_advance(&p->lex);
             }
             VType type = parse_parameter_type(p, mutable, &signature.variadic);
-            if (mutable) signature.mutable_params |= 1u << signature.count;
+            if (mutable) set_parameter_mutable(&signature.mutable_params, signature.count);
             signature.params[signature.count++] = type;
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after callback parameters");
     if (line(p) == close.line && (type_starts(kind(p)) || kind(p) == '!'))
         signature.result = parse_return_type(p);
+    native_parameter_count(signature.result, signature.count, close.line);
     return signature;
 }
 
@@ -5022,11 +5054,11 @@ static uint32_t fixed_array_length(VParser *p) {
 }
 
 static VType parse_tuple_type(VParser *p, int at) {
-    VType items[V_MAX_PARAMS];
+    VType items[V_MAX_TUPLE_ITEMS];
     uint8_t count = 0;
     enter(p);
     do {
-        if (count == V_MAX_PARAMS) cf_die(at, "V: too many types in return tuple");
+        if (count == V_MAX_TUPLE_ITEMS) cf_die(at, "V: too many types in return tuple");
         items[count++] = parse_type(p);
     } while (take(p, ',') && kind(p) != ')');
     expect(p, ')', "')' after tuple types");
@@ -5082,7 +5114,7 @@ static VType parse_type(VParser *p) {
     }
     if (take(p, V_FN)) {
         enter(p);
-        VCallback signature = parse_callback_signature(p, NULL);
+        VCallback signature = parse_callback_signature(p, NULL, false);
         p->depth--;
         return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params,
                             signature.variadic, line(p));
@@ -5153,7 +5185,7 @@ static bool c_callback_component(VType type) {
 static bool c_abi_type(VType type) {
     if (callback_type(type)) {
         const VCallback *signature = callback_of(type);
-        if (signature->mutable_params) return false;
+        if (has_mutable_parameters(signature->mutable_params)) return false;
         if (!c_callback_component(signature->result)) return false;
         for (uint8_t i = 0; i < signature->count; i++)
             if (!c_callback_component(signature->params[i])) return false;
@@ -6559,7 +6591,7 @@ static VTypeParams type_parameter_names(VParser *p) {
     VTypeParams params = {0};
     do {
         VToken name = expect(p, V_NAME, "a generic type parameter");
-        if (params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic type parameters");
+        if (params.count == V_MAX_TYPE_PARAMS) cf_die(name.line, "V: too many generic type parameters");
         for (uint8_t i = 0; i < params.count; i++)
             if (cf_str_eq(name.text, params.names[i]))
                 cf_die(name.line, "V: duplicate generic type parameter '%.*s'", CF_STR_FMT(name.text));
@@ -6689,11 +6721,8 @@ static void layout_interface(VParser *p, VRecord *record) {
         VLexer start = p->lex;
         VToken name = expect_member_name(p, "an interface method or embedded type name");
         if (kind(p) == '(') {
-            VCallback sig = parse_callback_signature(p, NULL);
-            if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
-            memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
-            sig.params[0] = VT_POINTER;
-            VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1,
+            VCallback sig = parse_callback_signature(p, NULL, true);
+            VType callback = callback_tag(sig.result, sig.params, sig.count, sig.mutable_params,
                                           sig.variadic, name.line);
             add_interface_method(record, (VField){.name = name.text, .type = callback, .mutable = mutable}, name.line);
         } else {
@@ -6909,7 +6938,7 @@ typedef struct {
     VTypeParams type_params;
     VAttributes attrs;
     uint16_t file, module;
-    uint8_t receiver_params, receiver_slots[V_MAX_PARAMS];
+    uint8_t receiver_params, receiver_slots[V_MAX_TYPE_PARAMS];
     bool public;
 } VGenericFunction;
 
@@ -7061,7 +7090,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access,
                           .bindings = p->bindings, .generic = generic,
                           .unsafe_call = attrs.unsafe_call, .deprecated = attrs.deprecated};
-    CfStr names[V_MAX_PARAMS + 2] = {0};
+    CfStr names[MAX_CALL_ARGS + 1] = {0};
     uint8_t count = 0;
     uint16_t module = current_module(p);
     if (take(p, '(')) {
@@ -7081,7 +7110,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         }
         if (mutable) {
             check_mutable_parameter(function.receiver, line(p));
-            function.mutable_params |= 1u;
+            set_parameter_mutable(&function.mutable_params, 0);
         }
         function.params[count++] = function.receiver;
         expect(p, ')', "')' after method receiver");
@@ -7105,7 +7134,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
             uint8_t first = count;
             bool mutable = take(p, V_MUT);
             do {
-                if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many parameters");
+                if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many parameters");
                 names[++count] = expect(p, V_NAME, "a parameter name").text;
             } while (take(p, ','));
             VType type = parse_parameter_type(p, mutable, &function.variadic);
@@ -7113,19 +7142,20 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
                 cf_die(line(p), "V: a variadic parameter must have one name");
             for (uint8_t i = first; i < count; i++) {
                 function.params[i] = type;
-                if (mutable) function.mutable_params |= 1u << i;
+                if (mutable) set_parameter_mutable(&function.mutable_params, i);
             }
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' in function signature");
     VType result = parse_return_type(p);
+    uint8_t num_params = native_parameter_count(result, count, name.line);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     if (operator && (name.kind == V_EQ || name.kind == '<') &&
         (result != VT_BOOL || function.params[1] != function.receiver ||
-         function.mutable_params || function.borrow_receiver))
+         has_mutable_parameters(function.mutable_params) || function.borrow_receiver))
         cf_die(name.line, "V: a comparison method requires two values of the same type and returns bool");
     bool free_function = !function.receiver && !function.owner.len;
     bool is_main = module == 0 && free_function && cf_str_eq(name.text, CF_STR_LIT("main"));
@@ -7146,7 +7176,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     uint8_t hidden = indirect_result(result);
     bool owns = owns_array_result(result);
     core->ret_type = abi_type(is_main ? VT_INT : hidden ? VT_VOID : result);
-    core->num_params = count + hidden + owns;
+    core->num_params = num_params;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
     for (uint8_t i = 0; i < count; i++)
@@ -7189,7 +7219,7 @@ static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
                 find_generic_record(generic->module, arg.text) < 0 &&
                 v_find_import(&p->program->files[p->file], arg.text, true) < 0 &&
                 parameter_index(&generic->type_params, arg.text) < 0) {
-                if (slot >= V_MAX_PARAMS) cf_die(arg.line, "V: too many generic receiver parameters");
+                if (slot >= V_MAX_TYPE_PARAMS) cf_die(arg.line, "V: too many generic receiver parameters");
                 generic->receiver_slots[generic->type_params.count] = (uint8_t)slot;
                 generic->type_params.names[generic->type_params.count++] = arg.text;
             }
@@ -7222,7 +7252,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
             CfStr param = explicit.names[i];
             int index = parameter_index(&generic.type_params, param);
             if (index < 0) {
-                if (generic.type_params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic parameters");
+                if (generic.type_params.count == V_MAX_TYPE_PARAMS) cf_die(name.line, "V: too many generic parameters");
                 index = generic.type_params.count++;
                 generic.type_params.names[index] = param;
             }
@@ -7756,8 +7786,8 @@ static void register_declarations(VParser *p) {
 
 static uint16_t register_function_literal(VParser *p, int at) {
     if (kind(p) == '[') cf_die(at, "V: function literals with captures are unsupported");
-    CfStr names[V_MAX_PARAMS + 2] = {0};
-    VCallback signature = parse_callback_signature(p, names + 1);
+    CfStr names[MAX_CALL_ARGS + 1] = {0};
+    VCallback signature = parse_callback_signature(p, names + 1, false);
     if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
     if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
     uint32_t id = g_cf.core_count++;
@@ -8242,7 +8272,7 @@ static void lower_function(VParser *p, uint32_t id) {
         uint16_t index = i + hidden;
         CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
         VType type = function.params[i];
-        bool mutable = (function.mutable_params & (1u << i)) != 0;
+        bool mutable = parameter_is_mutable(function.mutable_params, i);
         add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
         if (mutable && array_type(type))
             p->locals[index].borrowed_array = true;

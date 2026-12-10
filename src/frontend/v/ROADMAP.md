@@ -167,6 +167,8 @@ References to V structs support field reads and read-only method calls.
 Type-qualified static methods such as `Time.new(t)` take no receiver
 argument. Calls can use the declaring module qualifier or a selective type
 import. Generic static methods accept explicit type arguments.
+Functions, methods, and callbacks support up to 127 native argument slots,
+including receiver and implicit return storage when present.
 Value comparison methods can define `==` and `<`. The frontend derives
 `!=`, `>`, `<=`, and `>=` from those methods.
 Named arrays can be borrowed method receivers. Array references such as

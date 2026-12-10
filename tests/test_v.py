@@ -998,6 +998,57 @@ def test_variadic_functions():
         assert failed.returncode and diagnostic in failed.stderr, failed
 
 
+def test_wide_calls():
+    parameters = [f"p{i} int" for i in range(125)]
+    arguments = [str(i) for i in range(125)]
+    parameters[65] = "mut state Counter"
+    arguments[65] = "mut state"
+    signature = ", ".join(parameters)
+    args = ", ".join(arguments)
+    source = f"""
+struct Counter {{
+mut:
+    value int
+}}
+
+@[noinline]
+fn wide({signature}) ![]int {{
+    state.value++
+    return [p0, p7, p8, p64, state.value, p124]
+}}
+
+fn main() {{
+    mut state := Counter{{}}
+    direct := wide({args}) or {{ panic(err.msg()) }}
+    assert direct[0] == 0 && direct[1] == 7 && direct[2] == 8
+    assert direct[3] == 64 && direct[4] == 1 && direct[5] == 124
+    callback := wide
+    indirect := callback({args}) or {{ panic(err.msg()) }}
+    assert indirect[3] == 64 && indirect[4] == 2 && indirect[5] == 124
+    assert state.value == 2
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        program = root / "wide.v"
+        program.write_text(source)
+        for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+            run(CFABRIC, EXAMPLES / "wide_calls_test.v", env=env)
+            run(CFABRIC, program, env=env)
+        exe = root / "wide"
+        run(CFABRIC, "-o", exe, program)
+        run(exe)
+        run(CFABRIC, "--os=linux", "--arch=x64", "-c", "-o", root / "wide-x64.o", program)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e", source.replace("mut state, 66", "state, 66"), check=False
+    )
+    assert failed.returncode and "mutable parameter requires a mut argument" in failed.stderr, failed
+    too_many = f"fn wide({signature}, extra int) ![]int {{ return []int{{}} }}\n"
+    failed = run(CFABRIC, "--lang=v", "-e", "struct Counter {}\n" + too_many + "fn main() {}", check=False)
+    assert failed.returncode and "too many parameters with implicit return storage" in failed.stderr, failed
+
+
 def test_generic_constraints():
     declarations = """
 type Number = int | f64
@@ -2174,6 +2225,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_wide_calls()
     test_generic_constraints()
     test_comparison_methods()
     test_mutable_maps()
