@@ -143,7 +143,8 @@ stack at the join.
 
 - [x] Verify distinct `owned-slice` transfers across `THEN` with both
   stacks free of views of the selected allocations.
-- [ ] Track possible origins for views crossing joins with their owners.
+- [x] Track possible origins for shared slices crossing `THEN` while the
+  owners stay available.
 - [x] Permit owner replacement on loop back-edges for `owned-slice` with
   no carried views of the changing allocation. Check both stacks in both
   compilation paths.
@@ -154,7 +155,8 @@ stack at the join.
   checks. The checked IR currently requires cleanup for slice owners and does
   not accept an owner return.
   [Checked IR types](../../ir/checked.h) · [TForth loans](borrow.c)
-- [ ] Generalize loan state at joins to represent different incoming origins.
+- [ ] Infer changing sets of possible origins at loop back-edges and extend
+  branch joins to more borrowed value types.
 
 ## 6. Add exclusive views and reborrowing
 
@@ -450,10 +452,10 @@ before it can expose mutable state across threads.
   to a declared input. Check each return and propagate the caller's origin
   through calls and bounded subslices.
   [Ownership guide](../../../docs/tforth/ownership.md#return-a-view-tied-to-an-input)
-- [ ] Track sets of possible view origins at joins and through loops.
-  Preserve the relationship between each incoming owner and its view when
-  possible. Reject a conflict on any feasible origin. Define when creating
-  a new owner at a repeated loop site invalidates old loans.
+- [x] Carry possible owners for shared slices through `THEN`, subslices,
+  and input-tied calls. Reject a conflict on any possible origin.
+- [ ] Infer changing loan origins across loop back-edges. Define when
+  creating a new owner at a repeated loop site invalidates old loans.
 - [ ] Extend last-use checking to moves, releases, and other view types.
   Preserve source locations for the loan and its next use so diagnostics
   can explain why a conflict occurs. Keep the explicit drop rules until

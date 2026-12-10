@@ -1388,6 +1388,23 @@ def test_split_mut():
                     expected=result, error=error, no_opt=no_opt)
 
 
+def test_shared_slice_origins():
+    helper = ": forward ( slice@input -- slice@input ) 0 1 slice-sub ; "
+    select_view = "if borrow else swap borrow >r swap r> then"
+    setup = "1 slice-new 0 20 slice! 1 slice-new 0 42 slice! "
+    for flags in ((), ("--tforth-direct",)):
+        for flag, result in (("true", 42), ("false", 20)):
+            body = setup + flag + " " + select_view + " forward 0 slice@ swap drop >r 2drop r>"
+            run(*flags, "--lang=tforth", "-e", helper + f": main ( -- i64 ) {body} ;", expected=result)
+        for write in ("0 17 slice!", "swap 0 17 slice! swap"):
+            body = setup + "true " + select_view + " forward >r " + write + " r> 0 slice@ drop drop 2drop 0"
+            run(*flags, "--lang=tforth", "-e", helper + f": main ( -- i64 ) {body} ;",
+                expected=1, error="with a live borrow")
+        # A helper still has to return exactly its declared origin.
+        bad = ": wrong ( slice@input slice bool -- slice@input ) if drop else swap drop then ;"
+        run(*flags, "--lang=tforth", "-e", bad, expected=1, error="must come from its declared input")
+
+
 def test_shared_reborrows():
     helper = ": first_cell ( slice@input -- slice@input ) 0 1 slice-sub ; "
     cases = (
@@ -1598,6 +1615,7 @@ if __name__ == "__main__":
     test_shared_slice_last_use()
     test_borrowed_slice_result()
     test_split_mut()
+    test_shared_slice_origins()
     test_shared_reborrows()
     test_owned_slice_threads()
     test_owned_slice_tasks()

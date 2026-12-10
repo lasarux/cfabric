@@ -15,6 +15,7 @@
 #define FORTH_MAX_INPUTS 16
 #define FORTH_MAX_STACK 128
 #define FORTH_MAX_NESTING 32
+#define FORTH_ORIGIN_WORDS ((MAX_LOCALS + 64) / 64)
 
 typedef struct {
     CfStr text;
@@ -96,6 +97,7 @@ typedef struct {
     unsigned extent; /* Second value ID for a direct slice descriptor. */
     unsigned owner; /* Local allocation or declared input origin, zero when untracked. */
     unsigned exclusive; /* Identity of a mutable slice or of the parent of a shared reborrow. */
+    unsigned origins; /* One-based origin set for a merged shared view. */
     bool literal;
     int64_t integer;
 } ForthValue;
@@ -242,6 +244,8 @@ static size_t forth_length, forth_capacity;
 static ForthWord forth_words[MAX_CORES];
 static unsigned forth_word_count;
 static ForthSource *forth_sources;
+static uint64_t forth_origins[MAX_LOCALS][FORTH_ORIGIN_WORDS];
+static unsigned forth_origin_count;
 static bool forth_utf8_used, forth_byte_compare_used, forth_byte_copy_used;
 static bool forth_input_used, forth_file_used, forth_file_management_used;
 static bool forth_base_used, forth_picture_used;
@@ -871,6 +875,7 @@ static ForthValue copy_value(ForthBody *body, ForthValue source, ForthToken toke
     ForthValue dest = new_value(body, source.type, token);
     dest.owner = source.owner;
     dest.exclusive = source.exclusive;
+    dest.origins = source.origins;
     return dest;
 }
 
@@ -911,12 +916,32 @@ static bool local_is_mutable(ForthValue value) {
     return value.type == FORTH_I64 || value.type == FORTH_I32 || value.type == FORTH_BOOL;
 }
 
+static bool has_owner_origin(ForthValue value, unsigned owner) {
+    if (!value.origins) return value.owner == owner;
+    uint64_t bits = forth_origins[value.origins - 1][owner / 64];
+    return (bits & (UINT64_C(1) << (owner % 64))) != 0;
+}
+
+static bool same_owner_origins(ForthValue a, ForthValue b) {
+    if (!a.origins || !b.origins) return !a.origins && !b.origins && a.owner == b.owner;
+    return memcmp(forth_origins[a.origins - 1], forth_origins[b.origins - 1], sizeof(*forth_origins)) == 0;
+}
+
+static void add_owner_origins(uint64_t *bits, ForthValue value) {
+    if (value.origins) {
+        for (unsigned w = 0; w < FORTH_ORIGIN_WORDS; w++)
+            bits[w] |= forth_origins[value.origins - 1][w];
+    } else {
+        bits[value.owner / 64] |= UINT64_C(1) << (value.owner % 64);
+    }
+}
+
 typedef enum { OWNER_READ, OWNER_EXCLUSIVE, OWNER_SLICE_WRITE } OwnerAccess;
 
 static void check_stack_loans(const ForthStack *stack, ForthValue owner, ForthToken token, OwnerAccess access) {
     for (unsigned i = 0; i < stack->count; i++) {
         ForthValue value = stack->values[i];
-        if (value.owner != owner.owner || is_owner(value.type)) continue;
+        if (!has_owner_origin(value, owner.owner) || is_owner(value.type)) continue;
         if (value.type == FORTH_SLICE && access == OWNER_SLICE_WRITE) {
             cf_tf_loans_conflict(value.id, token.line);
         } else if (access != OWNER_READ || is_exclusive_view(value.type)) {
@@ -1016,6 +1041,7 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
         if (result.type == FORTH_SLICE) {
             result.owner = args[word->result_source].owner;
             result.exclusive = args[word->result_source].exclusive;
+            result.origins = args[word->result_source].origins;
         }
         push(&body->stack, result, token);
     }
@@ -2117,7 +2143,7 @@ static void emit_indexed_stack(ForthBody *body, ForthToken token, bool roll) {
     check_copy(first, token);
     for (unsigned i = 1; i < stack->count; i++) {
         ForthValue value = stack->values[i];
-        if (value.type != first.type || value.owner != first.owner || value.exclusive != first.exclusive)
+        if (value.type != first.type || !same_owner_origins(value, first) || value.exclusive != first.exclusive)
             cf_die(token.line, "tforth: '%.*s' needs a literal index for mixed stack types or origins",
                    CF_STR_FMT(token.text));
     }
@@ -2559,7 +2585,7 @@ static bool has_origin(ForthStacks stacks, unsigned origin, bool views_only) {
     for (unsigned s = 0; s < 2; s++) {
         for (unsigned i = 0; i < both[s]->count; i++) {
             ForthValue value = both[s]->values[i];
-            if (value.owner == origin && (!views_only || !is_owner(value.type))) return true;
+            if (has_owner_origin(value, origin) && (!views_only || !is_owner(value.type))) return true;
         }
     }
     return false;
@@ -2573,8 +2599,26 @@ static bool joins_owners(ForthStacks left, ForthStacks right, ForthValue a, Fort
            !has_origin(right, b.owner, true);
 }
 
+static bool mergeable_view(ForthValue value) {
+    return value.type == FORTH_SLICE && !value.exclusive;
+}
+
+static void merge_stack_origins(ForthStack *dest, const ForthStack *source, ForthToken token) {
+    for (unsigned i = 0; i < dest->count; i++) {
+        ForthValue *a = &dest->values[i];
+        ForthValue b = source->values[i];
+        if (!mergeable_view(*a) || same_owner_origins(*a, b)) continue;
+        if (forth_origin_count == MAX_LOCALS) cf_die(token.line, "tforth: too many merged slice origins");
+        uint64_t *bits = forth_origins[forth_origin_count];
+        memset(bits, 0, sizeof(*forth_origins));
+        add_owner_origins(bits, *a);
+        add_owner_origins(bits, b);
+        a->origins = ++forth_origin_count;
+    }
+}
+
 static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToken token,
-                             ForthStacks left, ForthStacks right) {
+                             ForthStacks left, ForthStacks right, bool merge_views) {
     if (a->count != b->count)
         cf_die(token.line, "tforth: stack depth differs at '%.*s' (%u versus %u)",
                CF_STR_FMT(token.text), a->count, b->count);
@@ -2592,7 +2636,8 @@ static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToke
                 cf_die(token.line, "tforth: reborrow origin differs at '%.*s' in stack slot %u",
                        CF_STR_FMT(token.text), i + 1);
         }
-        if (a->values[i].owner != b->values[i].owner &&
+        if (!same_owner_origins(a->values[i], b->values[i]) &&
+            !(merge_views && mergeable_view(a->values[i])) &&
             !(left.data && joins_owners(left, right, a->values[i], b->values[i])))
             cf_die(token.line, "tforth: ownership differs at '%.*s' in stack slot %u",
                    CF_STR_FMT(token.text), i + 1);
@@ -2600,14 +2645,14 @@ static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToke
 }
 
 static void check_join(const ForthStack *a, const ForthStack *b, ForthToken token) {
-    check_stack_join(a, b, token, (ForthStacks){0}, (ForthStacks){0});
+    check_stack_join(a, b, token, (ForthStacks){0}, (ForthStacks){0}, false);
 }
 
-static void check_owner_join(ForthStacks left, ForthStacks right, ForthToken token) {
-    check_stack_join(left.data, right.data, token, left, right);
+static void check_owner_join(ForthStacks left, ForthStacks right, ForthToken token, bool merge_views) {
+    check_stack_join(left.data, right.data, token, left, right, merge_views);
     if (left.returns->count != right.returns->count)
         cf_die(token.line, "tforth: return stack depth differs at '%.*s'", CF_STR_FMT(token.text));
-    check_stack_join(left.returns, right.returns, token, left, right);
+    check_stack_join(left.returns, right.returns, token, left, right, merge_views);
 }
 
 static unsigned flow_label(ForthBody *body, ForthToken token) {
@@ -2720,7 +2765,7 @@ static void emit_back_edge(ForthBody *body, const ForthStack *entry, const Forth
     if (body->loop_depth != loop_depth)
         cf_die(token.line, "tforth: counted-loop state differs at '%.*s'", CF_STR_FMT(token.text));
     ForthStacks header = {entry, return_entry}, edge = {&body->stack, &body->returns};
-    check_owner_join(header, edge, token);
+    check_owner_join(header, edge, token, false);
     if (body->direct) {
         loan_assign_stack(entry, &body->stack, token);
         loan_assign_stack(return_entry, &body->returns, token);
@@ -2755,7 +2800,7 @@ static void emit_return(ForthBody *body, ForthToken token) {
     if (expected) {
         ForthValue result = pop_type(&body->stack, type, token);
         if (type == FORTH_SLICE) {
-            if (result.owner != body->result_origin)
+            if (result.origins || result.owner != body->result_origin)
                 cf_die(token.line, "tforth: borrowed slice result must come from its declared input");
             cf_tf_loans_use(result.id, token.line);
         }
@@ -2821,7 +2866,9 @@ static void emit_if(ForthBody *body, ForthToken token, unsigned depth,
             if (body->loop_depth != then_loops)
                 cf_die(delimiter.line, "tforth: counted-loop state differs at 'then'");
             ForthStacks left = {&joined, &joined_returns}, right = {&body->stack, &body->returns};
-            check_owner_join(left, right, delimiter);
+            check_owner_join(left, right, delimiter, true);
+            merge_stack_origins(&joined, &body->stack, delimiter);
+            merge_stack_origins(&joined_returns, &body->returns, delimiter);
             loan_assign_stack(&joined, &body->stack, delimiter);
             loan_assign_stack(&joined_returns, &body->returns, delimiter);
             cf_tf_loans_end_copies(delimiter.line);
@@ -3121,6 +3168,7 @@ static void emit_parameter_guards(const ForthWord *word) {
 static void emit_word(const ForthWord *word, bool direct) {
     g_cf.diagnostic_file = word->body.source->diagnostic;
     cf_tf_loans_start();
+    forth_origin_count = 0;
     ForthBody body = {
         .lexer = word->body, .word = word, .next_value = direct ? 0 : word->input_count,
         .reachable = true, .direct = direct, .frame_slots = 1,
@@ -3179,6 +3227,7 @@ static void emit_word(const ForthWord *word, bool direct) {
 
 static void emit_script(ForthLexer lexer) {
     cf_tf_loans_start();
+    forth_origin_count = 0;
     ForthBody body = {.lexer = lexer, .reachable = true};
     emit("int main(void) {\n");
     ForthToken end;

@@ -204,11 +204,16 @@ the same slot. Neither path may also carry a view of its selected owner on
 the data or return stack. The joined slot owns whichever allocation the
 branch produced.
 
+A shared slice can also come from different owners on the two incoming
+paths of `THEN`. Keep both owners available and the checker treats the
+view as borrowing either one until it ends. Shared-result calls and
+subslice operations carry the set of possible origins forward.
+
 At a loop back-edge an `owned-slice` can replace the owner in the same slot.
 The body must consume the old owner, and neither stack may carry a view of
 the changing allocation into the next iteration. Unchanged owners and their
-live views can still cross the edge. Tracking multiple possible origins for
-a view is future work. TForth permits checked console and
+live views can still cross the edge. Each loop-carried view keeps the same
+set of possible origins at the back-edge. TForth permits checked console and
 filesystem operations available to the process.
 
 ## Slices and ownership
