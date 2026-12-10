@@ -71,3 +71,20 @@ fn main() {
 
 The C backend prints `V 7 1.5`. The native backend prints `V 7 0.0`.
 The C variadic ABI requires promoting the `f32` argument to `f64`.
+
+## Implicit `int` literals use a narrower range than `int` storage
+
+On macOS ARM64, both reference V 0.5.3 (`3845720`) backends report
+`sizeof(int)` as 8 and print `2147483648` for the value in this program.
+
+```v
+fn main() {
+    println(sizeof(int))
+    value := int(2147483648)
+    println(value)
+}
+```
+
+Changing the assignment to `value := 2147483648` produces an overflow
+diagnostic for the implicit `int` type on both backends. The reference
+checker tests explicitly expect a signed 32-bit limit for implicit literals.
