@@ -330,7 +330,28 @@ mut:
 fn test_empty_array_header() {
 	header := array{}
 	assert header.len == 0 && header.cap == 0 && header.element_size == 0
+	assert header.offset == 0
 	assert header.data == unsafe { nil }
+}
+
+fn test_array_offsets_are_byte_offsets() {
+	original := [i16(11), 12, 13, 14]
+	view := unsafe { original[1..] }
+	nested := unsafe { view[1..2] }
+	assert original.offset == 0 && view.offset == 2 && nested.offset == 4
+	assert nested[0] == 13 && nested.clone().offset == 0
+	unsafe {
+		assert &u8(nested.data) - nested.offset == &u8(original.data)
+		mut header := array{}
+		vmemcpy(&header, &nested, int(sizeof([]i16)))
+		assert header.offset == 4 && header.element_size == 2
+	}
+
+	mut grown := unsafe { original[2..3] }
+	assert grown.offset == 4
+	grown << i16(20)
+	assert grown.offset == 0 && grown[0] == 13 && grown[1] == 20
+	assert original[2] == 13 && original[3] == 14
 }
 
 fn test_mutable_array_parameters() {

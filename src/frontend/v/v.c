@@ -46,8 +46,8 @@ enum {
     V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_FLAGS = 16, V_ARRAY_ELEMENT_SIZE = 20,
-    V_ARRAY_DESCRIPTOR_SIZE = 24,
-    V_ARRAY_FIELD_OWNER = V_ARRAY_DESCRIPTOR_SIZE, V_ARRAY_FIELD_WRITER = 32, V_ARRAY_HEADER = 40,
+    V_ARRAY_OFFSET = 24, V_ARRAY_DESCRIPTOR_SIZE = 32,
+    V_ARRAY_FIELD_OWNER = V_ARRAY_DESCRIPTOR_SIZE, V_ARRAY_FIELD_WRITER = 40, V_ARRAY_HEADER = 48,
     V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_IS_SLICE = 1 << 6,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
     V_STRING_MEMBER = UINT16_MAX,
@@ -1092,6 +1092,7 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
 static const VField array_field_owner = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_OWNER};
 static const VField array_field_writer = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_WRITER};
 static const VField array_element_size = {.type = VT_INT, .offset = V_ARRAY_ELEMENT_SIZE};
+static const VField array_offset_field = {.type = VT_USIZE, .offset = V_ARRAY_OFFSET};
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
@@ -1963,11 +1964,13 @@ static VValue owned_array_flags(VParser *p, VValue array) {
     return value;
 }
 
-static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue length, VValue capacity, VValue flags) {
+static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue length, VValue capacity,
+                                VValue offset, VValue flags) {
     emit(p, OP_MEM_ST, 0, MEM_I64, array.wire, WIRE_NONE, data, 0);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, capacity.wire, V_ARRAY_CAPACITY);
     store_array_flags(p, array, flags);
+    store_field(p, array, &array_offset_field, offset);
     if (array_type(array.type))
         store_field(p, array, &array_element_size, constant(p, VT_INT, element_stride(array_of(array.type).element)));
 }
@@ -1978,19 +1981,21 @@ static void init_array_owner(VParser *p, VValue array, VValue owner) {
 }
 
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
-    init_array_capacity(p, array, data, length, length, constant(p, array_flags_type, 0));
+    init_array_capacity(p, array, data, length, length, constant(p, VT_USIZE, 0), constant(p, array_flags_type, 0));
     init_array_owner(p, array, constant(p, VT_POINTER, 0));
 }
 
 static VValue snapshot_array(VParser *p, VValue array) {
     VValue copy = stack_value(p, array.type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    init_array_capacity(p, copy, array_data(p, array), array_length(p, array), array_capacity(p, array), array_flags(p, array));
+    init_array_capacity(p, copy, array_data(p, array), array_length(p, array), array_capacity(p, array),
+                        load_field(p, array, &array_offset_field), array_flags(p, array));
     init_array_owner(p, copy, constant(p, VT_POINTER, 0));
     return copy;
 }
 
 static void store_array_binding(VParser *p, VValue binding, VValue array, VValue owner) {
-    init_array_capacity(p, binding, array_data(p, array), array_length(p, array), array_capacity(p, array), array_flags(p, array));
+    init_array_capacity(p, binding, array_data(p, array), array_length(p, array), array_capacity(p, array),
+                        load_field(p, array, &array_offset_field), array_flags(p, array));
     init_array_owner(p, binding, owner);
 }
 
@@ -1998,7 +2003,7 @@ static VValue borrow_array_view(VParser *p, VType type, VValue array) {
     VValue view = new_record(p, type);
     uint16_t data = array_data(p, array);
     VValue length = array_length(p, array), capacity = array_capacity(p, array);
-    init_array_capacity(p, view, data, length, capacity, array_flags(p, array));
+    init_array_capacity(p, view, data, length, capacity, load_field(p, array, &array_offset_field), array_flags(p, array));
     init_array_owner(p, view, constant(p, VT_POINTER, 0));
     VValue size = constant(p, VT_INT, element_stride(array_of(array.type).element));
     store_field(p, view, &array_element_size, size);
@@ -2049,7 +2054,7 @@ static VValue allocate_array(VParser *p, VType type, VValue length, VValue capac
     VValue array = allocate_linked(p, owner, size, "cannot allocate V array");
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
     array.type = type;
-    init_array_capacity(p, array, data.wire, length, capacity, constant(p, array_flags_type, 0));
+    init_array_capacity(p, array, data.wire, length, capacity, constant(p, VT_USIZE, 0), constant(p, array_flags_type, 0));
     init_array_owner(p, array, constant(p, VT_POINTER, 0));
     return array;
 }
@@ -4094,13 +4099,16 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
     }
     if (underlying(array.type) == VT_STRING) return slice_string(p, array, start, end, length, to_end, at);
     VType element = array_of(array.type).element;
-    uint16_t data = offset_elements(p, array_data(p, array), start, element);
+    VValue relative = {.type = VT_USIZE, .wire = op(p, OP_MUL, start.wire,
+                                                    constant(p, VT_USIZE, element_stride(element)).wire)};
+    uint16_t data = op(p, OP_ADD, array_data(p, array), relative.wire);
+    VValue offset = int_op(p, OP_ADD, load_field(p, array, &array_offset_field), relative);
     VType type = array_tag(element, 0, at);
     VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
     VValue flags = array_flags(p, array);
     flags.wire = op(p, OP_OR, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
     VValue size = int_op(p, OP_SUB, end, start);
-    init_array_capacity(p, result, data, size, size, flags);
+    init_array_capacity(p, result, data, size, size, offset, flags);
     result.writable = array.writable;
     init_array_owner(p, result, result.writable ? p->array_scope : constant(p, VT_POINTER, 0));
     if (result.writable) {
@@ -5006,6 +5014,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value = array_capacity(p, value);
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("data"))) {
             value = (VValue){.type = VT_POINTER, .wire = array_data(p, value)};
+        } else if ((array_type(value.type) || underlying(value.type) == VT_ARRAY_VIEW) &&
+                   cf_str_eq(member.text, CF_STR_LIT("offset"))) {
+            value = load_field(p, value, &array_offset_field);
+            guard_or_panic(p, compare(p, CC_LE, value, constant(p, VT_USIZE, INT32_MAX)).wire,
+                           "array offset does not fit int");
+            value.type = VT_INT;
         } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
             value = collection_length(p, value, member.line);
         } else if (record_type(value.type)) {
@@ -5509,7 +5523,7 @@ static void reserve_array_append(VParser *p, VValue array, VValue length, VValue
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, growth.wire, space.wire, 0);
     /* Earlier slices can still refer to the old data after the array grows. */
     VValue replacement = copy_array_storage(p, array, length, growth, owner);
-    init_array_capacity(p, array, array_data(p, replacement), length, growth, flags);
+    init_array_capacity(p, array, array_data(p, replacement), length, growth, constant(p, VT_USIZE, 0), flags);
     mark(p, insert);
     if (owns_data != WIRE_NONE) store_field(p, array, &array_field_writer, array);
 }
