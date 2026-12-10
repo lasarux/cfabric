@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native V frontend through the CLI and the hosted linker."""
 
+import argparse
 import os
 import subprocess
 import tempfile
@@ -12,6 +13,18 @@ CFABRIC = ROOT / "cfabric"
 EXAMPLES = ROOT / "examples/v"
 HELLO = EXAMPLES / "hello.v"
 
+# Paths are relative to vlib/v/tests in the reference V checkout.
+UPSTREAM = {
+    "conditions/matches/match_expr_in_infix_expr_test.v": "false\ntrue\n",
+    "conditions/matches/match_expr_skip_in_infix_expr_test.v": "false\nfalse\ntrue\ntrue\n",
+    "conditions/matches/match_expr_with_if_or_match_expr_test.v": "1\n1\n",
+    "conditions/matches/match_expr_with_non_last_if_expr_test.v": "a\n",
+    "conditions/matches/match_expr_with_string_fn_test.v": "1\n",
+    "conditions/matches/match_in_if_expression_test.v": "",
+    "loops/for_c_init_with_var_assign_test.v": "2\n",
+    "loops/for_c_multiple_expressions_in_increment_test.v": "",
+}
+
 
 def run(*args, check=True, env=None):
     result = subprocess.run(args, capture_output=True, text=True, timeout=30, env=env)
@@ -20,7 +33,7 @@ def run(*args, check=True, env=None):
     return result
 
 
-def main():
+def test_examples():
     expected = "Hello, world!\n"
     assert run(CFABRIC, HELLO).stdout == expected
 
@@ -73,6 +86,22 @@ fn main() {
         assert failed.stdout == "assertion sentinel\n"
 
     print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vroot", type=Path, help="run selected upstream tests from this V checkout")
+    args = parser.parse_args()
+    test_examples()
+    if args.vroot:
+        tests = args.vroot / "vlib/v/tests"
+        for name, expected in UPSTREAM.items():
+            fixture = tests / name
+            if not fixture.is_file():
+                parser.error(f"upstream fixture is missing: {fixture}")
+            result = run(CFABRIC, fixture)
+            assert result.stdout == expected, f"{fixture}: unexpected stdout {result.stdout!r}"
+            print(f"PASS: upstream {name}")
 
 
 if __name__ == "__main__":
