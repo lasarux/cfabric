@@ -49,6 +49,14 @@ def test_examples():
     safe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert unsafe { value() } == 42 }")
     assert safe_call.stderr == "", safe_call
 
+    entry = "\nfn value() int { return 42 }\nfn main() { assert value() == 42 }"
+    deprecated = run(CFABRIC, "--lang=v", "-e", "@[deprecated: 'use answer instead']" + entry)
+    assert "function 'value' is deprecated, use answer instead" in deprecated.stderr, deprecated
+    expired = run(
+        CFABRIC, "--lang=v", "-e", "@[deprecated; deprecated_after: '2000-01-01']" + entry, check=False
+    )
+    assert expired.returncode and "has been deprecated since 2000-01-01" in expired.stderr, expired
+
     source = r'''
 module main
 /* outer /* nested */ comment */

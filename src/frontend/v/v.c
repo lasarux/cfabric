@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
+#include <time.h>
 
 /* Strings are immutable, NUL-terminated literals. Arrays are borrowed
  * descriptors over immutable elements stored in the creating frame. */
@@ -85,12 +86,18 @@ typedef struct {
 } VJoin;
 
 typedef struct {
+    CfStr message, deadline;
+    bool present;
+} VDeprecation;
+
+typedef struct {
     CfStr name;
     VLexer body;
     uint16_t file;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count;
     bool public, direct_array_access, unsafe_call;
+    VDeprecation deprecated;
 } VFunction;
 
 typedef struct {
@@ -1088,13 +1095,36 @@ static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const 
     return result;
 }
 
+static void warning_prefix(const VParser *p, int at) {
+    const char *path = p->program->files[p->file].path;
+    if (path) fprintf(stderr, "cfabric: %s:%d: warning: V: ", path, at);
+    else fprintf(stderr, "cfabric: line %d: warning: V: ", at);
+}
+
+static void report_deprecation(VParser *p, const VFunction *function, int at) {
+    const VDeprecation *deprecated = &function->deprecated;
+    if (!deprecated->present) return;
+    if (deprecated->deadline.len) {
+        time_t now = time(NULL);
+        struct tm date;
+        char today[11];
+        if (gmtime_r(&now, &date) && strftime(today, sizeof(today), "%Y-%m-%d", &date) &&
+            memcmp(today, deprecated->deadline.ptr, 10) >= 0)
+            cf_die(at, "V: function '%.*s' has been deprecated since %.*s", CF_STR_FMT(function->name),
+                   CF_STR_FMT(deprecated->deadline));
+    }
+    warning_prefix(p, at);
+    fprintf(stderr, "function '%.*s' is deprecated", CF_STR_FMT(function->name));
+    if (deprecated->message.len) fprintf(stderr, ", %.*s", CF_STR_FMT(deprecated->message));
+    fputc('\n', stderr);
+}
+
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
+    report_deprecation(p, function, at);
     if (function->unsafe_call && !p->unsafe) {
-        const char *path = p->program->files[p->file].path;
-        if (path) fprintf(stderr, "cfabric: %s:%d: ", path, at);
-        else fprintf(stderr, "cfabric: line %d: ", at);
-        fprintf(stderr, "warning: V: call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
+        warning_prefix(p, at);
+        fprintf(stderr, "call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
     }
     return invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
 }
@@ -1153,6 +1183,7 @@ static VValue function_reference(VParser *p, int id, VToken name) {
         cf_die(name.line, "V: cannot take this function as a callback");
     if (p->program->files[function->file].module != current_module(p) && !function->public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
+    report_deprecation(p, function, name.line);
     VType type = callback_tag(function->result, function->params, function->param_count, name.line);
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
 }
@@ -2606,7 +2637,24 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap;
+    VDeprecation deprecated;
 } VAttributes;
+
+static CfStr attribute_string(VParser *p) {
+    VToken value = expect(p, V_STRING, "an attribute string");
+    return cf_str(value.text.ptr + 1, value.text.len - 2);
+}
+
+static CfStr deprecation_date(VParser *p, int at) {
+    expect(p, ':', "':' before deprecation date");
+    CfStr date = attribute_string(p);
+    if (date.len != 10) cf_die(at, "V: deprecation date must use YYYY-MM-DD");
+    for (size_t i = 0; i < date.len; i++) {
+        bool valid = (i == 4 || i == 7) ? date.ptr[i] == '-' : isdigit((unsigned char)date.ptr[i]) != 0;
+        if (!valid) cf_die(at, "V: deprecation date must use YYYY-MM-DD");
+    }
+    return date;
+}
 
 static VAttributes declaration_attributes(VParser *p) {
     VAttributes attrs = {0};
@@ -2631,6 +2679,11 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
                 attrs.heap = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("deprecated"))) {
+                attrs.deprecated.present = true;
+                if (take(p, ':')) attrs.deprecated.message = attribute_string(p);
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("deprecated_after"))) {
+                attrs.deprecated.deadline = deprecation_date(p, attribute.line);
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("export"))) {
                 if (attrs.export_name.len) cf_die(attribute.line, "V: duplicate export attribute");
                 expect(p, ':', "':' in export attribute");
@@ -2666,7 +2719,7 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
     VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access,
-                          .unsafe_call = attrs.unsafe_call};
+                          .unsafe_call = attrs.unsafe_call, .deprecated = attrs.deprecated};
     CfStr names[V_MAX_PARAMS + 1] = {0};
     uint8_t count = 0;
     uint16_t module = current_module(p);
@@ -2755,7 +2808,7 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: heap attribute requires a struct");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
-             attrs.unsafe_call || attrs.manualfree))
+             attrs.unsafe_call || attrs.manualfree || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
