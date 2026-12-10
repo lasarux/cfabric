@@ -71,6 +71,7 @@ frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
 Named scalar and array types support explicit conversions and methods.
 Options structs use `@[params]` and can receive named fields or defaults.
+Scalar literal constants can be referenced locally or through imports.
 
 ## C ABI and lifetimes
 
@@ -134,7 +135,8 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-module constants in `vlib/os/filepath.v`. The app entry point also
+`wd_at_startup = getwd()` constant in `vlib/os/os.v`, which needs a
+module initializer that runs before the app. The app entry point also
 needs argument slices through `os.args`, mutable calls, and a function literal.
 VTK's terminal backend uses C types and constants from system headers.
 

@@ -97,17 +97,19 @@ typedef struct {
     uint8_t count;
 } VForeign;
 
+typedef union {
+    int64_t integer;
+    double real;
+    uint32_t string;
+} VScalar;
+
 typedef struct {
     CfStr name;
     uint32_t offset;
     VType type;
     bool public;
     bool has_default;
-    union {
-        int64_t integer;
-        double real;
-        uint32_t string;
-    } initial;
+    VScalar initial;
 } VField;
 
 typedef struct {
@@ -139,6 +141,14 @@ typedef struct {
     int32_t value;
 } VEnumMember;
 
+typedef struct {
+    CfStr name;
+    VScalar value;
+    VType type;
+    uint16_t module;
+    bool public;
+} VConstant;
+
 static VProgram program;
 static VFunction functions[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
@@ -150,6 +160,7 @@ static unsigned array_count;
 static CF_VEC(VNamedType) named_types;
 static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
+static CF_VEC(VConstant) constants;
 static uint32_t empty_array_offset;
 static const char *output_path;
 
@@ -505,6 +516,32 @@ static VValue string_constant(VParser *p, const char *s) {
     return literal(p, cf_store_literal(s, strlen(s) + 1));
 }
 
+static VValue scalar_value(VParser *p, VType type, VScalar initial) {
+    if (underlying(type) == VT_STRING) {
+        VValue value = literal(p, initial.string);
+        value.type = type;
+        return value;
+    }
+    if (floating(type)) return float_constant(p, type, initial.real);
+    return constant(p, type, initial.integer);
+}
+
+static const VConstant *find_constant(uint16_t module, CfStr name) {
+    for (size_t i = 0; i < constants.count; i++) {
+        const VConstant *value = &constants.data[i];
+        if (value->module == module && cf_str_eq(value->name, name)) return value;
+    }
+    return NULL;
+}
+
+static const VConstant *accessible_constant(VParser *p, int module, VToken name) {
+    if (module < 0) return NULL;
+    const VConstant *value = find_constant((uint16_t)module, name.text);
+    if (value && module != current_module(p) && !value->public)
+        cf_die(name.line, "V: constant '%.*s' is private", CF_STR_FMT(name.text));
+    return value;
+}
+
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver) {
     for (uint32_t i = 0; i < g_cf.core_count; i++)
         if (functions[i].receiver == receiver && p->program->files[functions[i].file].module == module &&
@@ -857,16 +894,15 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
 static VValue field_default(VParser *p, const VField *field) {
     VType type = field->type;
     if (array_type(type)) return empty_array(p, type);
+    if (field->has_default) return scalar_value(p, type, field->initial);
     if (underlying(type) == VT_STRING) {
-        VValue result = field->has_default ? literal(p, field->initial.string) : string_constant(p, "");
+        VValue result = string_constant(p, "");
         result.type = type;
         return result;
     }
-    if (enum_type(type) && !field->has_default)
+    if (enum_type(type))
         return constant(p, type, enum_members.data[alias_of(type)->enum_first].value);
-    if (!field->has_default) return constant(p, type, 0);
-    if (floating(type)) return float_constant(p, type, field->initial.real);
-    return constant(p, type, field->initial.integer);
+    return constant(p, type, 0);
 }
 
 static VValue record_init(VParser *p, const VRecord *record, int end) {
@@ -1215,11 +1251,19 @@ static VValue operand(VParser *p) {
                     if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
                     return record_init(p, record, '}');
                 }
-                expect(p, '(', "'(' after module function");
-                return parse_call(p, member, (uint16_t)module);
+                if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
+                const VConstant *value = accessible_constant(p, module, member);
+                if (!value) cf_die(member.line, "V: unknown module member '%.*s'", CF_STR_FMT(member.text));
+                return scalar_value(p, value->type, value->value);
             }
         }
-        if (index < 0) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
+        if (index < 0) {
+            const VConstant *value = find_constant(current_module(p), tok.text);
+            if (!value)
+                value = accessible_constant(p, v_find_import(&p->program->files[p->file], tok.text, true), tok);
+            if (!value) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
+            return scalar_value(p, value->type, value->value);
+        }
         return local_value(p, index);
     }
     cf_die(tok.line, "V: expected expression");
@@ -2182,6 +2226,45 @@ static void register_field_default(VParser *p, VField *field) {
     field->has_default = true;
 }
 
+static void register_constant(VParser *p, bool public) {
+    VToken name = expect(p, V_NAME, "a constant name");
+    expect(p, '=', "'=' in constant declaration");
+    bool negative = take(p, '-');
+    bool positive = !negative && take(p, '+');
+    VToken literal_token = token(p);
+    uint16_t module = current_module(p);
+    VConstant entry = {.name = name.text, .module = module, .public = public};
+    if (take(p, V_INTEGER)) {
+        entry.type = VT_INT;
+        entry.value.integer = integer_literal(literal_token, negative);
+    } else if (take(p, V_FLOAT)) {
+        entry.type = VT_F64;
+        double value = float_literal(literal_token);
+        entry.value.real = negative ? -value : value;
+    } else if (!negative && !positive && take(p, V_STRING)) {
+        entry.type = VT_STRING;
+        if (p->declaring_records) entry.value.string = v_store_string(literal_token);
+    } else if (!negative && !positive && take(p, V_RUNE)) {
+        entry.type = VT_INT;
+        entry.value.integer = v_rune_value(literal_token);
+    } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
+        entry.type = VT_BOOL;
+        entry.value.integer = literal_token.kind == V_TRUE;
+    } else {
+        cf_die(literal_token.line, "V: constant '%.*s' requires a scalar literal", CF_STR_FMT(name.text));
+    }
+    if (precedence(kind(p)) || kind(p) == '.' || kind(p) == '(' || kind(p) == '[')
+        cf_die(line(p), "V: constant '%.*s' requires a scalar literal", CF_STR_FMT(name.text));
+    take(p, ';');
+    if (!p->declaring_records) return;
+    if (find_constant(module, name.text))
+        cf_die(name.line, "V: duplicate constant '%.*s'", CF_STR_FMT(name.text));
+    VConstant *data = cf_vec_reserve(constants.data, &constants.capacity, constants.count + 1, sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot allocate constants");
+    constants.data = data;
+    data[constants.count++] = entry;
+}
+
 static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
     uint16_t module = current_module(p);
     if (name.text.len >= CF_IDENT_SIZE || named_types.count > UINT16_MAX - VT_ALIAS_BASE)
@@ -2479,6 +2562,7 @@ static void register_declarations(VParser *p) {
         if (foreign) register_foreign(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
+        else if (take(p, V_CONST)) register_constant(p, public);
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
@@ -2486,7 +2570,7 @@ static void register_declarations(VParser *p) {
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
             skip_block(&p->lex);
         } else {
-            cf_die(line(p), "V: expected a function or type declaration");
+            cf_die(line(p), "V: expected a function, type, or constant declaration");
         }
     }
 }
@@ -2631,6 +2715,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     named_types.count = 0;
     enum_members.count = 0;
     enum_cases.count = 0;
+    constants.count = 0;
     array_count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;

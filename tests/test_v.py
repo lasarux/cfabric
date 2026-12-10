@@ -169,12 +169,13 @@ def test_modules():
         files = {
             "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
             "app/main.v": (
-                "module main\nimport geom as g { answer, Pair, Digits }\nimport probe\n"
+                "module main\nimport geom as g { answer, Pair, Digits, marker }\nimport probe\n"
                 "import geom.scalar as _\nimport probe.util as _\n"
                 "struct Bag { entries Digits }\n"
                 "fn echo(pair Pair) int { return pair.value }\n"
                 "fn main() {\n"
                 "    assert Bag{}.entries.len == 0\n"
+                "    assert g.answer_id == 42 && marker == `!`\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset())\n"
                 "}\n"
             ),
@@ -185,6 +186,7 @@ def test_modules():
             "lib/geom/value.v": (
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
                 "pub type Digits = Bytes\ntype Bytes = []u8\n"
+                "pub const answer_id = 42\npub const marker = `!`\n"
                 "pub fn answer() int { return scalar.value() }\n"
             ),
             "lib/geom/scalar/value.v": "module scalar\npub fn value() int { return 43 }\n",
