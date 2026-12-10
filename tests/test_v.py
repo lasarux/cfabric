@@ -442,6 +442,8 @@ def test_constant_initialization():
 const saved = capture()
 const dependency = prepare()
 const chunk = (128 * (1024 + 1)) - (1 << 7)
+const words = [['desktop', 'help'], []string{}, ['version']]
+const magic = u32(0xf000)
 
 fn prepare() int {
     print('prepare ')
@@ -459,6 +461,8 @@ fn init() {
 
 fn main() {
     assert saved == 42 && dependency == 40 && chunk == 131072
+    assert words[0][1] == 'help' && words[1].len == 0 && words[2][0] == 'version'
+    assert int(magic) == 61440
     println(saved)
 }
 """

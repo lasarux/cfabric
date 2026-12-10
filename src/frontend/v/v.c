@@ -157,12 +157,19 @@ typedef struct {
 } VEnumMember;
 
 typedef struct {
+    VType type;
+    VScalar value;
+    uint32_t first, count;
+} VStaticValue;
+
+typedef struct {
     CfStr name;
     VScalar value;
     VToken initializer;
     VType type;
     uint16_t module, file, initializer_id, getter;
     uint32_t value_offset, state_offset;
+    uint32_t array_first, array_count;
     bool public, process_arguments;
 } VConstant;
 
@@ -178,6 +185,7 @@ static CF_VEC(VNamedType) named_types;
 static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
+static CF_VEC(VStaticValue) array_constants;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(uint16_t) callbacks_to_lower;
 static uint32_t empty_array_offset;
@@ -615,11 +623,15 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 }
 
 static VValue program_arguments(VParser *p);
+static VValue lower_static_value(VParser *p, VStaticValue value);
 
 static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->process_arguments) return program_arguments(p);
     if (value->initializer.kind)
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+    if (array_type(value->type))
+        return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
+                                                  .count = value->array_count});
     return scalar_value(p, value->type, value->value);
 }
 
@@ -844,6 +856,32 @@ static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
 }
 
+static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
+    if (count > (INT32_MAX - V_ARRAY_HEADER) / V_ARRAY_STRIDE)
+        cf_die(line(p), "V: array literal is too large");
+    uint32_t size = V_ARRAY_HEADER + count * V_ARRAY_STRIDE;
+    VValue array = stack_value(p, type, reserve_stack(p, size, 8));
+    uint16_t data = op(p, OP_ADD, array.wire, constant(p, VT_INT, V_ARRAY_HEADER).wire);
+    init_array(p, array, data, constant(p, VT_INT, count));
+    return array;
+}
+
+static void store_array_literal_element(VParser *p, VValue array, uint32_t index, VValue value) {
+    emit(p, OP_MEM_ST, flags(value.type), field_memory(value.type), array.wire, WIRE_NONE, value.wire,
+         (int32_t)(V_ARRAY_HEADER + index * V_ARRAY_STRIDE));
+}
+
+static VValue lower_static_value(VParser *p, VStaticValue value) {
+    if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
+    if (!value.count) return empty_array(p, value.type);
+    VValue array = reserve_array_literal(p, value.type, value.count);
+    for (uint32_t i = 0; i < value.count; i++) {
+        VValue element = lower_static_value(p, array_constants.data[value.first + i]);
+        store_array_literal_element(p, array, i, element);
+    }
+    return array;
+}
+
 static uint16_t offset_elements(VParser *p, uint16_t data, VValue index) {
     uint16_t bytes = op(p, OP_MUL, index.wire, constant(p, VT_INT, V_ARRAY_STRIDE).wire);
     return op(p, OP_ADD, data, bytes);
@@ -910,10 +948,7 @@ static VValue array_literal(VParser *p) {
     int at = line(p);
     expect(p, '[', "'['");
     uint32_t count = literal_elements(p->lex);
-    if (count > (INT32_MAX - V_ARRAY_HEADER) / V_ARRAY_STRIDE)
-        cf_die(at, "V: array literal is too large");
-    uint32_t size = V_ARRAY_HEADER + count * V_ARRAY_STRIDE;
-    VValue array = stack_value(p, VT_POINTER, reserve_stack(p, size, 8));
+    VValue array = reserve_array_literal(p, VT_POINTER, count);
     VType element = VT_VOID;
     uint32_t i = 0;
     do {
@@ -924,12 +959,10 @@ static VValue array_literal(VParser *p) {
             array.type = array_tag(element, at);
         }
         value = coerce(p, element, value, at, false);
-        emit(p, OP_MEM_ST, flags(element), field_memory(element), array.wire, WIRE_NONE, value.wire,
-             (int32_t)(V_ARRAY_HEADER + i++ * V_ARRAY_STRIDE));
+        store_array_literal_element(p, array, i++, value);
     } while (take(p, ',') && kind(p) != ']');
     expect(p, ']', "']'");
-    uint16_t data = op(p, OP_ADD, array.wire, constant(p, VT_INT, V_ARRAY_HEADER).wire);
-    init_array(p, array, data, constant(p, VT_INT, i));
+    if (i != count) cf_die(at, "V: invalid array literal");
     return array;
 }
 
@@ -2422,14 +2455,74 @@ static int32_t constant_integer_tail(VParser *p, int32_t left, int min_prec) {
     return left;
 }
 
-static void register_constant(VParser *p, bool public) {
-    VToken name = expect(p, V_NAME, "a constant name");
-    expect(p, '=', "'=' in constant declaration");
+static VType constant_cast_type(VToken token) {
+    VType type = builtin_type(token);
+    return type == VT_INT || type == VT_BYTE || type == VT_RUNE || type == VT_USIZE ||
+        floating(type) ? type : VT_VOID;
+}
+
+static VStaticValue parse_static_value(VParser *p, CfStr name);
+
+static VStaticValue parse_static_array(VParser *p, CfStr name) {
+    int at = line(p);
+    if (peek(p) == ']') {
+        VType type = parse_type(p);
+        expect(p, '{', "'{' after constant array type");
+        expect(p, '}', "'}' for an empty constant array");
+        return (VStaticValue){.type = type};
+    }
+    expect(p, '[', "'[' in constant array");
+    uint32_t count = literal_elements(p->lex);
+    size_t first = array_constants.count;
+    if (p->declaring_records) {
+        if (count > UINT32_MAX - first) cf_die(at, "V: too many constant array elements");
+        VStaticValue *data = cf_vec_reserve(array_constants.data, &array_constants.capacity, first + count,
+                                            sizeof(*data));
+        if (!data) cf_die(at, "V: cannot allocate constant array literals");
+        array_constants.data = data;
+        array_constants.count += count;
+    }
+    enter(p);
+    VType element = VT_VOID;
+    uint32_t i = 0;
+    do {
+        VStaticValue value = parse_static_value(p, name);
+        if (i == 0) element = value.type;
+        if (i >= count || value.type != element)
+            cf_die(at, "V: constant array elements must have one type");
+        if (p->declaring_records) array_constants.data[first + i] = value;
+        i++;
+    } while (take(p, ',') && kind(p) != ']');
+    expect(p, ']', "']' after constant array");
+    if (i != count) cf_die(at, "V: invalid constant array literal");
+    p->depth--;
+    return (VStaticValue){.type = array_tag(element, at), .first = (uint32_t)first, .count = count};
+}
+
+static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
+    bool integer = value.type == VT_INT || value.type == VT_BYTE || value.type == VT_RUNE ||
+                   value.type == VT_USIZE;
+    if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
+    if (floating(type)) {
+        double real = floating(value.type) ? value.value.real : (double)value.value.integer;
+        return (VStaticValue){.type = type, .value.real = real};
+    }
+    if (!integer) cf_die(at, "V: constant integer cast requires an integer");
+    int64_t n = value.value.integer;
+    if (type == VT_BYTE && (n < -256 || n > UINT8_MAX)) cf_die(at, "V: constant cast overflows u8");
+    switch (type) {
+    case VT_BYTE: n = (uint8_t)n; break;
+    case VT_RUNE: n = (uint32_t)n; break;
+    case VT_INT: n = (int32_t)n; break;
+    }
+    return (VStaticValue){.type = type, .value.integer = n};
+}
+
+static VStaticValue parse_static_value(VParser *p, CfStr name) {
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
-    uint16_t module = current_module(p);
-    VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
+    VStaticValue entry = {0};
     if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
         int32_t value = (int32_t)integer_literal(literal_token, negative);
@@ -2452,12 +2545,39 @@ static void register_constant(VParser *p, bool public) {
     } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
         entry.type = VT_BOOL;
         entry.value.integer = literal_token.kind == V_TRUE;
+    } else if (!negative && !positive && kind(p) == '[') {
+        return parse_static_array(p, name);
     } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
+        VType type = constant_cast_type(literal_token);
+        if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
+        v_advance(&p->lex);
+        expect(p, '(', "'(' before constant cast operand");
+        enter(p);
+        VStaticValue value = parse_static_value(p, name);
+        p->depth--;
+        expect(p, ')', "')' after constant cast operand");
+        return cast_static_value(value, type, literal_token.line);
+    } else {
+        cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
+    }
+    return entry;
+}
+
+static void register_constant(VParser *p, bool public) {
+    VToken name = expect(p, V_NAME, "a constant name");
+    expect(p, '=', "'=' in constant declaration");
+    uint16_t module = current_module(p);
+    VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
+    if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
         entry.initializer = expect(p, V_NAME, "a constant initializer function");
         expect(p, '(', "'(' after initializer name");
         expect(p, ')', "')' after a parameterless initializer");
     } else {
-        cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name.text));
+        VStaticValue value = parse_static_value(p, name.text);
+        entry.type = value.type;
+        entry.value = value.value;
+        entry.array_first = value.first;
+        entry.array_count = value.count;
     }
     if (precedence(kind(p)) || kind(p) == '.' || kind(p) == '(' || kind(p) == '[')
         cf_die(line(p), "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name.text));
@@ -3197,6 +3317,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     enum_members.count = 0;
     enum_cases.count = 0;
     constants.count = 0;
+    array_constants.count = 0;
     callbacks.count = 0;
     callbacks_to_lower.count = 0;
     array_count = 0;
