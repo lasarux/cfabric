@@ -909,6 +909,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     }
+    if (explicit && value.type == VT_BOOL && integer_width(type))
+        return (VValue){.type = type, .wire = value.wire};
     if (type == VT_INT && narrow_integer(value.type)) {
         value.type = VT_INT;
         return value;
@@ -953,7 +955,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
             return normalize_register(p, (VValue){.type = type, .wire = value.wire});
     }
     uint8_t code;
-    if ((type == VT_F32 || type == VT_F64) && integer_width(value.type))
+    if ((type == VT_F32 || type == VT_F64) && (integer_width(value.type) || (explicit && value.type == VT_BOOL)))
         code = unsigned_integer(value.type) ? OP_UTOF : OP_ITOF;
     else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
     else if (type == VT_F32 && value.type == VT_F64 &&

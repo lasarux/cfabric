@@ -379,6 +379,7 @@ They can refer to other compile-time constants, including forward references
 and constants imported from another module.
 `sizeof(T)` returns a `u32` byte count for native scalars, pointers, and
 fixed arrays of those types. CFabric currently lowers `int` to 32 bits.
+Explicit numeric casts convert `true` to 1 and `false` to 0.
 Explicit floating-point to integer casts truncate toward zero. At compile
 time, CFabric diagnoses values that exceed the destination integer range.
 In applications and tests, constant initializers can call V and C functions, use a

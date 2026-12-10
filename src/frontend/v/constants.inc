@@ -509,6 +509,7 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
     value.type = underlying(value.type);
+    if (value.type == VT_BOOL && (integer_width(type) || floating(type))) value.type = VT_INT;
     bool integer = integer_width(value.type) != 0;
     if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
     if (floating(type)) {
