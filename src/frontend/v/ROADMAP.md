@@ -40,8 +40,8 @@ Assertions stop a failing run with exit status 1.
   `exit` and `panic` terminate execution, with panic recovery still pending.
 - Compile-time `$if` and `$else` in declarations, statements, and value
   expressions. Conditions can use platform and architecture flags, the
-  `test` flag, and boolean operators. Compiler-specific and custom flags
-  are future work.
+  `test` flag, and boolean operators. A custom `name ?` query and source
+  variants such as `_d_name.v` use the shared `-D name` option.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 literal-backed `string` values, plus read-only arrays. Strings
@@ -143,9 +143,8 @@ generic presenter functions.
 
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
-desktop's dependencies. On macOS ARM64, compilation reaches the custom
-define query in `vlib/os/clearenv.c.v`. The app entry point also needs mutable
-calls.
+desktop's dependencies. On macOS ARM64, compilation reaches a typed C
+pointer in `vlib/os/clearenv.c.v`. The app entry point also needs mutable calls.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

@@ -43,6 +43,7 @@ void v_load_program(VProgram *program, const char *path, const char *source);
 void v_check_output(const VProgram *program, const char *path);
 void v_free_program(VProgram *program);
 int v_find_import(const VFile *file, CfStr name, bool member);
+bool v_has_define(CfStr name);
 const char *v_target_platform(void);
 
 #endif

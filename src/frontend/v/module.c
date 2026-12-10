@@ -64,6 +64,18 @@ static CfStr source_stem(const char *name) {
     return cf_str(name, strlen(name) - (suffix(name, ".c.v") ? 4 : 2));
 }
 
+bool v_has_define(CfStr name) {
+    for (uint32_t i = 0; i < g_cf.cli_def_count; i++)
+        if (cf_str_eq(name, cf_str_cstr(g_cf.cli_defs_name[i]))) return true;
+    return false;
+}
+
+static const char *define_marker(const char *name, bool *negated) {
+    const char *marker = strstr(name, "_notd_");
+    *negated = marker != NULL;
+    return marker ? marker : strstr(name, "_d_");
+}
+
 static const char *platform_suffix(CfStr stem) {
     static const char *const platforms[] = {
         "android_outside_termux", "linux", "macos", "darwin", "windows", "android", "termux",
@@ -79,11 +91,20 @@ static const char *platform_suffix(CfStr stem) {
 }
 
 static bool module_file(const char *name) {
-    if (*name == '.' || !suffix(name, ".v") || strstr(name, "_test.") || strstr(name, "_d_") ||
+    if (*name == '.' || !suffix(name, ".v") || strstr(name, "_test.") ||
         suffix(name, ".js.v") || suffix(name, ".wasm.v") || suffix(name, ".native.v") ||
         !strcmp(name, "alias.v")) return false;
-    const char *required = platform_suffix(source_stem(name));
-    if (!required || strstr(name, "_notd_")) return true;
+    CfStr stem = source_stem(name);
+    bool negated;
+    const char *marker = define_marker(name, &negated);
+    if (marker) {
+        const char *feature = marker + (negated ? sizeof("_notd_") - 1 : sizeof("_d_") - 1);
+        const char *end = stem.ptr + stem.len;
+        if (feature >= end) return negated;
+        return v_has_define(cf_str_between(feature, end)) != negated;
+    }
+    const char *required = platform_suffix(stem);
+    if (!required) return true;
     const char *target = v_target_platform();
     if (!strcmp(required, "nix")) return strcmp(target, "windows") != 0;
     if (!strcmp(required, "bsd"))
@@ -432,14 +453,15 @@ static int compare_paths(const void *a, const void *b) {
 }
 
 static bool overridden_default(const char *path, char **paths, size_t count) {
-    if (strstr(strrchr(path, '/') + 1, "_notd_")) return false;
+    bool negated;
+    if (define_marker(strrchr(path, '/') + 1, &negated)) return false;
     CfStr stem = source_stem(path);
     static const char marker[] = "_default";
     if (stem.len < sizeof(marker) || memcmp(stem.ptr + stem.len - (sizeof(marker) - 1),
                                           marker, sizeof(marker) - 1)) return false;
     CfStr base = cf_str(stem.ptr, stem.len - (sizeof(marker) - 1));
     for (size_t i = 0; i < count; i++) {
-        if (strstr(strrchr(paths[i], '/') + 1, "_notd_")) continue;
+        if (define_marker(strrchr(paths[i], '/') + 1, &negated)) continue;
         CfStr other = source_stem(paths[i]);
         if (other.len <= base.len + 1 || other.ptr[base.len] != '_' ||
             memcmp(other.ptr, base.ptr, base.len)) continue;

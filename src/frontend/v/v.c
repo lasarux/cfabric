@@ -1950,7 +1950,8 @@ static bool comptime_condition(VParser *p, int min_prec) {
         value = take(p, V_TRUE);
         if (!value) take(p, V_FALSE);
     } else {
-        value = comptime_flag(p, expect(p, V_NAME, "a compile-time flag"));
+        VToken flag = expect(p, V_NAME, "a compile-time flag");
+        value = take(p, '?') ? v_has_define(flag.text) : comptime_flag(p, flag);
     }
     for (int prec; (prec = kind(p) == V_OR ? 1 : kind(p) == V_AND ? 2 : 0) >= min_prec;) {
         v_advance(&p->lex);

@@ -184,11 +184,14 @@ def test_modules():
                 "fn main() {\n"
                 "    assert Bag{}.entries.len == 0\n"
                 "    assert g.answer_id == 42 && marker == `!`\n"
-                "    println(echo(Pair{value: answer()}) + correction() + probe.offset())\n"
+                "    selected := $if feature ? { extra() } $else { 0 }\n"
+                "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
             ),
             "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
             "app/skip_d_optional.v": "module main\nfn broken() { missing() }\n",
+            "app/selected_d_feature.v": "module main\nfn extra() int { return 7 }\n",
+            "app/selected_notd_feature.v": "module main\nfn extra() int { return 0 }\n",
             "app/skip_test.v": "module main\nfn test_skip() { assert false }\n",
             "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
             "lib/geom/value.v": (
@@ -206,6 +209,7 @@ def test_modules():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
         assert run(CFABRIC, project / "app").stdout == "50\n"
+        assert run(CFABRIC, "-Dfeature", project / "app").stdout == "57\n"
         assert run(CFABRIC, "--link", project / "app").stdout == "50\n"
         exe = project / "probe"
         run(CFABRIC, "-o", exe, project / "app")
