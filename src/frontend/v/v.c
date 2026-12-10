@@ -2512,6 +2512,8 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
+    if (!function.receiver && cf_str_eq(name.text, CF_STR_LIT("init")) && (count || result != VT_VOID))
+        cf_die(name.line, "V: init must have no parameters or return type");
     if (export_name.len) check_export(export_name, name, &function, count, result);
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
@@ -2611,6 +2613,26 @@ static void lower_function_defer_exit(VParser *p) {
     if (p->return_count) jump(p, p->return_targets[p->return_count - 1]);
 }
 
+static void emit_module_init(VParser *p, uint16_t module, bool visited[V_MAX_MODULES]) {
+    if (visited[module]) return;
+    visited[module] = true;
+    for (uint16_t i = 0; i < p->program->file_count; i++) {
+        const VFile *file = &p->program->files[i];
+        if (file->module != module) continue;
+        for (size_t j = 0; j < file->import_count; j++) {
+            uint16_t dependency = file->imports[j].module;
+            if (dependency != V_MATH_MODULE) emit_module_init(p, dependency, visited);
+        }
+    }
+    int initializer = find_function(p, module, CF_STR_LIT("init"), VT_VOID);
+    if (initializer >= 0) call(p, OP_CORE_CALL, initializer, VT_VOID, NULL, 0, 0);
+}
+
+static void emit_program_init(VParser *p) {
+    bool visited[V_MAX_MODULES] = {0};
+    emit_module_init(p, 0, visited);
+}
+
 static void lower_function(VParser *p, uint32_t id) {
     p->core = &g_cf.cores[id];
     p->core->start_node = g_cf.node_count;
@@ -2647,6 +2669,7 @@ static void lower_function(VParser *p, uint32_t id) {
         VValue zero = constant(p, VT_INT, 0);
         for (unsigned i = 0; i < function_defers; i++) write_slot(p, slot(p), zero);
     }
+    if ((int32_t)id == g_cf.main_core_id) emit_program_init(p);
     if (!block(p, NULL)) {
         if (p->result_type != VT_VOID && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
@@ -2681,6 +2704,7 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     strcpy(p->core->name, "main");
     p->core->ret_type = abi_type(VT_INT);
     p->core->start_node = g_cf.node_count;
+    emit_program_init(p);
     int begin = find_function(p, 0, CF_STR_LIT("testsuite_begin"), VT_VOID);
     int end = find_function(p, 0, CF_STR_LIT("testsuite_end"), VT_VOID);
     if (begin >= 0) test_call(p, begin);

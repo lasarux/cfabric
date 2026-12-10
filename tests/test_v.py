@@ -225,9 +225,11 @@ def test_vroot():
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
                 "pub fn unit() int { return 1 }\n"
+                "fn init() { print('os ') }\n"
             ),
             "vcheckout/vlib/strings/parts/platform_nix.c.v": (
                 "@[has_globals]\nmodule parts\nimport os\nfn C.abs(x int) int\n"
+                "fn init() { print('parts ') }\n"
                 "@[inline; direct_array_access]\npub fn number() int { return C.abs(-41) + os.unit() }\n"
             ),
             "vcheckout/vlib/strings/parts/platform_default.v": "module parts\npub fn number() int { return 41 }\n",
@@ -262,7 +264,7 @@ def test_vroot():
             CFABRIC_TEST_VROOT_LOG=str(log),
             CFABRIC_TEST_DISCOVERED_VROOT=str(scratch / "vcheckout"),
         )
-        assert run(CFABRIC, main, env=env).stdout == "42\n"
+        assert run(CFABRIC, main, env=env).stdout == "parts os 42\n"
         assert log.read_text() == "env VROOT\n"
 
         env["VROOT"] = str(scratch / "missing")
@@ -271,13 +273,13 @@ def test_vroot():
         assert log.read_text() == "env VROOT\n"
 
         env["VLIBROOT"] = str(scratch / "vcheckout" / "vlib")
-        assert run(CFABRIC, main, env=env).stdout == "42\n"
+        assert run(CFABRIC, main, env=env).stdout == "parts os 42\n"
         del env["VLIBROOT"]
 
         env["VROOT"] = str(scratch / "vcheckout")
         exe = scratch / "probe"
         run(CFABRIC, "-o", exe, main, env=env)
-        assert run(exe).stdout == "42\n"
+        assert run(exe).stdout == "parts os 42\n"
 
         del env["VROOT"]
         local = main.parent / "os"

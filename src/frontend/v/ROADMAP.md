@@ -53,6 +53,8 @@ Pass an application directory to compile its V files together. Local
 imports resolve from the nearest directory containing `v.mod`. Qualified
 calls and selective imports respect module visibility. `alias.v` can redirect
 an import through `@VMODROOT`, including for nested modules.
+Before a program or test entry point, module `init()` functions run after
+their dependencies' initializers, including dependencies imported as `_`.
 The package named in `v.mod` can keep its own sources in `base_url`, as
 VTK does with `lib/`. Package-qualified submodules resolve from the checkout root.
 CFabric searches the installed V standard library after project modules.
