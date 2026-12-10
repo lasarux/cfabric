@@ -175,7 +175,8 @@ static bool link_option_has_arg(const char *arg) {
 #ifdef __APPLE__
     if (strcmp(arg, "-install_name") == 0) return true;
 #endif
-    return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0;
+    return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0 ||
+           strcmp(arg, "-T") == 0;
 }
 
 static bool is_link_option(const char *arg) {
@@ -183,6 +184,9 @@ static bool is_link_option(const char *arg) {
     if (!strcmp(arg, "-dynamic") || !strcmp(arg, "-install_name")) return true;
 #endif
     return !strncmp(arg, "-l", 2) || !strncmp(arg, "-L", 2) || !strncmp(arg, "-Wl,", 4) ||
+           !strncmp(arg, "--defsym=", 9) || !strncmp(arg, "--keep-section=", 15) ||
+           !strcmp(arg, "--gc-sections") ||
+           !strcmp(arg, "--no-warn-rwx-segments") || !strcmp(arg, "-T") ||
            !strcmp(arg, "-Xlinker") || !strcmp(arg, "-pthread") || !strcmp(arg, "-rdynamic") ||
            !strcmp(arg, "-nostdlib") || !strcmp(arg, "-nodefaultlibs") || !strcmp(arg, "-pie") ||
            !strcmp(arg, "-no-pie") || !strcmp(arg, "-static") || !strcmp(arg, "-s");

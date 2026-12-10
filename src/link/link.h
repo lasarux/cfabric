@@ -77,6 +77,7 @@ typedef struct {
     char          *name;   /* archive member / object name, for diagnostics */
     uint16_t       machine;/* ELF e_machine */
     bool           is64;
+    bool           from_archive; /* only pulled when it satisfies a reference */
     CfLinkSection *sections; uint32_t section_count;
     CfLinkSymbol  *symbols;  uint32_t symbol_count;
     CfLinkReloc   *relocs;   uint32_t reloc_count;
@@ -94,6 +95,20 @@ typedef struct {
     CfLinkApplyFn   apply;
 } CfLinkTarget;
 
+/* Linker-defined symbol (like ld --defsym).  `expr` selects a layout value:
+ * a literal, or the address of the text/data/bss regions / image end. */
+#define CF_LINK_DEFSYM_VALUE 0
+#define CF_LINK_DEFSYM_TEXT  1
+#define CF_LINK_DEFSYM_DATA  2
+#define CF_LINK_DEFSYM_BSS   3
+#define CF_LINK_DEFSYM_END   4
+
+typedef struct {
+    const char *name;
+    int         expr;
+    uint64_t    value;   /* used when expr == CF_LINK_DEFSYM_VALUE */
+} CfLinkDefSym;
+
 typedef struct {
     uint64_t     text_base;    /* RX segment address */
     uint64_t     data_base;    /* RW segment address; 0 = place right after RX */
@@ -101,6 +116,8 @@ typedef struct {
     bool         gc;           /* drop sections unreachable from the entry */
     bool         keep_abs;     /* keep symbols in SHN_ABS as absolutes */
     int          verbose;
+    const CfLinkDefSym *defsyms; uint32_t ndefsyms;
+    const char *const  *keep_sections; uint32_t nkeep; /* GC roots by name prefix */
 } CfLinkOptions;
 
 /* Read one ELF object / archive into modules (appends to *mods). */
@@ -116,6 +133,11 @@ const CfLinkTarget *cf_link_target_for_machine(uint16_t machine);
 
 /* Release modules returned by cf_link_read_file. */
 void cf_link_free_modules(CfLinkModule *mods, uint32_t count);
+void cf_link_free_module(CfLinkModule *m);
+
+/* Pull archive members that satisfy still-undefined references, then drop
+ * the rest (standard archive semantics).  Compacts `*mods` in place. */
+void cf_link_select_archive_members(CfLinkModule **mods, uint32_t *count);
 
 /* Developer CLI: `cfabric --linker=cfabric --arch=<t> -o out in.o|in.a ...`. */
 int cf_link_objects_cli(char *const inputs[], int count, const char *out_path);

@@ -28,6 +28,9 @@ All notable changes to CFabric are recorded here. The format follows
   appliers (IA-32, AArch64, RISC-V 64). It writes static ELF executables, so it
   replaces `ld` for Multiboot kernels and bare-metal images and works when
   cross-linking. `--linker=system` (the default) keeps the old behaviour.
+  Archive members are pulled lazily like `ld`, and `--defsym=NAME=VALUE` plus
+  `--keep-section=NAME` cover the common linker-script needs. BeOS Lite's
+  kernel links and boots entirely through CFabric this way.
   Covered by `tests/test_linker.py`; see [`docs/linker.md`](docs/linker.md).
 
 - **x86-64 `long double` (x87 80-bit)**

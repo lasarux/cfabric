@@ -39,6 +39,47 @@ applier; the reader and writer are shared.
   an RW segment (writable `PROGBITS`, then `NOBITS`, then `COMMON` symbols).
 - Symbol ranking: strong definition > weak definition > common; duplicate
   strong definitions are an error.
+- Archive members are pulled **lazily**: a member is linked only when it defines
+  a symbol that is referenced but not yet defined (the standard `ld` rule). This
+  is what lets `libgcc.a` be passed whole without duplicate helpers.
+
+### Linker-defined symbols and GC roots
+
+Two options stand in for the common parts of a linker script:
+
+```sh
+cfabric --linker=cfabric --arch=i686 --gc-sections \
+  --defsym=__kernel_start=.text --defsym=__bss_start=.bss \
+  --defsym=__bss_end=.end --defsym=__kernel_end=.end \
+  --keep-section=.multiboot \
+  -o kernel.elf entry.o kernel.o libgcc.a
+```
+
+- `--defsym=NAME=VALUE` defines a symbol. `VALUE` is a number or a layout
+  keyword: `.text` (RX base), `.data` (RW base), `.bss` (first bss byte) or
+  `.end` (end of image).
+- `--keep-section=NAME` seeds `--gc-sections` reachability with every section
+  whose name starts with `NAME` (e.g. a Multiboot header, which nothing
+  references through a relocation).
+
+`-T script.ld` is accepted but the script itself is not parsed; pass the bases
+and symbols you need explicitly (as above). `--gc-sections`, `-nostdlib` and
+`--no-warn-rwx-segments` are understood.
+
+### Drop-in for a kernel link
+
+A wrapper turns an `ld` line into a CFabric line:
+
+```sh
+#!/bin/sh
+exec cfabric --linker=cfabric --arch=i686 --gc-sections \
+  --defsym=__kernel_start=.text --defsym=__bss_start=.bss \
+  --defsym=__bss_end=.end --defsym=__kernel_end=.end "$@"
+```
+
+With `LD=/path/to/wrapper` and `CC=cfabric --arch=i686`, BeOS Lite's existing
+link line (`$(LD) -T linker.ld -nostdlib --no-warn-rwx-segments --gc-sections
+-o kernel.elf ... libgcc.a`) links entirely through CFabric.
 
 ## Supported targets and relocations
 
@@ -58,9 +99,8 @@ and type, never patched silently. `R_RISCV_PCREL_LO12_*` needs the paired
   system linker for `-shared` / `-fPIC`.
 - GOT/PLT synthesis and TLS relocations.
 - Mach-O, COFF and wasm object *inputs* (their object *output* already exists).
-- Linker scripts: addresses come from `CfLinkOptions` (defaults per machine)
-  rather than a script, so kernels that assume a fixed memory map need the
-  bases passed in.
+- Full linker-script parsing: simple scripts are reproduced with `--defsym`,
+  `--keep-section` and explicit bases.
 
 ## Testing
 

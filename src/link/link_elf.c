@@ -332,6 +332,7 @@ static bool parse_archive(const uint8_t *d, size_t size, const char *label,
             snprintf(mlabel, sizeof(mlabel), "%s(%s)", label, name);
             CfLinkModule m;
             memset(&m, 0, sizeof(m));
+            m.from_archive = true;
             m.name = dup_str(mlabel);
             if (!parse_elf(mdata, mlen, mlabel, &m, err, errcap)) return false;
             CfLinkModule *np = realloc(*mods, (*count + 1) * sizeof(*np));
@@ -378,15 +379,17 @@ bool cf_link_read_file(const char *path, CfLinkModule **mods, uint32_t *count,
     return ok;
 }
 
+void cf_link_free_module(CfLinkModule *m) {
+    free(m->name);
+    for (uint32_t s = 0; s < m->section_count; s++) { free(m->sections[s].name); free(m->sections[s].data); }
+    free(m->sections);
+    for (uint32_t s = 0; s < m->symbol_count; s++) free(m->symbols[s].name);
+    free(m->symbols);
+    free(m->relocs);
+    memset(m, 0, sizeof(*m));
+}
+
 void cf_link_free_modules(CfLinkModule *mods, uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) {
-        CfLinkModule *m = &mods[i];
-        free(m->name);
-        for (uint32_t s = 0; s < m->section_count; s++) { free(m->sections[s].name); free(m->sections[s].data); }
-        free(m->sections);
-        for (uint32_t s = 0; s < m->symbol_count; s++) free(m->symbols[s].name);
-        free(m->symbols);
-        free(m->relocs);
-    }
+    for (uint32_t i = 0; i < count; i++) cf_link_free_module(&mods[i]);
     free(mods);
 }

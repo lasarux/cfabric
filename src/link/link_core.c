@@ -31,6 +31,9 @@ typedef struct {
     int         sym;
     int         rank;     /* 0 undef, 1 common, 2 weak def, 3 strong def */
     bool        common;
+    bool        is_defsym;
+    int         defsym_expr;
+    uint64_t    defsym_value;
     uint64_t    size, alignv;
     uint64_t    addr;     /* resolved address */
     bool        resolvable;
@@ -61,6 +64,105 @@ static GlobalEnt *glob_get(const char *name) {
     return &g_glob[g_nglob++];
 }
 static void glob_reset(void) { free(g_glob); g_glob = NULL; g_nglob = g_cap = 0; }
+
+/* --- Archive member selection ---------------------------------------------
+ * A linker pulls an archive member only when it defines a symbol that is
+ * referenced but not yet defined.  Pulling every member (as a naive reader
+ * does) links all of libgcc and hits duplicate helpers like
+ * __x86.get_pc_thunk.cx.  This fixpoint keeps the standard semantics.
+ */
+typedef struct { const char **keys; uint32_t cap, used; } NameSet;
+
+static uint32_t nhash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h;
+}
+static bool nset_has(const NameSet *h, const char *k) {
+    if (!h->cap) return false;
+    for (uint32_t i = nhash(k) & (h->cap - 1);; i = (i + 1) & (h->cap - 1)) {
+        const char *e = h->keys[i];
+        if (!e) return false;
+        if (strcmp(e, k) == 0) return true;
+    }
+}
+static void nset_add(NameSet *h, const char *k) {
+    if (h->cap && (h->used + 1) * 10 < h->cap * 7) {
+        for (uint32_t i = nhash(k) & (h->cap - 1);; i = (i + 1) & (h->cap - 1)) {
+            if (!h->keys[i]) { h->keys[i] = k; h->used++; return; }
+            if (strcmp(h->keys[i], k) == 0) return;
+        }
+    }
+    uint32_t ncap = h->cap ? h->cap * 2 : 256;
+    const char **nk = calloc(ncap, sizeof(*nk));
+    if (!nk) return;
+    for (uint32_t i = 0; i < h->cap; i++) {
+        const char *e = h->keys[i];
+        if (!e) continue;
+        uint32_t j = nhash(e) & (ncap - 1);
+        while (nk[j]) j = (j + 1) & (ncap - 1);
+        nk[j] = e;
+    }
+    free(h->keys);
+    h->keys = nk; h->cap = ncap;
+    nset_add(h, k);
+}
+
+
+void cf_link_select_archive_members(CfLinkModule **mods_p, uint32_t *count_p) {
+    CfLinkModule *mods = *mods_p;
+    uint32_t n = *count_p;
+    bool *inc = calloc(n ? n : 1, sizeof(*inc));
+    if (!inc) return;
+    NameSet defined = {0}, needed = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        inc[i] = !mods[i].from_archive;
+        if (!inc[i]) continue;
+        for (uint32_t s = 0; s < mods[i].symbol_count; s++) {
+            CfLinkSymbol *y = &mods[i].symbols[s];
+            if (y->bind == CF_LINK_LOCAL || !y->name[0]) continue;
+            if (y->shndx == CF_LINK_SHN_UNDEF) {
+                if (y->bind == CF_LINK_GLOBAL) nset_add(&needed, y->name);
+            } else {
+                nset_add(&defined, y->name);
+            }
+        }
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            if (inc[i]) continue;
+            bool pull = false;
+            for (uint32_t s = 0; s < mods[i].symbol_count && !pull; s++) {
+                CfLinkSymbol *y = &mods[i].symbols[s];
+                if (y->bind == CF_LINK_LOCAL || y->shndx == CF_LINK_SHN_UNDEF || !y->name[0]) continue;
+                if (nset_has(&needed, y->name) && !nset_has(&defined, y->name)) pull = true;
+            }
+            if (!pull) continue;
+            inc[i] = true;
+            changed = true;
+            for (uint32_t s = 0; s < mods[i].symbol_count; s++) {
+                CfLinkSymbol *y = &mods[i].symbols[s];
+                if (y->bind == CF_LINK_LOCAL || !y->name[0]) continue;
+                if (y->shndx == CF_LINK_SHN_UNDEF) {
+                    if (y->bind == CF_LINK_GLOBAL) nset_add(&needed, y->name);
+                } else {
+                    nset_add(&defined, y->name);
+                }
+            }
+        }
+    }
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (inc[i]) { if (w != i) mods[w] = mods[i]; w++; }
+        else cf_link_free_module(&mods[i]);
+    }
+    *count_p = w;
+    free(defined.keys);
+    free(needed.keys);
+    free(inc);
+}
 
 /* --- Driver ---------------------------------------------------------------- */
 bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
@@ -136,6 +238,18 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
                     if (n == cap) { cap *= 2; wl = realloc(wl, cap * sizeof(*wl)); } \
                     wl[n++] = ((uint64_t)(mi) << 32) | (uint32_t)(sec); \
                 } } while (0)
+            /* Explicit roots: sections the caller asked to keep by name. */
+            for (uint32_t mi = 0; mi < count; mi++)
+                for (uint32_t s = 0; s < mods[mi].section_count; s++) {
+                    if (!(mods[mi].sections[s].flags & CF_LINK_ALLOC)) continue;
+                    for (uint32_t k = 0; k < opts->nkeep; k++) {
+                        const char *want = opts->keep_sections[k];
+                        if (strncmp(mods[mi].sections[s].name, want, strlen(want)) == 0) {
+                            MARK(mi, s);
+                            break;
+                        }
+                    }
+                }
             /* Use a separate "keep" pass: first mark entry section. */
             uint16_t es = mods[start_m].symbols[start_s].shndx;
             if (es < mods[start_m].section_count && (mods[start_m].sections[es].flags & CF_LINK_ALLOC))
@@ -228,9 +342,38 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
     uint64_t data_file_size = data_progbits_end - data_base;
     uint64_t bss_size = image_end > bss_start ? image_end - bss_start : 0;
 
+    /* 3b. Linker-defined symbols (--defsym), resolved after layout. */
+    for (uint32_t i = 0; i < opts->ndefsyms; i++) {
+        const CfLinkDefSym *ds = &opts->defsyms[i];
+        int gi = glob_find(ds->name);
+        if (gi >= 0 && g_glob[gi].module >= 0 && !g_glob[gi].is_defsym) {
+            snprintf(err, errcap, "link: multiple definition of '%s' (--defsym)", ds->name);
+            glob_reset();
+            return false;
+        }
+        GlobalEnt *e = glob_get(ds->name);
+        if (!e) { snprintf(err, errcap, "link: out of memory"); glob_reset(); return false; }
+        e->module = -2;
+        e->is_defsym = true;
+        e->defsym_expr = ds->expr;
+        e->defsym_value = ds->value;
+        e->rank = 4;
+    }
+
     /* 4. Resolve every symbol. */
     for (uint32_t i = 0; i < g_nglob; i++) {
         GlobalEnt *e = &g_glob[i];
+        if (e->is_defsym) {
+            switch (e->defsym_expr) {
+            case CF_LINK_DEFSYM_TEXT: e->addr = text_base; break;
+            case CF_LINK_DEFSYM_DATA: e->addr = data_base; break;
+            case CF_LINK_DEFSYM_BSS:  e->addr = bss_start; break;
+            case CF_LINK_DEFSYM_END:  e->addr = image_end; break;
+            default:                  e->addr = e->defsym_value; break;
+            }
+            e->resolvable = true;
+            continue;
+        }
         if (e->common) { e->resolvable = true; continue; }
         CfLinkSymbol *s = &mods[e->module].symbols[e->sym];
         CfLinkSection *sc = (s->shndx < mods[e->module].section_count)
@@ -362,6 +505,11 @@ bool cf_link_run(CfLinkModule *mods, uint32_t count, const CfLinkOptions *opts,
                 if (strcmp(outs[k].name, s->name) == 0) { dup = true; break; }
             if (!dup) ADD_OUT(s->name, s->resolved, s->size, s->bind, s->type);
         }
+    for (uint32_t i = 0; i < opts->ndefsyms; i++) {
+        int gi = glob_find(opts->defsyms[i].name);
+        if (gi >= 0 && g_glob[gi].resolvable)
+            ADD_OUT(opts->defsyms[i].name, g_glob[gi].addr, 0, CF_LINK_GLOBAL, CF_LINK_NOTYPE);
+    }
     #undef ADD_OUT
 
     CfLinkImage img;
@@ -385,8 +533,46 @@ done:
 int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
     char err[512] = {0};
     CfLinkModule *mods = NULL; uint32_t nmods = 0;
+    CfLinkDefSym defs[32];
+    char defnames[32][128];
+    uint32_t ndefs = 0;
+    const char *keeps[32];
+    char keepnames[32][128];
+    uint32_t nkeeps = 0;
+    bool gc_sections = false;
     for (int i = 0; i < count; i++) {
-        if (!inputs[i] || inputs[i][0] == '-') continue;
+        if (!inputs[i]) continue;
+        if (!strcmp(inputs[i], "--gc-sections")) { gc_sections = true; continue; }
+        if (strncmp(inputs[i], "--keep-section=", 15) == 0 && nkeeps < 32) {
+            snprintf(keepnames[nkeeps], sizeof(keepnames[nkeeps]), "%s", inputs[i] + 15);
+            keeps[nkeeps] = keepnames[nkeeps];
+            nkeeps++;
+            continue;
+        }
+        if (strncmp(inputs[i], "--defsym=", 9) == 0) {
+            const char *spec = inputs[i] + 9;
+            const char *eq = strchr(spec, '=');
+            if (!eq || ndefs >= 32) continue;
+            size_t nlen = (size_t)(eq - spec);
+            if (nlen >= sizeof(defnames[0])) nlen = sizeof(defnames[0]) - 1;
+            memcpy(defnames[ndefs], spec, nlen);
+            defnames[ndefs][nlen] = '\0';
+            const char *v = eq + 1;
+            CfLinkDefSym *d = &defs[ndefs];
+            d->name = defnames[ndefs];
+            if (!strcmp(v, ".text"))      d->expr = CF_LINK_DEFSYM_TEXT;
+            else if (!strcmp(v, ".data")) d->expr = CF_LINK_DEFSYM_DATA;
+            else if (!strcmp(v, ".bss"))  d->expr = CF_LINK_DEFSYM_BSS;
+            else if (!strcmp(v, ".end"))  d->expr = CF_LINK_DEFSYM_END;
+            else { d->expr = CF_LINK_DEFSYM_VALUE; d->value = strtoull(v, NULL, 0); }
+            ndefs++;
+            continue;
+        }
+        if (inputs[i][0] == '-') continue;
+        size_t ilen = strlen(inputs[i]);
+        if ((ilen > 3 && !strcmp(inputs[i] + ilen - 3, ".ld")) ||
+            (ilen > 4 && !strcmp(inputs[i] + ilen - 4, ".lds")) ||
+            (ilen > 4 && !strcmp(inputs[i] + ilen - 4, ".map"))) continue;
         if (!cf_link_read_file(inputs[i], &mods, &nmods, err, sizeof(err))) {
             fprintf(stderr, "cfabric: %s\n", err);
             cf_link_free_modules(mods, nmods);
@@ -395,6 +581,11 @@ int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
     }
     if (!nmods) {
         fprintf(stderr, "cfabric: --linker=cfabric: no object inputs\n");
+        return 1;
+    }
+    cf_link_select_archive_members(&mods, &nmods);
+    if (!nmods) {
+        fprintf(stderr, "cfabric: --linker=cfabric: no object inputs after archive selection\n");
         return 1;
     }
     if (getenv("CF_LINK_DEBUG"))
@@ -412,7 +603,11 @@ int cf_link_objects_cli(char *const inputs[], int count, const char *out_path) {
         cf_link_free_modules(mods, nmods);
         return 1;
     }
-    opts.gc = (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+    opts.gc = gc_sections || (g_cf.cli_flags & CLI_GC_FUNCTIONS) != 0;
+    opts.defsyms = defs;
+    opts.ndefsyms = ndefs;
+    opts.keep_sections = keeps;
+    opts.nkeep = nkeeps;
     bool ok = cf_link_run(mods, nmods, &opts, out_path, err, sizeof(err));
     if (!ok) fprintf(stderr, "cfabric: %s\n", err);
     cf_link_free_modules(mods, nmods);
