@@ -123,24 +123,29 @@ def test_modules():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         files = {
-            "v.mod": "Module { name: 'probe' }\n",
-            "app/main.v": "module main\nimport geom as g\nfn main() { println(g.answer() + correction()) }\n",
+            "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
+            "app/main.v": (
+                "module main\nimport geom as g\nimport probe\n"
+                "fn main() { println(g.answer() + correction() + probe.offset()) }\n"
+            ),
             "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
             "app/skip_d_optional.v": "module main\nfn broken() { missing() }\n",
             "app/skip_test.v": "module main\nfn test_skip() { assert false }\n",
             "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
             "lib/geom/value.v": "module geom\nimport geom.scalar\npub fn answer() int { return scalar.value() }\n",
             "lib/geom/scalar/value.v": "module scalar\npub fn value() int { return 43 }\n",
+            "src/probe.v": "module probe\nimport probe.util\npub fn offset() int { return util.offset() }\n",
+            "util/offset.v": "module util\npub fn offset() int { return 8 }\n",
         }
         for name, source in files.items():
             path = project / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
-        assert run(CFABRIC, project / "app").stdout == "42\n"
-        assert run(CFABRIC, "--link", project / "app").stdout == "42\n"
+        assert run(CFABRIC, project / "app").stdout == "50\n"
+        assert run(CFABRIC, "--link", project / "app").stdout == "50\n"
         exe = project / "probe"
         run(CFABRIC, "-o", exe, project / "app")
-        assert run(exe).stdout == "42\n"
+        assert run(exe).stdout == "50\n"
 
         imported = project / "lib/geom/value.v"
         failed = run(CFABRIC, "-o", imported, project / "app", check=False)

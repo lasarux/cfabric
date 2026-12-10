@@ -153,8 +153,7 @@ static void resolve_alias(VProgram *program, char path[PATH_MAX]) {
     cf_die(0, "V: module alias chain is too deep or cyclic");
 }
 
-static void resolve_module(VProgram *program, const char *name, char path[PATH_MAX]) {
-    strcpy(path, program->root);
+static void resolve_components(VProgram *program, const char *name, char path[PATH_MAX]) {
     for (const char *start = name; *start;) {
         const char *end = strchr(start, '.');
         if (!end) end = start + strlen(start);
@@ -165,6 +164,65 @@ static void resolve_module(VProgram *program, const char *name, char path[PATH_M
         if (!directory(path)) return;
         resolve_alias(program, path);
         start = *end ? end + 1 : end;
+    }
+}
+
+static void read_project_manifest(VProgram *program) {
+    if (program->manifest_read) return;
+    program->manifest_read = true;
+    char manifest[PATH_MAX];
+    join_path(manifest, program->root, "v.mod");
+    if (!regular_file(manifest)) return;
+    const char *source = cf_load_source(manifest);
+    if (!source) cf_die(0, "V: cannot read module manifest '%s'", manifest);
+    const char *previous = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = manifest;
+    VLexer lex = {.next = source, .token.line = 1};
+    v_advance(&lex);
+    VToken module = expect(&lex, V_NAME, "'Module' in module manifest");
+    if (!cf_str_eq(module.text, CF_STR_LIT("Module"))) cf_die(module.line, "V: expected a Module manifest");
+    expect(&lex, '{', "'{' in module manifest");
+    unsigned depth = 1;
+    while (depth) {
+        VToken field = lex.token;
+        if (!field.kind) cf_die(field.line, "V: unterminated module manifest");
+        v_advance(&lex);
+        if (depth == 1 && field.kind == V_NAME && lex.token.kind == ':') {
+            bool name = cf_str_eq(field.text, CF_STR_LIT("name"));
+            if (name || cf_str_eq(field.text, CF_STR_LIT("base_url"))) {
+                v_advance(&lex);
+                VToken string = expect(&lex, V_STRING, "a manifest string value");
+                CfStr value = cf_str(string.text.ptr + 1, string.text.len - 2);
+                if (value.len >= (name ? sizeof(program->project_name) : sizeof(program->base_url)))
+                    cf_die(string.line, "V: module manifest value is too long");
+                cf_str_terminate(name ? program->project_name : program->base_url, value);
+            }
+        } else if (field.kind == '{' || field.kind == '[' || field.kind == '(') {
+            depth++;
+        } else if (field.kind == '}' || field.kind == ']' || field.kind == ')') {
+            depth--;
+        }
+    }
+    g_cf.diagnostic_file = previous;
+}
+
+static void resolve_module(VProgram *program, const char *name, char path[PATH_MAX]) {
+    strcpy(path, program->root);
+    resolve_components(program, name, path);
+    if (directory(path)) return;
+
+    read_project_manifest(program);
+    size_t prefix = strlen(program->project_name);
+    if (!prefix || strncmp(name, program->project_name, prefix) ||
+        (name[prefix] && name[prefix] != '.')) return;
+    if (name[prefix] == '.') {
+        /* A package-qualified submodule starts at the checkout root. */
+        strcpy(path, program->root);
+        resolve_components(program, name + prefix + 1, path);
+    } else if (program->base_url[0]) {
+        join_path(path, program->root, program->base_url);
+    } else {
+        strcpy(path, program->root);
     }
 }
 

@@ -1,6 +1,7 @@
 #ifndef CF_V_MODULE_H
 #define CF_V_MODULE_H
 
+#include "cfabric_ir.h"
 #include "lexer.h"
 
 #include <limits.h>
@@ -30,6 +31,8 @@ typedef struct {
 
 typedef struct {
     char root[PATH_MAX];
+    char project_name[CF_IDENT_SIZE], base_url[PATH_MAX];
+    bool manifest_read;
     VFile files[V_MAX_FILES];
     VModule modules[V_MAX_MODULES];
     uint16_t file_count, module_count;
