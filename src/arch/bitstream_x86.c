@@ -74,6 +74,7 @@ typedef struct {
     bool     wide;      /* 64-bit integer or double: the value is 8 bytes */
     bool     f32;       /* 4-byte float */
     bool     fp;        /* floating point: read from its spill home */
+    uint32_t bytes;     /* struct passed by value: size in bytes */
 } X86Arg;
 static X86Arg s_args[MAX_CALL_ARGS];
 static int    s_argc;
@@ -301,7 +302,7 @@ static int32_t x86_arg_bytes(CType t) {
     if (ty_is_wide_int(t)) return 8;
     if (ty_is_quad(t)) return 12;
     if (ty_is_float(t)) return ty_is_f32(t) ? 4 : 8;
-    if (ty_is_struct(t)) return 4; /* this frontend passes structs by address */
+    if (ty_is_struct(t)) return (int32_t)((cf_type_size(t) + 3u) & ~3u); /* by value */
     return 4;
 }
 
@@ -349,6 +350,20 @@ static void emit_prologue(IPCore *core) {
             continue;
         }
         uint8_t phys = core->slots[p].phys;
+        if (ty_is_struct(pty)) {
+            /* Struct by value occupies its padded size in the arg area.  The
+             * callee's struct-param code expects an address to copy from, so
+             * hand it the address of the incoming bytes. */
+            uint32_t sz = (cf_type_size(pty) + 3u) & ~3u;
+            eb(0x8D); modrm_mem(X_EAX, X_EBP, -1, 0, src); /* lea eax, [ebp+src] */
+            if (phys == REG_SPILLED)
+                mov_mr(X_EBP, -1, 0, extra_disp(core->slots[p].spill_idx), X_EAX);
+            else if (phys != REG_NONE) {
+                mov_rr(phys, X_EAX);                       /* mov phys, eax */
+            }
+            src += (int32_t)sz;
+            continue;
+        }
         if (phys == REG_SPILLED) {
             mov_rm(X_EAX, X_EBP, -1, 0, src);
             mov_mr(X_EBP, -1, 0, extra_disp(core->slots[p].spill_idx), X_EAX);
@@ -1080,6 +1095,7 @@ static void emit_core_code(IPCore *core) {
                 .wire = n->in0,
                 .idx  = n->aux,
                 .wide = n->imm == 8,   /* 64-bit integer: two words on the stack */
+                .bytes = n->imm < 0 ? (uint32_t)(-n->imm) : 0,  /* struct by value */
             };
             break;
 
@@ -1094,16 +1110,29 @@ static void emit_core_code(IPCore *core) {
             uint32_t words = 0;
             for (int k = 0; k < s_argc; k++) {
                 const Node *av = &g_cf.nodes[s_args[k].wire];
-                if (av->flags & FLAG_FLOAT) {
+                if (!s_args[k].bytes && (av->flags & FLAG_FLOAT)) {
                     s_args[k].fp = true;
                     s_args[k].f32 = (av->flags & FLAG_F32) != 0;
                     s_args[k].wide = !s_args[k].f32;
                 }
-                words += s_args[k].wide ? 2u : 1u;
+                words += s_args[k].bytes ? (s_args[k].bytes + 3u) / 4u
+                       : (s_args[k].wide ? 2u : 1u);
             }
             uint32_t pad = (4u - (words & 3u)) & 3u;
             for (uint32_t k = 0; k < pad; k++) eb(0x6A), eb(0); /* push 0 */
             for (int k = s_argc - 1; k >= 0; k--) {
+                if (s_args[k].bytes) {
+                    /* Struct by value: push its bytes (highest word first) so
+                     * byte 0 lands at [esp], exactly as the cdecl ABI wants. */
+                    uint32_t r = load_int_op(s_args[k].wire, pick_scratch(8, 8, 8));
+                    uint32_t nw = (s_args[k].bytes + 3u) / 4u;
+                    uint32_t tmp = (r == X_EAX) ? X_ECX : X_EAX;
+                    for (int w = (int)nw - 1; w >= 0; w--) {
+                        mov_rm((uint8_t)tmp, (int)r, -1, 0, (int32_t)((uint32_t)w * 4u));
+                        push_r((uint8_t)tmp);
+                    }
+                    continue;
+                }
                 if (s_args[k].fp) {
                     /* Doubles/floats travel on the stack from their spill home. */
                     int32_t d = fp_disp(&g_cf.nodes[s_args[k].wire]);

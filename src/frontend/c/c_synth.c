@@ -1636,11 +1636,18 @@ static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *
     if ((g_cf.target_arch == ARCH_CUDA || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) &&
         !ty_is_struct(type))
         size = ty_is_ptr_or_arr(type) ? 8u : cf_type_size(type);
+    /* IA-32 cdecl passes structs by value on the stack: tell the backend how
+     * many bytes to push so a GCC/libgcc callee sees the real ABI layout.
+     * The size is encoded as a negative imm so it can never be confused with
+     * the wide-integer marker (imm == 8). aux stays a plain register index. */
+    bool struct_arg = ty_is_struct(type) && g_cf.target_arch == ARCH_X86;
+    if (struct_arg) size = cf_type_size(type);
     /* Wide integers are addressed objects: the IA-32 emitter pushes both
      * words when imm == 8. */
     if (ty_is_wide_int(type)) size = 8;
     return emit_node(OP_ARG, flags, index | (quad ? ARG_QUAD : 0),
-                     wire, WIRE_NONE, WIRE_NONE, (int32_t)size);
+                     wire, WIRE_NONE, WIRE_NONE,
+                     struct_arg ? -(int32_t)size : (int32_t)size);
 }
 
 #ifdef CF_EMBED

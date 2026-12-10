@@ -33,6 +33,14 @@ All notable changes to CFabric are recorded here. The format follows
   kernel links and boots entirely through CFabric this way.
   Covered by `tests/test_linker.py`; see [`docs/linker.md`](docs/linker.md).
 
+- **IA-32 struct-by-value ABI** (`src/frontend/c/c_synth.c`,
+  `src/arch/bitstream_x86.c`). Struct arguments now follow cdecl: the caller
+  pushes the struct's bytes on the stack and the callee receives the address of
+  those bytes, so CFabric and GCC/libgcc agree in both directions (previously
+  CFabric passed the address as a single word, which only worked between two
+  CFabric-compiled functions). Covered by `tests/test_struct_abi.py` for all
+  four CFabric/GCC caller/callee combinations.
+
 - **x86-64 `long double` (x87 80-bit)**
   (`src/ir/cfabric_ir.h`, `src/frontend/c/c_synth.c`,
   `src/arch/bitstream_x64.c`). On x86-64 SysV, `long double` is now the
