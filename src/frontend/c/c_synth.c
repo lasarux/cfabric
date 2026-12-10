@@ -3915,11 +3915,9 @@ static ExprVal synth_unary(void) {
 }
 
 static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
-    if (ty_is_quad(lhs.type) || ty_is_quad(rhs.type))
-        return quad_binary(op, lhs, rhs);
-    if (ty_is_wide_int(lhs.type) || ty_is_wide_int(rhs.type))
-        return wide_binary(op, lhs, rhs);
-    /* Pointer arithmetic */
+    /* Pointer arithmetic first: on a 32-bit target `ptr + uint64_t` has a
+     * wide-int operand, and falling into wide_binary would add the raw index
+     * without the element-size scale (f + i became &f + i, not &f + i*4). */
     if ((op == TOK_PLUS || op == TOK_MINUS) && (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))) {
         if (op == TOK_MINUS && ty_is_ptr_or_arr(lhs.type) && ty_is_ptr_or_arr(rhs.type)) {
             uint32_t esz = cf_type_size(cf_deref_type(lhs.type));
@@ -3943,6 +3941,10 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
         ExprVal r = { w, ptr.type };
         return r;
     }
+    if (ty_is_quad(lhs.type) || ty_is_quad(rhs.type))
+        return quad_binary(op, lhs, rhs);
+    if (ty_is_wide_int(lhs.type) || ty_is_wide_int(rhs.type))
+        return wide_binary(op, lhs, rhs);
 
     /* Comparison operators */
     if (op == TOK_EQ || op == TOK_NE || op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE) {
