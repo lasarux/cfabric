@@ -2153,7 +2153,7 @@ void cf_pgo_save(const char *path) {
     fprintf(f, "# CFabric PGO profile v2\n");
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined || core->end_node <= core->start_node) continue;
+        if (core->no_profile || !cf_core_has_body(core)) continue;
         fprintf(f, "CORE %s %llu\n", core->name, (unsigned long long)g_cf_pgo_core_counts[c]);
         /* Loop counters are keyed by their ordinal among *loop headers* only.
          * Counting every label (the old key) made the ordinal depend on how
@@ -2486,6 +2486,7 @@ static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t si
     if (!cal->is_defined || cal->label_addresses || cal->dynamic_stack || cal->has_volatile_memory ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
+    if (g_cf_pgo_gen_path[0] && cal->no_profile && !g_cf.cores[caller_id].no_profile) return false;
     if (g_cf.cores[caller_id].checked_scalar_inline) return checked_scalar_leaf(cal);
     if (cal->no_inline) return false;
     uint32_t live = 0;

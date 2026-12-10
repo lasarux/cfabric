@@ -3212,7 +3212,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused, noinit, c_extern;
+    bool markused, noinit, c_extern, no_profile, no_trace;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3257,6 +3257,10 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.noinit = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("c_extern"))) {
                 attrs.c_extern = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("no_profile"))) {
+                attrs.no_profile = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("no_trace"))) {
+                attrs.no_trace = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -3368,6 +3372,7 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     cf_reset_core(core);
     core->inline_hint = attrs.inline_hint;
     core->no_inline = attrs.no_inline;
+    core->no_profile = attrs.no_profile;
     if (export_name.len) cf_str_terminate(core->name, export_name);
     else if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
@@ -3593,7 +3598,8 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
-             attrs.unsafe_call || attrs.manualfree || attrs.deprecated.present || attrs.deprecated.deadline.len))
+             attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
+             attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern);
         else if (foreign_record) register_foreign_record(p);

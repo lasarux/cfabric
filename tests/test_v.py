@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -576,6 +577,34 @@ fn main() {}
     assert "GLOB_ADDR" in marked.stderr, marked
 
 
+def test_instrumentation_attributes():
+    source = """
+@[no_profile; no_trace]
+fn quiet(value int) int {
+    if value > 0 { return value + 1 }
+    return 0
+}
+
+@[noinline]
+fn counted(value int) int {
+    return quiet(value)
+}
+
+fn main() {
+    assert counted(41) == 42
+}
+"""
+    run(CFABRIC, "--lang=v", "-e", source)
+    if platform.machine() not in ("arm64", "aarch64"):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = Path(tmp) / "v.cfprof"
+        run(CFABRIC, f"--profile-gen={profile}", "--lang=v", "-e", source)
+        counters = profile.read_text()
+        assert "CORE counted 1\n" in counters, counters
+        assert " quiet " not in counters, counters
+
+
 def test_source_linker_inputs():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -953,6 +982,7 @@ def main():
     test_array_fields()
     test_constant_initialization()
     test_program_arguments()
+    test_instrumentation_attributes()
     test_source_linker_inputs()
     test_global_array_storage()
     test_c_imports()

@@ -85,6 +85,8 @@ Named scalar and array types support explicit conversions and methods.
 Options structs use `@[params]` and can receive named fields or defaults.
 Function values can reference named functions or noncapturing function
 literals. Callbacks use the private V calling convention.
+`@[no_profile]` excludes functions from profile instrumentation, and
+`@[no_trace]` is accepted on functions.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 The `@[markused]` constant attribute preserves argument initialization even
@@ -168,9 +170,10 @@ On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `FileBufferMode` resolves its C enum values through the host's standard headers,
 `os.args` accepts its `@[markused]` attribute, and `C.sysconf` accepts its
-`i64` return type. The frontend accepts `@[noinit]` on `os.Pipe` and the
-eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`. The next
-diagnostic is `@[no_profile]` in `vlib/os/process_nix.c.v`.
+`i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`, the
+eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
+instrumentation attributes on the process helpers. The next diagnostic is
+`@[if race ?]` in `vlib/os/race.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

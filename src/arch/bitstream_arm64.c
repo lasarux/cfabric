@@ -1746,11 +1746,8 @@ static void emit_one_core_arm64(IPCore *core) {
 
     uint32_t pgo_cid = (uint32_t)(core - g_cf.cores);
     uint32_t pgo_br_ord = 0;
-    if (g_cf_pgo_gen_path[0]) {
-        if (pgo_cid < MAX_CORES) {
-            arm64_emit_pgo_inc(&g_cf_pgo_core_counts[pgo_cid]);
-        }
-    }
+    bool profile = g_cf_pgo_gen_path[0] && !core->no_profile;
+    if (profile && pgo_cid < MAX_CORES) arm64_emit_pgo_inc(&g_cf_pgo_core_counts[pgo_cid]);
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
@@ -2681,7 +2678,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
-            if (g_cf_pgo_gen_path[0] && n->imm >= 0 && n->imm < MAX_LABELS &&
+            if (profile && n->imm >= 0 && n->imm < MAX_LABELS &&
                 cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
                 a_mov_imm64(17u, (uint64_t)(uintptr_t)&g_cf_pgo_lbl_counts[n->imm]);
                 emit32(0xF9400230u); /* ldr x16, [x17] */
@@ -2737,7 +2734,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BRZ: case OP_BRNZ: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             if (n->in0 != WIRE_NONE && n->in0 >= core->start_node && s_arm_skip_emit[n->in0]) {
                 const Node *wn = &g_cf.nodes[n->in0];
@@ -2796,14 +2793,14 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_CMP: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
             emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
+            if (!profile && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2832,7 +2829,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_CMP_IMM: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t imm = (uint32_t)n->next;
@@ -2840,7 +2837,7 @@ static void emit_one_core_arm64(IPCore *core) {
             else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
+            if (!profile && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2869,7 +2866,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BR_FCMP: {
-            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            bool do_pgo = profile && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
             uint32_t br_ord = pgo_br_ord++;
             uint32_t ft = is_f32 ? 0u : 1u;
             uint32_t cc;
