@@ -226,8 +226,6 @@ static void g_end(void *ctx, const GlobalVar *var) { (void)ctx; (void)var; }
 static void g_static_bss(void *ctx, uint32_t size) { (void)ctx; s_bss_len = size; }
 
 /* --- Relocation builders ---------------------------------------------------- */
-static Elf32Rel *s_text_rels;
-static uint32_t s_text_rel_count, s_text_rel_cap;
 static Elf32Rel *s_data_rels;
 static uint32_t s_data_rel_count, s_data_rel_cap;
 
@@ -354,8 +352,7 @@ bool cf_elf32_x86_write(FILE *out) {
     buf_bytes(&s_strtab, "", 1);
     int sec_sym_ro = sym_add(str_intern(&s_strtab, ".rodata"), sec_ro, 0, 0,
                              STB_LOCAL_, STT_SECTION_, 0);
-    int sec_sym_data = sym_add(str_intern(&s_strtab, ".data"), sec_data, 0, 0,
-                               STB_LOCAL_, STT_SECTION_, 0);
+    sym_add(str_intern(&s_strtab, ".data"), sec_data, 0, 0, STB_LOCAL_, STT_SECTION_, 0);
 
     /* 4. Symbols, all locals before any global: static functions, static
      * objects, then global functions, global objects. */
