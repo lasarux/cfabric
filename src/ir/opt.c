@@ -8149,6 +8149,18 @@ static void pass_sibling_tail_calls(IPCore *core, uint32_t cid) {
     }
 }
 
+static bool cf_opt_skip_pass(const char *list, const char *name) {
+    if (!list || !*list || !name) return false;
+    size_t nl = strlen(name);
+    for (const char *p = list; *p; ) {
+        const char *q = strchr(p, ',');
+        size_t n = q ? (size_t)(q - p) : strlen(p);
+        if (n == nl && !strncmp(p, name, n)) return true;
+        p = q ? q + 1 : p + strlen(p);
+    }
+    return false;
+}
+
 void cf_opt_netlist(void) {
     cf_ir_validate("pre-opt");
     g_cf.stat_const_fold  = 0;
@@ -8169,10 +8181,18 @@ void cf_opt_netlist(void) {
     if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
     memset(pass_ns, 0, sizeof(pass_ns));
 
+    /* Debug aid: CF_SKIP_PASS=name[,name] runs the pipeline with the named
+     * passes disabled, so a miscompile can be bisected to one pass. */
+    static const char *skip_list = NULL;
+    static bool skip_init = false;
+    if (!skip_init) { skip_list = getenv("CF_SKIP_PASS"); skip_init = true; }
+
 #define OPT_PASS(slot, call) do {                                   \
-        int64_t _t0 = trace ? cf_now_ns() : 0;                        \
-        call;                                                         \
-        if (trace) pass_ns[slot] += cf_now_ns() - _t0;                \
+        if (!cf_opt_skip_pass(skip_list, pass_names[slot])) {          \
+            int64_t _t0 = trace ? cf_now_ns() : 0;                    \
+            call;                                                     \
+            if (trace) pass_ns[slot] += cf_now_ns() - _t0;            \
+        }                                                             \
     } while (0)
 #define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
     OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_SROA, "sroa");
