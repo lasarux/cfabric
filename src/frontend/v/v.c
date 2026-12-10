@@ -92,7 +92,7 @@ typedef struct {
     int startup_core;
     uint32_t arguments_offset;
     VType result_type, expected_enum;
-    bool in_defer, unsafe, tests, declaring_records, direct_array_access;
+    bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access;
 } VParser;
 
 typedef struct {
@@ -196,6 +196,7 @@ typedef struct {
     CfStr name;
     VScalar value;
     VToken initializer, reference;
+    VLexer expression;
     CfStr qualifier;
     VType type;
     uint16_t module, file, initializer_id, getter;
@@ -866,10 +867,14 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
 
+static bool runtime_constant(const VConstant *value) {
+    return value->initializer.kind || value->expression.token.kind;
+}
+
 static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->process_arguments) return program_arguments(p);
-    if (value->initializer.kind)
+    if (runtime_constant(value))
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
     if (array_type(value->type))
         return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
@@ -2226,6 +2231,7 @@ static void return_result(VParser *p, VValue value, int at) {
 
 static void return_statement(VParser *p, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
+    if (p->in_constant) cf_die(at, "V: return is illegal in a constant initializer");
     bool entry = g_cf.main_core_id >= 0 && p->core == &g_cf.cores[g_cf.main_core_id];
     VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
     if (entry) {
@@ -3248,6 +3254,21 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
     return entry;
 }
 
+static void skip_constant_args(VParser *p) {
+    unsigned depth = 1;
+    while (depth) {
+        if (!kind(p)) cf_die(line(p), "V: unterminated constant initializer call");
+        if (kind(p) == '(') depth++;
+        if (kind(p) == ')') depth--;
+        v_advance(&p->lex);
+    }
+}
+
+static void skip_constant_fallback(VParser *p) {
+    if (kind(p) != '{') cf_die(line(p), "V: expected a block after or");
+    skip_block(&p->lex);
+}
+
 static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
     expect(p, '=', "'=' in constant declaration");
@@ -3256,17 +3277,30 @@ static void register_constant(VParser *p, bool public, bool markused) {
     if (kind(p) == V_NAME &&
         !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
         !constant_cast_type(token(p))) {
+        VLexer expression = p->lex;
         VToken target = expect(p, V_NAME, "a constant initializer");
+        VToken member = {0};
+        if (take(p, '.')) member = expect(p, V_NAME, "a constant initializer member");
+        bool imported = member.kind && v_find_import(&p->program->files[p->file], target.text, false) >= 0;
         if (take(p, '(')) {
-            entry.initializer = target;
-            expect(p, ')', "')' after a parameterless initializer");
+            bool parameterless = kind(p) == ')';
+            skip_constant_args(p);
+            if (!member.kind && parameterless && kind(p) != V_OR_BLOCK && kind(p) != '.')
+                entry.initializer = target;
+            else
+                entry.expression = expression;
+            if (take(p, V_OR_BLOCK)) skip_constant_fallback(p);
+        } else if (kind(p) == '{') {
+            entry.expression = expression;
+            skip_block(&p->lex);
+        } else if (member.kind && (!imported || kind(p) == '.')) {
+            entry.expression = expression;
         } else {
-            entry.reference = target;
-            if (take(p, '.')) {
-                entry.qualifier = target.text;
-                entry.reference = expect(p, V_NAME, "a qualified constant name");
-            }
+            entry.reference = member.kind ? member : target;
+            if (member.kind) entry.qualifier = target.text;
         }
+        if (entry.expression.token.kind)
+            while (take(p, '.')) expect(p, V_NAME, "a field name in the constant initializer");
     } else {
         VStaticValue value = parse_static_value(p, name.text);
         entry.type = value.type;
@@ -4228,6 +4262,77 @@ static VValue program_arguments(VParser *p) {
     return (VValue){.type = type, .wire = wire};
 }
 
+static VType infer_constant_type(VParser *p, VConstant *value) {
+    if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+    if (value->type) return value->type;
+    if (value->resolving)
+        cf_die(value->expression.token.line, "V: circular reference in constant '%.*s'", CF_STR_FMT(value->name));
+    value->resolving = true;
+    enter(p);
+    uint16_t file = p->file;
+    VLexer after = p->lex;
+    const char *path = g_cf.diagnostic_file;
+    p->file = value->file;
+    p->lex = value->expression;
+    const VFile *scope = &p->program->files[p->file];
+    g_cf.diagnostic_file = scope->path;
+    VToken name = expect(p, V_NAME, "a constant initializer");
+    int module = kind(p) == '.' ? v_find_import(scope, name.text, false) : -1;
+    if (module >= 0) {
+        expect(p, '.', "'.' in qualified initializer");
+        name = expect(p, V_NAME, "a qualified initializer name");
+    } else {
+        module = current_module(p);
+    }
+
+    VType type;
+    if (take(p, '(')) {
+        int id = find_function(p, (uint16_t)module, name.text, VT_VOID);
+        if (id < 0 && module == current_module(p)) {
+            int imported = v_find_import(scope, name.text, true);
+            if (imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+        }
+        if (id < 0 || id == g_cf.main_core_id)
+            cf_die(name.line, "V: unknown constant initializer function '%.*s'", CF_STR_FMT(name.text));
+        type = functions[id].result;
+        skip_constant_args(p);
+        if (take(p, V_OR_BLOCK)) {
+            if (!result_type(type)) cf_die(name.line, "V: or requires a result value");
+            type = result_payload_type(type);
+            skip_constant_fallback(p);
+        }
+    } else if (kind(p) == '{') {
+        const VRecord *record = module == current_module(p)
+            ? unqualified_record(p, name) : accessible_record(p, (uint16_t)module, name);
+        if (!record) cf_die(name.line, "V: unknown struct '%.*s'", CF_STR_FMT(name.text));
+        type = record_tag(record);
+        skip_block(&p->lex);
+    } else {
+        const VConstant *target = accessible_constant(p, module, name);
+        if (!target && module == current_module(p))
+            target = accessible_constant(p, v_find_import(scope, name.text, true), name);
+        if (!target) cf_die(name.line, "V: unknown constant '%.*s'", CF_STR_FMT(name.text));
+        type = infer_constant_type(p, &constants.data[target - constants.data]);
+    }
+    while (take(p, '.')) {
+        VToken member = expect(p, V_NAME, "a constant field name");
+        if (!record_type(type)) cf_die(member.line, "V: constant field access requires a struct");
+        const VRecord *record = record_of(type);
+        int id = field_index(record, member.text);
+        if (id < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+        const VField *field = &record->fields[id];
+        check_field_access(p, record, field, member.line);
+        type = field->type;
+    }
+    value->type = type;
+    value->resolving = false;
+    p->file = file;
+    p->lex = after;
+    g_cf.diagnostic_file = path;
+    p->depth--;
+    return type;
+}
+
 static void prepare_constant_getters(VParser *p) {
     for (size_t i = 0; i < constants.count; i++) {
         VConstant *value = &constants.data[i];
@@ -4246,14 +4351,25 @@ static void prepare_constant_getters(VParser *p) {
             continue;
         }
         if (id < 0 || id == g_cf.main_core_id || functions[id].param_count ||
-            functions[id].result == VT_VOID || record_type(functions[id].result) ||
-            array_type(functions[id].result))
-            cf_die(initializer.line, "V: constant initializer must be a parameterless scalar function");
+            functions[id].result == VT_VOID)
+            cf_die(initializer.line, "V: constant initializer must be a parameterless function returning a value");
         value->initializer_id = (uint16_t)id;
         value->type = functions[id].result;
-        value->value_offset = reserve_global_storage(value->type, cf_type_size(abi_type(value->type)), initializer.line);
-        value->state_offset = reserve_global_storage(VT_BYTE, 1, initializer.line);
-        if (g_cf.core_count == MAX_CORES) cf_die(initializer.line, "V: too many constant initializer functions");
+    }
+    for (size_t i = 0; i < constants.count; i++) {
+        VConstant *value = &constants.data[i];
+        if (!runtime_constant(value)) continue;
+        int at = value->expression.token.kind ? value->expression.token.line : value->initializer.line;
+        g_cf.diagnostic_file = p->program->files[value->file].path;
+        if (g_cf.main_core_id < 0 && !p->tests)
+            cf_die(at, "V: runtime constants need a V application or test entry point");
+        VType type = infer_constant_type(p, value);
+        if (type == VT_VOID || borrows_array(type) || result_type(type))
+            cf_die(at, "V: constant initializer must yield a scalar or a scalar-only struct");
+        uint32_t size = record_type(type) ? record_of(type)->size : cf_type_size(abi_type(type));
+        value->value_offset = reserve_global_storage(type, size, at);
+        value->state_offset = reserve_global_storage(VT_BYTE, 1, at);
+        if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many constant initializer functions");
         value->getter = (uint16_t)g_cf.core_count++;
         functions[value->getter] = (VFunction){0};
         IPCore *core = &g_cf.cores[value->getter];
@@ -4267,7 +4383,16 @@ static void prepare_constant_getters(VParser *p) {
 static void lower_constant_getter(VParser *p, const VConstant *value) {
     p->file = value->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
-    p->lex.token = value->initializer;
+    if (value->expression.token.kind) p->lex = value->expression;
+    else p->lex.token = value->initializer;
+    p->local = -1;
+    p->loop = NULL;
+    p->result_type = VT_VOID;
+    p->expected_enum = VT_VOID;
+    p->unsafe = p->direct_array_access = false;
+    p->defer_count = p->root_defer_count = p->function_defer_count = 0;
+    p->block_depth = 1;
+    p->in_constant = true;
     p->core = &g_cf.cores[value->getter];
     p->core->start_node = g_cf.node_count;
     uint16_t state = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->state_offset);
@@ -4282,15 +4407,22 @@ static void lower_constant_getter(VParser *p, const VConstant *value) {
     emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
     mark(p, initialize);
     emit(p, OP_MEM_ST, 0, MEM_U8, state, WIRE_NONE, busy.wire, 0);
-    VValue result = call(p, OP_CORE_CALL, value->initializer_id, value->type, NULL, 0, 0);
+    VValue result = value->expression.token.kind ? typed_expression(p, 1, value->type)
+        : invoke(p, OP_CORE_CALL, value->initializer_id, value->type, NULL, 0);
+    result = coerce(p, value->type, result, line(p), false);
     uint8_t memory = field_memory(value->type), attrs = flags(value->type);
-    emit(p, OP_MEM_ST, attrs, memory, address, WIRE_NONE, result.wire, 0);
+    bool record = record_type(value->type);
+    if (record) copy_record(p, (VValue){.type = value->type, .wire = address}, result);
+    else emit(p, OP_MEM_ST, attrs, memory, address, WIRE_NONE, result.wire, 0);
     emit(p, OP_MEM_ST, 0, MEM_U8, state, WIRE_NONE, done.wire, 0);
     mark(p, load);
-    uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | attrs, memory, address, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t wire = record ? address
+        : emit(p, OP_MEM_LD, FLAG_PURE | attrs, memory, address, WIRE_NONE, WIRE_NONE, 0);
     emit(p, OP_RET, attrs, 0, wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
+    p->block_depth = 0;
+    p->in_constant = false;
 }
 
 typedef struct {
@@ -4333,7 +4465,7 @@ static void prepare_program_init(VParser *p) {
     for (uint32_t i = 0; !needed && i < g_cf.core_count; i++)
         needed = !functions[i].receiver && cf_str_eq(functions[i].name, CF_STR_LIT("init"));
     for (size_t i = 0; !needed && i < constants.count; i++)
-        needed = constants.data[i].initializer.kind != 0;
+        needed = runtime_constant(&constants.data[i]);
     for (size_t i = 0; !needed && i < globals.count; i++)
         needed = globals.data[i].initializer.kind != 0;
     if (!needed || (g_cf.main_core_id < 0 && !p->tests)) return;
@@ -4355,13 +4487,13 @@ static void lower_program_init(VParser *p) {
     order_module_init(p->program, 0, &startup);
     for (size_t i = 0; i < constants.count; i++) {
         const VConstant *value = &constants.data[i];
-        if (value->initializer.kind) startup.constant_getter[value->getter] = value->type;
+        if (runtime_constant(value)) startup.constant_getter[value->getter] = value->type;
     }
     for (uint16_t i = 0; i < startup.module_count; i++) {
         uint16_t module = startup.modules[i];
         for (size_t j = 0; j < constants.count; j++) {
             const VConstant *value = &constants.data[j];
-            if (value->module == module && value->initializer.kind) emit_constant_init(p, value->getter, &startup);
+            if (value->module == module && runtime_constant(value)) emit_constant_init(p, value->getter, &startup);
         }
     }
     for (uint16_t i = 0; i < startup.module_count; i++) {
@@ -4588,9 +4720,9 @@ void v_compile_pipeline(const char *source, const char *path) {
         cf_die(1, "V: expected fn main()");
     }
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
-    for (size_t i = 0; i < callbacks_to_lower.count; i++) lower_function(&p, callbacks_to_lower.data[i]);
     for (size_t i = 0; i < constants.count; i++)
-        if (constants.data[i].initializer.kind) lower_constant_getter(&p, &constants.data[i]);
+        if (runtime_constant(&constants.data[i])) lower_constant_getter(&p, &constants.data[i]);
+    for (size_t i = 0; i < callbacks_to_lower.count; i++) lower_function(&p, callbacks_to_lower.data[i]);
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     wrap_entry_with_arguments(&p);

@@ -313,6 +313,53 @@ fn main() {
         assert failed.returncode == 1 and failed.stderr == "V test failed: failure\n", failed
 
 
+def test_manifest_constants():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "v.mod").write_text("Module { name: 'probe' version: '1.2.3' }\n")
+        loader = root / "metadata"
+        loader.mkdir()
+        (loader / "metadata.v").write_text("""
+module metadata
+
+pub struct Manifest {
+pub:
+    version string
+    license string
+}
+
+pub fn decode(contents string) !Manifest {
+    if contents != @VMOD_FILE { return error('invalid manifest') }
+    return Manifest{version: '1.2.3', license: 'MIT'}
+}
+""")
+        main = root / "main.v"
+        main.write_text("""
+import metadata
+
+const project_manifest = metadata.decode(@VMOD_FILE) or {
+    metadata.Manifest{version: 'unknown'}
+}
+const broken = metadata.decode('invalid') or { metadata.Manifest{version: err.msg()} }
+const license = project_manifest.license
+const info = metadata.Manifest{version: version, license: license}
+const version = project_manifest.version
+
+fn main() {
+    assert broken.version == 'invalid manifest'
+    assert project_manifest.version == '1.2.3'
+    assert info.version == version && info.license == license
+    println(info.version)
+    println(info.license)
+}
+""")
+        expected = "1.2.3\nMIT\n"
+        assert run(CFABRIC, main).stdout == expected
+        exe = root / "probe"
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe).stdout == expected
+
+
 def test_vroot():
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
@@ -1290,6 +1337,7 @@ def main():
     test_modules()
     test_manifest_literal()
     test_results()
+    test_manifest_constants()
     test_vroot()
     test_floats()
     test_records()

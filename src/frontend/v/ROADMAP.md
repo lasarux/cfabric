@@ -101,8 +101,9 @@ The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
-In applications and tests, parameterless scalar function initializers run
-once before the module initialization functions.
+In applications and tests, constant initializers can call functions, use a
+result fallback, construct scalar-only structs, and read their fields.
+Runtime constant initializers run once before module initialization.
 
 ## C ABI and lifetimes
 
@@ -192,8 +193,9 @@ instrumentation and conditional function attributes on the process and race
 helpers. Compilation accepts the signal macro and callback in
 `vlib/os/signal.c.v`, the `-lpthread` linker flag, and the scalar global
 initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
-`project_manifest` constant in VTK's `lib/app_info.v`, where the initializer
-uses `vmod.decode(@VMOD_FILE)` with a result fallback.
+`project_manifest` declaration in VTK's `lib/app_info.v`. A fixture covers
+its call-and-fallback form. The next diagnostic is the unsigned shift in
+`duration_parse_limit` in `vlib/time/duration_parse.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
