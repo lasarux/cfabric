@@ -1239,6 +1239,7 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
         V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
         V_C_INT(POLLIN), V_C_INT(POLLOUT), V_C_INT(POLLERR), V_C_INT(POLLHUP),
+        V_C_INT(CLOCK_REALTIME), V_C_INT(CLOCK_MONOTONIC),
         V_C_INT(SOCK_DGRAM), V_C_INT(SOCK_STREAM), V_C_INT(SOCK_SEQPACKET), V_C_INT(SOCK_RAW),
         V_C_INT(AF_UNIX), V_C_INT(AF_INET), V_C_INT(AF_INET6), V_C_INT(AF_UNSPEC),
         V_C_INT(IPPROTO_ICMP), V_C_INT(IPPROTO_TCP), V_C_INT(IPPROTO_UDP), V_C_INT(IPPROTO_IPV6),
@@ -2543,6 +2544,9 @@ static VType host_c_record_type(VToken name) {
     static const VField pollfd[] = {
         V_C_FIELD(pollfd, fd, VT_INT), V_C_FIELD(pollfd, events, VT_I16), V_C_FIELD(pollfd, revents, VT_I16),
     };
+    static const VField timespec[] = {
+        V_C_FIELD(timespec, tv_sec, VT_I64), V_C_FIELD(timespec, tv_nsec, VT_I64),
+    };
     static const VField winsize[] = {
         V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
         V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
@@ -2556,7 +2560,7 @@ static VType host_c_record_type(VToken name) {
         const VField *fields;
         size_t field_count;
     } layouts[] = {
-        V_C_STRUCT(pollfd), V_C_STRUCT(winsize),
+        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(winsize),
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),

@@ -1808,11 +1808,12 @@ fn main() {
         run(CFABRIC, "-o", exe, source)
         run(exe)
 
-        source = EXAMPLES / "poll_records.c.v"
-        run(CFABRIC, source)
-        exe = root / "poll-records"
-        run(CFABRIC, "-o", exe, source)
-        run(exe)
+        for fixture in ("poll_records.c.v", "clock_records.c.v"):
+            source = EXAMPLES / fixture
+            run(CFABRIC, source)
+            exe = root / source.stem
+            run(CFABRIC, "-o", exe, source)
+            run(exe)
 
 
 def test_channel_handoff():

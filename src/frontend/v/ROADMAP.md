@@ -269,8 +269,8 @@ can also be embedded as opaque storage inside V structs. Their size and
 alignment come from the host C headers, and their addresses can be passed
 to C.
 The host headers also supply the layout and field offsets for
-`C.pollfd` and `C.winsize`. V can initialize them, store them in arrays,
-and read fields written by C.
+`C.pollfd`, `C.timespec`, and `C.winsize`. V can initialize them, store
+them in arrays, and read fields written by C.
 `@[cinit]` can declare foreign global storage initialized by a C macro,
 such as `PTHREAD_MUTEX_INITIALIZER`. V accesses this storage through a
 pointer. The host C compiler supplies its layout and initializer.
