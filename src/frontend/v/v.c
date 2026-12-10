@@ -934,6 +934,12 @@ static VValue string_constant(VParser *p, const char *s) {
     return literal(p, cf_store_literal(s, strlen(s) + 1));
 }
 
+static uint32_t vexeroot_literal(VParser *p, int at) {
+    const char *root = v_library_root(p->program);
+    if (!*root) cf_die(at, "V: cannot expand @VEXEROOT");
+    return cf_store_literal(root, strlen(root) + 1);
+}
+
 static VValue scalar_value(VParser *p, VType type, VScalar initial) {
     if (underlying(type) == VT_STRING) {
         VValue value = literal(p, initial.string);
@@ -2184,6 +2190,7 @@ static VValue operand(VParser *p) {
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
+    if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
     if (take(p, V_CSTRING)) {
         tok.text = cf_str(tok.text.ptr + 1, tok.text.len - 1);
         VValue value = literal(p, v_store_string(tok));
@@ -3997,6 +4004,10 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry.type = VT_STRING;
         if (p->declaring_records || p->saving_static)
             entry.value.string = v_manifest_literal(p->program, p->file, literal_token.line);
+    } else if (!negative && !positive && take(p, V_CT_VEXEROOT)) {
+        entry.type = VT_STRING;
+        if (p->declaring_records || p->saving_static)
+            entry.value.string = vexeroot_literal(p, literal_token.line);
     } else if (!negative && !positive && take(p, V_RUNE)) {
         entry.type = VT_INT;
         entry.value.integer = v_rune_value(literal_token);
@@ -4037,6 +4048,19 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     return entry;
 }
 
+static VStaticValue concat_static_strings(VParser *p, VStaticValue left, VStaticValue right) {
+    VStaticValue value = {.type = VT_STRING};
+    if (p->declaring_records || p->saving_static) {
+        size_t left_size = strlen(g_cf.str_pool + left.value.string);
+        size_t right_size = strlen(g_cf.str_pool + right.value.string) + 1;
+        uint32_t offset = cf_reserve_literal(left_size + right_size);
+        memcpy(g_cf.str_pool + offset, g_cf.str_pool + left.value.string, left_size);
+        memcpy(g_cf.str_pool + offset + left_size, g_cf.str_pool + right.value.string, right_size);
+        value.value.string = offset;
+    }
+    return value;
+}
+
 static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec) {
     VStaticValue value = parse_static_atom(p, name);
     for (int prec; (prec = precedence(kind(p))) >= min_prec && arith_op(kind(p));) {
@@ -4045,7 +4069,10 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
         enter(p);
         VStaticValue right = parse_static_expression(p, name, prec + 1);
         p->depth--;
-        value = value.type && right.type ? fold_integer(value, right, op) : (VStaticValue){0};
+        if (!value.type || !right.type) value = (VStaticValue){0};
+        else if (op.kind == '+' && value.type == VT_STRING && right.type == VT_STRING)
+            value = concat_static_strings(p, value, right);
+        else value = fold_integer(value, right, op);
     }
     return value;
 }

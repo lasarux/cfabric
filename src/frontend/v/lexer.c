@@ -139,6 +139,10 @@ static void scan_token(VLexer *lex, unsigned depth) {
                !v_name_char((unsigned char)start[sizeof("@VMOD_FILE") - 1])) {
         end = start + sizeof("@VMOD_FILE") - 1;
         kind = V_CT_VMOD_FILE;
+    } else if (*start == '@' && !strncmp(start, "@VEXEROOT", sizeof("@VEXEROOT") - 1) &&
+               !v_name_char((unsigned char)start[sizeof("@VEXEROOT") - 1])) {
+        end = start + sizeof("@VEXEROOT") - 1;
+        kind = V_CT_VEXEROOT;
     } else if (*start == '$' && v_name_char((unsigned char)start[1])) {
         end = start + 2;
         while (v_name_char((unsigned char)*end)) end++;

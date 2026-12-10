@@ -71,6 +71,8 @@ imports resolve from the nearest directory containing `v.mod`. Qualified
 calls and selective imports respect module visibility. `alias.v` can redirect
 an import through `@VMODROOT`, including for nested modules.
 `@VMOD_FILE` embeds the contents of the nearest `v.mod` for its source file.
+`@VEXEROOT` expands to the discovered V installation root. Constant string
+expressions can concatenate it with a relative path.
 Before a program or test entry point, module `init()` functions run after
 their dependencies' initializers, including dependencies imported as `_`.
 The package named in `v.mod` can keep its own sources in `base_url`, as
@@ -269,8 +271,9 @@ interpolation in `vlib/time/parse.c.v`, and the frontend accepts the C type
 alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
 `C.mach_absolute_time()` in a constant initializer in
 `vlib/time/time_darwin.c.v`. It accepts the `&ZoneinfoLoaderNode` global
-pointer type in `vlib/time/zoneinfo.c.v`. The next diagnostic is the
-`zoneinfo_vroot_zip` initializer in `vlib/time/zoneinfo_files_nix.c.v`.
+pointer type in `vlib/time/zoneinfo.c.v` and folds the `zoneinfo_vroot_zip`
+initializer. The next diagnostic is the unsupported `@[cinit]` attribute in
+`vlib/time/zoneinfo_files_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

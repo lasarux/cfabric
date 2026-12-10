@@ -424,7 +424,7 @@ fn main() {
 
 def test_vroot():
     with tempfile.TemporaryDirectory() as tmp:
-        scratch = Path(tmp)
+        scratch = Path(tmp).resolve()
         main = scratch / "app/main.v"
         files = {
             "app/main.v": (
@@ -496,6 +496,14 @@ def test_vroot():
         (local / "os.v").write_text("module os\npub fn answer() int { return 7 }\n")
         assert run(CFABRIC, main, env=env).stdout == "7\n"
         assert log.read_text() == "env VROOT\n"
+
+        archive = scratch / "vroot_literal.v"
+        archive.write_text(
+            "const archive = @VEXEROOT + '/vlib/time/tzdata/zoneinfo.zip'\n"
+            f"fn main() {{ assert archive == '{scratch / 'vcheckout/vlib/time/tzdata/zoneinfo.zip'}' }}\n"
+        )
+        run(CFABRIC, archive, env=env)
+        assert log.read_text() == "env VROOT\nenv VROOT\n"
 
 
 def test_floats():
