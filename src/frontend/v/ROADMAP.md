@@ -66,7 +66,7 @@ returns them into caller-owned storage.
 `fn C.name(...)` declares a fixed-signature C function. Call it as
 `C.name(...)` and pass C objects, archives, or shared libraries to the
 normal native linker. The accepted C ABI types are `int` or `i32`,
-`bool`, `f32`, `f64`, `usize`, `&char`, and `voidptr`.
+`bool`, `f32`, `f64`, `uint` (also `usize`), `&char`, and `voidptr`.
 `c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
 handles can be paired with their release functions using `defer`.
 

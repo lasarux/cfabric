@@ -244,7 +244,7 @@ fn main() {
 
 def test_c_imports():
     source = """
-fn C.strlen(text &char) usize
+fn C.strlen(text &char) uint
 fn C.strcmp(&char, &char) int
 fn C.getenv(&char) &char
 

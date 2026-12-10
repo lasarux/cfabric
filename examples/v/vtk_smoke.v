@@ -4,7 +4,7 @@ fn C.vtk_app_init(app voidptr, headless bool) bool
 fn C.vtk_app_window(app voidptr, title &char, width i32, height i32) voidptr
 fn C.vtk_label(parent voidptr, text &char) voidptr
 fn C.vtk_app_step(app voidptr, timeout_ms i32) bool
-fn C.vtk_app_copy_snapshot(app voidptr, buffer &char, capacity usize) usize
+fn C.vtk_app_copy_snapshot(app voidptr, buffer &char, capacity uint) uint
 
 fn main() {
 	app := C.vtk_app_new()

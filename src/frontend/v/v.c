@@ -568,6 +568,7 @@ static bool match_control(VParser *p, VJoin *join);
 static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
 static bool statement(VParser *p);
 static void register_declarations(VParser *p);
+static uint8_t builtin_type(VToken name);
 
 static VValue load_element(VParser *p, VValue list, VValue index) {
     bool bytes = list.type == VT_STRING;
@@ -773,11 +774,8 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
-    uint8_t cast = cf_str_eq(name.text, CF_STR_LIT("int")) ? VT_INT :
-                   cf_str_eq(name.text, CF_STR_LIT("f32")) ? VT_F32 :
-                   cf_str_eq(name.text, CF_STR_LIT("f64")) ? VT_F64 :
-                   cf_str_eq(name.text, CF_STR_LIT("usize")) ? VT_USIZE : VT_VOID;
-    if (local && cast != VT_VOID) {
+    uint8_t cast = builtin_type(name);
+    if (local && (cast == VT_INT || cast == VT_USIZE || floating(cast))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after cast operand");
         return coerce(p, cast, value, name.line, true);
@@ -1652,7 +1650,7 @@ static uint8_t builtin_type(VToken name) {
     if (cf_str_eq(name.text, CF_STR_LIT("string"))) return VT_STRING;
     if (cf_str_eq(name.text, CF_STR_LIT("f32"))) return VT_F32;
     if (cf_str_eq(name.text, CF_STR_LIT("f64"))) return VT_F64;
-    if (cf_str_eq(name.text, CF_STR_LIT("usize"))) return VT_USIZE;
+    if (cf_str_eq(name.text, CF_STR_LIT("uint")) || cf_str_eq(name.text, CF_STR_LIT("usize"))) return VT_USIZE;
     if (cf_str_eq(name.text, CF_STR_LIT("voidptr"))) return VT_POINTER;
     return VT_VOID;
 }
@@ -1709,7 +1707,7 @@ static uint8_t foreign_type(VParser *p) {
         type = builtin_type(expect(p, V_NAME, "a C ABI type"));
     }
     if (type == VT_VOID || !c_abi_type(type))
-        cf_die(at, "V: expected a supported C ABI type (int, bool, f32, f64, usize, &char or voidptr)");
+        cf_die(at, "V: expected a supported C ABI type (int, bool, f32, f64, uint, &char or voidptr)");
     return type;
 }
 
