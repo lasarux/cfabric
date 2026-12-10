@@ -231,6 +231,15 @@ int main(void) {
             sizeof(short) == 2 && sizeof(long) == 4) ? 42 : 1;
 }
 """, 42, ""),
+    ("div_const", """
+int main(void) {
+    int a = 2121;
+    int b = a / 100;   /* 21 */
+    int c = a / 1000;  /* 2  */
+    int d = a % 100;   /* 21 */
+    return b + c + d;  /* 44 */
+}
+""", 44, ""),
     ("big_local", """
 int main(void) {
     char buf[300];

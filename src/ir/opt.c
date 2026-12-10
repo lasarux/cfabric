@@ -4141,7 +4141,7 @@ typedef struct {
  * quotient on ILP32, e.g. 57600 / 100 came out as 1296. */
 static DivMagic64 compute_sdiv_magic(int64_t d, unsigned width) {
     uint64_t ad  = (uint64_t)d;
-    uint64_t t   = width == 32 ? 0x80000000ULL : 0x8000000000000000ULL;
+    uint64_t t   = 1ULL << (width - 1u);
     uint64_t anc = t - 1ULL - (t % ad);
     int      p   = (int)width - 1;
     uint64_t q1  = t / anc;
@@ -4158,7 +4158,10 @@ static DivMagic64 compute_sdiv_magic(int64_t d, unsigned width) {
         delta = ad - r2;
     } while (q1 < delta || (q1 == delta && r1 == 0));
     DivMagic64 res;
-    res.M     = width == 32 ? (int64_t)(int32_t)(q2 + 1ULL) : (int64_t)(q2 + 1ULL);
+    uint64_t m = q2 + 1ULL;
+    if (width == 16)     res.M = (int64_t)(int16_t)m;
+    else if (width == 32) res.M = (int64_t)(int32_t)m;
+    else                 res.M = (int64_t)m;
     res.shift = p - (int)width;
     res.add_n = (res.M < 0);
     return res;
@@ -4350,9 +4353,11 @@ static bool pass_expand_const_div(IPCore *core) {
         }
 
         int64_t d = 0;
+        unsigned mag_width = cf_target_ilp16() ? 16u
+                           : (cf_target_ilp32() ? 32u : 64u);
         if ((n.op == OP_SDIV || n.op == OP_SMOD) &&
             is_int_const(n.in1, &d) && d >= 3 && is_pow2(d) < 0 &&
-            (!cf_target_ilp32() || (int64_t)(int32_t)d == d)) {
+            d <= (int64_t)((1u << (mag_width - 1u)) - 1u)) {
             uint16_t mx = s_caller_map[n.in0];
             int16_t  xslot = (g_cf.nodes[n.in0].op == OP_FFLOP_RD) ? (int16_t)g_cf.nodes[n.in0].imm : -1;
 
@@ -4365,7 +4370,7 @@ static bool pass_expand_const_div(IPCore *core) {
                 }
             }
             if (q_wire == WIRE_NONE) {
-                DivMagic64 mg = compute_sdiv_magic(d, cf_target_ilp32() ? 32u : 64u);
+                DivMagic64 mg = compute_sdiv_magic(d, mag_width);
                 uint16_t w_m = inl_emit(&out_cnt, OP_CONST, FLAG_PURE, 0,
                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(mg.M));
                 uint16_t w_q = inl_emit(&out_cnt, OP_SMULH, FLAG_PURE, 0,
@@ -4378,7 +4383,7 @@ static bool pass_expand_const_div(IPCore *core) {
                                    w_q, WIRE_NONE, WIRE_NONE, 0);
                 }
                 uint16_t w_s = inl_emit(&out_cnt, OP_LSR_IMM, FLAG_PURE | FLAG_NONNEG,
-                                        (uint8_t)(cf_target_ilp32() ? 31u : 63u),
+                                        (uint8_t)(mag_width - 1u),
                                         w_q, WIRE_NONE, WIRE_NONE, 0);
                 q_wire = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, w_q, w_s, WIRE_NONE, 0);
                 if (qc_n < 4) {

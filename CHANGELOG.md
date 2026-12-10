@@ -20,6 +20,16 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Signed division by a constant on 16-bit targets**: the Granlund-Montgomery
+  strength reduction picked the 64-bit magic unless the target was ILP32, so
+  `x / 100` on the 8086 and PDP-11 divided by a 64-bit magic through a 16-bit
+  high-multiply and returned the wrong quotient (e.g. 2121 / 100 == 20). The
+  magic width now follows the target word size (16/32/64), and the divisor is
+  bounded to the target's signed range. Covered by a `div_const` case in
+  `tests/test_8086_emu.py` and `tests/test_pdp11_emu.py`.
+
 ### Added
 
 - **Digital PDP-11 target (`--arch=pdp11`)**
