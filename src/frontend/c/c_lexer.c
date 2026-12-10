@@ -2274,8 +2274,8 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__PTRDIFF_TYPE__", "long long");
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long long");
         DEFINE_MACRO("__INTPTR_TYPE__", "long long");
-    } else if (cf_target_8086()) {
-        /* MS-DOS 16-bit: 16-bit pointers and size_t. */
+    } else if (cf_target_8086() || cf_target_pdp11()) {
+        /* 16-bit targets: 16-bit pointers and size_t. */
         DEFINE_MACRO("__SIZE_TYPE__", "unsigned short");
         DEFINE_MACRO("__PTRDIFF_TYPE__", "short");
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned short");
@@ -2401,6 +2401,23 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__8086__", "1");
         DEFINE_MACRO("__MSDOS__", "1");
         DEFINE_MACRO("__DOS__", "1");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "2");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "2");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "2");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
+    } else if (g_cf.target_arch == ARCH_PDP11) {
+        /* Digital PDP-11: word-addressed 16-bit pointers, ILP16.  `int` stays
+         * the frontend's 32-bit type but arithmetic is carried in 16-bit
+         * registers, exactly as on the 8086. */
+        DEFINE_MACRO("__pdp11__", "1");
+        DEFINE_MACRO("__pdp11", "1");
         DEFINE_MACRO("__SIZEOF_INT__", "4");
         DEFINE_MACRO("__SIZEOF_LONG__", "4");
         DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");

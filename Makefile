@@ -62,6 +62,8 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/m68k_enc.c \
              src/arch/bitstream_8086.c \
              src/arch/i8086_enc.c \
+             src/arch/bitstream_pdp11.c \
+             src/arch/pdp11_enc.c \
              src/arch/bitstream_wasm.c \
              src/arch/object.c \
              src/arch/coff_x64.c \
@@ -79,6 +81,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bm_6502.c \
              src/arch/bm_68k.c \
              src/arch/bm_8086.c \
+             src/arch/bm_pdp11.c \
              src/fpga/verilog.c \
              src/ir/netlist_dump.c \
              src/binopt/arm64_dec.c \

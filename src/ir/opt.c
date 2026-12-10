@@ -2693,7 +2693,8 @@ static bool inline_into_core(uint32_t caller_id) {
                                  (g_cf.target_arch == ARCH_ARM64) ? arm_lim :
                                  (g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K) ? 4u :
                                  (g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502 ||
-                                  g_cf.target_arch == ARCH_I8086) ? 2u : 7u;
+                                  g_cf.target_arch == ARCH_I8086 ||
+                                  g_cf.target_arch == ARCH_PDP11) ? 2u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
                        cal_span > 96 && new_int_slots > 4 &&
