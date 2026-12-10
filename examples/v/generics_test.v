@@ -7,6 +7,18 @@ fn score(label string, points int) Pair[string, int] {
 	return Pair[string, int]{first: label, second: points}
 }
 
+fn identity[T](value T) T {
+	return value
+}
+
+fn (entry &Pair[A, B]) second_value() B {
+	return entry.second
+}
+
+fn (entry Pair[A, B]) replace[C](value C) Pair[A, C] {
+	return Pair[A, C]{first: entry.first, second: identity[C](value)}
+}
+
 fn test_generic_struct_instances() {
 	entry := score('round one', 42)
 	assert entry.first == 'round one'
@@ -15,4 +27,13 @@ fn test_generic_struct_instances() {
 	flags := Pair[bool, i64]{true, i64(9_000_000_000)}
 	assert flags.first
 	assert flags.second == i64(9_000_000_000)
+}
+
+fn test_generic_calls_and_methods() {
+	entry := score(identity[string]('round two'), identity[int](45))
+	assert entry.second_value() == 45
+
+	updated := entry.replace[i64](i64(12_000_000_000))
+	assert updated.first == 'round two'
+	assert updated.second_value() == i64(12_000_000_000)
 }

@@ -119,10 +119,10 @@ typedef struct {
 typedef struct {
     CfStr name;
     VLexer body;
-    uint16_t file;
+    uint16_t file, generic, bindings;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count, mutable_params;
-    bool public, direct_array_access, unsafe_call, inactive;
+    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver;
     VDeprecation deprecated;
 } VFunction;
 
@@ -254,7 +254,7 @@ static CF_VEC(VGlobal) globals;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(VResultType) results;
 static CF_VEC(VPointerType) pointer_types;
-static CF_VEC(uint16_t) callbacks_to_lower;
+static CF_VEC(uint16_t) deferred_functions;
 static uint32_t empty_array_offset;
 static const char *output_path;
 static bool cli_input, cli_object;
@@ -900,7 +900,8 @@ static const VConstant *accessible_constant(VParser *p, int module, VToken name)
 
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver) {
     for (uint32_t i = 0; i < g_cf.core_count; i++)
-        if (functions[i].receiver == receiver && p->program->files[functions[i].file].module == module &&
+        if (!functions[i].generic && functions[i].receiver == receiver &&
+            p->program->files[functions[i].file].module == module &&
             cf_str_eq(name, functions[i].name))
             return (int)i;
     return -1;
@@ -1437,6 +1438,19 @@ static void parse_type_arguments(VParser *p, VTypeBindings *bindings, uint8_t fi
     p->depth--;
 }
 
+static bool type_application_followed_by(VLexer lex, int suffix) {
+    if (lex.token.kind != '[') return false;
+    unsigned depth = 1;
+    v_advance(&lex);
+    while (depth) {
+        if (!lex.token.kind) return false;
+        if (lex.token.kind == '[') depth++;
+        if (lex.token.kind == ']') depth--;
+        v_advance(&lex);
+    }
+    return lex.token.kind == suffix;
+}
+
 static void layout_record(VParser *p, VRecord *record);
 
 static VRecord *specialize_record(VParser *p, int id, VToken name) {
@@ -1596,12 +1610,15 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     return invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
 }
 
+static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types);
+
 static int find_method(VParser *p, VValue receiver, VToken name) {
     uint16_t module;
     if (record_type(receiver.type)) module = record_of(receiver.type)->module;
     else if (alias_type(receiver.type)) module = alias_of(receiver.type)->module;
     else cf_die(name.line, "V: method receiver must be a struct or named type");
     int id = find_function(p, module, name.text, receiver.type);
+    if (id < 0) id = specialize_function(p, module, name, receiver.type, false);
     if (id < 0) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text), type_name(receiver.type));
     if (module != current_module(p) && !functions[id].public)
         cf_die(name.line, "V: method '%.*s' is private", CF_STR_FMT(name.text));
@@ -1678,10 +1695,11 @@ static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
-    VType cast = local ? builtin_type(name) : VT_VOID;
+    VType cast = local ? bound_type(p, name.text) : VT_VOID;
+    if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
                         cast == VT_POINTER || floating(cast);
-    if (!builtin_cast)
+    if (!builtin_cast && !cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (builtin_cast || alias_type(cast)) {
         int64_t literal;
@@ -1708,6 +1726,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
             local = imported == current_module(p);
         }
     }
+    if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("arguments"))) {
         expect(p, ')', "')' after arguments");
         return program_arguments(p);
@@ -1891,6 +1910,16 @@ static VValue operand(VParser *p) {
                 expect(p, '{', "'{' after generic struct type");
                 return record_init(p, record, '}', tok.line);
             }
+            if (type_application_followed_by(p->lex, '(')) {
+                int id = specialize_function(p, current_module(p), tok, VT_VOID, true);
+                int imported = v_find_import(&p->program->files[p->file], tok.text, true);
+                if (id < 0 && imported >= 0)
+                    id = specialize_function(p, (uint16_t)imported, tok, VT_VOID, true);
+                if (id >= 0) {
+                    expect(p, '(', "'(' after generic function type arguments");
+                    return parse_function_args(p, id, NULL);
+                }
+            }
         }
         if (index < 0 && kind(p) == '.') {
             VType named = unqualified_alias(p, tok);
@@ -1920,6 +1949,13 @@ static VValue operand(VParser *p) {
                         VRecord *record = specialize_record(p, generic, member);
                         expect(p, '{', "'{' after generic struct type");
                         return record_init(p, record, '}', member.line);
+                    }
+                    if (type_application_followed_by(p->lex, '(')) {
+                        int id = specialize_function(p, (uint16_t)module, member, VT_VOID, true);
+                        if (id >= 0) {
+                            expect(p, '(', "'(' after generic function type arguments");
+                            return parse_function_args(p, id, NULL);
+                        }
                     }
                 }
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
@@ -2101,13 +2137,20 @@ static VValue prefix(VParser *p) {
         }
         v_advance(&p->lex);
         VToken member = expect(p, V_NAME, "a member name");
+        int method = -1;
+        if (type_application_followed_by(p->lex, '(')) {
+            if (record_type(value.type))
+                method = specialize_function(p, record_of(value.type)->module, member, value.type, true);
+            else if (alias_type(value.type))
+                method = specialize_function(p, alias_of(value.type)->module, member, value.type, true);
+        }
         if (take(p, '(')) {
             if (value.type == VT_ERROR && cf_str_eq(member.text, CF_STR_LIT("msg"))) {
                 expect(p, ')', "')' after err.msg");
                 value.type = VT_STRING;
                 continue;
             }
-            int method = find_method(p, value, member);
+            if (method < 0) method = find_method(p, value, member);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (record_type(value.type)) {
@@ -2902,8 +2945,11 @@ static bool statement(VParser *p) {
         if (take(p, V_FOR)) return emit_for(p, tok.text);
         return false;
     }
+    VLexer after_name = p->lex;
+    if (tok.kind == V_NAME) v_advance(&after_name);
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
-    else if (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.')) (void)expression(p, 1);
+    else if (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' ||
+                                  type_application_followed_by(after_name, '('))) (void)expression(p, 1);
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
 }
@@ -3797,6 +3843,18 @@ typedef struct {
     VDeprecation deprecated;
 } VAttributes;
 
+typedef struct {
+    CfStr name, receiver;
+    VLexer declaration;
+    VTypeParams type_params;
+    VAttributes attrs;
+    uint16_t file, module;
+    uint8_t receiver_params, receiver_slots[V_MAX_PARAMS];
+    bool public;
+} VGenericFunction;
+
+static CF_VEC(VGenericFunction) generic_functions;
+
 static CfStr attribute_string(VParser *p) {
     VToken value = expect(p, V_STRING, "an attribute string");
     return cf_str(value.text.ptr + 1, value.text.len - 2);
@@ -3895,10 +3953,19 @@ static void check_mutable_parameter(VType type, int at) {
         cf_die(at, "V: mutable parameters require a struct with scalar fields");
 }
 
-static void register_function(VParser *p, bool public, VAttributes attrs) {
+static void queue_function(uint16_t id, int at) {
+    uint16_t *data = cf_vec_reserve(deferred_functions.data, &deferred_functions.capacity,
+                                     deferred_functions.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate deferred functions");
+    deferred_functions.data = data;
+    data[deferred_functions.count++] = id;
+}
+
+static uint16_t register_function(VParser *p, bool public, VAttributes attrs, uint16_t generic) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
     VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access,
+                          .bindings = p->bindings, .generic = generic,
                           .unsafe_call = attrs.unsafe_call, .deprecated = attrs.deprecated};
     CfStr names[V_MAX_PARAMS + 1] = {0};
     uint8_t count = 0;
@@ -3906,7 +3973,10 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     if (take(p, '(')) {
         bool mutable = take(p, V_MUT);
         names[1] = expect(p, V_NAME, "a method receiver name").text;
+        function.borrow_receiver = take(p, '&');
         function.receiver = parse_type(p);
+        if (function.borrow_receiver && !record_type(function.receiver))
+            cf_die(line(p), "V: a borrowed receiver must be a struct");
         if (record_type(function.receiver)) {
             if (record_of(function.receiver)->module != module)
                 cf_die(line(p), "V: method receiver must be a local type");
@@ -3925,8 +3995,9 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     if (!operator) name = expect(p, V_NAME, "a function or method name");
     if (name.text.len >= CF_IDENT_SIZE || g_cf.core_count == MAX_CORES)
         cf_die(name.line, "V: function or name limit exceeded");
-    if (find_function(p, module, name.text, function.receiver) >= 0)
+    if (!generic && find_function(p, module, name.text, function.receiver) >= 0)
         cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
+    if (generic && take(p, '[')) type_parameter_names(p);
     expect(p, '(', "'(' in function signature");
     if (kind(p) != ')') {
         do {
@@ -3963,7 +4034,7 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     core->no_inline = attrs.no_inline;
     core->no_profile = attrs.no_profile;
     if (export_name.len) cf_str_terminate(core->name, export_name);
-    else if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
+    else if (module == 0 && !function.receiver && !generic) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
     core->is_static = !is_main && !export_name.len;
     uint8_t hidden = indirect_result(result);
@@ -3983,6 +4054,138 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     function.inactive = attrs.inactive;
     functions[id] = function;
     skip_block(&p->lex);
+    return (uint16_t)id;
+}
+
+static int parameter_index(const VTypeParams *params, CfStr name) {
+    for (uint8_t i = 0; i < params->count; i++)
+        if (cf_str_eq(params->names[i], name)) return i;
+    return -1;
+}
+
+static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
+    take(p, V_MUT);
+    expect(p, V_NAME, "a method receiver name");
+    take(p, '&');
+    generic->receiver = expect(p, V_NAME, "a method receiver type").text;
+    if (take(p, '[')) {
+        unsigned bracket_depth = 1, slot = 0;
+        bool first_token = true;
+        while (bracket_depth && kind(p)) {
+            VToken arg = token(p);
+            if (bracket_depth == 1 && first_token && arg.kind == V_NAME && isupper((unsigned char)arg.text.ptr[0]) &&
+                (peek(p) == ',' || peek(p) == ']') && !builtin_type(arg) &&
+                !find_alias(generic->module, arg.text) && !find_record(generic->module, arg.text) &&
+                find_generic_record(generic->module, arg.text) < 0 &&
+                v_find_import(&p->program->files[p->file], arg.text, true) < 0 &&
+                parameter_index(&generic->type_params, arg.text) < 0) {
+                if (slot >= V_MAX_PARAMS) cf_die(arg.line, "V: too many generic receiver parameters");
+                generic->receiver_slots[generic->type_params.count] = (uint8_t)slot;
+                generic->type_params.names[generic->type_params.count++] = arg.text;
+            }
+            first_token = bracket_depth == 1 && arg.kind == ',';
+            if (first_token) slot++;
+            if (arg.kind == '[') bracket_depth++;
+            if (arg.kind == ']') bracket_depth--;
+            v_advance(&p->lex);
+        }
+        if (bracket_depth) cf_die(line(p), "V: unterminated generic receiver type");
+    }
+    generic->receiver_params = generic->type_params.count;
+    expect(p, ')', "')' after method receiver");
+}
+
+static bool register_generic_function(VParser *p, bool public, VAttributes attrs) {
+    VGenericFunction generic = {.declaration = p->lex, .attrs = attrs, .file = p->file,
+                                .module = current_module(p), .public = public};
+    expect(p, V_FN, "a function declaration");
+    if (take(p, '(')) read_generic_receiver(p, &generic);
+    VToken name = token(p);
+    if (!generic.receiver.len || (!take(p, '+') && !take(p, '-')))
+        name = expect(p, V_NAME, "a function or method name");
+    generic.name = name.text;
+    if (take(p, '[')) {
+        VTypeParams explicit = type_parameter_names(p);
+        for (uint8_t i = 0; i < explicit.count; i++) {
+            CfStr param = explicit.names[i];
+            if (parameter_index(&generic.type_params, param) >= 0) continue;
+            if (generic.type_params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic parameters");
+            generic.type_params.names[generic.type_params.count++] = param;
+        }
+    }
+    if (!generic.type_params.count) {
+        p->lex = generic.declaration;
+        return false;
+    }
+    if (attrs.export_name.len || (!generic.receiver.len &&
+        (cf_str_eq(name.text, CF_STR_LIT("main")) || cf_str_eq(name.text, CF_STR_LIT("init")))))
+        cf_die(name.line, "V: entry points and C exports cannot be generic");
+    if (generic_functions.count == UINT16_MAX) cf_die(name.line, "V: too many generic functions");
+    for (size_t i = 0; i < generic_functions.count; i++) {
+        const VGenericFunction *other = &generic_functions.data[i];
+        if (other->module == generic.module && cf_str_eq(other->name, generic.name) &&
+            cf_str_eq(other->receiver, generic.receiver))
+            cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
+    }
+    VGenericFunction *data = cf_vec_reserve(generic_functions.data, &generic_functions.capacity,
+                                             generic_functions.count + 1, sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot allocate generic functions");
+    generic_functions.data = data;
+    data[generic_functions.count++] = generic;
+    while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
+    if (kind(p) != '{') cf_die(line(p), "V: expected a generic function body");
+    skip_block(&p->lex);
+    return true;
+}
+
+static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types) {
+    CfStr receiver_name = {0};
+    const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
+    if (record) receiver_name = record->generic
+        ? generic_records.data[record->generic - 1].name : cf_str_cstr(record->name);
+    else if (alias_type(receiver)) receiver_name = cf_str_cstr(alias_of(receiver)->name);
+    size_t index = 0;
+    for (; index < generic_functions.count; index++) {
+        const VGenericFunction *candidate = &generic_functions.data[index];
+        if (candidate->module == module && cf_str_eq(candidate->name, name.text) &&
+            cf_str_eq(candidate->receiver, receiver_name)) break;
+    }
+    if (index == generic_functions.count) return -1;
+    const VGenericFunction *generic = &generic_functions.data[index];
+    if (!generic->public && module != current_module(p))
+        cf_die(name.line, "V: generic function '%.*s' is private", CF_STR_FMT(name.text));
+    if (generic->receiver_params && (!record || !record->bindings))
+        cf_die(name.line, "V: generic method requires a specialized receiver");
+    VTypeBindings bindings = {.params = generic->type_params};
+    for (uint8_t i = 0; i < generic->receiver_params; i++)
+        bindings.types[i] = type_bindings.data[record->bindings - 1].types[generic->receiver_slots[i]];
+    if (explicit_types) {
+        parse_type_arguments(p, &bindings, generic->receiver_params);
+    } else if (generic->receiver_params < bindings.params.count) {
+        cf_die(name.line, "V: generic function '%.*s' requires type arguments", CF_STR_FMT(name.text));
+    }
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const VFunction *function = &functions[i];
+        if (function->generic == index + 1 && function->receiver == receiver &&
+            !memcmp(type_bindings.data[function->bindings - 1].types, bindings.types,
+                    bindings.params.count * sizeof(*bindings.types))) return (int)i;
+    }
+    VLexer after = p->lex;
+    uint16_t file = p->file, caller_bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
+    p->bindings = save_type_bindings(&bindings, name.line);
+    p->lex = generic->declaration;
+    p->file = generic->file;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    uint16_t id = register_function(p, generic->public, generic->attrs, (uint16_t)(index + 1));
+    if (functions[id].receiver != receiver)
+        cf_die(name.line, "V: generic receiver does not match the method declaration");
+    p->lex = after;
+    p->file = file;
+    p->bindings = caller_bindings;
+    g_cf.diagnostic_file = path;
+    queue_function(id, name.line);
+    return id;
 }
 
 static CfStr directive_word(CfStr *line, int at) {
@@ -4352,7 +4555,9 @@ static void register_declarations(VParser *p) {
             }
         }
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params, attrs.noinit);
-        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
+        else if (kind(p) == V_FN && !p->declaring_records) {
+            if (!register_generic_function(p, public, attrs)) register_function(p, public, attrs, 0);
+        }
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
@@ -4369,12 +4574,8 @@ static VValue parse_function_literal(VParser *p, int at) {
     VCallback signature = parse_callback_signature(p, names + 1);
     if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
     if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
-    uint16_t *queue = cf_vec_reserve(callbacks_to_lower.data, &callbacks_to_lower.capacity,
-                                     callbacks_to_lower.count + 1, sizeof(*queue));
-    if (!queue) cf_die(at, "V: cannot allocate callback work list");
-    callbacks_to_lower.data = queue;
     uint32_t id = g_cf.core_count++;
-    queue[callbacks_to_lower.count++] = (uint16_t)id;
+    queue_function((uint16_t)id, at);
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
     snprintf(core->name, sizeof(core->name), ".Lcf_v_lambda_%u", id);
@@ -4389,7 +4590,8 @@ static VValue parse_function_literal(VParser *p, int at) {
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     VFunction *function = &functions[id];
     *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
-                            .result = signature.result, .param_count = signature.count};
+                            .result = signature.result, .param_count = signature.count,
+                            .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
     skip_block(&p->lex);
     return function_reference(p, (int)id, (VToken){function->name, V_FN, at});
@@ -4635,6 +4837,7 @@ static void prepare_constant_getters(VParser *p) {
 }
 
 static void lower_constant_getter(VParser *p, const VConstant *value) {
+    p->bindings = 0;
     p->file = value->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (value->expression.token.kind) p->lex = value->expression;
@@ -4778,6 +4981,7 @@ static void lower_function(VParser *p, uint32_t id) {
     VFunction function = functions[id];
     p->lex = function.body;
     p->file = function.file;
+    p->bindings = function.bindings;
     p->result_type = function.result;
     p->direct_array_access = function.direct_array_access;
     g_cf.diagnostic_file = p->program->files[p->file].path;
@@ -4795,7 +4999,7 @@ static void lower_function(VParser *p, uint32_t id) {
         VType base = underlying(type);
         if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
             write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
-        } else if (record_type(type) && !mutable) {
+        } else if (record_type(type) && !mutable && (i || !function.borrow_receiver)) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }
@@ -4935,7 +5139,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     callbacks.count = 0;
     results.count = 0;
     pointer_types.count = 0;
-    callbacks_to_lower.count = 0;
+    deferred_functions.count = 0;
+    generic_functions.count = 0;
     array_count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;
@@ -4978,7 +5183,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
     for (size_t i = 0; i < constants.count; i++)
         if (runtime_constant(&constants.data[i])) lower_constant_getter(&p, &constants.data[i]);
-    for (size_t i = 0; i < callbacks_to_lower.count; i++) lower_function(&p, callbacks_to_lower.data[i]);
+    for (size_t i = 0; i < deferred_functions.count; i++) lower_function(&p, deferred_functions.data[i]);
+    p.bindings = 0;
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     wrap_entry_with_arguments(&p);

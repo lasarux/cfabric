@@ -91,7 +91,9 @@ Mutable parameters and receivers borrow scalar-only structs from callers.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Generic struct declarations acquire a layout when used with concrete type
-arguments, such as `Pair[string, int]`.
+arguments, such as `Pair[string, int]`. Generic functions accept explicit
+type arguments. Methods can use the concrete receiver's type arguments
+and declare additional ones, as shown in `examples/v/generics_test.v`.
 Options structs use `@[params]` and can receive named fields or defaults.
 Function values can reference named functions or noncapturing function
 literals.
