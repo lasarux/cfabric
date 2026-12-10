@@ -897,6 +897,18 @@ def test_array_sort():
         assert failed.returncode and diagnostic in failed.stderr, failed
 
 
+def test_string_search():
+    source = EXAMPLES / "string_search_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "string-search"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+    failed = run(CFABRIC, "--lang=v", "-e", "fn main() { text := 'a'\nprintln(text[..2]) }", check=False)
+    assert failed.returncode and "slice out of range" in failed.stderr, failed
+
+
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
@@ -2301,6 +2313,7 @@ def main():
     test_sum_types()
     test_interpolation()
     test_array_sort()
+    test_string_search()
     test_array_fields()
     test_variadic_functions()
     test_option_pointers()

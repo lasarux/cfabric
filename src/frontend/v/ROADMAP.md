@@ -247,6 +247,10 @@ Conditional function attributes such as `@[if debug ?]` omit disabled
 direct calls and their argument evaluation while preserving type checks.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
+String search returns byte offsets with `index` and `last_index` and also
+supports `contains`, `starts_with`, and `ends_with`. String suffix slices
+reuse the source's terminator. Bounded slices that need a new terminator
+copy into application-owned storage.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Structs, type declarations, and functions also accept `@[markused]`. Normal

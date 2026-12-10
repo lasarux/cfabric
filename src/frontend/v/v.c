@@ -3644,16 +3644,40 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
-static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
-    if (!array_type(array.type)) cf_die(at, "V: slicing requires an array");
-    VValue length = array_length(p, array);
-    VValue end = kind(p) == ']' ? length : expression(p, 1);
+static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
+    VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    if (to_end) return suffix;
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t tail = label(p), done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    branch(p, OP_BRNZ, compare(p, CC_EQ, start, end).wire, done);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, end, length).wire, tail);
+    VValue size = int_op(p, OP_SUB, end, start);
+    size.type = VT_USIZE;
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, size, constant(p, VT_USIZE, 1)), at);
+    VValue args[] = {{.type = VT_POINTER, .wire = buffer.wire}, {.type = VT_POINTER, .wire = suffix.wire}, size};
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    uint16_t terminator = op(p, OP_ADD, buffer.wire, size.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
+    write_slot(p, result, buffer);
+    jump(p, done);
+    mark(p, tail);
+    write_slot(p, result, suffix);
+    mark(p, done);
+    return read_slot(p, VT_STRING, result);
+}
+
+static VValue slice_collection(VParser *p, VValue array, VValue start, int at) {
+    VValue length = collection_length(p, array, at);
+    bool to_end = kind(p) == ']';
+    VValue end = to_end ? length : expression(p, 1);
     require_type(at, VT_INT, end);
     expect(p, ']', "']' after slice bounds");
     uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
     uint16_t ordered = compare(p, CC_LE, start, end).wire;
     uint16_t in_range = compare(p, CC_LE, end, length).wire;
     guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
+    if (underlying(array.type) == VT_STRING) return slice_string(p, array, start, end, length, to_end, at);
     VType element = array_of(array.type).element;
     uint16_t data = offset_elements(p, array_data(p, array), start, element);
     VType type = array_tag(element, 0, at);
@@ -3703,10 +3727,10 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
     if (map_type(collection.type)) return map_index(p, collection, at);
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
-    if (take(p, V_RANGE)) return slice_array(p, collection, constant(p, VT_INT, 0), at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), at);
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
-    if (take(p, V_RANGE)) return slice_array(p, collection, index, at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, index, at);
     expect(p, ']', "']' after index");
     check_index_bounds(p, collection, index, at);
     VValue value = load_element(p, collection, index);
@@ -3738,6 +3762,75 @@ static VValue bytestr(VParser *p, VValue array, int at) {
     address = op(p, OP_ADD, result.wire, length.wire);
     emit(p, OP_MEM_ST, 0, MEM_U8, address, WIRE_NONE, zero.wire, 0);
     return result;
+}
+
+typedef enum {
+    V_STRING_INDEX, V_STRING_LAST_INDEX, V_STRING_CONTAINS, V_STRING_PREFIX, V_STRING_SUFFIX, V_STRING_NO_SEARCH
+} VStringSearch;
+
+static VStringSearch string_search_method(CfStr name) {
+    static const CfStr names[V_STRING_NO_SEARCH] = {
+        [V_STRING_INDEX] = CF_STR_INIT("index"), [V_STRING_LAST_INDEX] = CF_STR_INIT("last_index"),
+        [V_STRING_CONTAINS] = CF_STR_INIT("contains"), [V_STRING_PREFIX] = CF_STR_INIT("starts_with"),
+        [V_STRING_SUFFIX] = CF_STR_INIT("ends_with"),
+    };
+    for (unsigned i = 0; i < V_STRING_NO_SEARCH; i++)
+        if (cf_str_eq(name, names[i])) return (VStringSearch)i;
+    return V_STRING_NO_SEARCH;
+}
+
+static VValue string_matches_bytes(VParser *p, VValue text, VValue needle, VValue count) {
+    text.type = needle.type = VT_C_STRING;
+    count.type = VT_USIZE;
+    VValue args[] = {text, needle, count};
+    VValue order = native_call(p, "strncmp", VT_INT, args, 3, 3);
+    return compare(p, CC_EQ, order, constant(p, VT_INT, 0));
+}
+
+static VValue string_index_option(VParser *p, VValue index, VValue found, int at) {
+    VType type = option_tag(p, VT_INT, at);
+    VValue result = new_record(p, type);
+    store_field(p, result, &sum_tag_field, found);
+    store_field(p, result, &record_of(type)->fields[0], index);
+    return result;
+}
+
+static VValue search_string(VParser *p, VValue text, VStringSearch method, int at) {
+    VValue needle = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ')', "')' after search argument");
+    if (method == V_STRING_INDEX || method == V_STRING_CONTAINS) {
+        text.type = needle.type = VT_C_STRING;
+        VValue args[] = {text, needle};
+        VValue match = native_call(p, "strstr", VT_C_STRING, args, 2, 2);
+        match.type = VT_POINTER;
+        VValue found = compare(p, CC_NE, match, constant(p, VT_POINTER, 0));
+        if (method == V_STRING_CONTAINS) return found;
+        VValue index = normalize_register(p, (VValue){.type = VT_INT, .wire = op(p, OP_SUB, match.wire, text.wire)});
+        return string_index_option(p, index, found, at);
+    }
+    VValue needle_size = collection_length(p, needle, at);
+    if (method == V_STRING_PREFIX) return string_matches_bytes(p, text, needle, needle_size);
+    VValue zero = constant(p, VT_INT, 0);
+    VValue start = int_op(p, OP_SUB, collection_length(p, text, at), needle_size);
+    uint16_t position = typed_slot(p, VT_INT), matched = typed_slot(p, VT_BOOL);
+    write_slot(p, position, start);
+    write_slot(p, matched, constant(p, VT_BOOL, 0));
+    uint32_t search = label(p), done = label(p);
+    mark(p, search);
+    VValue index = read_slot(p, VT_INT, position);
+    branch(p, OP_BRNZ, compare(p, CC_LT, index, zero).wire, done);
+    VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, index.wire)};
+    VValue equal = string_matches_bytes(p, suffix, needle, needle_size);
+    write_slot(p, matched, equal);
+    if (method == V_STRING_LAST_INDEX) {
+        branch(p, OP_BRNZ, equal.wire, done);
+        write_slot(p, position, int_op(p, OP_SUB, index, constant(p, VT_INT, 1)));
+        jump(p, search);
+    }
+    mark(p, done);
+    VValue found = read_slot(p, VT_BOOL, matched);
+    if (method == V_STRING_SUFFIX) return found;
+    return string_index_option(p, read_slot(p, VT_INT, position), found, at);
 }
 
 static VValue variable_address(VParser *p, int at) {
@@ -3935,6 +4028,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (interface_type(value.type)) {
                 value = parse_interface_method(p, value, member);
                 continue;
+            }
+            if (method < 0 && underlying(value.type) == VT_STRING) {
+                VStringSearch search = string_search_method(member.text);
+                if (search != V_STRING_NO_SEARCH) {
+                    value = search_string(p, value, search, member.line);
+                    continue;
+                }
             }
             if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("sort"))) {
                 method = find_method(p, value, member, false);
