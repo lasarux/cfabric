@@ -22,6 +22,14 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Universal static linker (`--linker=cfabric`)** (`src/link/`). CFabric can
+  now link ELF32/ELF64 objects and `ar` archives itself instead of invoking the
+  system linker, with one target-independent core and per-target relocation
+  appliers (IA-32, AArch64, RISC-V 64). It writes static ELF executables, so it
+  replaces `ld` for Multiboot kernels and bare-metal images and works when
+  cross-linking. `--linker=system` (the default) keeps the old behaviour.
+  Covered by `tests/test_linker.py`; see [`docs/linker.md`](docs/linker.md).
+
 - **x86-64 `long double` (x87 80-bit)**
   (`src/ir/cfabric_ir.h`, `src/frontend/c/c_synth.c`,
   `src/arch/bitstream_x64.c`). On x86-64 SysV, `long double` is now the

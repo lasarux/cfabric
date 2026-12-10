@@ -18,6 +18,7 @@
 #include "frontend/vala/cli.h"
 #endif
 #include "pkgconfig/pkgconfig.h"
+#include "link.h"
 #include "util.h"
 
 static CfLanguage g_language = CF_LANG_AUTO;
@@ -1284,6 +1285,7 @@ int main(int argc, char **argv) {
     bool  compile_only = false;
     bool  checked_no_opt = false;
     bool link_mode = false;
+    bool cf_linker = false;   /* --linker=cfabric: link native inputs in-process */
     if (needs_native_link(argc, argv, &compile_only, &link_mode)) {
         native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
         if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
@@ -1366,6 +1368,8 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
+        if (strcmp(a, "--linker=cfabric") == 0) { cf_linker = true;  continue; }
+        if (strcmp(a, "--linker=system")  == 0) { cf_linker = false; continue; }
         if (strcmp(a, "--jobs") == 0) {
             if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");
             link_jobs = atoi(argv[++i]);
@@ -1723,7 +1727,7 @@ int main(int argc, char **argv) {
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
     /* IA-32 is available as a bare-metal Multiboot image or (-c) as an
      * ELF32 relocatable object; there is no in-process IA-32 JIT. */
-    if (g_cf.target_arch == ARCH_X86 &&
+    if (g_cf.target_arch == ARCH_X86 && !cf_linker &&
         !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
         cf_die(0, "IA-32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
     if (g_cf.target_arch == ARCH_Z80) {
@@ -1821,6 +1825,11 @@ int main(int argc, char **argv) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
             cf_die(0, "native linking cannot be combined with another output mode");
+        if (cf_linker) {
+            int rc = cf_link_objects_cli(native_inputs, native_count, out_path ? out_path : "a.out");
+            free(native_inputs);
+            return rc;
+        }
 #ifdef CF_HOSTED_POSIX
         if (!native_link_target()) cf_die(0, "native linking requires the host architecture and object format");
         /* A shared library's C sources must be compiled position-independent,

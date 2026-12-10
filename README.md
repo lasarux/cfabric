@@ -397,6 +397,18 @@ can parse independent function bodies and generate machine code in parallel.
 Tokenization can start while preprocessing is still running.
 Set `CF_OBJECT_JOBS=1` for serial compilation or choose a limit from 2 to 8.
 
+CFabric can also link objects itself instead of invoking the system linker:
+`--linker=cfabric` reads ELF32/ELF64 objects and `ar` archives and writes a
+static executable (IA-32, AArch64 and RISC-V 64 today). This is what lets a
+cross build produce a kernel without a target `ld`:
+
+```sh
+./cfabric --linker=cfabric --arch=i686 -o kernel.elf entry.o kernel.o libgcc.a
+```
+
+See [`docs/linker.md`](docs/linker.md) for the supported relocations and the
+roadmap (shared objects, GOT/PLT and TLS still use the system linker).
+
 CFabric assembles `asm`, `__asm`, and `__asm__` templates in-process. ARM64
 supports 64-bit register templates with named or numbered operands and the
 `r`, `=r`, and `=&r` constraints. The register instructions include

@@ -6,7 +6,7 @@ UNAME_M := $(shell uname -m)
 
 CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
-CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Isrc/link -Iinclude -MMD -MP
 
 FRONTENDS ?= c fab vala ts tforth
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
@@ -39,6 +39,7 @@ ifneq ($(CHECKED_C),1)
 endif
 
 CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
+             src/link/link_core.c src/link/link_elf.c src/link/link_image.c src/link/link_targets.c \
              src/ir/builder.c src/ir/codegen.c src/ir/function_gc.c src/ir/types.c \
              $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
