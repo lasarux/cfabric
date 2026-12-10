@@ -4050,6 +4050,16 @@ static void set_static_constant(VConstant *entry, VStaticValue value) {
     entry->array_count = value.count;
 }
 
+static bool c_constant_reference(VLexer lex) {
+    if (lex.token.kind != V_NAME || !cf_str_eq(lex.token.text, CF_STR_LIT("C"))) return false;
+    v_advance(&lex);
+    if (lex.token.kind != '.') return false;
+    v_advance(&lex);
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    return lex.token.kind != '(';
+}
+
 static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
     if (cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.')) {
@@ -4060,8 +4070,7 @@ static void register_constant(VParser *p, bool public, bool markused) {
     uint16_t module = current_module(p);
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};
     VLexer expression = p->lex;
-    if (kind(p) == V_NAME &&
-        !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
+    if (kind(p) == V_NAME && !c_constant_reference(p->lex) &&
         !cf_str_eq(token(p).text, CF_STR_LIT("sizeof")) &&
         !constant_cast_type(token(p))) {
         VToken target = expect(p, V_NAME, "a constant initializer");
@@ -5231,8 +5240,8 @@ static void register_declarations(VParser *p) {
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         /* Struct declarations already participate in layout without a reachability check. */
-        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT)
-            cf_die(line(p), "V: markused is currently supported on constants and structs");
+        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && !foreign)
+            cf_die(line(p), "V: markused requires a constant, struct, or C declaration");
         if (attrs.c_extern && !foreign)
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if (attrs.noreturn && kind(p) != V_FN)
@@ -5437,7 +5446,9 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
     const VFile *scope = &p->program->files[p->file];
     g_cf.diagnostic_file = scope->path;
     VToken name = expect(p, V_NAME, "a constant initializer");
-    int module = kind(p) == '.' ? v_find_import(scope, name.text, false) : -1;
+    int module = -1;
+    if (kind(p) == '.')
+        module = cf_str_eq(name.text, CF_STR_LIT("C")) ? V_C_NAMESPACE : v_find_import(scope, name.text, false);
     if (module >= 0) {
         expect(p, '.', "'.' in qualified initializer");
         name = expect(p, V_NAME, "a qualified initializer name");
@@ -5447,14 +5458,24 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
 
     VType type;
     if (take(p, '(')) {
-        int id = find_function(p, (uint16_t)module, name.text, VT_VOID);
-        if (id < 0 && module == current_module(p)) {
-            int imported = v_find_import(scope, name.text, true);
-            if (imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+        if (module == V_C_NAMESPACE) {
+            type = c_alias_type(p, name);
+            if (!type) {
+                const VForeign *function = find_foreign(name.text);
+                if (!function || function->constant)
+                    cf_die(name.line, "V: undeclared C function '%.*s'", CF_STR_FMT(name.text));
+                type = function->result;
+            }
+        } else {
+            int id = find_function(p, (uint16_t)module, name.text, VT_VOID);
+            if (id < 0 && module == current_module(p)) {
+                int imported = v_find_import(scope, name.text, true);
+                if (imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+            }
+            if (id < 0 || id == g_cf.main_core_id)
+                cf_die(name.line, "V: unknown constant initializer function '%.*s'", CF_STR_FMT(name.text));
+            type = functions[id].result;
         }
-        if (id < 0 || id == g_cf.main_core_id)
-            cf_die(name.line, "V: unknown constant initializer function '%.*s'", CF_STR_FMT(name.text));
-        type = functions[id].result;
         skip_constant_args(p);
         if (take(p, V_OR_BLOCK)) {
             if (!result_type(type)) cf_die(name.line, "V: or requires a result value");

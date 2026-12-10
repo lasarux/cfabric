@@ -145,7 +145,7 @@ and constants imported from another module.
 fixed arrays of those types. CFabric currently lowers `int` to 32 bits.
 Explicit floating-point to integer casts truncate toward zero. At compile
 time, CFabric diagnoses values that exceed the destination integer range.
-In applications and tests, constant initializers can call functions, use a
+In applications and tests, constant initializers can call V and C functions, use a
 result fallback, construct scalar-only structs, and read their fields.
 Runtime constant initializers run once before module initialization.
 
@@ -262,9 +262,10 @@ It evaluates `sizeof(int)` in the `int_size` initializer in
 casts to `u64` in `vlib/strconv/tables.v` and infers `u8` for the elements
 of the constant tables in `vlib/math/bits/bits.v`. The lexer scans multiline
 interpolation in `vlib/time/parse.c.v`, and the frontend accepts the C type
-alias `type C.time_t = i64` in `vlib/time/time.c.v`. The next diagnostic is
-the C call `C.mach_absolute_time()` in a constant initializer in
-`vlib/time/time_darwin.c.v`.
+alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
+`C.mach_absolute_time()` in a constant initializer in
+`vlib/time/time_darwin.c.v`. The next diagnostic is the unsupported
+`&ZoneinfoLoaderNode` global pointer type in `vlib/time/zoneinfo.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -1253,6 +1253,8 @@ $if windows {
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
     fn C.header_wide(C.ptrdiff_t) C.ptrdiff_t
+    @[markused]
+    fn C.header_ticks() u64
     pub const C.HEADER_DELTA i16
     pub const C.HEADER_OFFSET C.ptrdiff_t
 }
@@ -1276,6 +1278,7 @@ fn wide_probe(value i64) i64 {
 enum { HEADER_DELTA = 7 };
 static inline int16_t header_delta(int16_t input) { return input - HEADER_DELTA; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
+static inline uint64_t header_ticks(void) { static uint64_t ticks; return ++ticks; }
 """)
         (root / "pointer delta.h").write_text(
             "#include <stddef.h>\n"
@@ -1298,7 +1301,11 @@ fn macro_probe(value int) int {
         main.write_text("""
 module main
 
+const initial_tick = C.header_ticks()
+
 fn main() {
+    assert C.header_ticks() == u64(2) && initial_tick == u64(1)
+    assert C.header_ticks() == u64(3) && initial_tick == u64(1)
     assert poll_probe(i16(-11)) == -18
     assert mode_probe(u16(511)) == 33279
     assert mode_probe(u16(u32(0x10200))) == 33280
