@@ -1977,22 +1977,6 @@ static VValue address_string_local(VParser *p, uint16_t index, int at) {
     return read_slot(p, type, index);
 }
 
-static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at) {
-    left.type = right.type = VT_STRING;
-    VValue first = native_call(p, "strlen", VT_USIZE, &left, 1, 1);
-    VValue second = native_call(p, "strlen", VT_USIZE, &right, 1, 1);
-    second = int_op(p, OP_ADD, second, constant(p, VT_USIZE, 1));
-    VValue value = allocate_string(p, int_op(p, OP_ADD, first, second), at);
-    left.type = right.type = VT_POINTER;
-    VValue target = {.type = VT_POINTER, .wire = value.wire};
-    VValue left_args[] = {target, left, first};
-    native_call(p, "memcpy", VT_POINTER, left_args, 3, 3);
-    target.wire = op(p, OP_ADD, target.wire, first.wire);
-    VValue right_args[] = {target, right, second};
-    native_call(p, "memcpy", VT_POINTER, right_args, 3, 3);
-    return value;
-}
-
 static void release_allocations(VParser *p, VValue head) {
     uint16_t current = typed_slot(p, VT_POINTER);
     write_slot(p, current, load_field(p, head, &allocation_link));
@@ -5507,6 +5491,11 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
 
 static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
     if (byte_pointer(before.type)) return offset_byte_pointer(p, before, value, arithmetic, at);
+    if (arithmetic == OP_ADD && underlying(before.type) == VT_STRING && underlying(value.type) == VT_STRING) {
+        VValue result = concatenate_strings(p, before, value, at);
+        result.type = before.type;
+        return result;
+    }
     value = coerce(p, before.type, value, at, false);
     if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 &&
         value.type != VT_USIZE && value.type != array_flags_type)
@@ -5862,7 +5851,7 @@ static void assignment(VParser *p, VAssignment context) {
             cf_die(oper.line, "V: cannot replace borrowed array storage");
         if (arithmetic) {
             if (map) cf_die(oper.line, "V: a map assignment requires '='");
-            VValue before = field ? load_field(p, base, field) : local_value(p, index);
+            VValue before = field && (!local || has_path) ? load_field(p, base, field) : local_value(p, index);
             value = updated_value(p, before, value, arithmetic, oper.line);
         } else {
             value = coerce(p, target, value, oper.line, false);

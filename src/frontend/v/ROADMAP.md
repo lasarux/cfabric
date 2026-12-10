@@ -81,6 +81,8 @@ place, and later assignments to the binding remain visible through the reference
 Multiline strings can interpolate scalar values with `${expression}`.
 Interpolated enums use their member names or a custom `str()` method.
 An enum value without a declared member is formatted as a decimal integer.
+`+` and `+=` concatenate strings into one allocation and preserve embedded
+NUL bytes when the operand lengths are tracked.
 `bytestr()` copies byte arrays into string storage. The application or test
 owns these runtime strings until its entry point returns, so ordinary
 functions can return them without a garbage collector.

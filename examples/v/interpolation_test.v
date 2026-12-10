@@ -23,6 +23,25 @@ fn test_multiline_interpolated_error() {
 	assert [u8(86), 33].bytestr() == 'V!'
 }
 
+fn test_string_append() {
+	text := 'zero one'
+	mut context := '...'
+	context += text[..5]
+	context += '${text[5..]}'
+	context += '!'
+	assert context == '...zero one!' && context.len == 12
+
+	mut bytes := [u8(97), 0, 98, 0]!
+	part := unsafe { tos(&bytes[0], 3) }
+	mut joined := part
+	joined += part
+	assert joined.len == 6
+	assert joined[1] == 0 && joined[2] == 98 && joined[4] == 0 && joined[5] == 98
+	assert unsafe { joined.str[6] } == 0
+	combined := '!' + joined
+	assert combined.len == 7 && combined[5] == 0 && combined[6] == 98
+}
+
 enum TokenKind as int {
 	whitespace
 	keyword = 7

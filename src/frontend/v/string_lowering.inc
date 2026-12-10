@@ -27,6 +27,19 @@ static VValue copy_string(VParser *p, VValue text, VValue length, int at) {
     return buffer;
 }
 
+static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at) {
+    VValue left_size = collection_length(p, left, at), right_size = collection_length(p, right, at);
+    left_size.type = right_size.type = VT_USIZE;
+    VValue length = int_op(p, OP_ADD, left_size, right_size);
+    guard_or_panic(p, compare(p, CC_LE, length, constant(p, VT_USIZE, INT32_MAX)).wire, "V string is too long");
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, length, constant(p, VT_USIZE, 1)), at);
+    VValue tail = copy_string_part(p, buffer, left, left_size);
+    VValue terminator = copy_string_part(p, tail, right, right_size);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
+    buffer.string_size = length.wire + 1;
+    return buffer;
+}
+
 static VValue clone_string(VParser *p, VValue text, int at) {
     expect(p, ')', "')' after clone");
     VValue length = collection_length(p, text, at);
