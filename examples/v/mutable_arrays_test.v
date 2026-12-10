@@ -354,6 +354,27 @@ fn test_array_offsets_are_byte_offsets() {
 	assert original[2] == 13 && original[3] == 14
 }
 
+fn first_byte(pointer &u8) u8 {
+	return unsafe { pointer[0] }
+}
+
+fn read_byte_field(pointer &ByteReader) u8 {
+	return pointer.value
+}
+
+fn has_char_pointer(pointer &char) bool {
+	return voidptr(pointer) != unsafe { nil }
+}
+
+fn test_voidptr_arguments() {
+	bytes := [u8(11), 12]
+	assert first_byte(bytes.data) == 11
+	reader := ByteReader{value: 42}
+	address := unsafe { voidptr(&reader) }
+	assert read_byte_field(address) == 42
+	assert has_char_pointer(voidptr(c'ok'))
+}
+
 fn test_mutable_array_parameters() {
 	mut bytes := [u8(1), 2, 3]
 	view := unsafe { bytes[1..] }

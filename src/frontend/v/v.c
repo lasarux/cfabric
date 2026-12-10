@@ -933,6 +933,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     } else if ((type == VT_POINTER && c_pointer(value.type)) ||
+               ((pointer_type(type) || underlying(type) == VT_C_STRING) && underlying(value.type) == VT_POINTER) ||
                (c_pointer(type) && value.type == VT_NIL)) {
         value.type = type;
         return value;

@@ -1031,6 +1031,12 @@ fn main() {
         check=False,
     )
     assert failed.returncode and "UTF-8 output buffer is too small" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn read(bytes &u8) {}\nfn main() { text := 'a'\nread(&text) }",
+        check=False,
+    )
+    assert failed.returncode and "expected &u8, got &string" in failed.stderr, failed
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
     mut bytes := []u8{cap: 8}

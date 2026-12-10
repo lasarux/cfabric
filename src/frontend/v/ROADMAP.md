@@ -327,7 +327,8 @@ such a constant produces an owned copy in the current function scope.
 `C.name(...)` and pass C objects, archives, or shared libraries to the
 normal native linker. The accepted C ABI types include `int` or `i32`,
 `bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), `C.ptrdiff_t`, and pointers
-such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
+such as `&char`, `&u16`, `&C.dirent`, and `voidptr`. A `voidptr` value
+can be assigned or passed to a typed pointer.
 Variadic C calls apply the default C argument promotions.
 Declarations such as `type C.time_t = i64` supply the scalar representation
 of a C typedef. That representation is used in native signatures and casts.
