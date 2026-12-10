@@ -27,6 +27,27 @@ fn test_string_search() {
 	assert !'a'.starts_with('aa') && !'a'.ends_with('aa')
 }
 
+fn test_string_index_after() {
+	text := 'α::β::γ'
+	assert (text.index_after('::', -10) or { -1 }) == 2
+	assert (text.index_after('::', 3) or { -1 }) == 6
+	assert (text.index_after('::γ', 6) or { -1 }) == 6
+	assert (text.index_after('::γ', 7) or { -1 }) == -1
+	assert text.index_after_('γ', 6) == 8
+	assert text.index_after_('', 3) == 3
+	assert text.index_after_('', text.len) == -1
+	assert ''.index_after_('', 0) == -1
+	assert 'aaaba'.index_after_('aba', 0) == 2
+
+	mut bytes := [u8(97), 0, 98, 97, 0]!
+	mut zeros := [u8(0), 0]!
+	buffer := unsafe { tos(&bytes[0], 4) }
+	needle := unsafe { tos(&zeros[0], 1) }
+	assert buffer.index_after_(needle, 0) == 1
+	assert buffer.index_after_('b', 0) == 2
+	assert buffer.index_after_('a', 1) == 3
+}
+
 fn test_string_byte_search() {
 	text := 'éaéza'
 	assert text.index_u8(`a`) == 2 && text.last_index_u8(`a`) == 6

@@ -282,7 +282,9 @@ direct calls and their argument evaluation while preserving type checks.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 String search returns byte offsets with `index` and `last_index` and also
-supports `contains`, `starts_with`, and `ends_with`. String suffix slices
+supports `contains`, `starts_with`, and `ends_with`. `index_after` and
+`index_after_` search from a supplied byte offset and return an option
+or `-1` for no match, respectively. String suffix slices
 reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
 Clamped array and string slices use `#[start..end]`. Negative bounds count
