@@ -693,12 +693,18 @@ static bool control_is_tail(VLexer lex) {
     return lex.token.kind == '}';
 }
 
+static bool is_exit_call(const VParser *p) {
+    CfStr name = token(p).text;
+    return kind(p) == V_NAME && (cf_str_eq(name, CF_STR_LIT("panic")) || cf_str_eq(name, CF_STR_LIT("exit"))) &&
+           peek(p) == '(';
+}
+
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
-    case V_NAME: return peek(p) != ':' && !assignment_start(p);
+    case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p);
     default: return true;
     }
 }
@@ -1039,6 +1045,34 @@ static VLabel *goto_label(VParser *p, VToken name) {
     return entry;
 }
 
+static void write_stderr(VParser *p, VValue text) {
+    bool windows = cf_target_windows();
+    VValue size = native_call(p, "strlen", TY_U64, &text, 1, 1);
+    if (windows) size.type = TY_U32;
+    VValue args[] = {constant(p, VT_INT, 2), text, size};
+    native_call(p, windows ? "_write" : "write", windows ? VT_INT : TY_I64, args, 3, 3);
+}
+
+static void failure_exit(VParser *p, const char *prefix, VValue detail) {
+    if (*prefix) write_stderr(p, string_constant(p, prefix));
+    write_stderr(p, detail);
+    write_stderr(p, string_constant(p, "\n"));
+    VValue failed = constant(p, VT_INT, 1);
+    native_call(p, "exit", VT_VOID, &failed, 1, 1);
+}
+
+static void exit_statement(VParser *p) {
+    VToken callee = expect(p, V_NAME, "a terminating call");
+    bool panic = cf_str_eq(callee.text, CF_STR_LIT("panic"));
+    expect(p, '(', "'('");
+    VValue value = expression(p, 1);
+    require_type(callee.line, panic ? VT_STRING : VT_INT, value);
+    expect(p, ')', "')'");
+    if (panic) failure_exit(p, "V panic: ", value);
+    else native_call(p, "exit", VT_VOID, &value, 1, 1);
+    emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+}
+
 static void assert_statement(VParser *p, int at) {
     VValue test = condition(p);
     VToken message = {0};
@@ -1048,9 +1082,7 @@ static void assert_statement(VParser *p, int at) {
     char text[64];
     snprintf(text, sizeof(text), "V: assertion failed at line %d", at);
     VValue detail = message.kind ? literal(p, v_store_string(message)) : string_constant(p, text);
-    native_call(p, "puts", VT_INT, &detail, 1, 1);
-    VValue failed = constant(p, VT_INT, 1);
-    native_call(p, "exit", VT_VOID, &failed, 1, 1);
+    failure_exit(p, "", detail);
     mark(p, ok);
 }
 
@@ -1090,6 +1122,10 @@ static bool statement(VParser *p) {
     if (take(p, V_ASSERT)) {
         assert_statement(p, tok.line);
         return false;
+    }
+    if (is_exit_call(p)) {
+        exit_statement(p);
+        return true;
     }
     if (tok.kind == V_NAME && peek(p) == ':') {
         if (p->in_defer) cf_die(tok.line, "V: labels in defer are unsupported");

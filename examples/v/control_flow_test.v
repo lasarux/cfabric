@@ -54,6 +54,15 @@ fn test_if_and_match() {
 	assert !change
 	assert classify(12) == 'number'
 	assert classify(-12) == 'negative'
+	assert checked_nonnegative(42) == 42
+}
+
+fn checked_nonnegative(value int) int {
+	return if value < 0 {
+		panic('expected a nonnegative value')
+	} else {
+		value
+	}
 }
 
 fn classify(value int) string {

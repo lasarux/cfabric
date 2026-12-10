@@ -104,7 +104,16 @@ fn main() {
         invalid.write_text("fn main() {\n    assert 1 == 2, 'assertion sentinel'\n}\n")
         failed = run(CFABRIC, invalid, check=False)
         assert failed.returncode == 1
-        assert failed.stdout == "assertion sentinel\n"
+        assert failed.stderr == "assertion sentinel\n"
+
+        invalid.write_text("fn main() {\n    defer { println('cleanup') }\n    panic('panic sentinel')\n}\n")
+        failed = run(CFABRIC, invalid, check=False)
+        assert failed.returncode == 1
+        assert failed.stderr == "V panic: panic sentinel\n"
+        assert failed.stdout == ""
+
+        invalid.write_text("fn main() {\n    exit(7)\n}\n")
+        assert run(CFABRIC, invalid, check=False).returncode == 7
 
     print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
 
