@@ -431,8 +431,13 @@ borrows its backing and is valid only while that backing is live.
 Unsafe `string.free()` releases registered string buffers and empties the
 receiver's binding when it has storage. Literal and borrowed buffers remain
 with their original owners. Aliases of a released string must no longer be
-used. Explicit array release, ownership moves, and general autofree still
-need lifetime tracking that preserves outstanding views.
+used.
+
+Unsafe array `free()` empties a mutable dynamic header, including through a
+typed reference. Slices and arrays marked `.nofree` keep their headers.
+Backing storage is reclaimed by its allocation owner when the scope exits.
+Immediate array reclamation needs a way to prove that no live aliases remain.
+Ownership moves and general autofree also remain open.
 
 ### Standard-library overrides
 

@@ -49,7 +49,7 @@ enum {
     V_ARRAY_OFFSET = 24, V_ARRAY_DESCRIPTOR_SIZE = 32,
     V_ARRAY_FIELD_OWNER = V_ARRAY_DESCRIPTOR_SIZE, V_ARRAY_FIELD_WRITER = 40,
     V_ARRAY_SLICE_MARKER = 48, V_ARRAY_HAS_SLICES = 56, V_ARRAY_HEADER = 64,
-    V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2,
+    V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_NOFREE = 1 << 3,
     V_ARRAY_MANAGED = 1 << 4, V_ARRAY_NOSCAN_DATA = 1 << 5, V_ARRAY_IS_SLICE = 1 << 6,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
     V_STRING_MEMBER = UINT16_MAX,
@@ -5020,6 +5020,18 @@ static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
 static VValue ensure_array_capacity(VParser *p, VValue array, int at);
 
+static VValue array_method_binding(VParser *p, VValue array, const char *method, int at) {
+    VType target = array_pointer_target(array.type);
+    if (target) {
+        array.type = target;
+        guard_or_panic(p, array.wire, "nil array reference");
+    }
+    if (array_of(array.type).length || (!target && (!array.writable || !array.array_binding)))
+        cf_die(at, "V: %s requires a mutable dynamic array or a reference to one", method);
+    if (!target) array.wire = array.array_binding - 1;
+    return array;
+}
+
 static void branch_if_array_unshared(VParser *p, VValue array, VValue flags, uint32_t unshared) {
     uint32_t shared = label(p);
     uint16_t is_slice = op(p, OP_AND, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
@@ -5051,6 +5063,21 @@ static VValue clear_array(VParser *p, VValue array, int at) {
     detach_empty_array(p, array, flags);
     mark(p, finish);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, constant(p, VT_INT, 0));
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
+static VValue free_array(VParser *p, VValue array, int at) {
+    if (!p->unsafe) cf_die(at, "V: array.free requires unsafe");
+    expect(p, ')', "')' after free");
+    array = array_method_binding(p, array, "free", at);
+    VValue flags = array_flags(p, array);
+    VValue retained = constant(p, array_flags_type, V_ARRAY_IS_SLICE | V_ARRAY_NOFREE);
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, op(p, OP_AND, flags.wire, retained.wire), done);
+    branch(p, OP_BRZ, array_data(p, array), done);
+    /* A header may have aliases. The allocation owner still releases its backing. */
+    detach_empty_array(p, array, flags);
+    mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
@@ -5195,11 +5222,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
+            bool ensure = cf_str_eq(member.text, CF_STR_LIT("ensure_cap"));
             if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
-                cf_str_eq(member.text, CF_STR_LIT("ensure_cap"))) {
+                (ensure || cf_str_eq(member.text, CF_STR_LIT("free")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = ensure_array_capacity(p, value, member.line);
+                    value = ensure ? ensure_array_capacity(p, value, member.line) : free_array(p, value, member.line);
                     continue;
                 }
             }
@@ -5881,19 +5909,10 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
 }
 
 static VValue ensure_array_capacity(VParser *p, VValue array, int at) {
-    VType target = array_pointer_target(array.type);
-    if (target) {
-        array.type = target;
-        array.array_binding = array.wire + 1;
-        array.writable = true;
-    }
-    if (!array.writable || !array.array_binding || array_of(array.type).length)
-        cf_die(at, "V: ensure_cap requires a mutable dynamic array or a reference to one");
     VValue required = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
     expect(p, ')', "')' after ensure_cap");
 
-    array.wire = array.array_binding - 1;
-    if (target) guard_or_panic(p, array.wire, "nil array reference");
+    array = array_method_binding(p, array, "ensure_cap", at);
     VValue capacity = array_capacity(p, array);
     uint32_t done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_LE, required, capacity).wire, done);
@@ -8692,7 +8711,7 @@ static void register_builtin_enums(VParser *p) {
         {CF_STR_INIT("noslices"), V_ARRAY_NOSLICES},
         {CF_STR_INIT("noshrink"), 1u << 1},
         {CF_STR_INIT("nogrow"), V_ARRAY_NOGROW},
-        {CF_STR_INIT("nofree"), 1u << 3},
+        {CF_STR_INIT("nofree"), V_ARRAY_NOFREE},
         {CF_STR_INIT("managed"), V_ARRAY_MANAGED},
         {CF_STR_INIT("noscan_data"), V_ARRAY_NOSCAN_DATA},
         {CF_STR_INIT("is_slice"), V_ARRAY_IS_SLICE},

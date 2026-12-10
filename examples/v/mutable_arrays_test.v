@@ -160,6 +160,29 @@ fn test_array_ensure_cap() {
 	assert empty.len == 1 && empty[0] == 4 && empty.cap == 2
 }
 
+@[unsafe]
+fn (mut bytes Bytes) release_bytes() {
+	if bytes.data != 0 {
+		pointer := unsafe { &[]u8(bytes) }
+		unsafe { pointer.free() }
+	}
+}
+
+fn test_array_free() {
+	mut bytes := Bytes([]u8{len: 1, cap: 8, init: 42})
+	bytes.flags.set(.nofree)
+	unsafe { bytes.release_bytes() }
+	assert bytes.len == 1 && bytes.cap == 8 && bytes[0] == 42
+	bytes.flags.clear(.nofree)
+	unsafe { bytes.release_bytes() }
+	assert bytes.data == 0 && bytes.len == 0 && bytes.cap == 0 && bytes.offset == 0
+
+	mut base := [u8(1), 2, 3]
+	mut view := unsafe { base[1..] }
+	unsafe { view.free() }
+	assert view.len == 2 && view[0] == 2 && base[1] == 2
+}
+
 fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }

@@ -1015,6 +1015,7 @@ fn main() {
         ("fn main() { mut values := [1]\nvalues.trim(-1) }", "negative array trim length"),
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),
         ("fn main() { mut values := [1]\nvalues.flags.set(.nogrow)\nvalues.ensure_cap(8) }", "array cannot grow"),
+        ("fn main() { mut values := [1]\nvalues.free() }", "array.free requires unsafe"),
         ("fn main() { mut values := []int{}\nvalues.flags.set(.nogrow)\nvalues << 1 }", "array cannot grow"),
         ("fn main() { values := [1]\nvalues.flags.clear(.noslices) }", "changing array flags requires a mutable array"),
     ):
@@ -1091,6 +1092,17 @@ fn main() {
         bytes.push_many(ptr + 1, 3)
     }
     assert bytes == [u8(1), 2, 2, 3, 4]
+}
+""")
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    mut bytes := []u8{cap: 8}
+    bytes << u8(1)
+    view := unsafe { bytes[..] }
+    unsafe { bytes.free() }
+    assert bytes.data == 0 && bytes.len == 0 && bytes.cap == 0
+    bytes << u8(2)
+    assert bytes[0] == 2 && view.len == 1 && view[0] == 1
 }
 """)
     failed = run(
