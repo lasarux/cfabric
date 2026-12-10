@@ -92,6 +92,33 @@ fn test_string_replace() {
 	assert copy.len == 6 && copy[0] == 97 && copy[1] == 0
 }
 
+fn test_string_replace_once() {
+	assert 'aaaaa'.replace_once('aa', 'b') == 'baaa'
+	assert 'aa'.replace_once('a', 'aa') == 'aaa'
+	assert 'α::β::γ'.replace_once('::', '—') == 'α—β::γ'
+	assert 'x'.replace_once('x', '') == ''
+	assert 'ababc'.replace_once('ab', '') == 'abc'
+	assert 'text'.replace_once('', 'X') == 'Xtext'
+	assert ''.replace_once('', 'X') == 'X'
+	assert ''.replace_once('x', 'y') == ''
+	assert 'text'.replace_once('text extra', '') == 'text'
+
+	mut bytes := [u8(97), 0, 98, 97, 0, 98, 0]!
+	mut pattern := [u8(97), 0, 0]!
+	text := unsafe { tos(&bytes[0], 6) }
+	needle := unsafe { tos(&pattern[0], 2) }
+	result := text.replace_once(needle, 'x')
+	assert result.len == 5 && result[0] == 120 && result[1] == 98
+	assert result[2] == 97 && result[3] == 0 && result[4] == 98
+	assert unsafe { result.str[5] } == 0
+	inserted := text.replace_once('', needle)
+	assert inserted.len == 8 && inserted[0] == 97 && inserted[1] == 0 && inserted[2] == 97
+
+	copy := text.replace_once('z', '!')
+	bytes[0] = 121
+	assert copy.len == 6 && copy[0] == 97 && copy[1] == 0
+}
+
 fn trim_dynamic(text string, cutset string) string {
 	return text.trim(cutset)
 }
