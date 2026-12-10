@@ -144,3 +144,47 @@ fn test_local_array_append() {
 	first << first[0]
 	assert first.len == 3 && first[2] == 8
 }
+
+struct RowCollector {
+mut:
+	rows [][]string
+}
+
+fn (mut c RowCollector) add(columns []string) {
+	c.rows << columns.clone()
+}
+
+fn (mut c RowCollector) reset() {
+	c.rows = [][]string{}
+}
+
+fn make_collector() RowCollector {
+	mut c := RowCollector{}
+	c.add(['initial'])
+	return c
+}
+
+fn test_mutable_array_field_growth() {
+	mut collector := make_collector()
+	mut columns := ['first', 'row']
+	collector.add(columns)
+	columns[0] = 'changed'
+	assert collector.rows[1][0] == 'first'
+
+	before := collector.rows
+	mut copy := collector
+	copy.add(['copy'])
+	collector.add(['original'])
+	assert before.len == 2 && before[1][1] == 'row'
+	assert copy.rows.len == 3 && copy.rows[2][0] == 'copy'
+	assert collector.rows.len == 3 && collector.rows[2][0] == 'original'
+
+	for i in 0 .. 21 {
+		collector.add(['row ${i}'])
+	}
+	assert collector.rows.len == 24 && collector.rows[23][0] == 'row 20'
+	collector.reset()
+	collector.add(['new'])
+	assert collector.rows.len == 1 && collector.rows[0][0] == 'new'
+	assert before.len == 2 && before[0][0] == 'initial'
+}

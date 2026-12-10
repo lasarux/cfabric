@@ -46,6 +46,8 @@ enum {
     V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
+    /* Mutable array fields keep their header and allocation owner in their containing record. */
+    V_ARRAY_FIELD_OWNER = 16, V_ARRAY_FIELD_WRITER = 24, V_ARRAY_FIELD_SIZE = 32,
     V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
     V_STRING_MEMBER = UINT16_MAX,
@@ -215,7 +217,7 @@ typedef struct {
     CfStr name;
     uint32_t offset, default_expression;
     VType type;
-    bool public, mutable, embedded, inline_array, required;
+    bool public, mutable, embedded, inline_array, array_binding, required;
     bool has_default;
     VScalar initial;
 } VField;
@@ -1022,10 +1024,17 @@ static VValue record_at(VParser *p, VValue base, VType type, uint32_t offset) {
 static uint32_t element_stride(VType element);
 static uint16_t array_data(VParser *p, VValue array);
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length);
+static VValue snapshot_array(VParser *p, VValue array);
+static void store_array_binding(VParser *p, VValue binding, VValue array, VValue owner);
 static VValue native_call(VParser *p, const char *name, VType result,
                           const VValue *args, uint8_t count, uint8_t fixed);
 
 static VValue load_field(VParser *p, VValue base, const VField *field) {
+    if (field->array_binding) {
+        VValue value = snapshot_array(p, record_at(p, base, field->type, field->offset));
+        value.writable = base.writable && field->mutable;
+        return value;
+    }
     if (field->inline_array) {
         VValue value = stack_value(p, field->type, reserve_stack(p, V_ARRAY_HEADER, 8));
         VValue data = record_at(p, base, VT_POINTER, field->offset);
@@ -1053,6 +1062,11 @@ static void copy_bytes(VParser *p, VValue to, VValue from, uint32_t size) {
 }
 
 static void store_field(VParser *p, VValue base, const VField *field, VValue value) {
+    if (field->array_binding) {
+        p->array_scope_used = true;
+        store_array_binding(p, record_at(p, base, field->type, field->offset), value, p->array_scope);
+        return;
+    }
     if (field->inline_array) {
         VArrayType array = array_of(field->type);
         VValue to = record_at(p, base, VT_POINTER, field->offset);
@@ -1068,6 +1082,9 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
          WIRE_NONE, value.wire, (int32_t)field->offset);
 }
 
+static const VField array_field_owner = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_OWNER};
+static const VField array_field_writer = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_WRITER};
+
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
     if (record->is_sum || record->is_union || record->is_interface || record->module == V_C_NAMESPACE || record->pack) {
@@ -1076,7 +1093,13 @@ static void copy_record(VParser *p, VValue to, VValue from) {
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         const VField *field = &record->fields[i];
-        store_field(p, to, field, load_field(p, from, field));
+        if (field->array_binding) {
+            VValue source = record_at(p, from, field->type, field->offset);
+            VValue target = record_at(p, to, field->type, field->offset);
+            store_array_binding(p, target, source, load_field(p, source, &array_field_owner));
+        } else {
+            store_field(p, to, field, load_field(p, from, field));
+        }
     }
 }
 
@@ -1240,8 +1263,6 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
     }
     return index;
 }
-
-static VValue snapshot_array(VParser *p, VValue array);
 
 static void write_buffer_storage(VParser *p, uint16_t slot, VValue value) {
     VValue storage = value.buffer_storage ? (VValue){.type = VT_POINTER, .wire = value.buffer_storage - 1}
@@ -1907,6 +1928,12 @@ static VValue snapshot_array(VParser *p, VValue array) {
     return copy;
 }
 
+static void store_array_binding(VParser *p, VValue binding, VValue array, VValue owner) {
+    init_array_capacity(p, binding, array_data(p, array), array_length(p, array), array_capacity(p, array));
+    store_field(p, binding, &array_field_owner, owner);
+    store_field(p, binding, &array_field_writer, constant(p, VT_POINTER, 0));
+}
+
 static VValue borrow_array_view(VParser *p, VType type, VValue array) {
     VValue view = new_record(p, type);
     uint16_t data = array_data(p, array);
@@ -2160,7 +2187,11 @@ static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
                 branch(p, OP_BRZ, active, skip);
             }
             VValue item = transfer_array_value(p, load_field(p, value, field), owner);
-            store_field(p, result, field, item);
+            if (field->array_binding) {
+                store_array_binding(p, record_at(p, result, field->type, field->offset), item, owner);
+            } else {
+                store_field(p, result, field, item);
+            }
             if (record->is_sum) mark(p, skip);
         }
     }
@@ -5109,11 +5140,21 @@ static bool assignment_path(VLexer *lex) {
 }
 
 static bool array_append_start(const VParser *p) {
-    if (kind(p) != V_NAME || peek(p) != V_SHL) return false;
+    if (kind(p) != V_NAME) return false;
+    VLexer after = p->lex;
+    v_advance(&after);
+    if (after.token.kind != '.' && after.token.kind != V_SHL) return false;
     int local = find_local(p, token(p).text);
-    if (local >= 0) return array_type(p->locals[local].type);
-    const VGlobal *global = find_global(current_module(p), token(p).text);
-    return global && array_type(global->type);
+    const VGlobal *global = local < 0 && after.token.kind == V_SHL ? find_global(current_module(p), token(p).text) : NULL;
+    VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
+    while (after.token.kind == '.' && record_type(type)) {
+        v_advance(&after);
+        VField field;
+        if (after.token.kind != V_NAME || !select_field(record_of(type), after.token, &field)) return false;
+        type = field.type;
+        v_advance(&after);
+    }
+    return after.token.kind == V_SHL && array_type(type);
 }
 
 static bool assignment_start(const VParser *p) {
@@ -5160,7 +5201,7 @@ static VValue copy_array_storage(VParser *p, VValue source, VValue length, VValu
     return replacement;
 }
 
-static void append_array(VParser *p, VValue array, VValue source, VValue item, VValue owner) {
+static void append_array(VParser *p, VValue array, VValue source, VValue item, VValue owner, uint16_t owns_data) {
     VType element = array_of(array.type).element;
     if (borrows_array(element)) item = transfer_array_value(p, item, owner);
     VValue length = array_length(p, source), capacity = array_capacity(p, source);
@@ -5170,7 +5211,9 @@ static void append_array(VParser *p, VValue array, VValue source, VValue item, V
     uint32_t insert = label(p);
     VValue space = compare(p, CC_LT, length, capacity);
     uint16_t reuse = space.wire;
-    if (array.wire != source.wire) {
+    if (owns_data != WIRE_NONE) {
+        reuse = op(p, OP_AND, reuse, owns_data);
+    } else if (array.wire != source.wire) {
         /* An assigned array may still share its backing with another binding. */
         VValue owned = compare(p, CC_EQ, array, source);
         reuse = op(p, OP_AND, reuse, owned.wire);
@@ -5189,6 +5232,12 @@ static void append_array(VParser *p, VValue array, VValue source, VValue item, V
 static VValue map_allocation_owner(VParser *p, VValue map) {
     VValue owner = load_field(p, map, &map_owner_field);
     /* Maps can borrow storage owned by a caller or the whole application. */
+    owner.shared_owner = true;
+    return owner;
+}
+
+static VValue array_binding_owner(VParser *p, VValue binding) {
+    VValue owner = load_field(p, binding, &array_field_owner);
     owner.shared_owner = true;
     return owner;
 }
@@ -5266,15 +5315,49 @@ static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, 
     return true;
 }
 
+static VField mutable_field(VParser *p, VValue base, VToken member) {
+    if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
+    const VRecord *record = record_of(base.type);
+    VField field;
+    const VRecord *owner = select_field(record, member, &field);
+    if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+    check_field_access(p, owner, &field, member.line);
+    if (!field.mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+    return field;
+}
+
+static void append_array_field(VParser *p, VValue base, int at) {
+    VField field;
+    do {
+        expect(p, '.', "'.' before array field");
+        field = mutable_field(p, base, expect(p, V_NAME, "an array field name"));
+        if (kind(p) == '.') base = load_field(p, base, &field);
+    } while (kind(p) == '.');
+    expect(p, V_SHL, "'<<' after array field");
+    if (array_of(field.type).length) cf_die(at, "V: cannot append to a fixed array");
+    if (!field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
+    VType element = array_of(field.type).element;
+    VValue item = coerce(p, element, typed_expression(p, 1, element), at, false);
+    VValue binding = record_at(p, base, field.type, field.offset);
+    VValue writer = load_field(p, binding, &array_field_writer);
+    VValue owned = compare(p, CC_EQ, writer, binding);
+    append_array(p, binding, binding, item, array_binding_owner(p, binding), owned.wire);
+    store_field(p, binding, &array_field_writer, binding);
+}
+
 static void append_array_statement(VParser *p) {
     VToken name = expect(p, V_NAME, "an array name");
-    expect(p, V_SHL, "'<<' after array name");
     int index = find_local(p, name.text);
     VLocal *local = index < 0 ? NULL : &p->locals[index];
+    if (local && !local->mutable) cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
+    if (local && kind(p) == '.') {
+        append_array_field(p, local_value(p, index), name.line);
+        return;
+    }
+    expect(p, V_SHL, "'<<' after array name");
     const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
     VType type = local ? local->type : global->type;
     if (array_of(type).length) cf_die(name.line, "V: cannot append to a fixed array");
-    if (local && !local->mutable) cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
     if (local && (local->borrowed_array || local->element_ref))
         cf_die(name.line, "V: cannot append to borrowed array storage");
     VType element = array_of(type).element;
@@ -5282,7 +5365,7 @@ static void append_array_statement(VParser *p) {
     if (local) {
         if (!local->append_array_offset) local->append_array_offset = reserve_stack(p, V_ARRAY_HEADER, 8);
         VValue array = stack_value(p, type, local->append_array_offset);
-        append_array(p, array, read_slot(p, type, index), item, p->array_scope);
+        append_array(p, array, read_slot(p, type, index), item, p->array_scope, WIRE_NONE);
         p->array_scope_used = true;
         write_slot(p, index, array);
     } else {
@@ -5290,7 +5373,7 @@ static void append_array_statement(VParser *p) {
             cf_die(name.line, "V: appending to a global array requires an application or test entry point");
         VValue array = global_address(p, global);
         array.type = type;
-        append_array(p, array, array, item, application_allocations(p, name.line));
+        append_array(p, array, array, item, application_allocations(p, name.line), WIRE_NONE);
     }
 }
 
@@ -5408,13 +5491,7 @@ static void assignment(VParser *p, VAssignment context) {
                 }
                 expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
-                if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
-                const VRecord *record = record_of(base.type);
-                const VRecord *owner = select_field(record, member, &storage);
-                if (!owner)
-                    cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-                check_field_access(p, owner, field, member.line);
-                if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+                storage = mutable_field(p, base, member);
             }
             p->lex = after;
         } else if (local->element_ref || underlying(local->type) == VT_STRING) {
@@ -5423,6 +5500,13 @@ static void assignment(VParser *p, VAssignment context) {
             base = read_slot(p, VT_POINTER, index);
         }
         VType target = field ? field->type : local->type;
+        if (field && field->array_binding && oper.kind == '=') {
+            VValue binding = record_at(p, base, field->type, field->offset);
+            VValue owner = array_binding_owner(p, binding);
+            value = coerce(p, target, value, oper.line, false);
+            store_array_binding(p, binding, transfer_array_value(p, value, owner), owner);
+            continue;
+        }
         VType stored = field && field->inline_array ? array_of(target).element : target;
         bool map = map_type(target);
         bool local_array = array_type(target) && !field && !local->borrowed_array;
@@ -8105,6 +8189,9 @@ static void layout_fields(VParser *p, VRecord *record) {
         uint32_t size = nested ? nested->size : cf_type_size(abi);
         VArrayType array = array_type(type) ? array_of(type) : (VArrayType){0};
         bool inline_array = array.length && !array_type(array.element);
+        bool array_binding = mutable_fields && array_type(type) && !array.length && !record->pack &&
+                             !record->is_union && record->module != V_C_NAMESPACE;
+        if (array_binding) size = V_ARRAY_FIELD_SIZE;
         if (record->pack && array.length && !inline_array)
             cf_die(field.line, "V: nested fixed array fields in packed structs are unsupported");
         if (inline_array) {
@@ -8129,7 +8216,7 @@ static void layout_fields(VParser *p, VRecord *record) {
         VField *member = add_field(record, (VField){.name = field.text, .offset = (uint32_t)offset,
                            .type = type, .public = public_fields,
                            .mutable = mutable_fields || embedded, .embedded = embedded && !record->is_union,
-                           .inline_array = inline_array}, field.line);
+                           .inline_array = inline_array, .array_binding = array_binding}, field.line);
         if (take(p, '=')) {
             if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
             if (option_type(type)) {

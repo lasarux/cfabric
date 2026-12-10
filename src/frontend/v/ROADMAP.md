@@ -149,6 +149,9 @@ appended elements live until application exit.
 Mutable local arrays accept individual elements with `<<`. The current
 function owns their appended storage and transfers any returned arrays to
 the caller. Borrowed mutable array parameters can update existing elements.
+Mutable dynamic array fields in native V structs support `<<` and replacement.
+Each field keeps its own header and allocation owner, so growth through a
+mutable receiver survives the call and earlier views keep their lengths.
 Mutable arrays support stable in-place `sort()` and comparator expressions
 such as `sort(a.score > b.score)`.
 Scalar globals have writable storage. In applications, their parameterless
