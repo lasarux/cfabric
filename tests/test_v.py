@@ -855,6 +855,7 @@ fn main() { assert make_outer().inner.values[0] == 42 }
 def test_sum_types():
     cases = (
         ("fn main() { value := Answer(false) }", "'bool' is not a variant of 'Answer'"),
+        ("const value = Answer(false)\nfn main() {}", "'bool' is not a variant of 'Answer'"),
         ("fn main() { value := Answer(1); match value { int {} } }", "match must cover every variant"),
         ("fn main() { value := Answer(1); match value { int {} int {} else {} } }", "duplicate match case"),
     )

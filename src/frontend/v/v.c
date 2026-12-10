@@ -3168,13 +3168,8 @@ static VValue parse_cast(VParser *p, VToken name, VType type) {
     return coerce(p, type, value, name.line, true);
 }
 
-static VValue parse_call(VParser *p, VToken name, uint16_t module) {
-    if (module == V_MATH_MODULE) return math_call(p, name);
+static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     bool local = module == current_module(p);
-    if (local && cf_str_eq(name.text, CF_STR_LIT("sizeof"))) {
-        VStaticValue size = parse_sizeof(p, name.line);
-        return scalar_value(p, size.type, size.value);
-    }
     VType cast = local ? bound_type(p, name.text) : VT_VOID;
     if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
@@ -3185,7 +3180,18 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
         if (record) cast = record_tag(record);
     }
-    if (builtin_cast || alias_type(cast) || record_type(cast)) return parse_cast(p, name, cast);
+    return builtin_cast || alias_type(cast) || record_type(cast) ? cast : VT_VOID;
+}
+
+static VValue parse_call(VParser *p, VToken name, uint16_t module) {
+    if (module == V_MATH_MODULE) return math_call(p, name);
+    bool local = module == current_module(p);
+    if (local && cf_str_eq(name.text, CF_STR_LIT("sizeof"))) {
+        VStaticValue size = parse_sizeof(p, name.line);
+        return scalar_value(p, size.type, size.value);
+    }
+    VType cast = call_cast_type(p, name, module);
+    if (cast) return parse_cast(p, name, cast);
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after print argument");
@@ -8197,7 +8203,7 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
                     cf_die(name.line, "V: undeclared C function '%.*s'", CF_STR_FMT(name.text));
                 type = function->result;
             }
-        } else {
+        } else if (owner.kind || !(type = call_cast_type(p, name, (uint16_t)module))) {
             int id = -1;
             if (owner.kind) {
                 if (owner_module >= 0) id = find_static_method(p, (uint16_t)owner_module, owner, name, false);

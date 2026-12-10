@@ -6,6 +6,16 @@ struct Separator {
 @[markused]
 type SeparatorOptions = string | Separator
 
+enum SeparatorPreset {
+	compact
+	readable
+}
+
+type SeparatorModel = SeparatorPreset | Separator
+
+const compact_model = SeparatorModel(SeparatorPreset.compact)
+const custom_model = SeparatorModel(Separator{integer: '_'})
+
 struct Formatting {
 	separator SeparatorOptions
 }
@@ -37,4 +47,18 @@ fn test_sum_type_variants() {
 	box := Formatting{ separator: SeparatorOptions('-') }
 	assert normalize(box.separator).integer == '-'
 	assert normalize(Formatting{}.separator).integer == ''
+}
+
+fn describe_model(model SeparatorModel) string {
+	return match model {
+		SeparatorPreset {
+			if model == .compact { 'compact' } else { 'readable' }
+		}
+		Separator { model.integer + model.decimal }
+	}
+}
+
+fn test_sum_type_constants() {
+	assert describe_model(compact_model) == 'compact'
+	assert describe_model(custom_model) == '_.'
 }
