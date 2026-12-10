@@ -160,6 +160,9 @@ Structs and functions also accept `@[markused]`. Normal compilation lays out
 all concrete structs and emits all concrete functions, including unused ones.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
+Constant maps accept integer and string keys, including entries without commas.
+They support indexing, lookup fallback with `or`, `in`, `!in`, and `.len`.
+The current representation uses read-only key and value arrays with linear lookup.
 A constant array can use an explicit type on its first element and infer
 that type for the remaining numeric literals.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
@@ -298,8 +301,8 @@ initializer and the `@[cinit]` mutex declaration in
 `vlib/encoding/utf8/utf8_tables.v` and VTK's `ControlContext` interface.
 It accepts the `@[markused]` function in `vlib/json2/attr_utils.v` and
 the interfaces with methods in `vlib/json2/custom.v`. The record registry grows
-in blocks and holds the types required by `vlib/json2/decode.v`. The build
-reaches the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v`.
+in blocks and holds the types required by `vlib/json2/decode.v`. It parses
+the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

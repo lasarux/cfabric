@@ -182,7 +182,7 @@ typedef struct {
     VType type;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option, is_interface;
+    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option, is_interface, is_map;
 } VRecord;
 
 typedef struct {
@@ -310,6 +310,7 @@ static VRecord *add_record(int at) {
 }
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
 static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
+static bool map_type(VType type) { return record_type(type) && record_of(type)->is_map; }
 static bool sum_type(VType type) {
     return record_type(type) && record_of(type)->is_sum && !record_of(type)->is_option;
 }
@@ -630,6 +631,24 @@ static VType array_tag(VType element, uint32_t length, int at) {
                    : snprintf(array->name, sizeof(array->name), "[]%s", type_name(element));
     if (n < 0 || (size_t)n >= sizeof(array->name)) cf_die(at, "V: array type name is too long");
     return (VType)(VT_ARRAY_BASE + array_count++);
+}
+
+static VType map_tag(VType key, VType value, int at) {
+    if (!integer_width(underlying(key)) && underlying(key) != VT_STRING)
+        cf_die(at, "V: unsupported map key type '%s'", type_name(key));
+    VType keys = array_tag(key, 0, at), values = array_tag(value, 0, at);
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+        const VRecord *map = record_of(type);
+        if (map->is_map && map->fields[0].type == keys && map->fields[1].type == values) return type;
+    }
+    VRecord *map = add_record(at);
+    *map = (VRecord){.type = map->type, .size = 16, .alignment = 8, .module = V_MAX_MODULES, .field_count = 2,
+                     .public = true, .has_array = true, .laid_out = true, .is_map = true};
+    map->fields[0].type = keys;
+    map->fields[1] = (VField){.type = values, .offset = 8};
+    int n = snprintf(map->name, sizeof(map->name), "map[%s]%s", type_name(key), type_name(value));
+    if (n < 0 || (size_t)n >= sizeof(map->name)) cf_die(at, "V: map type name is too long");
+    return map->type;
 }
 
 static void require_type(int at, VType expected, VValue value) {
@@ -1143,7 +1162,7 @@ static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->process_arguments) return program_arguments(p);
     if (runtime_constant(value))
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
-    if (array_type(value->type))
+    if (array_type(value->type) || map_type(value->type))
         return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
                                                   .count = value->array_count});
     return scalar_value(p, value->type, value->value);
@@ -1483,6 +1502,21 @@ static void store_array_literal_element(VParser *p, VValue array, uint32_t index
 }
 
 static VValue lower_static_value(VParser *p, VStaticValue value) {
+    if (map_type(value.type)) {
+        VValue map = new_record(p, value.type);
+        const VRecord *record = record_of(value.type);
+        for (unsigned column = 0; column < 2; column++) {
+            const VField *field = &record->fields[column];
+            VValue array = value.count ? reserve_array_literal(p, field->type, value.count)
+                                      : empty_array(p, field->type);
+            for (uint32_t i = 0; i < value.count; i++) {
+                VValue element = lower_static_value(p, array_constants.data[value.first + 2 * i + column]);
+                store_array_literal_element(p, array, i, element);
+            }
+            store_field(p, map, field, array);
+        }
+        return map;
+    }
     if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
     if (!value.count) return empty_array(p, value.type);
     VValue array = reserve_array_literal(p, value.type, value.count);
@@ -1509,10 +1543,10 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
     return load_field(p, address, &(VField){.type = element});
 }
 
-static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
+static VValue array_index_of(VParser *p, VValue value, VValue list) {
     uint16_t found = slot(p), index = slot(p);
     uint32_t head = label(p), hit = label(p), end = label(p);
-    write_slot(p, found, constant(p, VT_BOOL, negated));
+    write_slot(p, found, constant(p, VT_INT, -1));
     write_slot(p, index, constant(p, VT_INT, 0));
     VValue length = array_length(p, list);
     mark(p, head);
@@ -1524,9 +1558,9 @@ static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
     write_slot(p, index, int_op(p, OP_ADD, i, constant(p, VT_INT, 1)));
     jump(p, head);
     mark(p, hit);
-    write_slot(p, found, constant(p, VT_BOOL, !negated));
+    write_slot(p, found, i);
     mark(p, end);
-    return read_slot(p, VT_BOOL, found);
+    return read_slot(p, VT_INT, found);
 }
 
 static VValue array_literal(VParser *p) {
@@ -1593,7 +1627,7 @@ static int field_index(const VRecord *record, CfStr name) {
 }
 
 static const VRecord *select_field(const VRecord *record, VToken name, VField *field) {
-    if (record->is_interface) return NULL;
+    if (record->is_interface || record->is_map) return NULL;
     int direct = field_index(record, name.text);
     if (direct >= 0) {
         *field = record->fields[direct];
@@ -2463,6 +2497,7 @@ static VValue operand(VParser *p) {
 }
 
 static VValue collection_length(VParser *p, VValue value, int at) {
+    if (map_type(value.type)) value = load_field(p, value, &record_of(value.type)->fields[0]);
     if (array_type(value.type)) return array_length(p, value);
     if (underlying(value.type) == VT_STRING) {
         VValue size = native_call(p, "strlen", TY_U64, &value, 1, 1);
@@ -2513,7 +2548,31 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     return result;
 }
 
+static VValue map_index(VParser *p, VValue map, int at) {
+    const VRecord *type = record_of(map.type);
+    VValue keys = load_field(p, map, &type->fields[0]);
+    VType key_type = array_of(keys.type)->element;
+    VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), at, false);
+    expect(p, ']', "']' after map key");
+    VValue index = array_index_of(p, key, keys);
+    VValue values = load_field(p, map, &type->fields[1]);
+    VType payload = array_of(values.type)->element;
+    VType option = kind(p) == V_OR_BLOCK ? option_tag(p, payload, at) : VT_VOID;
+    uint32_t missing = label(p), done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LT, index, constant(p, VT_INT, 0)).wire, missing);
+    VJoin join = {.slot = WIRE_NONE};
+    VValue value = load_element(p, values, index);
+    store_join_value(p, &join, option ? pack_option(p, option, value, at) : value, at);
+    jump(p, done);
+    mark(p, missing);
+    value = option ? pack_option(p, option, (VValue){.type = VT_NONE}, at) : default_value(p, payload);
+    store_join_value(p, &join, value, at);
+    mark(p, done);
+    return join_value(p, join);
+}
+
 static VValue indexed_value(VParser *p, VValue collection, int at) {
+    if (map_type(collection.type)) return map_index(p, collection, at);
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
     if (take(p, V_RANGE)) return slice_array(p, collection, constant(p, VT_INT, 0), at);
@@ -2736,6 +2795,8 @@ static VValue prefix(VParser *p) {
             if (method < 0) method = find_method(p, value, member);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
+        } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
+            value = collection_length(p, value, member.line);
         } else if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
             VField field;
@@ -2781,11 +2842,13 @@ static VValue expression(VParser *p, int min_prec) {
         }
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
+            if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
             if (!array_type(rhs.type) || array_type(array_of(rhs.type)->element) ||
                 record_type(array_of(rhs.type)->element))
                 cf_die(tok.line, "V: membership requires an array with scalar elements");
             lhs = coerce(p, array_of(rhs.type)->element, lhs, tok.line, false);
-            lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
+            VValue index = array_index_of(p, lhs, rhs);
+            lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
@@ -3742,6 +3805,14 @@ static VType parse_type(VParser *p) {
     }
     if (kind(p) == '&' || kind(p) == V_AND) return parse_pointer_type(p);
     VToken name = expect(p, V_NAME, "a type");
+    if (cf_str_eq(name.text, CF_STR_LIT("map")) && take(p, '[')) {
+        enter(p);
+        VType key = parse_type(p);
+        expect(p, ']', "']' in map type");
+        VType value = parse_type(p);
+        p->depth--;
+        return map_tag(key, value, at);
+    }
     VType bound = bound_type(p, name.text);
     if (bound) return bound;
     VType builtin = builtin_type(name);
@@ -4142,18 +4213,44 @@ static VStaticValue parse_static_condition(VParser *p, CfStr name) {
 
 static VStaticValue coerce_static_element(VStaticValue value, VType type, int at) {
     if (!type || !value.type || value.type == type) return value;
-    if (value.type == VT_INT) {
+    if (value.type == VT_INT || value.type == VT_RUNE) {
         int64_t number = value.value.integer;
         if (narrow_integer(type)) {
             if (!fits_narrow_integer(type, number, false))
                 cf_die(at, "V: constant array element overflows %s", type_name(type));
             return cast_static_value(value, type, at);
         }
-        if (type == VT_I64 || ((type == VT_RUNE || type == VT_USIZE) && number >= 0) || floating(type))
+        if (type == VT_INT || type == VT_I64 || ((type == VT_RUNE || type == VT_USIZE) && number >= 0) || floating(type))
             return cast_static_value(value, type, at);
     }
     if (type == VT_F32 && value.type == VT_F64) return cast_static_value(value, type, at);
     cf_die(at, "V: constant array elements must have one type");
+}
+
+static void collect_static_items(const VStaticValue *items, size_t count, int at) {
+    size_t base = static_array_items.count;
+    VStaticValue *data = cf_vec_reserve(static_array_items.data, &static_array_items.capacity,
+                                       base + count, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot collect constant collection elements");
+    static_array_items.data = data;
+    memcpy(data + base, items, count * sizeof(*data));
+    static_array_items.count += count;
+}
+
+static uint32_t finish_static_items(size_t base, bool save, int at) {
+    size_t count = static_array_items.count - base;
+    static_array_items.count = base;
+    size_t first = array_constants.count;
+    if (save && count) {
+        if (count > UINT32_MAX - first) cf_die(at, "V: too many constant collection elements");
+        VStaticValue *data = cf_vec_reserve(array_constants.data, &array_constants.capacity,
+                                            first + count, sizeof(*data));
+        if (!data) cf_die(at, "V: cannot allocate constant collection literal");
+        array_constants.data = data;
+        memcpy(data + first, static_array_items.data + base, count * sizeof(*data));
+        array_constants.count += count;
+    }
+    return (uint32_t)first;
 }
 
 static VStaticValue parse_static_array(VParser *p, CfStr name) {
@@ -4179,33 +4276,61 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
         if (count == UINT32_MAX) cf_die(at, "V: too many constant array elements");
         value = coerce_static_element(value, element, element_line);
         pending |= !value.type;
-        if (save && !pending) {
-            VStaticValue *data = cf_vec_reserve(static_array_items.data, &static_array_items.capacity,
-                                               static_array_items.count + 1, sizeof(*data));
-            if (!data) cf_die(at, "V: cannot collect constant array elements");
-            static_array_items.data = data;
-            data[static_array_items.count++] = value;
-        }
+        if (save && !pending) collect_static_items(&value, 1, at);
         count++;
         take(p, ',');
     } while (kind(p) != ']');
     expect(p, ']', "']' after constant array");
     p->depth--;
     bool fixed = take(p, '!');
-    static_array_items.count = base;
+    uint32_t first = finish_static_items(base, save && !pending, at);
     if (pending) return (VStaticValue){0};
-    size_t first = array_constants.count;
-    if (save) {
-        if (count > UINT32_MAX - first) cf_die(at, "V: too many constant array elements");
-        VStaticValue *data = cf_vec_reserve(array_constants.data, &array_constants.capacity, first + count,
-                                            sizeof(*data));
-        if (!data) cf_die(at, "V: cannot allocate constant array literal");
-        array_constants.data = data;
-        memcpy(data + first, static_array_items.data + base, count * sizeof(*data));
-        array_constants.count += count;
-    }
     VType type = array_tag(element, fixed ? count : 0, at);
-    return (VStaticValue){.type = type, .first = (uint32_t)first, .count = count};
+    return (VStaticValue){.type = type, .first = first, .count = count};
+}
+
+static VStaticValue parse_static_map(VParser *p, CfStr name) {
+    int at = expect(p, '{', "'{' in constant map").line;
+    size_t base = static_array_items.count;
+    bool save = p->declaring_records || p->saving_static, pending = false;
+    VType key = VT_VOID, value = VT_VOID;
+    uint32_t count = 0;
+    enter(p);
+    do {
+        int entry_line = line(p);
+        VStaticValue items[2];
+        items[0] = parse_static_value(p, name);
+        expect(p, ':', "':' after map key");
+        items[1] = parse_static_value(p, name);
+        if (!count) {
+            key = items[0].type;
+            value = items[1].type;
+        }
+        if ((key && items[0].type && key != items[0].type) ||
+            (value && items[1].type && value != items[1].type))
+            cf_die(entry_line, "V: constant map keys and values must have consistent types");
+        pending |= !items[0].type || !items[1].type;
+        if (save && !pending) {
+            VType base_key = underlying(key);
+            if (!integer_width(base_key) && base_key != VT_STRING)
+                cf_die(entry_line, "V: unsupported map key type '%s'", type_name(key));
+            for (size_t i = base; i < static_array_items.count; i += 2) {
+                const VStaticValue *existing = &static_array_items.data[i];
+                bool equal = base_key == VT_STRING
+                    ? !strcmp(g_cf.str_pool + existing->value.string, g_cf.str_pool + items[0].value.string)
+                    : existing->value.integer == items[0].value.integer;
+                if (equal) cf_die(entry_line, "V: duplicate key in constant map literal");
+            }
+            collect_static_items(items, 2, at);
+        }
+        if (count == UINT32_MAX / 2) cf_die(at, "V: too many constant map entries");
+        count++;
+        take(p, ',');
+    } while (!take(p, '}'));
+    p->depth--;
+    uint32_t first = finish_static_items(base, save && !pending, at);
+    if (pending) return (VStaticValue){0};
+    return (VStaticValue){.type = map_tag(key, value, at), .first = first, .count = count};
 }
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
@@ -4298,13 +4423,15 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         if (p->declaring_records || p->saving_static)
             entry.value.string = vexeroot_literal(p, literal_token.line);
     } else if (!negative && !positive && take(p, V_RUNE)) {
-        entry.type = VT_INT;
+        entry.type = VT_RUNE;
         entry.value.integer = v_rune_value(literal_token);
     } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
         entry.type = VT_BOOL;
         entry.value.integer = literal_token.kind == V_TRUE;
     } else if (!negative && !positive && kind(p) == '[') {
         return parse_static_array(p, name);
+    } else if (!negative && !positive && kind(p) == '{') {
+        return parse_static_map(p, name);
     } else if (kind(p) == V_NAME &&
                cf_str_eq(literal_token.text, CF_STR_LIT("C")) && peek(p) == '.') {
         v_advance(&p->lex);
@@ -4575,7 +4702,15 @@ static void skip_alias_target(VParser *p) {
         if (depth) cf_die(line(p), "V: unterminated callback type");
         p->depth--;
     } else {
-        expect(p, V_NAME, "an alias target type");
+        VToken name = expect(p, V_NAME, "an alias target type");
+        if (cf_str_eq(name.text, CF_STR_LIT("map")) && take(p, '[')) {
+            enter(p);
+            skip_alias_target(p);
+            expect(p, ']', "']' in map type");
+            skip_alias_target(p);
+            p->depth--;
+            return;
+        }
         if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
         if (take(p, '[')) {
             enter(p);
@@ -4859,7 +4994,7 @@ static void layout_fields(VParser *p, VRecord *record) {
         VRecord *nested = record_type(type) ? record_of(type) : NULL;
         if (embedded) {
             if (named_fields) cf_die(field.line, "V: embedded types must precede named fields");
-            if (!nested || nested->is_sum || nested->is_union || nested->is_interface || record->is_union)
+            if (!nested || nested->is_sum || nested->is_union || nested->is_interface || nested->is_map || record->is_union)
                 cf_die(field.line, "V: an embedded type must be a struct");
             field.text = nested->generic ? generic_records.data[nested->generic - 1].name
                                          : cf_str_cstr(nested->name);
