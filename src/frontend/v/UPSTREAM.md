@@ -38,3 +38,12 @@ fn main() {
 ```
 
 This prints `b`, `b`, `a`, `a`. CFabric follows the observed order.
+
+## A C compiler error can trigger an outbound bug report
+
+Reference V 0.5.3 (`3845720`) invoked `v bug-report-send` after a
+local C diagnostic while building a VTK C consumer. The connection
+failed in the workspace. The driver would send the primary C diagnostic
+and toolchain metadata on an ordinary build. Set
+`V_C_ERROR_BUG_REPORT_DISABLED=1` for local differential tests that
+should keep diagnostics offline.
