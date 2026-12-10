@@ -93,7 +93,8 @@ the target. A matching declaration in the same file family can override a
 portable function. When both an architecture-specific implementation and a
 `.c.v` implementation are available, the C implementation takes precedence.
 On the host target, active `#include`, `#insert`, and `#define` directives
-provide C bindings. `#insert` copies the contents of a quoted C source or
+provide C bindings. A target prefix such as `#include linux <sys/timerfd.h>`
+selects the header for the named target. `#insert` copies the contents of a quoted C source or
 header into the bridge. Fixed-signature C declarations following a directive in the same
 file can call header functions and macros through compiled C wrappers. The V
 functions still emit native code directly. Declarations marked `@[c_extern]`

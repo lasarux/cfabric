@@ -7210,11 +7210,15 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
     return id;
 }
 
-static CfStr directive_word(CfStr *line, int at) {
+static void skip_directive_space(CfStr *line) {
     while (line->len && isspace((unsigned char)*line->ptr)) {
         line->ptr++;
         line->len--;
     }
+}
+
+static CfStr directive_word(CfStr *line, int at) {
+    skip_directive_space(line);
     if (!line->len) return *line;
     bool quoted = *line->ptr == '"' || *line->ptr == '\'';
     const char *start = line->ptr + quoted, *end = line->ptr + line->len;
@@ -7226,7 +7230,7 @@ static CfStr directive_word(CfStr *line, int at) {
     return word;
 }
 
-static int directive_platform(CfStr word) {
+static int directive_target(CfStr word) {
     static const char *const platforms[] = {
         "linux", "windows", "macos", "darwin", "ios", "freebsd", "openbsd", "netbsd", "dragonfly",
         "android", "termux", "solaris", "qnx", "haiku", "serenity", "vinix", "wasm32_emscripten",
@@ -7236,6 +7240,11 @@ static int directive_platform(CfStr word) {
         if (cf_str_eq(word, cf_str_cstr(name)))
             return strcmp(v_target_platform(), !strcmp(name, "darwin") ? "macos" : name) == 0;
     }
+    if (cf_str_eq(word, CF_STR_LIT("arm64")) || cf_str_eq(word, CF_STR_LIT("aarch64")))
+        return g_cf.target_arch == ARCH_ARM64;
+    if (cf_str_eq(word, CF_STR_LIT("amd64")) || cf_str_eq(word, CF_STR_LIT("x64")) ||
+        cf_str_eq(word, CF_STR_LIT("x86_64")))
+        return g_cf.target_arch == ARCH_X64;
     return -1;
 }
 
@@ -7400,9 +7409,15 @@ static void register_pkgconfig(VParser *p, CfStr input, int at) {
 }
 
 static void register_c_header(VParser *p, CfStr text, int at, bool insert) {
-    while (text.len && isspace((unsigned char)*text.ptr)) {
-        text.ptr++;
-        text.len--;
+    skip_directive_space(&text);
+    if (text.len && isalpha((unsigned char)*text.ptr)) {
+        CfStr rest = text;
+        int target = directive_target(directive_word(&rest, at));
+        if (target == 0) return;
+        if (target > 0) {
+            text = rest;
+            skip_directive_space(&text);
+        }
     }
     if (!text.len || (*text.ptr != '"' && (insert || *text.ptr != '<')))
         cf_die(at, insert ? "V: #insert requires a quoted path" :
@@ -7413,10 +7428,7 @@ static void register_c_header(VParser *p, CfStr text, int at, bool insert) {
     if (!close || close == text.ptr + 1) cf_die(at, "V: invalid C header name");
     CfStr header = cf_str_between(text.ptr + 1, close);
     text = cf_str_between(close + 1, end);
-    while (text.len && isspace((unsigned char)*text.ptr)) {
-        text.ptr++;
-        text.len--;
-    }
+    skip_directive_space(&text);
     if (text.len && (text.len < 2 || memcmp(text.ptr, "//", 2)))
         cf_die(at, "V: unexpected text after C header name");
     char path[PATH_MAX];
@@ -7481,9 +7493,9 @@ static void register_directive(VParser *p) {
         cf_die(at, "V: unsupported directive '#%.*s'", CF_STR_FMT(directive));
     if (!p->declaring_records) return;
     CfStr input = directive_word(&text, at);
-    int platform = directive_platform(input);
-    if (platform == 0) return;
-    if (platform > 0) input = directive_word(&text, at);
+    int target = directive_target(input);
+    if (target == 0) return;
+    if (target > 0) input = directive_word(&text, at);
     if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
         strcmp(v_target_platform(), v_host_platform()) != 0)
         cf_die(at, "V: #flag requires a hosted build for this host");

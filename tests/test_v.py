@@ -1665,7 +1665,12 @@ $if windows {
 } $else {
     #include <stdint.h>
     #include <sys/socket.h>
-    #include "@DIR/poll helper.h"
+    #include windows <missing-windows-header.h>
+    #include macos "@DIR/poll helper.h"
+    #include linux "@DIR/poll helper.h"
+    $if !macos && !linux {
+        #include "@DIR/poll helper.h"
+    }
     #insert "@DIR/pointer delta.h"
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
