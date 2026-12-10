@@ -1,6 +1,7 @@
-/* hello_8086.c — smallest useful MS-DOS real-mode .COM demo.
+/* hello_8086.c — smallest useful MS-DOS real-mode demo.
  *
  *   cfabric --arch=8086 -o hello.com examples/hello_8086.c
+ *   cfabric --arch=8086 -o hello.exe examples/hello_8086.c
  *   dosbox -c "mount c ." -c "c:" -c "hello.com" -c "exit"
  *
  * Only INT 21h console output is used, so the image runs on any MS-DOS

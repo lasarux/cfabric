@@ -56,6 +56,16 @@ static CfLanguage input_language(const char *path) {
 extern char **environ;
 #endif
 
+static bool path_ends_with(const char *path, const char *suffix) {
+    if (!path) return false;
+    size_t n = strlen(path), m = strlen(suffix);
+    return n >= m && strcmp(path + n - m, suffix) == 0;
+}
+
+static bool i8086_exe_path(const char *path) {
+    return path_ends_with(path, ".exe") || path_ends_with(path, ".EXE");
+}
+
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
     if (arch == ARCH_X86)   return g_cf.target_cpu == CF_CPU_X86_I686 ? "i686" : "i386";
@@ -2071,7 +2081,8 @@ int main(int argc, char **argv) {
         }
     }
     if (g_cf.target_arch == ARCH_I8086)
-        g_cf.i8086_code_base = I8086_COM_CODE_ORG;
+        g_cf.i8086_code_base = i8086_exe_path(out_path) ? I8086_EXE_CODE_ORG
+                                                        : I8086_COM_CODE_ORG;
 #if CF_FRONTEND_VALA
     bool vala_source = (input_arg && input_language(input_arg) == CF_LANG_VALA) ||
         ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
@@ -2443,10 +2454,16 @@ int main(int argc, char **argv) {
         } else if (g_cf.target_arch == ARCH_I8086) {
             if (g_cf.main_core_id < 0) cf_die(0, "--arch=8086 requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
-            cf_bm_i8086_write_com(out_path, g_cf.jit_buf, g_cf.jit_len,
-                                  g_cf.cores[g_cf.main_core_id].jit_offset,
-                                  init_off, g_cf.init_core_id >= 0,
-                                  (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+            if (i8086_exe_path(out_path))
+                cf_bm_i8086_write_exe(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                      g_cf.cores[g_cf.main_core_id].jit_offset,
+                                      init_off, g_cf.init_core_id >= 0,
+                                      (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+            else
+                cf_bm_i8086_write_com(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                      g_cf.cores[g_cf.main_core_id].jit_offset,
+                                      init_off, g_cf.init_core_id >= 0,
+                                      (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else if (g_cf.target_arch == ARCH_X86) {
             if (g_cf.main_core_id < 0) cf_die(0, "--arch=i686 requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;

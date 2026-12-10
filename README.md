@@ -92,10 +92,11 @@ See [`docs/68k-targets.md`](docs/68k-targets.md) and `make 68k-mandelbrot`.
 ![68000 Mandelbrot on Atari ST and Commodore Amiga](docs/img/mandel_68k.png)
 
 **Experimental (Intel 8086 / MS-DOS):** `--arch=8086` compiles the 16-bit
-integer C subset to real-mode MS-DOS `.COM` images (`CS = DS = ES = SS = 0100h`,
-`INT 21h` console I/O, 16-bit pointers and offsets). Runs in DOSBox, DOSBox-X
-and FreeDOS; validated by a real-mode QEMU boot shim (`make test-8086-emu`)
-and a DOSBox output test (`make test-8086-dosbox`).
+integer C subset to real-mode MS-DOS images: flat `.COM` (`CS = DS = ES = SS =
+0100h`) and MZ `.EXE` with a separate stack segment. 16-bit pointers/offsets,
+`INT 21h` console I/O. Runs in DOSBox, DOSBox-X and FreeDOS; validated by a
+real-mode QEMU boot shim (`make test-8086-emu`) and DOSBox output tests
+(`make test-8086-dosbox`).
 See [`docs/dos-8086-target.md`](docs/dos-8086-target.md) and `make 8086-example`.
 
 **Code size:** `--density` selects each target's compact encoding. Today that

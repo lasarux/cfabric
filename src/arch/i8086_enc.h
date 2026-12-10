@@ -23,6 +23,11 @@ typedef struct {
 #define I8086_COM_STUB_LEN  14u
 #define I8086_COM_CODE_ORG  (I8086_COM_ORG + I8086_COM_STUB_LEN)
 
+/* MZ .EXE images start at offset 0 of the load module (CS = 0, IP = 0), and
+ * the startup stub prepares DS/ES from CS. */
+#define I8086_EXE_STUB_LEN  17u
+#define I8086_EXE_CODE_ORG  I8086_EXE_STUB_LEN
+
 /* 16-bit general registers */
 enum {
     I86_AX = 0, I86_CX = 1, I86_DX = 2, I86_BX = 3,

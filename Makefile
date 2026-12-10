@@ -329,6 +329,7 @@ test-8086: test-8086-emu test-8086-dosbox
 8086-example: $(TARGET)
 	@mkdir -p build/8086
 	./$(TARGET) --arch=8086 -o build/8086/hello.com examples/hello_8086.c
+	./$(TARGET) --arch=8086 -o build/8086/hello.exe examples/hello_8086.c
 
 68k-mandelbrot: $(TARGET)
 	@mkdir -p build/68k

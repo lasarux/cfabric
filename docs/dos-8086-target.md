@@ -7,6 +7,7 @@ runs in DOSBox, DOSBox-X, FreeDOS, or any other real-mode DOS.
 
 ```sh
 ./cfabric --arch=8086 -o hello.com examples/hello_8086.c
+./cfabric --arch=8086 -o hello.exe examples/hello_8086.c
 
 # DOSBox classic
 dosbox -c "mount c ." -c "c:" -c "hello.com" -c "exit"
@@ -14,6 +15,9 @@ dosbox -c "mount c ." -c "c:" -c "hello.com" -c "exit"
 # DOSBox-X / DOSBox Staging
 dosbox-x -c "mount c ." -c "c:" -c "hello.com" -c "exit"
 ```
+
+The output format is chosen from the `-o` extension: `.com` (or any other
+name) writes a flat `.COM` image; `.exe` writes an MZ executable.
 
 `--arch=i8086`, `--arch=msdos`, `--arch=dos16`, `--target=i8086-msdos` and
 `--target=msdos` are aliases.
@@ -35,6 +39,32 @@ Compiled code starts at `010E`, followed by the string pool and the global
 data arena. The image must end below `0xF000` so the stack (growing down from
 `0xFFFE`) has at least 4 KiB. The writer errors out if it does not fit in one
 64 KiB segment.
+
+### MZ `.EXE` images
+
+`.exe` output is an MZ executable.  The single-segment form places the stub
+and compiled code/data in the load module, sets `CS = 0` / `IP = 0`, and gives
+the program a **separate 32 KiB stack segment** via `SS`/`SP` in the header.
+The startup stub loads `DS = ES = CS`, so the same 16-bit offset code runs
+unchanged:
+
+```
+8C C8          mov ax, cs
+8E D8          mov ds, ax
+8E C0          mov es, ax
+FC             cld
+E8 xx xx       call __cf_init_globals (or NOPs)
+E8 xx xx       call main
+B4 4C          mov ah, 4Ch
+CD 21          int 21h
+```
+
+No relocation entries are needed: no segment value appears in the image, and
+`DS` is derived from `CS` at run time.  The header sets `e_minalloc` to cover
+the 32 KiB stack.  Because the stack is no longer inside the code/data
+segment, programs get the full 64 KiB for code and data instead of losing it
+to stack headroom.  Code and data still share one segment, so the combined
+size remains limited to 64 KiB.
 
 Because code, strings, globals, and stack share a segment, every pointer is a
 16-bit offset and there is no relocation table. String and global references
@@ -96,7 +126,9 @@ implemented yet.
   for bit manipulation.
 - Dense `switch` statements that lower to a jump table (`OP_SWITCH_TBL`) are
   rejected; small switches lower to comparisons and work.
-- `.EXE` (MZ) output is not implemented yet; only `.COM` images are emitted.
+- `.EXE` output is single-segment: code, strings and globals still share one
+  64 KiB segment (the stack gets its own segment). A future small-model
+  writer will separate code and data.
 - `main` is called with no arguments (argc/argv decoding from the PSP command
   line is not implemented).
 - Stack frames are limited to 32 KiB (16-bit `BP`-relative displacements).

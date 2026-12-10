@@ -1645,6 +1645,9 @@ void     cf_bm_68k_write(const char *out_path, const uint8_t *code, uint32_t cod
 void     cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
                                uint32_t entry_off, uint32_t init_off, bool has_init,
                                const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_i8086_write_exe(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 /* The .COM writer patches string/global absolute references once the final
  * code size fixes their bases. */
 void     cf_i8086_patch_data(uint8_t *buf, uint16_t str_base, uint16_t data_base);

@@ -42,11 +42,28 @@ static bool write_zeros(FILE *f, uint32_t count) {
     return true;
 }
 
-static void put_rel16(uint8_t *p, uint32_t call_off, uint32_t target_abs) {
-    /* call_off is the offset of the E8 opcode within the .COM image. */
-    uint16_t rel = (uint16_t)((int32_t)target_abs - (int32_t)(I8086_COM_ORG + call_off + 3u));
+static void put16le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+/* rel16 for a call at `call_off` (the E8 opcode) in an image loaded at
+ * segment offset `base`. */
+static void put_rel16(uint8_t *p, uint32_t base, uint32_t call_off, uint32_t target_abs) {
+    uint16_t rel = (uint16_t)((int32_t)target_abs - (int32_t)(base + call_off + 3u));
     p[0] = (uint8_t)(rel & 0xFFu);
     p[1] = (uint8_t)((rel >> 8) & 0xFFu);
+}
+
+/* Shared tail: copy the code and patch string/global references. */
+static uint8_t *patched_image(const uint8_t *code, uint32_t code_len,
+                              uint16_t str_base, uint16_t data_base) {
+    if (!code_len) return NULL;
+    uint8_t *image = (uint8_t *)malloc(code_len);
+    if (!image) cf_die(0, "8086: out of memory for the program image");
+    memcpy(image, code, code_len);
+    cf_i8086_patch_data(image, str_base, data_base);
+    return image;
 }
 
 void cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
@@ -74,14 +91,14 @@ void cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t c
     if (has_init) {
         uint32_t call = p;
         stub[p++] = 0xE8; p += 2;              /* call init */
-        put_rel16(stub + call + 1u, call, code_base + init_off);
+        put_rel16(stub + call + 1u, I8086_COM_ORG, call, code_base + init_off);
     } else {
         stub[p++] = 0x90; stub[p++] = 0x90; stub[p++] = 0x90;
     }
     {
         uint32_t call = p;
         stub[p++] = 0xE8; p += 2;              /* call main */
-        put_rel16(stub + call + 1u, call, code_base + entry_off);
+        put_rel16(stub + call + 1u, I8086_COM_ORG, call, code_base + entry_off);
     }
     stub[p++] = 0xB4; stub[p++] = 0x4C;        /* mov ah, 4Ch */
     stub[p++] = 0xCD; stub[p++] = 0x21;        /* int 21h */
@@ -90,13 +107,7 @@ void cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t c
     /* String and global references are absolute segment offsets whose bases
      * are only known now, after the final code size.  Patch a private copy:
      * by this point the JIT slab is no longer writable. */
-    uint8_t *image = NULL;
-    if (code_len) {
-        image = (uint8_t *)malloc(code_len);
-        if (!image) cf_die(0, "8086: out of memory for the .COM image");
-        memcpy(image, code, code_len);
-        cf_i8086_patch_data(image, (uint16_t)str_base, (uint16_t)data_base);
-    }
+    uint8_t *image = patched_image(code, code_len, (uint16_t)str_base, (uint16_t)data_base);
 
     FILE *f = fopen(out_path, "wb");
     if (!f) {
@@ -113,4 +124,94 @@ void cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t c
     if (fclose(f) != 0) ok = false;
     free(image);
     if (!ok) cf_die(0, "failed writing 8086 .COM image '%s'", out_path);
+}
+
+/* ---------------------------------------------------------------------------
+ * MZ .EXE writer (single-segment image, separate stack segment)
+ *
+ * The load module starts at segment offset 0 with the startup stub.  The
+ * header gives CS=0/IP=0, DS is derived from CS by the stub, and SS points
+ * one paragraph past the image at a 32 KiB stack.  This lifts the .COM's
+ * "stack shares the 64 KiB segment" restriction while keeping 16-bit offsets
+ * and no relocations (no segment values appear in the image).
+ * ------------------------------------------------------------------------- */
+#define I8086_MZ_HEADER_BYTES      32u
+#define I8086_MZ_HEADER_PARAS      (I8086_MZ_HEADER_BYTES / 16u)
+#define I8086_EXE_STACK_BYTES      0x8000u
+#define I8086_EXE_MIN_ALLOC_PARAS  ((I8086_EXE_STACK_BYTES + 15u) / 16u + 0x10u)
+
+void cf_bm_i8086_write_exe(const char *out_path, const uint8_t *code, uint32_t code_len,
+                           uint32_t entry_off, uint32_t init_off, bool has_init,
+                           const uint8_t *str_pool, uint32_t str_len, uint32_t data_used) {
+    const uint32_t code_base = I8086_EXE_CODE_ORG;
+    uint32_t str_base  = (code_base + code_len + 1u) & ~1u;
+    uint32_t data_base = (str_base + str_len + 1u) & ~1u;
+    uint32_t end       = data_base + data_used;
+
+    if (end > 0xFFFFu)
+        cf_die(0, "8086: EXE image is %u bytes; code and data must share one 64 KiB segment",
+               end);
+
+    uint8_t stub[I8086_EXE_STUB_LEN];
+    uint32_t p = 0;
+    stub[p++] = 0x8C; stub[p++] = 0xC8;        /* mov ax, cs */
+    stub[p++] = 0x8E; stub[p++] = 0xD8;        /* mov ds, ax */
+    stub[p++] = 0x8E; stub[p++] = 0xC0;        /* mov es, ax */
+    stub[p++] = 0xFC;                          /* cld */
+    if (has_init) {
+        uint32_t call = p;
+        stub[p++] = 0xE8; p += 2;              /* call init */
+        put_rel16(stub + call + 1u, 0u, call, code_base + init_off);
+    } else {
+        stub[p++] = 0x90; stub[p++] = 0x90; stub[p++] = 0x90;
+    }
+    {
+        uint32_t call = p;
+        stub[p++] = 0xE8; p += 2;              /* call main */
+        put_rel16(stub + call + 1u, 0u, call, code_base + entry_off);
+    }
+    stub[p++] = 0xB4; stub[p++] = 0x4C;        /* mov ah, 4Ch */
+    stub[p++] = 0xCD; stub[p++] = 0x21;        /* int 21h */
+    if (p != I8086_EXE_STUB_LEN) cf_die(0, "8086: internal EXE stub size mismatch");
+
+    uint8_t *image = patched_image(code, code_len, (uint16_t)str_base, (uint16_t)data_base);
+
+    uint32_t img_paras = (end + 15u) / 16u;
+    uint32_t ss = img_paras;                   /* stack segment after the image */
+    uint32_t sp = I8086_EXE_STACK_BYTES;
+    uint32_t file_size = I8086_MZ_HEADER_BYTES + end;
+
+    uint8_t hdr[I8086_MZ_HEADER_BYTES];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'M'; hdr[1] = 'Z';
+    put16le(hdr + 2,  (uint16_t)(file_size % 512u));          /* bytes in last page */
+    put16le(hdr + 4,  (uint16_t)((file_size + 511u) / 512u)); /* pages in file */
+    put16le(hdr + 6,  0u);                                    /* relocation count */
+    put16le(hdr + 8,  (uint16_t)I8086_MZ_HEADER_PARAS);       /* header paragraphs */
+    put16le(hdr + 10, (uint16_t)I8086_EXE_MIN_ALLOC_PARAS);   /* min extra paragraphs */
+    put16le(hdr + 12, 0xFFFFu);                               /* max extra paragraphs */
+    put16le(hdr + 14, (uint16_t)ss);                          /* initial SS */
+    put16le(hdr + 16, (uint16_t)sp);                          /* initial SP */
+    put16le(hdr + 18, 0u);                                    /* checksum */
+    put16le(hdr + 20, 0u);                                    /* initial IP */
+    put16le(hdr + 22, 0u);                                    /* initial CS */
+    put16le(hdr + 24, 0x1Cu);                                 /* relocation table offset */
+    put16le(hdr + 26, 0u);                                    /* overlay number */
+
+    FILE *f = fopen(out_path, "wb");
+    if (!f) {
+        free(image);
+        cf_die(0, "cannot open '%s': %s", out_path, strerror(errno));
+    }
+
+    bool ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
+    ok = ok && fwrite(stub, 1, sizeof(stub), f) == sizeof(stub);
+    if (ok && code_len) ok = fwrite(image, 1, code_len, f) == code_len;
+    if (ok) ok = write_zeros(f, str_base - (code_base + code_len));
+    if (ok && str_len) ok = fwrite(str_pool, 1, str_len, f) == str_len;
+    if (ok) ok = write_zeros(f, data_base - (str_base + str_len));
+    if (ok) ok = write_zeros(f, data_used);
+    if (fclose(f) != 0) ok = false;
+    free(image);
+    if (!ok) cf_die(0, "failed writing 8086 .EXE image '%s'", out_path);
 }
