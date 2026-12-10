@@ -113,6 +113,21 @@ fn test_array_references() {
 	assert dereference_bytes(unsafe { &bytes })[0] == 7
 }
 
+fn test_array_memory_moves() {
+	mut bytes := [u8(1), 2, 3, 4]
+	mut copy := []u8{len: bytes.len}
+	unsafe {
+		start := &u8(bytes.data)
+		assert vmemmove(start + 1, start, 3) == voidptr(start + 1)
+		assert vmemmove(nil, start, 3) == nil
+		assert vmemmove(start, nil, 3) == voidptr(start)
+		assert vmemmove(start, start + 1, 0) == voidptr(start)
+		assert vmemcpy(copy.data, bytes.data, bytes.len) == copy.data
+	}
+	assert bytes == [u8(1), 1, 2, 3]
+	assert copy == bytes
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)

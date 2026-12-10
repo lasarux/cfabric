@@ -3411,6 +3411,27 @@ static VValue allocate_raw_bytes(VParser *p, int at) {
     return memory;
 }
 
+static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
+    if (!p->unsafe) cf_die(name.line, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
+    const VType params[] = {VT_POINTER, VT_POINTER, VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 3, (VParameterMask){0}, false, args);
+
+    uint32_t done = label(p);
+    branch(p, OP_BRZ, args[2].wire, done);
+    /* The V builtin wrappers skip null and low addresses. */
+    VValue limit = constant(p, VT_USIZE, UINT16_MAX);
+    for (unsigned i = 0; i < 2; i++) {
+        VValue address = {.type = VT_USIZE, .wire = args[i].wire};
+        branch(p, OP_BRNZ, compare(p, CC_LE, address, limit).wire, done);
+    }
+    guard_or_panic(p, compare(p, CC_GE, args[2], constant(p, VT_INT, 0)).wire, "negative byte count");
+    args[2].type = VT_USIZE;
+    native_call(p, symbol, VT_POINTER, args, 3, 3);
+    mark(p, done);
+    return args[0];
+}
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
@@ -3437,6 +3458,10 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("malloc_noscan")))
         return allocate_raw_bytes(p, name.line);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemmove")))
+        return copy_raw_bytes(p, name, "memmove");
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
+        return copy_raw_bytes(p, name, "memcpy");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("arguments"))) {
         expect(p, ')', "')' after arguments");
         return program_arguments(p);
@@ -4839,6 +4864,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value = array_flags_member(p, value);
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("cap"))) {
             value = array_capacity(p, value);
+        } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("data"))) {
+            value = (VValue){.type = VT_POINTER, .wire = array_data(p, value)};
         } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
             value = collection_length(p, value, member.line);
         } else if (record_type(value.type)) {
@@ -4877,7 +4904,19 @@ static VValue prefix(VParser *p) {
         value.writable = false;
         return postfix(p, value, start, false);
     }
-    if (take(p, '&')) return variable_address(p, tok.line);
+    if (take(p, '&')) {
+        if (kind(p) == V_NAME && builtin_type(token(p)) == VT_BYTE && peek(p) == '(') {
+            v_advance(&p->lex);
+            expect(p, '(', "'(' after byte pointer type");
+            VValue pointer = expression(p, 1);
+            expect(p, ')', "')' after byte pointer operand");
+            if (!c_pointer(pointer.type)) cf_die(tok.line, "V: byte pointer conversion requires a pointer");
+            pointer.type = typed_pointer_tag(VT_BYTE, 1, tok.line);
+            pointer.writable = false;
+            return postfix(p, pointer, start, false);
+        }
+        return variable_address(p, tok.line);
+    }
     if (take(p, '*')) {
         VValue address = prefix(p);
         VType target = single_pointer_target(address.type);
@@ -5029,6 +5068,10 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
             lhs = concatenate_strings(p, lhs, rhs, tok.line);
+        } else if ((tok.kind == '+' || tok.kind == '-') && byte_pointer(lhs.type) &&
+                   integer_width(underlying(rhs.type))) {
+            if (!p->unsafe) cf_die(tok.line, "V: byte pointer arithmetic requires unsafe");
+            lhs = (VValue){.type = lhs.type, .wire = op(p, arith_op(tok.kind), lhs.wire, rhs.wire)};
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
