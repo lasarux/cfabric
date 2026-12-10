@@ -4,7 +4,17 @@ pub mut:
 	tv_nsec i64
 }
 
+struct C.tm {
+pub mut:
+	tm_year i32
+	tm_mon  i32
+	tm_mday i32
+	tm_wday i32
+	tm_yday i32
+}
+
 fn C.clock_gettime(i32, &C.timespec) i32
+fn C.timegm(&C.tm) i64
 
 fn read_clock(clock_id i32) C.timespec {
 	mut stamp := C.timespec{}
@@ -14,6 +24,17 @@ fn read_clock(clock_id i32) C.timespec {
 	return stamp
 }
 
+fn leap_day() C.tm {
+	return C.tm{tm_year: 124, tm_mon: 1, tm_mday: 29}
+}
+
+fn unix_date(date C.tm) i64 {
+	mut stamp := date
+	seconds := unsafe { C.timegm(&stamp) }
+	assert stamp.tm_wday == 4 && stamp.tm_yday == 59
+	return seconds
+}
+
 fn main() {
 	monotonic := read_clock(C.CLOCK_MONOTONIC)
 	realtime := read_clock(C.CLOCK_REALTIME)
@@ -21,4 +42,5 @@ fn main() {
 	assert monotonic.tv_nsec >= i64(0) && monotonic.tv_nsec < i64(1_000_000_000)
 	assert realtime.tv_sec > i64(0)
 	assert realtime.tv_nsec >= i64(0) && realtime.tv_nsec < i64(1_000_000_000)
+	assert unix_date(leap_day()) == i64(1_709_164_800)
 }

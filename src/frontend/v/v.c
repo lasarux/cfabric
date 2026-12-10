@@ -1007,7 +1007,7 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
-    if (record->is_sum || record->is_union || record->is_interface || record->opaque_c || record->pack) {
+    if (record->is_sum || record->is_union || record->is_interface || record->module == V_C_NAMESPACE || record->pack) {
         copy_bytes(p, to, from, record->size);
         return;
     }
@@ -2351,7 +2351,7 @@ static VValue default_value(VParser *p, VType type) {
             return sum_value(p, type, default_value(p, record->fields[0].type), 0);
         VValue value = new_record(p, type);
         enter(p);
-        if (record->is_union || record->opaque_c) zero_record(p, record, value);
+        if (record->is_union || record->module == V_C_NAMESPACE) zero_record(p, record, value);
         else initialize_fields(p, record, value, SIZE_MAX);
         if (record->is_map) set_local_map_owner(p, value);
         p->depth--;
@@ -2385,7 +2385,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
-    if (record->is_union) zero_record(p, record, value);
+    if (record->is_union || record->module == V_C_NAMESPACE) zero_record(p, record, value);
     bool spread = end == '}' && take(p, V_INCLUSIVE);
     if (spread) {
         if (record->is_union) cf_die(opening_line, "V: a union literal cannot copy a base value");
@@ -2614,6 +2614,14 @@ static VType host_c_record_type(VToken name) {
     static const VField timespec[] = {
         V_C_FIELD(timespec, tv_sec, VT_I64), V_C_FIELD(timespec, tv_nsec, VT_I64),
     };
+    static const VField tm[] = {
+        V_C_FIELD(tm, tm_sec, VT_INT), V_C_FIELD(tm, tm_min, VT_INT), V_C_FIELD(tm, tm_hour, VT_INT),
+        V_C_FIELD(tm, tm_mday, VT_INT), V_C_FIELD(tm, tm_mon, VT_INT), V_C_FIELD(tm, tm_year, VT_INT),
+        V_C_FIELD(tm, tm_wday, VT_INT), V_C_FIELD(tm, tm_yday, VT_INT), V_C_FIELD(tm, tm_isdst, VT_INT),
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        V_C_FIELD(tm, tm_gmtoff, VT_I64), V_C_FIELD(tm, tm_zone, VT_C_STRING),
+#endif
+    };
     static const VField winsize[] = {
         V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
         V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
@@ -2627,7 +2635,7 @@ static VType host_c_record_type(VToken name) {
         const VField *fields;
         size_t field_count;
     } layouts[] = {
-        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(winsize),
+        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(tm), V_C_STRUCT(winsize),
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),
