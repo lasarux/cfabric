@@ -145,6 +145,13 @@ static inline void reject_unsupported_long_double(CType t, const char *construct
                construct, cf_unsupported_long_double_format());
 }
 
+/* The C machine word integer type (`long`, `size_t`, `ptrdiff_t`).  On ILP32
+ * targets that is 32 bits even though 64-bit integers exist. */
+static inline CType word_int_type(bool is_unsigned) {
+    if (cf_target_ilp32()) return make_type(is_unsigned ? TY_U32 : TY_I32);
+    return make_type(is_unsigned ? TY_U64 : TY_I64);
+}
+
 static inline bool atomic_object(CType type) {
     return (!type.is_array || type.ptr_to_arr) && type.atomic_level == type.ptr_depth + 1;
 }

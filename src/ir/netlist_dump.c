@@ -32,6 +32,7 @@ const char *cf_op_name(uint8_t op) {
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF",
         "LABEL_ADDR","JMP_IND","SWITCH_TBL","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
         "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG",
+        "ASM_BYTES","X86_ASM_STAGE","X86_ASM_STORE","RET_ADDR",
         "X87","ARM64_PTRAUTH"
     };
     /* A positional table silently misattributes every name after a missing
