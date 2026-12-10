@@ -115,6 +115,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
+        test-pdp11-enc \
         test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
@@ -310,6 +311,12 @@ test-68k-enc:
 
 test-68k-emu: $(TARGET)
 	@python3 tests/test_68k_emu.py
+
+# PDP-11 instruction encoder golden vectors.  There is no maintained PDP-11
+# assembler on the usual hosts, so tests/test_pdp11_enc.py compares against
+# words taken from the PDP-11 handbook.
+test-pdp11-enc:
+	@python3 tests/test_pdp11_enc.py
 
 # Intel 8086 / MS-DOS real-mode .COM images, executed in QEMU's real mode via
 # a boot shim with a minimal INT 21h.  Needs nasm + qemu-system-i386; skips
