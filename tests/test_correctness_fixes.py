@@ -1459,13 +1459,13 @@ def overflow_cases():
     ]
 
 
-def volatile_access_cases():
+def memory_access_cases():
     return (
-        ("global", "volatile int value; int main(void) { int x = value; (void)value; return x + value; }",
+        ("volatile_global", "volatile int value; int main(void) { int x = value; (void)value; return x + value; }",
          ["MEM_LD", "MEM_LD", "MEM_LD"]),
-        ("local", "int main(void) { volatile int value = 1; value = 3; return value - 3; }",
+        ("volatile_local", "int main(void) { volatile int value = 1; value = 3; return value - 3; }",
          ["MEM_ST", "MEM_ST", "MEM_LD"]),
-        ("pointer_layers", """
+        ("volatile_pointer_layers", """
             typedef volatile int Element;
             static int value;
             int main(void) {
@@ -1476,15 +1476,42 @@ def volatile_access_cases():
                 return 0;
             }
         """, ["MEM_ST", "MEM_LD", "MEM_LD", "MEM_LD"]),
-        ("qualified_member", """
+        ("volatile_qualified_member", """
             struct Pair { int x, y; };
             volatile struct Pair pair;
             int main(void) { pair.x = 2; (void)pair.x; (void)pair.y; return 0; }
         """, ["MEM_ST", "MEM_LD", "MEM_LD"]),
-        ("conditional", """
+        ("volatile_conditional", """
             volatile int value;
             int main(int argc, char **argv) { return argc == 1 ? 0 : value; }
         """, ["BRZ", "MEM_LD"]),
+        ("barrier_load_elimination", """
+            int value;
+            int main(void) {
+                int before = value;
+                __asm__ volatile("" ::: "memory");
+                return before + value;
+            }
+        """, ["MEM_LD", "COMPILER_BARRIER", "MEM_LD"]),
+        ("barrier_store_forwarding", """
+            int value;
+            int main(void) {
+                value = 7;
+                __asm__ volatile("" ::: "memory");
+                return value;
+            }
+        """, ["MEM_ST", "COMPILER_BARRIER", "MEM_LD"]),
+        ("barrier_loop_store_forwarding", """
+            int values[32];
+            int main(int argc, char **argv) {
+                int count = argc & 31;
+                for (int i = 1; i < count; i++) {
+                    __asm__ volatile("" ::: "memory");
+                    values[i] = values[i - 1] + 1;
+                }
+                return 0;
+            }
+        """, ["COMPILER_BARRIER", "MEM_LD", "MEM_ST"]),
     )
 
 
@@ -1497,12 +1524,12 @@ def main():
     fails = 0
     checked = 0
     with tempfile.TemporaryDirectory() as td:
-        for name, source, expected in volatile_access_cases():
+        for name, source, expected in memory_access_cases():
             got = run([CF, "--emit-only", "--netlist", "-e", source], cwd=td)
-            ops = re.findall(r"\bw\d+\s+(MEM_LD|MEM_ST|BRZ|MUX|VLOAD|VSTORE)\b", got.stderr)
+            ops = re.findall(r"\bw\d+\s+(MEM_LD|MEM_ST|BRZ|MUX|VLOAD|VSTORE|COMPILER_BARRIER)\b", got.stderr)
             checked += 1
             if got.returncode != 0 or ops != expected:
-                print("  [FAIL] volatile_%s: expected %r, got %r (rc=%d)"
+                print("  [FAIL] %s: expected %r, got %r (rc=%d)"
                       % (name, expected, ops, got.returncode))
                 fails += 1
 

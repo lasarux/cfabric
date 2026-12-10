@@ -846,8 +846,12 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         }
         prev_uncond_term = false;
 
-        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE ||
-            cf_op_is_atomic(op) || op == OP_TLS_ADDR || op == OP_MEM_BLOCK) {
+        if (op == OP_COMPILER_BARRIER) {
+            /* A memory clobber invalidates cached loads and forwarded stores. */
+            lc_cnt = 0;
+            for (int s = 0; s < n_snaps; s++) snaps[s].lc_cnt = 0;
+        } else if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE ||
+                   cf_op_is_atomic(op) || op == OP_TLS_ADDR || op == OP_MEM_BLOCK) {
             lc_cnt = 0;
         } else if (op == OP_MEM_ST) {
             /* Only evict load-cache entries that might alias this store! */
@@ -4516,7 +4520,7 @@ static bool pass_loop_store_forward(IPCore *core) {
         uint32_t hdr = s_opt_lbl_pos[bn->imm];
         if (hdr < start || hdr >= back) continue;
 
-        /* Verify single-entry, call-free, internal-branch-free, single-store loop */
+        /* Verify a single-entry, single-store loop without calls, internal branches or clobbers. */
         bool ok = true;
         uint32_t st_pos = UINT32_MAX;
         uint64_t wr_mask[(MAX_LOCALS + 63) / 64];
@@ -4526,7 +4530,7 @@ static bool pass_loop_store_forward(IPCore *core) {
             if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
             uint8_t op = n->op;
             if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CALL_IND ||
-                op == OP_CORE_TAIL || op == OP_JMP || op == OP_JMP_IND ||
+                op == OP_CORE_TAIL || op == OP_COMPILER_BARRIER || op == OP_JMP || op == OP_JMP_IND ||
                 op == OP_SWITCH_TBL || op == OP_RET || is_opt_branch(op)) {
                 ok = false; break;
             }
