@@ -183,6 +183,20 @@ fn test_array_free() {
 	assert view.len == 2 && view[0] == 2 && base[1] == 2
 }
 
+fn list_labels() ![]string {
+	return ['one', 'two']
+}
+
+fn test_free_read_only_arrays() {
+	items := list_labels() or { panic(err.msg()) }
+	assert items.len == 2
+	unsafe { items.free() }
+
+	numbers := [1, 2, 3]
+	assert numbers.len == 3
+	unsafe { numbers.free() }
+}
+
 fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }

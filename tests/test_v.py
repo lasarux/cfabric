@@ -1060,6 +1060,7 @@ fn main() {
         ),
         ("fn main() { mut values := [1]\nvalues.flags.set(.nogrow)\nvalues.ensure_cap(8) }", "array cannot grow"),
         ("fn main() { mut values := [1]\nvalues.free() }", "array.free requires unsafe"),
+        ("fn main() { values := [1]\nvalues.free() }", "array.free requires unsafe"),
         ("fn main() { mut values := []int{}\nvalues.flags.set(.nogrow)\nvalues << 1 }", "array cannot grow"),
         ("fn main() { values := [1]\nvalues.flags.clear(.noslices) }", "changing array flags requires a mutable array"),
     ):

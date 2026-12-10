@@ -468,9 +468,10 @@ receiver's binding when it has storage. Literal and borrowed buffers remain
 with their original owners. Aliases of a released string must no longer be
 used.
 
-Unsafe array `free()` empties a mutable dynamic header, including through a
-typed reference. Slices and arrays marked `.nofree` keep their headers.
-Backing storage is reclaimed by its allocation owner when the scope exits.
+Unsafe `free()` accepts dynamic arrays, including read-only bindings and
+typed references. Mutable headers are emptied. Read-only bindings, slices,
+external views, and arrays marked `.nofree` keep their headers. The
+allocation owner reclaims owned backing storage when its scope exits.
 Immediate array reclamation needs a way to prove that no live aliases remain.
 Ownership moves and general autofree also remain open.
 

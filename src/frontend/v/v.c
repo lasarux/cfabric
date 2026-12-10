@@ -4586,6 +4586,11 @@ static VValue clear_array(VParser *p, VValue array, int at) {
 static VValue free_array(VParser *p, VValue array, int at) {
     if (!p->unsafe) cf_die(at, "V: array.free requires unsafe");
     expect(p, ')', "')' after free");
+    VValue result = {.type = VT_VOID, .wire = WIRE_NONE};
+    /* A read-only descriptor can share storage with other values. Its
+     * allocation owner reclaims the backing when the scope exits. */
+    if (array_type(array.type) && !array_of(array.type).length && (!array.writable || !array.array_binding))
+        return result;
     array = array_method_binding(p, array, "free", at);
     VValue flags = array_flags(p, array);
     VValue retained = constant(p, array_flags_type, V_ARRAY_IS_SLICE | V_ARRAY_NOFREE);
@@ -4596,7 +4601,7 @@ static VValue free_array(VParser *p, VValue array, int at) {
     /* A header may have aliases. The allocation owner still releases its backing. */
     detach_empty_array(p, array, flags);
     mark(p, done);
-    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+    return result;
 }
 
 static VValue array_flags_member(VParser *p, VValue array) {
