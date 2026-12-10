@@ -85,6 +85,8 @@ Function values can reference named functions or noncapturing function
 literals. Callbacks use the private V calling convention.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
+The `@[markused]` constant attribute preserves argument initialization even
+when the constant is unused.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
 In applications and tests, parameterless scalar function initializers run
@@ -162,8 +164,9 @@ check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
 On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
-`FileBufferMode` resolves its C enum values through the host's standard headers.
-The next diagnostic is `@[markused]` on `os.args` in `vlib/os/os.c.v`.
+`FileBufferMode` resolves its C enum values through the host's standard headers,
+and `os.args` accepts its `@[markused]` attribute. The next diagnostic is the
+`i64` return type of `C.sysconf` in `vlib/os/os_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

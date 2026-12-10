@@ -191,7 +191,7 @@ typedef struct {
     uint32_t value_offset, state_offset;
     uint32_t array_first, array_count;
     size_t aliased_constant;
-    bool public, process_arguments, resolving;
+    bool public, process_arguments, resolving, markused;
 } VConstant;
 
 typedef struct {
@@ -2888,11 +2888,11 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
     return entry;
 }
 
-static void register_constant(VParser *p, bool public) {
+static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
     expect(p, '=', "'=' in constant declaration");
     uint16_t module = current_module(p);
-    VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
+    VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};
     if (kind(p) == V_NAME &&
         !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
         !constant_cast_type(token(p))) {
@@ -2950,6 +2950,7 @@ static void resolve_constant_reference(VParser *p, VConstant *value) {
     size_t id = (size_t)(target - constants.data);
     resolve_constant_reference(p, &constants.data[id]);
     value->aliased_constant = target->aliased_constant ? target->aliased_constant : id + 1;
+    if (value->markused) constants.data[value->aliased_constant - 1].markused = true;
     value->resolving = false;
     p->file = file;
     g_cf.diagnostic_file = path;
@@ -3141,6 +3142,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
+    bool markused;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3179,6 +3181,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.direct_array_access = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("manualfree"))) {
                 attrs.manualfree = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("markused"))) {
+                attrs.markused = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -3507,6 +3511,8 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
+        if (attrs.markused && kind(p) != V_CONST)
+            cf_die(line(p), "V: markused is currently supported on constants");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.deprecated.present || attrs.deprecated.deadline.len))
@@ -3515,7 +3521,7 @@ static void register_declarations(VParser *p) {
         else if (foreign_record) register_foreign_record(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
-        else if (take(p, V_CONST)) register_constant(p, public);
+        else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"))) {
             v_advance(&p->lex);
             register_global_array(p);
@@ -3638,6 +3644,8 @@ static void prepare_constant_getters(VParser *p) {
             value->initializer.kind = 0;
             value->process_arguments = true;
             value->type = array_tag(VT_STRING, 0, initializer.line);
+            if (value->markused && p->arguments_offset == UINT32_MAX)
+                p->arguments_offset = reserve_global_storage(value->type, V_ARRAY_HEADER, initializer.line);
             continue;
         }
         if (id < 0 || id == g_cf.main_core_id || functions[id].param_count ||

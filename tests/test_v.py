@@ -526,12 +526,20 @@ fn main() {
 """)
         mod = root / "launch"
         mod.mkdir()
-        (mod / "args.v").write_text("module launch\npub const args = arguments()\n")
+        (mod / "args.v").write_text("module launch\n@[markused]\npub const args = arguments()\n")
         argv = ("hello there", "")
         assert run(CFABRIC, main, *argv).stdout == "hello there\n"
         exe = root / "app"
         run(CFABRIC, "-o", exe, main)
         assert run(exe, *argv).stdout == "hello there\n"
+
+    marked = run(CFABRIC, "--netlist", "--lang=v", "-e", """
+const borrowed = arguments()
+@[markused]
+const args = borrowed
+fn main() {}
+""")
+    assert "GLOB_ADDR" in marked.stderr, marked
 
 
 def test_source_linker_inputs():
