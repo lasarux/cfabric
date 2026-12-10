@@ -846,6 +846,12 @@ fn main() {}
     assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
+        "fn replace(mut values []int) { values = [1] }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
         "fn change(mut values []int) { values[0] = 2 }\nfn main() { values := [1]\nchange(mut values[..]) }",
         check=False,
     )

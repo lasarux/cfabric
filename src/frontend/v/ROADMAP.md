@@ -189,6 +189,8 @@ Array fields can use literals whose elements take the declared field's
 element type.
 Dynamic array constructors accept `len` and `cap`, including in field
 defaults. Returned arrays retain their capacity in caller-owned storage.
+Arrays and maps can be cloned into the current function's scope.
+Local mutable arrays can be reassigned to another array of the same type.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
 Function values can reference named functions or noncapturing function

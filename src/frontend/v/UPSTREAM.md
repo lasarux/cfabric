@@ -24,6 +24,23 @@ fn main() {
 The returned map shares its value storage with the constant. CFabric copies
 the map into the caller's scope and prints `root`.
 
+## Printing a temporary fixed-array clone can read incorrect values
+
+With reference V 0.5.3 (`3845720`) on macOS ARM64, this program prints
+`[1, 2]` for the first call and incorrect values for the second using
+`v -gc none run main.v`.
+
+```v
+fn main() {
+	fixed := [1, 2]!
+	copied := fixed.clone()
+	assert copied[0] == 1 && copied[1] == 2
+	assert fixed.clone()[0] == 1
+	println(copied)
+	println(fixed.clone())
+}
+```
+
 ## Embedded interfaces can silently discard a conflicting method
 
 Reference V 0.5.3 (`3845720`) accepts these declarations on macOS ARM64.

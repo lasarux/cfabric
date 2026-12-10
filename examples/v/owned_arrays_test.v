@@ -45,3 +45,18 @@ fn test_owned_array_returns() {
 	}
 	assert failed.len == 0
 }
+
+fn copy_and_update(values []int) []int {
+	mut result := []int{}
+	result = values.clone()
+	result[0] += 5
+	return result
+}
+
+fn test_array_clones() {
+	values := []int{len: 1, cap: 8}
+	cloned := copy_and_update(values)
+	assert values[0] == 0 && cloned[0] == 5 && cloned.cap == 8
+	assert [[1, 2]].clone()[0][1] == 2
+	assert [1, 2]!.clone()[1] == 2
+}

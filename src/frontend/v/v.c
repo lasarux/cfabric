@@ -69,7 +69,7 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
-    bool mutable, element_ref;
+    bool mutable, element_ref, borrowed_array;
 } VLocal;
 
 typedef struct VLoop {
@@ -3578,6 +3578,16 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = parse_interface_method(p, value, member);
                 continue;
             }
+            if (method < 0 && (array_type(value.type) || map_type(value.type)) &&
+                cf_str_eq(member.text, CF_STR_LIT("clone"))) {
+                if (alias_type(value.type)) method = find_method(p, value, member, false);
+                if (method < 0) {
+                    expect(p, ')', "')' after clone");
+                    value = transfer_array_value(p, value, p->array_scope);
+                    p->array_scope_used = true;
+                    continue;
+                }
+            }
             if (array_type(value.type) && underlying(array_of(value.type).element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
                 value = bytestr(p, value, member.line);
@@ -3927,7 +3937,9 @@ static void assignment(VParser *p, VAssignment context) {
         VType target = field ? field->type : local->type;
         VType stored = field && field->inline_array ? array_of(target).element : target;
         bool map = map_type(target);
-        if (!map && borrows_array(stored)) cf_die(oper.line, "V: cannot replace borrowed array storage");
+        bool local_array = array_type(target) && !field && !local->borrowed_array;
+        if (!map && !local_array && borrows_array(stored))
+            cf_die(oper.line, "V: cannot replace borrowed array storage");
         value = coerce(p, target, value, oper.line, false);
         if (map) {
             if (arithmetic) cf_die(oper.line, "V: a map assignment requires '='");
@@ -7887,6 +7899,8 @@ static void lower_function(VParser *p, uint32_t id) {
         VType type = function.params[i];
         bool mutable = (function.mutable_params & (1u << i)) != 0;
         add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
+        if (mutable && array_type(type))
+            p->locals[index].borrowed_array = true;
         VType base = underlying(type);
         if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
             write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
