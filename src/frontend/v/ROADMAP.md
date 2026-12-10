@@ -77,6 +77,8 @@ use the creating frame for storage. Array-bearing values are immutable and
 cannot be returned.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
+Scalar globals have writable storage. In applications, their parameterless
+function initializers run after constants and before module `init()` calls.
 Scalar-only structs support value returns into caller-owned storage.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Mutable parameters and receivers borrow scalar-only structs from callers.
@@ -184,9 +186,10 @@ and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
 instrumentation and conditional function attributes on the process and race
 helpers. Compilation accepts the signal macro and callback in
-`vlib/os/signal.c.v` and the `-lpthread` linker flag. It reaches the scalar
-global `g_main_thread_id` and its runtime initializer in
-`vlib/os/signal_darwin.c.v`.
+`vlib/os/signal.c.v`, the `-lpthread` linker flag, and the scalar global
+initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
+`project_manifest` constant in VTK's `lib/app_info.v`, where the initializer
+uses `vmod.decode(@VMOD_FILE)` with a result fallback.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

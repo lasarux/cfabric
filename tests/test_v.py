@@ -757,6 +757,44 @@ fn main() {
         run(exe)
 
 
+def test_scalar_global_storage():
+    source = """
+@[has_globals]
+module main
+
+fn C.pthread_self() voidptr
+
+const anchor = make_anchor()
+__global (
+    count i64 = 40
+    ready bool
+    thread_id = current_thread()
+)
+
+fn make_anchor() int { return 1 }
+fn current_thread() u64 { return u64(C.pthread_self()) }
+fn init() {
+    assert thread_id == current_thread()
+    count += anchor
+    ready = true
+}
+
+fn main() {
+    assert ready && count == 41
+    count++
+    assert count == 42
+    println(count)
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == "42\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path, exe = root / "globals.v", root / "globals"
+        path.write_text(source)
+        run(CFABRIC, "-o", exe, path)
+        assert run(exe).stdout == "42\n"
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -1174,6 +1212,7 @@ def main():
     test_conditional_functions()
     test_source_linker_inputs()
     test_global_array_storage()
+    test_scalar_global_storage()
     test_c_imports()
     test_c_headers()
     test_c_callbacks()

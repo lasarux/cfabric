@@ -202,10 +202,13 @@ typedef struct {
 
 typedef struct {
     CfStr name;
+    VToken initializer;
+    VStaticValue initial;
     VType type;
-    uint16_t module;
+    uint16_t module, file, initializer_id;
     uint32_t offset;
-} VGlobalArray;
+    int line;
+} VGlobal;
 
 static VProgram program;
 static VFunction functions[MAX_CORES];
@@ -221,7 +224,7 @@ static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
-static CF_VEC(VGlobalArray) global_arrays;
+static CF_VEC(VGlobal) globals;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) callbacks_to_lower;
@@ -517,6 +520,10 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     }
     if (type == VT_INT && narrow_integer(value.type)) {
         value.type = VT_INT;
+        return value;
+    }
+    if (explicit && (type == VT_I64 || type == VT_USIZE) && c_pointer(value.type)) {
+        value.type = type;
         return value;
     }
     if (type == VT_I64 && (value.type == VT_INT || narrow_integer(value.type) ||
@@ -1048,18 +1055,25 @@ static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
 }
 
-static const VGlobalArray *find_global_array(uint16_t module, CfStr name) {
-    for (size_t i = 0; i < global_arrays.count; i++) {
-        const VGlobalArray *array = &global_arrays.data[i];
-        if (array->module == module && cf_str_eq(array->name, name)) return array;
+static const VGlobal *find_global(uint16_t module, CfStr name) {
+    for (size_t i = 0; i < globals.count; i++) {
+        const VGlobal *global = &globals.data[i];
+        if (global->module == module && cf_str_eq(global->name, name)) return global;
     }
     return NULL;
 }
 
-static VValue global_array(VParser *p, const VGlobalArray *global) {
+static VValue global_address(VParser *p, const VGlobal *global) {
+    return (VValue){.type = VT_POINTER,
+                    .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
+                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset)};
+}
+
+static VValue global_value(VParser *p, const VGlobal *global) {
+    VValue address = global_address(p, global);
+    if (!array_type(global->type)) return load_field(p, address, &(VField){.type = global->type});
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
-    init_array(p, value, data, constant(p, VT_INT, array_of(global->type)->length));
+    init_array(p, value, address.wire, constant(p, VT_INT, array_of(global->type)->length));
     return value;
 }
 
@@ -1682,8 +1696,8 @@ static VValue operand(VParser *p) {
             }
         }
         if (index < 0) {
-            const VGlobalArray *global = find_global_array(current_module(p), tok.text);
-            if (global) return global_array(p, global);
+            const VGlobal *global = find_global(current_module(p), tok.text);
+            if (global) return global_value(p, global);
             const VConstant *value = find_constant(current_module(p), tok.text);
             int imported = v_find_import(&p->program->files[p->file], tok.text, true);
             if (!value) value = accessible_constant(p, imported, tok);
@@ -1752,8 +1766,8 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
 static VValue global_element_pointer(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
     VToken name = expect(p, V_NAME, "a global array name");
-    const VGlobalArray *global = find_global_array(current_module(p), name.text);
-    if (!global) cf_die(at, "V: address-taking currently requires a global array");
+    const VGlobal *global = find_global(current_module(p), name.text);
+    if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
@@ -1944,12 +1958,21 @@ static void assignment(VParser *p, VAssignment context) {
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
         if (oper.kind == '=' && !fields[i].kind && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
         int index = find_local(p, name.text);
-        if (index < 0) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        const VLocal *local = &p->locals[index];
-        if (!local->mutable) cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
+        const VLocal *local = index < 0 ? NULL : &p->locals[index];
+        const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
+        if (!local && !global) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
+        if (local && !local->mutable)
+            cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
+        VField global_storage = {0};
         const VField *field = NULL;
         VValue base = {0};
-        if (fields[i].kind) {
+        if (global) {
+            if (array_type(global->type) || fields[i].kind)
+                cf_die(name.line, "V: global assignment requires a scalar variable");
+            global_storage.type = global->type;
+            field = &global_storage;
+            base = global_address(p, global);
+        } else if (fields[i].kind) {
             VToken member = fields[i];
             if (!record_type(local->type)) cf_die(member.line, "V: field assignment requires a struct");
             const VRecord *record = record_of(local->type);
@@ -3780,9 +3803,7 @@ static void register_directive(VParser *p) {
     } while (input.len && !flag_starts(input, CF_STR_LIT("//")));
 }
 
-static void register_global_array(VParser *p) {
-    VToken name = expect(p, V_NAME, "a global array name");
-    expect(p, '=', "'=' in global declaration");
+static VType global_array_type(VParser *p, int at) {
     expect(p, '[', "'[' in global array length");
     VToken number = expect(p, V_INTEGER, "a fixed global array length");
     uint32_t length = (uint32_t)integer_literal(number, false);
@@ -3791,20 +3812,40 @@ static void register_global_array(VParser *p) {
     expect(p, ']', "']' after global array length");
     VType element = parse_type(p);
     if (element != VT_USIZE && element != VT_I64 && element != VT_F64 && element != VT_POINTER)
-        cf_die(name.line, "V: global arrays currently require word-sized scalar elements");
+        cf_die(at, "V: global arrays currently require word-sized scalar elements");
     expect(p, '{', "'{' after global array type");
     expect(p, '}', "'}' for a zero-initialized global array");
-    if (!p->declaring_records) return;
-    uint16_t module = current_module(p);
-    if (find_global_array(module, name.text))
-        cf_die(name.line, "V: duplicate global array '%.*s'", CF_STR_FMT(name.text));
-    VGlobalArray *data = cf_vec_reserve(global_arrays.data, &global_arrays.capacity, global_arrays.count + 1,
-                                        sizeof(*data));
-    if (!data) cf_die(name.line, "V: cannot allocate global arrays");
-    global_arrays.data = data;
-    VType type = array_tag(element, length, name.line);
-    uint32_t offset = reserve_global_storage(element, length * V_ARRAY_STRIDE, name.line);
-    data[global_arrays.count++] = (VGlobalArray){name.text, type, module, offset};
+    return array_tag(element, length, at);
+}
+
+static void register_global(VParser *p) {
+    VToken name = expect(p, V_NAME, "a global variable name");
+    VGlobal global = {.name = name.text, .line = name.line, .file = p->file, .module = current_module(p)};
+    bool typed = line(p) == name.line && type_starts(kind(p));
+    if (typed) {
+        if (p->declaring_records) skip_alias_target(p);
+        else global.type = parse_type(p);
+    }
+    if (take(p, '=')) {
+        if (!typed && kind(p) == '[') {
+            global.type = global_array_type(p, name.line);
+        } else if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
+            global.initializer = expect(p, V_NAME, "a global initializer");
+            expect(p, '(', "'(' after global initializer name");
+            expect(p, ')', "')' after a parameterless global initializer");
+        } else {
+            global.initial = parse_static_value(p, name.text);
+        }
+    } else if (!typed) {
+        cf_die(name.line, "V: a global needs a type or an initializer");
+    }
+    if (p->declaring_records) return;
+    if (find_global(global.module, name.text))
+        cf_die(name.line, "V: duplicate global '%.*s'", CF_STR_FMT(name.text));
+    VGlobal *data = cf_vec_reserve(globals.data, &globals.capacity, globals.count + 1, sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot allocate global variables");
+    globals.data = data;
+    data[globals.count++] = global;
 }
 
 static void register_declarations(VParser *p) {
@@ -3847,7 +3888,11 @@ static void register_declarations(VParser *p) {
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"))) {
             v_advance(&p->lex);
-            register_global_array(p);
+            if (take(p, '(')) {
+                while (!take(p, ')')) register_global(p);
+            } else {
+                register_global(p);
+            }
         }
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params, attrs.noinit);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
@@ -3942,6 +3987,66 @@ static uint32_t reserve_global_storage(VType type, uint32_t size, int at) {
     memset(g_cf.data_arena + g_cf.data_used, 0, offset + size - g_cf.data_used);
     g_cf.data_used = offset + size;
     return offset;
+}
+
+static void prepare_globals(VParser *p) {
+    for (size_t i = 0; i < globals.count; i++) {
+        VGlobal *global = &globals.data[i];
+        g_cf.diagnostic_file = p->program->files[global->file].path;
+        if (array_type(global->type) && !global->initial.type && !global->initializer.kind) {
+            const VArrayType *array = array_of(global->type);
+            if (!array->length) cf_die(global->line, "V: global arrays require a fixed length");
+            global->offset = reserve_global_storage(array->element, array->length * V_ARRAY_STRIDE, global->line);
+            continue;
+        }
+        if (global->initializer.kind) {
+            if (g_cf.main_core_id < 0 && !p->tests)
+                cf_die(global->line, "V: runtime global initializers need an application or test entry point");
+            int id = find_function(p, global->module, global->initializer.text, VT_VOID);
+            if (id < 0 || id == g_cf.main_core_id || functions[id].param_count || functions[id].result == VT_VOID)
+                cf_die(global->line, "V: a global initializer must be a parameterless function returning a value");
+            if (callback_type(functions[id].result) || !c_abi_type(functions[id].result))
+                cf_die(global->line, "V: a global initializer must return a scalar value");
+            global->initializer_id = (uint16_t)id;
+            if (!global->type) global->type = functions[id].result;
+        } else if (!global->type) {
+            global->type = global->initial.type;
+        }
+        VType base = underlying(global->type);
+        if (base == VT_VOID || callback_type(base) || !c_abi_type(base))
+            cf_die(global->line, "V: unsupported global type '%s'", type_name(global->type));
+        CType abi = abi_type(base);
+        uint32_t size = cf_type_size(abi);
+        global->offset = reserve_global_storage(global->type, size, global->line);
+        if (global->initializer.kind) continue;
+
+        VStaticValue initial = global->initial;
+        if (initial.type && initial.type != base) {
+            if (initial.type != VT_INT || base == VT_BOOL || c_pointer(base) ||
+                ((base == VT_USIZE || base == VT_RUNE) && initial.value.integer < 0) ||
+                (narrow_integer(base) && !fits_narrow_integer(base, initial.value.integer, false)))
+                cf_die(global->line, "V: expected a %s global initializer", type_name(global->type));
+            initial = cast_static_value(initial, base, global->line);
+        }
+        uint64_t bits;
+        if (base == VT_F32) {
+            float value = (float)initial.value.real;
+            uint32_t narrow;
+            memcpy(&narrow, &value, sizeof(narrow));
+            bits = narrow;
+        } else if (base == VT_F64) {
+            memcpy(&bits, &initial.value.real, sizeof(bits));
+        } else if (!initial.type && enum_type(global->type)) {
+            bits = enum_members.data[alias_of(global->type)->enum_first].value;
+        } else {
+            bits = initial.value.integer;
+        }
+        if (bits) {
+            memcpy(g_cf.data_arena + global->offset, &bits, size);
+            cf_record_global_initializer((GlobalInit){global->offset, field_memory(base), INIT_VALUE, 0,
+                                                      (int64_t)bits});
+        }
+    }
 }
 
 static VValue program_arguments(VParser *p) {
@@ -4060,6 +4165,8 @@ static void prepare_program_init(VParser *p) {
         needed = !functions[i].receiver && cf_str_eq(functions[i].name, CF_STR_LIT("init"));
     for (size_t i = 0; !needed && i < constants.count; i++)
         needed = constants.data[i].initializer.kind != 0;
+    for (size_t i = 0; !needed && i < globals.count; i++)
+        needed = globals.data[i].initializer.kind != 0;
     if (!needed || (g_cf.main_core_id < 0 && !p->tests)) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for module initialization");
     p->startup_core = (int)g_cf.core_count++;
@@ -4086,6 +4193,19 @@ static void lower_program_init(VParser *p) {
         for (size_t j = 0; j < constants.count; j++) {
             const VConstant *value = &constants.data[j];
             if (value->module == module && value->initializer.kind) emit_constant_init(p, value->getter, &startup);
+        }
+    }
+    for (uint16_t i = 0; i < startup.module_count; i++) {
+        uint16_t module = startup.modules[i];
+        for (size_t j = 0; j < globals.count; j++) {
+            const VGlobal *global = &globals.data[j];
+            if (global->module != module || !global->initializer.kind) continue;
+            p->file = global->file;
+            g_cf.diagnostic_file = p->program->files[p->file].path;
+            VType result = functions[global->initializer_id].result;
+            VValue value = call(p, OP_CORE_CALL, global->initializer_id, result, NULL, 0, 0);
+            value = coerce(p, global->type, value, global->line, false);
+            store_field(p, global_address(p, global), &(VField){.type = global->type}, value);
         }
     }
     for (uint16_t i = 0; i < startup.module_count; i++) {
@@ -4240,7 +4360,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     enum_members.count = 0;
     enum_cases.count = 0;
     constants.count = 0;
-    global_arrays.count = 0;
+    globals.count = 0;
     array_constants.count = 0;
     callbacks.count = 0;
     pointer_types.count = 0;
@@ -4269,6 +4389,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     uint32_t definitions = g_cf.core_count;
     for (size_t i = 0; i < constants.count; i++) resolve_constant_reference(&p, &constants.data[i]);
     prepare_constant_getters(&p);
+    prepare_globals(&p);
     prepare_program_init(&p);
     if (p.tests) {
         if (g_cf.main_core_id >= 0) {
