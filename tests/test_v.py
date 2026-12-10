@@ -1013,6 +1013,16 @@ fn main() {
         check=False,
     )
     assert failed.returncode and "dereferencing requires an array, string, or option reference" in failed.stderr, failed
+    for action, diagnostic in (
+        ("bytes.len = 1", "assigning an array length requires unsafe"),
+        ("unsafe { bytes.len += 1 }", "array length out of capacity"),
+        ("unsafe { bytes.len = -1 }", "array length out of capacity"),
+    ):
+        failed = run(
+            CFABRIC, "--lang=v", "-e", f"fn main() {{ mut bytes := [u8(1)]\n{action} }}",
+            check=False,
+        )
+        assert failed.returncode and diagnostic in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e", """
 interface IntReader { read() int }

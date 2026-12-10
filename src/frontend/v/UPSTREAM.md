@@ -399,3 +399,23 @@ The empty opening marker matches a zero-length slice. The match branch
 subtracts one from `i` and the loop increment restores that same position.
 The closing marker is never checked. A control run with nonempty markers
 returned `x[b]y` for `strings.find_between_pair_string('a[x[b]y]z', '[', ']')`.
+
+## Casting a local array alias to an array pointer can emit invalid C
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this cast in the checker.
+With `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`, Clang
+rejects the generated cast from an array struct value to an array pointer.
+
+```v
+type Bytes = []u8
+
+fn main() {
+	mut bytes := Bytes([u8(11)])
+	reference := unsafe { &[]u8(bytes) }
+	println((*reference).len)
+}
+```
+
+Changing the operand to `&bytes` builds and prints `1`. The original cast also
+works when `bytes` is a mutable method receiver. CFabric points both forms
+at the live array header.

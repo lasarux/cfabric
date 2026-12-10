@@ -128,6 +128,32 @@ fn test_array_memory_moves() {
 	assert copy == bytes
 }
 
+@[unsafe]
+fn (mut bytes Bytes) write_in_place(src &u8, count int) {
+	before := bytes
+	reference := unsafe { &[]u8(bytes) }
+	unsafe { vmemmove(&u8(bytes.data) + bytes.len, src, count) }
+	bytes.len += count
+	assert before.len == bytes.len - count
+	assert (*reference).len == bytes.len
+}
+
+fn test_array_length_assignment() {
+	mut bytes := Bytes([]u8{cap: 4})
+	data := [u8(11), 12, 13]
+	unsafe { bytes.write_in_place(&u8(data.data), data.len) }
+	assert bytes.len == 3 && bytes[0] == 11 && bytes[2] == 13
+	reference := unsafe { &[]u8(&bytes) }
+	unsafe { bytes.len-- }
+	assert (*reference).len == 2 && bytes.cap == 4
+	unsafe { bytes.len = 0 }
+	assert bytes.len == 0
+
+	mut buffer := Buffer{bytes: [u8(7), 8]}
+	unsafe { buffer.bytes.len = 1 }
+	assert buffer.bytes.len == 1 && buffer.bytes[0] == 7
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)

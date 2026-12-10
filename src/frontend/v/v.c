@@ -1280,10 +1280,10 @@ static VValue local_value(VParser *p, int index) {
     VValue value = local->element_ref || underlying(local->type) == VT_STRING
         ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
         : read_slot(p, local->type, index);
-    /* A later append can update the binding's header in place. */
+    /* A later mutation can update the binding's header in place. */
     if (local->array_binding || local->borrowed_array) {
         uint16_t binding = value.wire;
-        if (local->array_binding) value = snapshot_array(p, value);
+        value = snapshot_array(p, value);
         value.array_binding = binding + 1;
     }
     value.borrowed_array = local->borrowed_array;
@@ -4549,6 +4549,7 @@ static VValue variable_address(VParser *p, int at) {
             if (!record_type(field.type)) cf_die(member.line, "V: address-taking requires an inline struct field");
             value = record_at(p, value, field.type, field.offset);
         }
+        if (array_type(value.type) && value.array_binding) value.wire = value.array_binding - 1;
         value.type = typed_pointer_tag(value.type, 1, at);
         value.writable = false;
         return value;
@@ -4900,6 +4901,7 @@ static VValue prefix(VParser *p) {
         VType array = array_type(value.type) ? value.type : array_pointer_target(value.type);
         if (!array || underlying(array) != underlying(target))
             cf_die(tok.line, "V: array pointer conversion requires an array with the same type");
+        if (array_type(value.type) && value.array_binding) value.wire = value.array_binding - 1;
         value.type = pointer;
         value.writable = false;
         return postfix(p, value, start, false);
@@ -4925,12 +4927,11 @@ static VValue prefix(VParser *p) {
         if (array_type(target)) {
             uint16_t valid = compare(p, CC_NE, address, constant(p, VT_POINTER, 0)).wire;
             guard_or_panic(p, valid, "cannot dereference a nil array reference");
-        } else if (address.borrowed_array && array_type(address.type)) {
-            target = address.type;
-        } else {
-            cf_die(tok.line, "V: dereferencing requires an array, string, or option reference");
+            return snapshot_array(p, record_at(p, address, underlying(target), 0));
         }
-        return snapshot_array(p, record_at(p, address, underlying(target), 0));
+        if (address.borrowed_array && array_type(address.type))
+            return record_at(p, address, underlying(address.type), 0);
+        cf_die(tok.line, "V: dereferencing requires an array, string, or option reference");
     }
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
@@ -5608,6 +5609,7 @@ static void assignment(VParser *p, VAssignment context) {
         VField storage = {0};
         const VField *field = NULL;
         VValue base = {0};
+        bool array_length_target = false;
         if (global) {
             if (global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
             if (array_type(global->type) || has_path)
@@ -5640,7 +5642,17 @@ static void assignment(VParser *p, VAssignment context) {
                 }
                 expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
-                storage = mutable_field(p, base, member);
+                if (array_type(base.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
+                    if (!p->unsafe) cf_die(member.line, "V: assigning an array length requires unsafe");
+                    if (array_of(base.type).length) cf_die(member.line, "V: cannot change a fixed array length");
+                    if (!base.writable || !base.array_binding)
+                        cf_die(member.line, "V: assigning an array length requires a mutable array header");
+                    base.wire = base.array_binding - 1;
+                    storage = (VField){.type = VT_INT, .offset = V_ARRAY_LENGTH};
+                    array_length_target = true;
+                } else {
+                    storage = mutable_field(p, base, member);
+                }
             }
             p->lex = after;
         } else if (local->element_ref || underlying(local->type) == VT_STRING) {
@@ -5675,6 +5687,11 @@ static void assignment(VParser *p, VAssignment context) {
         if (arithmetic) {
             VValue before = field ? load_field(p, base, field) : local_value(p, index);
             value = updated_value(p, before, value, arithmetic, oper.line);
+        }
+        if (array_length_target) {
+            uint16_t nonnegative = compare(p, CC_GE, value, constant(p, VT_INT, 0)).wire;
+            uint16_t fits = compare(p, CC_LE, value, array_capacity(p, base)).wire;
+            guard_or_panic(p, op(p, OP_AND, nonnegative, fits), "array length out of capacity");
         }
         if (field) store_field(p, base, field, value);
         else if (record_type(value.type)) copy_record(p, local_value(p, index), value);
@@ -9830,6 +9847,8 @@ static void lower_function(VParser *p, uint32_t id) {
     p->file = function.file;
     p->bindings = function.bindings;
     p->result_type = function.result;
+    bool previous_unsafe = p->unsafe;
+    p->unsafe = function.unsafe_call;
     p->direct_array_access = function.direct_array_access;
     p->noreturn = function.noreturn && !function.inactive;
     g_cf.diagnostic_file = p->program->files[p->file].path;
@@ -9898,6 +9917,7 @@ static void lower_function(VParser *p, uint32_t id) {
     }
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
+    p->unsafe = previous_unsafe;
 }
 
 static bool is_test_file(const char *path) {

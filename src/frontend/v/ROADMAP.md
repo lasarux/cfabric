@@ -153,6 +153,8 @@ Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
 pointer and call `vmemmove` or `vmemcpy` through the native C ABI.
+Unsafe code can assign a mutable dynamic array's `.len` within `0..cap`
+after initializing any newly visible elements through its backing pointer.
 Mutable dynamic array fields in native V structs support `<<` and replacement.
 Each field keeps its own header and allocation owner, so growth through a
 mutable receiver survives the call and earlier views keep their lengths.
