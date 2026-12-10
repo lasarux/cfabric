@@ -67,11 +67,22 @@ static bool borrowed_result(const CfCheckedFunction *fn) {
 
 static bool reference_type(CfCheckedType type) {
     return (type >= CF_CHECKED_SHARED_BOOL && type <= CF_CHECKED_EXCLUSIVE_I64) ||
-           type == CF_CHECKED_SHARED_SLICE_I64 || type == CF_CHECKED_EXCLUSIVE_SLICE_I64;
+           type == CF_CHECKED_SHARED_SLICE_I64 || type == CF_CHECKED_EXCLUSIVE_SLICE_I64 ||
+           type == CF_CHECKED_ATOMIC_SLICE_I64;
 }
 
 static bool slice_type(CfCheckedType type) {
-    return type >= CF_CHECKED_OWNED_SLICE_I64 && type <= CF_CHECKED_EXCLUSIVE_SLICE_I64;
+    return (type >= CF_CHECKED_OWNED_SLICE_I64 && type <= CF_CHECKED_EXCLUSIVE_SLICE_I64) ||
+           type == CF_CHECKED_OWNED_ATOMIC_SLICE_I64 || type == CF_CHECKED_ATOMIC_SLICE_I64;
+}
+
+static bool slice_owner(CfCheckedType type) {
+    return type == CF_CHECKED_OWNED_SLICE_I64 || type == CF_CHECKED_OWNED_ATOMIC_SLICE_I64;
+}
+
+static uint8_t worker_mode(CfCheckedType view) {
+    if (view == CF_CHECKED_ATOMIC_SLICE_I64) return CF_CHECKED_WORKER_ATOMIC;
+    return view == CF_CHECKED_SHARED_SLICE_I64 ? CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
 }
 
 static bool thread_type(CfCheckedType type) {
@@ -79,8 +90,7 @@ static bool thread_type(CfCheckedType type) {
 }
 
 static bool heap_type(CfCheckedType type) {
-    return type == CF_CHECKED_OWNED_I64 || type == CF_CHECKED_OWNED_SLICE_I64 ||
-           type == CF_CHECKED_STRONG_I64;
+    return type == CF_CHECKED_OWNED_I64 || slice_owner(type) || type == CF_CHECKED_STRONG_I64;
 }
 
 static bool indexed_access(const CfCheckedOp *op) {
@@ -239,7 +249,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         return reject(error, no_span, "borrowed result requires one shared i64 reference parameter", no_place);
     if (fn->thread_entry && (fn->param_count != 2 || fn->result != CF_CHECKED_I64 ||
                             (fn->places[0].type != CF_CHECKED_EXCLUSIVE_SLICE_I64 &&
-                             fn->places[0].type != CF_CHECKED_SHARED_SLICE_I64) ||
+                             fn->places[0].type != CF_CHECKED_SHARED_SLICE_I64 &&
+                             fn->places[0].type != CF_CHECKED_ATOMIC_SLICE_I64) ||
                             fn->places[1].type != CF_CHECKED_I64 || fn->drop_count))
         return reject(error, no_span, "thread worker requires a slice view and its signed length", no_place);
     if (cleanup) {
@@ -261,7 +272,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             if (!scalar_type(type) && !heap_type(type))
                 return reject(error, no_span, "invalid cleanup order", no_place);
             cleanup->has_heap |= type == CF_CHECKED_OWNED_I64;
-            cleanup->has_slices |= type == CF_CHECKED_OWNED_SLICE_I64;
+            cleanup->has_slices |= slice_owner(type);
             cleanup->has_strong |= type == CF_CHECKED_STRONG_I64;
             initialize_place(cleanup->owners, place);
         }
@@ -361,6 +372,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                     return reject(error, op->span, "invalid loan definition", dest->name);
                 CfCheckedType referent = fn->places[place].type;
                 bool heap = heap_type(referent);
+                if ((referent == CF_CHECKED_OWNED_ATOMIC_SLICE_I64) != (type == CF_CHECKED_ATOMIC_SLICE_I64))
+                    return reject(error, op->span, "atomic slices require atomic views", dest->name);
                 if (referent == CF_CHECKED_STRONG_I64 && type != CF_CHECKED_SHARED_I64)
                     return reject(error, op->span, "a strong handle permits only shared borrows", dest->name);
                 if (entry ? (referent != CF_CHECKED_OWNED_SLICE_I64 || type != CF_CHECKED_SHARED_I64) :
@@ -384,7 +397,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 bool load = op->opcode == CF_CHECKED_LOAD || op->opcode == CF_CHECKED_LOAD_INDEX;
                 const CfCheckedPlace *ref = load ? &fn->places[source] : dest;
                 uint16_t scalar = load ? op->dest : source;
-                if (!load && reference_type(ref->type) && !exclusive_reference(ref->type))
+                if (!load && reference_type(ref->type) && !exclusive_reference(ref->type) &&
+                    ref->type != CF_CHECKED_ATOMIC_SLICE_I64)
                     return reject(error, op->span, "cannot write through a shared reference", ref->name);
                 if (!reference_type(ref->type) || indexed != slice_type(ref->type) ||
                     fn->places[scalar].type != pointee_type(ref->type) ||
@@ -441,8 +455,9 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         case CF_CHECKED_ALLOC_SLICE: case CF_CHECKED_RESIZE_SLICE: {
             CfCheckedType owner_type = term->kind == CF_CHECKED_ALLOC ? CF_CHECKED_OWNED_I64 :
                 term->kind == CF_CHECKED_ALLOC_STRONG ? CF_CHECKED_STRONG_I64 : CF_CHECKED_OWNED_SLICE_I64;
+            bool slice = owner_type == CF_CHECKED_OWNED_SLICE_I64;
             if (term->value >= fn->place_count ||
-                fn->places[term->value].type != owner_type)
+                (slice ? !slice_owner(fn->places[term->value].type) : fn->places[term->value].type != owner_type))
                 return reject(error, term->span, "allocation requires a heap owner destination", no_place);
             if (term->kind != CF_CHECKED_ALLOC &&
                 (term->length >= fn->place_count || fn->places[term->length].type != CF_CHECKED_I64 ||
@@ -457,14 +472,18 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         }
         case CF_CHECKED_SPAWN_THREAD: {
             if (term->value >= fn->place_count || !thread_type(fn->places[term->value].type) ||
-                term->length >= fn->place_count || fn->places[term->length].type != CF_CHECKED_OWNED_SLICE_I64)
+                term->length >= fn->place_count || !slice_owner(fn->places[term->length].type))
                 return reject(error, term->span, "spawn requires a thread handle and an owned slice", no_place);
             if (fn->thread_worker_core >= g_cf.core_count ||
                 !g_cf.cores[fn->thread_worker_core].checked_thread_worker ||
                 !cf_core_has_body(&g_cf.cores[fn->thread_worker_core]))
                 return reject(error, term->span, "spawn requires a verified thread worker", no_place);
             bool shared = fn->places[term->value].type == CF_CHECKED_SHARED_THREAD_I64;
-            uint8_t mode = shared ? CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
+            bool atomic = fn->places[term->length].type == CF_CHECKED_OWNED_ATOMIC_SLICE_I64;
+            if (atomic && !shared)
+                return reject(error, term->span, "an atomic worker requires a shared thread handle", no_place);
+            uint8_t mode = atomic ? CF_CHECKED_WORKER_ATOMIC :
+                           shared ? CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
             if (g_cf.cores[fn->thread_worker_core].checked_thread_worker != mode)
                 return reject(error, term->span, "thread handle and worker must agree on slice access", no_place);
             cleanup->has_thread_loans |= shared;
@@ -1465,9 +1484,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     strcpy(core->name, fn->name);
     core->is_defined = true;
     core->checked_borrow_result = borrowed_result(fn);
-    if (fn->thread_entry)
-        core->checked_thread_worker = fn->places[0].type == CF_CHECKED_SHARED_SLICE_I64 ?
-                                      CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
+    if (fn->thread_entry) core->checked_thread_worker = worker_mode(fn->places[0].type);
     core->is_static = core->checked_borrow_result || core->checked_thread_worker;
     core->has_checked_memory = cleanup != NULL || offsets != NULL || fn->thread_entry;
     core->no_inline = core->has_checked_memory;
@@ -1543,7 +1560,10 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                     indexed_address(fn, values, offsets, op->dest, lengths[op->dest],
                                     op->value.indexed.index, failure) :
                     lower_slot(fn, values, op->dest);
-                store_scalar(fn, source, address, wire);
+                if (fn->places[op->dest].type == CF_CHECKED_ATOMIC_SLICE_I64)
+                    cf_ir_append(OP_ATOMIC_ST, 0, MEM_I64, address, wire, WIRE_NONE, ATOMIC_SEQ_CST);
+                else
+                    store_scalar(fn, source, address, wire);
                 continue;
             }
             if (!writes_value(op)) continue;
@@ -1566,7 +1586,9 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 uint16_t source = op->value.indexed.place;
                 uint16_t address = indexed_address(fn, values, offsets, source, lengths[source],
                                                    op->value.indexed.index, failure);
-                wire = load_scalar(fn, op->dest, address);
+                wire = fn->places[source].type == CF_CHECKED_ATOMIC_SLICE_I64 ?
+                    cf_ir_append(OP_ATOMIC_LD, 0, MEM_I64, address, WIRE_NONE, WIRE_NONE, ATOMIC_SEQ_CST) :
+                    load_scalar(fn, op->dest, address);
             } else if (op->opcode == CF_CHECKED_CALL_BORROW) {
                 uint16_t arg = lower_slot(fn, values, op->value.call.argument);
                 uint16_t node = cf_ir_append(OP_ARG, 0, 0, arg, WIRE_NONE, WIRE_NONE, 8);

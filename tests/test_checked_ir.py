@@ -664,6 +664,29 @@ long long checked_shared_origin(_Bool use_left) {
     return -1;
 }
 """
+    atomic = """\
+__checked_worker void publish(__checked_atomic_view data, long long count) {
+    data[0] = 42;
+    long long value = data[0];
+    data[1] = value;
+}
+long long checked_atomic_workers() {
+    __checked_atomic_slice owner;
+    __checked_shared_thread handle;
+    if (__checked_alloc_slice(owner, 2)) {
+        __checked_atomic_view view = &owner;
+        if (__checked_spawn_thread(handle, owner, publish)) {
+            view[0] = 42;
+            __checked_join_thread(handle);
+            return view[1];
+        } else {
+            view[0] = 17;
+            return view[0];
+        }
+    }
+    return -1;
+}
+"""
     join = "__checked_join_thread(handle, owner);"
     for mode in ("-O0", "-O2"):
         for bad, diagnostic in (
@@ -698,6 +721,11 @@ long long checked_shared_origin(_Bool use_left) {
             *((shared.replace("__checked_join_thread(choice);",
                               f"__checked_release_slice({owner}); __checked_join_thread(choice);"),
                "access conflicts with an unjoined shared worker") for owner in ("left", "right")),
+            (atomic.replace("__checked_atomic_view view", "__checked_mut_view view"),
+             "borrow requires a matching local"),
+            (atomic.replace("return view[1];", "return 42;").replace("view[0] = 42;",
+                            "__checked_release_slice(owner);"),
+             "access conflicts with an unjoined shared worker"),
         ):
             rejected = run(compiler, "--arch=arm64", "--checked", mode, "--emit-only", "-e", bad, check=False)
             assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected
@@ -706,7 +734,7 @@ long long checked_shared_origin(_Bool use_left) {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path, obj, harness = (root / name for name in ("thread.c", "thread.o", "main.c"))
-            path.write_text(source + shared)
+            path.write_text(source + shared + atomic)
             harness.write_text("""\
 #include <dlfcn.h>
 #include <errno.h>
@@ -730,6 +758,7 @@ long long checked_thread(long long, long long);
 long long checked_rejoin(long long);
 long long checked_shared_workers(long long);
 long long checked_shared_origin(_Bool);
+long long checked_atomic_workers(void);
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) {
@@ -740,14 +769,15 @@ int main(int argc, char **argv) {
         if (checked_thread(2, 0) != 42 || checked_thread(2, 1) != 2) return 1;
     }
     if (checked_rejoin(2) != 42 || checked_shared_workers(2) != 42 ||
-        checked_shared_origin(0) != 42 || checked_shared_origin(1) != 42) return 1;
+        checked_shared_origin(0) != 42 || checked_shared_origin(1) != 42 || checked_atomic_workers() != 42) return 1;
     fail_start = 1;
     return checked_thread(2, 0) != 17 || checked_thread(0, 0) != -1 ||
            checked_rejoin(2) != -1 || checked_shared_workers(2) != 42 ||
-           checked_shared_origin(0) != 17 || checked_shared_origin(1) != 17;
+           checked_shared_origin(0) != 17 || checked_shared_origin(1) != 17 || checked_atomic_workers() != 17;
 }
 """)
-            run(compiler, "--checked", mode, "-c", "-o", obj, path)
+            emitted = run(compiler, "--checked", mode, "--netlist", "-c", "-o", obj, path)
+            assert "ATOMIC_LD" in emitted.stderr and "ATOMIC_ST" in emitted.stderr, emitted.stderr
             libs = ["-ldl"] if sys.platform == "linux" else []
             run(os.environ.get("CC", "cc"), harness, obj, "-pthread", *libs, "-o", root / "thread")
             run(root / "thread")

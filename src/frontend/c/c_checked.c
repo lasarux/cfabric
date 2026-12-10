@@ -49,14 +49,20 @@ static bool local_reference(CfCheckedType type) {
     return type >= CF_CHECKED_SHARED_BOOL && type <= CF_CHECKED_EXCLUSIVE_I64;
 }
 
+static bool slice_owner(CfCheckedType type) {
+    return type == CF_CHECKED_OWNED_SLICE_I64 || type == CF_CHECKED_OWNED_ATOMIC_SLICE_I64;
+}
+
 static bool slice_reference(CfCheckedType type) {
-    return type == CF_CHECKED_SHARED_SLICE_I64 || type == CF_CHECKED_EXCLUSIVE_SLICE_I64;
+    return type == CF_CHECKED_SHARED_SLICE_I64 || type == CF_CHECKED_EXCLUSIVE_SLICE_I64 ||
+           type == CF_CHECKED_ATOMIC_SLICE_I64;
 }
 
 static bool checked_declaration(void) {
     return at_word(CF_STR_LIT("__checked_slice")) || at_word(CF_STR_LIT("__checked_view")) ||
            at_word(CF_STR_LIT("__checked_mut_view")) || at_word(CF_STR_LIT("__checked_thread")) ||
-           at_word(CF_STR_LIT("__checked_ref")) || at_word(CF_STR_LIT("__checked_shared_thread"));
+           at_word(CF_STR_LIT("__checked_ref")) || at_word(CF_STR_LIT("__checked_shared_thread")) ||
+           at_word(CF_STR_LIT("__checked_atomic_slice")) || at_word(CF_STR_LIT("__checked_atomic_view"));
 }
 
 static CfCheckedType pointee(CfCheckedType type) {
@@ -196,6 +202,10 @@ static void parse_local(CheckedC *c) {
     CfCheckedType type;
     if (!shared && take_word(CF_STR_LIT("__checked_slice"))) {
         type = CF_CHECKED_OWNED_SLICE_I64;
+    } else if (!shared && take_word(CF_STR_LIT("__checked_atomic_slice"))) {
+        type = CF_CHECKED_OWNED_ATOMIC_SLICE_I64;
+    } else if (!shared && take_word(CF_STR_LIT("__checked_atomic_view"))) {
+        type = CF_CHECKED_ATOMIC_SLICE_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_ref"))) {
         type = CF_CHECKED_STRONG_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_thread"))) {
@@ -224,7 +234,7 @@ static void parse_local(CheckedC *c) {
             cf_die((int)cur_line(), "declare checked strong handles in the outer function block");
         c->owners[c->fn.drop_count++] = dest;
         if (take(TOK_ASSIGN)) parse_strong_initializer(c, dest);
-    } else if (type == CF_CHECKED_OWNED_SLICE_I64) {
+    } else if (slice_owner(type)) {
         if (c->depth != 1)
             cf_die((int)cur_line(), "declare checked slice owners in the outer function block");
         c->owners[c->fn.drop_count++] = dest;
@@ -242,7 +252,8 @@ static void parse_local(CheckedC *c) {
         const Token *start = cur_tok();
         bool borrow = take(TOK_AMP);
         uint16_t source = find_place(c, parse_name());
-        CfCheckedType referent = slice_reference(type) ? CF_CHECKED_OWNED_SLICE_I64 : pointee(type);
+        CfCheckedType referent = type == CF_CHECKED_ATOMIC_SLICE_I64 ? CF_CHECKED_OWNED_ATOMIC_SLICE_I64 :
+                                 slice_reference(type) ? CF_CHECKED_OWNED_SLICE_I64 : pointee(type);
         bool entry = borrow && c->places[source].type == CF_CHECKED_OWNED_SLICE_I64 && take(TOK_LBRACK);
         bool strong = borrow && c->places[source].type == CF_CHECKED_STRONG_I64;
         if (entry && type != CF_CHECKED_SHARED_I64)
@@ -430,7 +441,7 @@ static void parse_statement(CheckedC *c) {
         expect_tok(TOK_LPAREN, "'(' after the release operation");
         const Token *name = parse_name();
         uint16_t dest = find_place(c, name);
-        if (c->places[dest].type != (strong ? CF_CHECKED_STRONG_I64 : CF_CHECKED_OWNED_SLICE_I64))
+        if (strong ? c->places[dest].type != CF_CHECKED_STRONG_I64 : !slice_owner(c->places[dest].type))
             cf_die((int)name->line, "release requires a matching checked owner");
         expect_tok(TOK_RPAREN, "')' after the checked owner");
         expect_tok(TOK_SEMI, "';' after release");
@@ -472,8 +483,8 @@ static void parse_statement(CheckedC *c) {
             expect_tok(TOK_ASSIGN, "'=' before a strong handle initializer");
             parse_strong_initializer(c, dest);
         } else {
-            if (local_reference(type) || slice_reference(type) || type == CF_CHECKED_OWNED_SLICE_I64 ||
-                type == CF_CHECKED_THREAD_I64)
+            if (local_reference(type) || slice_reference(type) || slice_owner(type) ||
+                type == CF_CHECKED_THREAD_I64 || type == CF_CHECKED_SHARED_THREAD_I64)
                 cf_die((int)token->line, "--checked C borrow and owner bindings cannot be reassigned");
             expect_tok(TOK_ASSIGN, "a simple assignment in --checked C");
             write_place(c, dest, parse_value(c, type, true));
@@ -641,7 +652,7 @@ static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedErro
     bool slices = false, strong = false;
     for (uint16_t i = 0; i < c->fn.drop_count; i++) {
         CfCheckedType type = c->places[c->owners[i]].type;
-        slices |= type == CF_CHECKED_OWNED_SLICE_I64;
+        slices |= slice_owner(type);
         strong |= type == CF_CHECKED_STRONG_I64;
     }
     if (slices && slice_libc_name(c->fn.name))
@@ -708,6 +719,8 @@ static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
                 type = CF_CHECKED_EXCLUSIVE_SLICE_I64;
             else if (worker && c->fn.param_count == 0 && take_word(CF_STR_LIT("__checked_view")))
                 type = CF_CHECKED_SHARED_SLICE_I64;
+            else if (worker && c->fn.param_count == 0 && take_word(CF_STR_LIT("__checked_atomic_view")))
+                type = CF_CHECKED_ATOMIC_SLICE_I64;
             else
                 type = parse_scalar_type();
             bind_place(c, type, parse_name());

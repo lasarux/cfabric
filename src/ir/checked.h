@@ -26,6 +26,8 @@ typedef enum {
     CF_CHECKED_THREAD_I64, /* Joinable thread uniquely holding an owned slice. */
     CF_CHECKED_STRONG_I64, /* Strong handle to an immutable i64 heap cell. */
     CF_CHECKED_SHARED_THREAD_I64, /* Joinable worker with a scoped shared slice loan. */
+    CF_CHECKED_OWNED_ATOMIC_SLICE_I64,
+    CF_CHECKED_ATOMIC_SLICE_I64, /* Shared view whose elements can be accessed only atomically. */
 } CfCheckedType;
 
 typedef struct {
@@ -102,7 +104,7 @@ typedef struct {
     CfCheckedTerm term;
 } CfCheckedBlock;
 
-enum { CF_CHECKED_WORKER_EXCLUSIVE = 1, CF_CHECKED_WORKER_SHARED };
+enum { CF_CHECKED_WORKER_EXCLUSIVE = 1, CF_CHECKED_WORKER_SHARED, CF_CHECKED_WORKER_ATOMIC };
 
 typedef struct {
     const char *name;

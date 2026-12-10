@@ -820,6 +820,19 @@ owner require all worker loans to end. Failed spawn preserves the owner
 and creates no loan. The hosted ARM64 tests exercise both outcomes, two
 handles borrowing the same slice, and a write after both have been joined.
 
+#### Shared atomic slices
+
+On hosted ARM64, allocate a `__checked_atomic_slice` with the checked
+slice allocator and borrow it as a `__checked_atomic_view`. Indexing uses
+bounds-checked sequentially consistent loads and stores. An atomic worker
+declares `__checked_atomic_view` and uses a shared thread handle, so the
+parent can access the same buffer atomically while the worker runs. An
+atomic slice cannot be borrowed as an ordinary view. Moving, resizing, or
+releasing it still requires all local views and worker loans to end.
+The native fixture exercises a shared store, an observed worker write
+after join, and spawn failure with optimization on and off.
+[Checked thread fixtures](../../tests/test_checked_ir.py)
+
 #### Frontend delivery for checked threads
 
 | Frontend | First checked thread surface | Follow-up |
@@ -1377,7 +1390,7 @@ mode and target advertised with the full guarantee.
 | --- | --- | --- |
 | Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/test_checked_ir.py) · [Heap and field fixtures](../../tests/test_checked_heap.c) |
 | Hosted ARM64 checked C strong handles. Source diagnostics, native objects, and instrumented frees. | Immutable cells, retained aliases, handle moves, shared borrows, and exactly one free on final release. Normal returns clean up conditionally live handles. | Qualify foreign object hooks, generic payloads, and thread transfer. [SAF-024](#saf-024) |
-| Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A worker can take an owned slice until join or share a read-only loan tracked by its handle. The lowering trusts the POSIX spawn and join contracts. | Exclusive scoped captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
+| Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A worker can take an owned slice until join or share a read-only loan tracked by its handle. The lowering trusts the POSIX spawn and join contracts. | Exclusive scoped captures, more atomic operations and targets, and lock guards. [SAF-014](#saf-014) |
 | Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
 | Vala `--checked-views --pkg gio-2.0` native JIT. | Checked scalar signatures, owned integer arrays through resume and caught errors, and rejection of unowned views across yield. | Qualify cancellation, callback teardown, thread-affine values, and the planned TForth and C adapters. [SAF-026](#saf-026) |
 | Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
