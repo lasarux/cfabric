@@ -135,6 +135,8 @@ They can refer to other compile-time constants, including forward references
 and constants imported from another module.
 `sizeof(T)` returns a `u32` byte count for native scalars, pointers, and
 fixed arrays of those types. CFabric currently lowers `int` to 32 bits.
+Explicit floating-point to integer casts truncate toward zero. At compile
+time, CFabric diagnoses values that exceed the destination integer range.
 In applications and tests, constant initializers can call functions, use a
 result fallback, construct scalar-only structs, and read their fields.
 Runtime constant initializers run once before module initialization.
@@ -246,8 +248,9 @@ and `month_days` and resolves the dependencies among the integer constants
 in `vlib/time/time.v`, and accepts `@[markused]` on the `Time` struct.
 It evaluates `sizeof(int)` in the `int_size` initializer in
 `vlib/strconv/atoi.v` and accepts the sum-type declarations in
-`vlib/strconv/format_thousands.v`. The next diagnostic is a floating-point
-literal cast to `u64` in `vlib/strconv/tables.v`.
+`vlib/strconv/format_thousands.v`. It also accepts floating-point literal
+casts to `u64` in `vlib/strconv/tables.v`. The next diagnostic is a constant
+array element type mismatch in `vlib/math/bits/bits.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

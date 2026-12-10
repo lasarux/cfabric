@@ -486,6 +486,14 @@ def test_floats():
 module main
 import math as m
 
+const powers_of_10 = [u64(1e0), u64(1e1), u64(1e17), u64(1e19)]!
+const rounded = int(-4.875)
+
+@[noinline]
+fn to_unsigned(value f64) u64 {
+    return u64(value)
+}
+
 fn affine(gain f32, steps int, bias f64) f64 {
     mut result := bias
     result += gain * steps
@@ -501,6 +509,10 @@ fn square_root(value f32) f32 {
 }
 
 fn main() {
+    assert powers_of_10[0] == u64(1) && powers_of_10[1] == u64(10)
+    assert powers_of_10[2] == u64(100_000_000_000_000_000)
+    assert powers_of_10[3] == u64(10_000_000_000_000_000_000)
+    assert rounded == -4 && to_unsigned(1e19) == powers_of_10[3]
     assert affine(1.5, 3, 0.25) == 4.75
     assert square_root(25) == 5
     assert m.is_finite(m.max(f32(-1.25), m.abs(f32(-0.5))))
@@ -520,6 +532,9 @@ fn main() {
         exe = Path(tmp) / "floats"
         run(CFABRIC, "-o", exe, path)
         run(exe)
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "const overflow = u64(1e20)\nfn main() {}", check=False)
+    assert failed.returncode and "constant cast overflows" in failed.stderr, failed
 
 
 def test_records():

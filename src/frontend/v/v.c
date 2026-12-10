@@ -660,10 +660,11 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     }
-    else if ((type == VT_INT || type == VT_I64) && floating(value.type) && explicit) {
-        uint16_t wide = emit(p, OP_FTOI, FLAG_PURE | (flags(value.type) & FLAG_F32), 0,
+    else if (integer_width(type) && floating(value.type) && explicit) {
+        uint8_t convert = unsigned_integer(type) ? OP_FTOU : OP_FTOI;
+        uint16_t wide = emit(p, convert, FLAG_PURE | (flags(value.type) & FLAG_F32), 0,
                              value.wire, WIRE_NONE, WIRE_NONE, 0);
-        return (VValue){.type = type, .wire = type == VT_INT ? op(p, OP_SXTW, wide, WIRE_NONE) : wide};
+        return normalize_register(p, (VValue){.type = type, .wire = wide});
     } else {
         require_type(at, type, value);
         return value;
@@ -3660,15 +3661,23 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
 }
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
-    bool integer = value.type == VT_INT || value.type == VT_I64 || narrow_integer(value.type) || value.type == VT_RUNE ||
-                   value.type == VT_USIZE;
+    bool integer = integer_width(value.type) != 0;
     if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
     if (floating(type)) {
         double real = floating(value.type) ? value.value.real : value.type == VT_USIZE
             ? (double)(uint64_t)value.value.integer : (double)value.value.integer;
+        if (type == VT_F32) real = (float)real;
         return (VStaticValue){.type = type, .value.real = real};
     }
-    if (!integer) cf_die(at, "V: constant integer cast requires an integer");
+    if (!integer) {
+        bool uns = unsigned_integer(type);
+        double result = trunc(value.value.real);
+        double limit = ldexp(1.0, (int)integer_width(type) - !uns);
+        if (!(result >= (uns ? 0.0 : -limit) && result < limit))
+            cf_die(at, "V: constant cast overflows %s", type_name(type));
+        uint64_t bits = uns ? (uint64_t)result : (uint64_t)(int64_t)result;
+        return integer_bits(type, bits);
+    }
     int64_t n = value.value.integer;
     if (narrow_integer(type)) {
         if (!fits_narrow_integer(type, n, true)) cf_die(at, "V: constant cast overflows %s", type_name(type));
