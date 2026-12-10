@@ -558,6 +558,34 @@ fn main() {
         assert hosted.returncode == 7 and hosted.stdout == "42\n", hosted
 
 
+def test_global_array_storage():
+    source = """
+@[has_globals]
+module main
+
+fn C.memset(dest voidptr, value int, length usize) voidptr
+__global buffer = [16]u64{}
+
+fn buffer_ptr() voidptr {
+    return unsafe { voidptr(&buffer[0]) }
+}
+
+fn main() {
+    assert buffer.len == 16 && buffer[0] == 0
+    C.memset(buffer_ptr(), 1, 8)
+    assert int(buffer[0]) == 0x01010101 && buffer[1] == 0
+    assert buffer[1..3].len == 2
+}
+"""
+    run(CFABRIC, "--lang=v", "-e", source)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path, exe = root / "globals.v", root / "globals"
+        path.write_text(source)
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -765,6 +793,7 @@ def main():
     test_constant_initialization()
     test_program_arguments()
     test_source_linker_inputs()
+    test_global_array_storage()
     test_c_imports()
     test_c_exports()
     if args.v3d:

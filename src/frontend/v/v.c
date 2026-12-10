@@ -155,6 +155,7 @@ typedef struct {
 typedef struct {
     char name[2 * V_MAX_ARRAY_TYPES + CF_IDENT_SIZE];
     VType element;
+    uint32_t length;
 } VArrayType;
 
 typedef struct {
@@ -190,6 +191,13 @@ typedef struct {
     bool public, process_arguments, resolving;
 } VConstant;
 
+typedef struct {
+    CfStr name;
+    VType type;
+    uint16_t module;
+    uint32_t offset;
+} VGlobalArray;
+
 static VProgram program;
 static VFunction functions[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
@@ -203,6 +211,7 @@ static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
+static CF_VEC(VGlobalArray) global_arrays;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) callbacks_to_lower;
@@ -428,16 +437,20 @@ static VType pointer_tag(VToken target, unsigned depth, bool opaque) {
     return (VType)(VT_POINTER_BASE + pointer_types.count++);
 }
 
-static VType array_tag(VType element, int at) {
+static VType array_tag(VType element, uint32_t length, int at) {
     if (element == VT_VOID || element == VT_NIL || record_type(element))
         cf_die(at, "V: unsupported array element type '%s'", type_name(element));
     for (unsigned i = 0; i < array_count; i++)
-        if (arrays[i].element == element) return (VType)(VT_ARRAY_BASE + i);
+        if (arrays[i].element == element && arrays[i].length == length) return (VType)(VT_ARRAY_BASE + i);
     if (array_count == V_MAX_ARRAY_TYPES) cf_die(at, "V: too many array types");
     VArrayType *array = &arrays[array_count];
     array->element = element;
-    memcpy(array->name, "[]", 2);
-    cf_str_terminate(array->name + 2, cf_str_cstr(type_name(element)));
+    array->length = length;
+    if (length) snprintf(array->name, sizeof(array->name), "[%u]%s", length, type_name(element));
+    else {
+        memcpy(array->name, "[]", 2);
+        cf_str_terminate(array->name + 2, cf_str_cstr(type_name(element)));
+    }
     return (VType)(VT_ARRAY_BASE + array_count++);
 }
 
@@ -916,6 +929,7 @@ static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
+static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
 static VValue empty_array(VParser *p, VType type) {
     if (empty_array_offset == UINT32_MAX) {
@@ -942,6 +956,21 @@ static uint16_t array_data(VParser *p, VValue array) {
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
     emit(p, OP_MEM_ST, 0, MEM_I64, array.wire, WIRE_NONE, data, 0);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
+}
+
+static const VGlobalArray *find_global_array(uint16_t module, CfStr name) {
+    for (size_t i = 0; i < global_arrays.count; i++) {
+        const VGlobalArray *array = &global_arrays.data[i];
+        if (array->module == module && cf_str_eq(array->name, name)) return array;
+    }
+    return NULL;
+}
+
+static VValue global_array(VParser *p, const VGlobalArray *global) {
+    VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
+    init_array(p, value, data, constant(p, VT_INT, array_of(global->type)->length));
+    return value;
 }
 
 static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
@@ -1044,7 +1073,7 @@ static VValue array_literal(VParser *p) {
         VValue value = expression(p, 1);
         if (i == 0) {
             element = value.type;
-            array.type = array_tag(element, at);
+            array.type = array_tag(element, 0, at);
         }
         value = coerce(p, element, value, at, false);
         store_array_literal_element(p, array, i++, value);
@@ -1324,7 +1353,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
     VType cast = local ? builtin_type(name) : VT_VOID;
-    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_RUNE || cast == VT_USIZE || floating(cast);
+    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_RUNE || cast == VT_USIZE ||
+                        cast == VT_POINTER || floating(cast);
     if (!builtin_cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (builtin_cast || alias_type(cast)) {
@@ -1523,6 +1553,8 @@ static VValue operand(VParser *p) {
             }
         }
         if (index < 0) {
+            const VGlobalArray *global = find_global_array(current_module(p), tok.text);
+            if (global) return global_array(p, global);
             const VConstant *value = find_constant(current_module(p), tok.text);
             int imported = v_find_import(&p->program->files[p->file], tok.text, true);
             if (!value) value = accessible_constant(p, imported, tok);
@@ -1565,7 +1597,8 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     uint16_t in_range = compare(p, CC_LE, end, length).wire;
     guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
     uint16_t data = offset_elements(p, array_data(p, array), start);
-    VValue result = stack_value(p, underlying(array.type), reserve_stack(p, V_ARRAY_HEADER, 8));
+    VType type = array_tag(array_of(array.type)->element, 0, at);
+    VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, result, data, int_op(p, OP_SUB, end, start));
     return result;
 }
@@ -1587,8 +1620,29 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
     return load_element(p, collection, index);
 }
 
+static VValue global_element_pointer(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
+    VToken name = expect(p, V_NAME, "a global array name");
+    const VGlobalArray *global = find_global_array(current_module(p), name.text);
+    if (!global) cf_die(at, "V: address-taking currently requires a global array");
+    expect(p, '[', "'[' after global array");
+    VValue index = expression(p, 1);
+    require_type(at, VT_INT, index);
+    expect(p, ']', "']' after global array index");
+    const VArrayType *type = array_of(global->type);
+    VValue length = constant(p, VT_INT, type->length);
+    uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
+    uint16_t upper = compare(p, CC_LT, index, length).wire;
+    guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
+    uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
+    const char *target = type->element == VT_USIZE ? "u64" : type_name(type->element);
+    VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false);
+    return (VValue){.type = pointer, .wire = offset_elements(p, data, index)};
+}
+
 static VValue prefix(VParser *p) {
     VToken tok = token(p);
+    if (take(p, '&')) return global_element_pointer(p, tok.line);
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
             VToken number = expect(p, V_INTEGER, "an integer");
@@ -2380,7 +2434,7 @@ static VType builtin_type(VToken name) {
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
         {CF_STR_INIT("f32"), VT_F32},
         {CF_STR_INIT("f64"), VT_F64}, {CF_STR_INIT("uint"), VT_USIZE},
-        {CF_STR_INIT("usize"), VT_USIZE}, {CF_STR_INIT("voidptr"), VT_POINTER},
+        {CF_STR_INIT("usize"), VT_USIZE}, {CF_STR_INIT("u64"), VT_USIZE}, {CF_STR_INIT("voidptr"), VT_POINTER},
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
         if (cf_str_eq(name.text, types[i].name)) return types[i].type;
@@ -2444,7 +2498,7 @@ static VType parse_type(VParser *p) {
             if (++depth > V_MAX_ARRAY_TYPES) cf_die(at, "V: array type is nested too deeply");
         } while (kind(p) == '[');
         VType element = parse_type(p);
-        while (depth--) element = array_tag(element, at);
+        while (depth--) element = array_tag(element, 0, at);
         return element;
     }
     if (kind(p) == '&' || kind(p) == V_AND) return parse_pointer_type(p);
@@ -2689,7 +2743,7 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     expect(p, ']', "']' after constant array");
     if (i != count) cf_die(at, "V: invalid constant array literal");
     p->depth--;
-    return (VStaticValue){.type = array_tag(element, at), .first = (uint32_t)first, .count = count};
+    return (VStaticValue){.type = array_tag(element, 0, at), .first = (uint32_t)first, .count = count};
 }
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
@@ -3255,6 +3309,33 @@ static void register_directive(VParser *p) {
     add_link_artifact(p, input, at);
 }
 
+static void register_global_array(VParser *p) {
+    VToken name = expect(p, V_NAME, "a global array name");
+    expect(p, '=', "'=' in global declaration");
+    expect(p, '[', "'[' in global array length");
+    VToken number = expect(p, V_INTEGER, "a fixed global array length");
+    uint32_t length = (uint32_t)integer_literal(number, false);
+    if (!length || length > DATA_ARENA_SIZE / V_ARRAY_STRIDE)
+        cf_die(number.line, "V: global array length out of range");
+    expect(p, ']', "']' after global array length");
+    VType element = parse_type(p);
+    if (element != VT_USIZE && element != VT_F64 && element != VT_POINTER)
+        cf_die(name.line, "V: global arrays currently require word-sized scalar elements");
+    expect(p, '{', "'{' after global array type");
+    expect(p, '}', "'}' for a zero-initialized global array");
+    if (!p->declaring_records) return;
+    uint16_t module = current_module(p);
+    if (find_global_array(module, name.text))
+        cf_die(name.line, "V: duplicate global array '%.*s'", CF_STR_FMT(name.text));
+    VGlobalArray *data = cf_vec_reserve(global_arrays.data, &global_arrays.capacity, global_arrays.count + 1,
+                                        sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot allocate global arrays");
+    global_arrays.data = data;
+    VType type = array_tag(element, length, name.line);
+    uint32_t offset = reserve_global_storage(element, length * V_ARRAY_STRIDE, name.line);
+    data[global_arrays.count++] = (VGlobalArray){name.text, type, module, offset};
+}
+
 static void register_declarations(VParser *p) {
     while (kind(p) && kind(p) != '}') {
         if (take(p, V_CT_IF)) {
@@ -3282,6 +3363,10 @@ static void register_declarations(VParser *p) {
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
         else if (take(p, V_CONST)) register_constant(p, public);
+        else if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"))) {
+            v_advance(&p->lex);
+            register_global_array(p);
+        }
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
@@ -3380,7 +3465,7 @@ static uint32_t reserve_global_storage(VType type, uint32_t size, int at) {
 static VValue program_arguments(VParser *p) {
     if (g_cf.main_core_id < 0 && !p->tests)
         cf_die(line(p), "V: arguments() requires a V application or test entry point");
-    VType type = array_tag(VT_STRING, line(p));
+    VType type = array_tag(VT_STRING, 0, line(p));
     if (p->arguments_offset == UINT32_MAX)
         p->arguments_offset = reserve_global_storage(type, V_ARRAY_HEADER, line(p));
     uint16_t wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p->arguments_offset);
@@ -3399,7 +3484,7 @@ static void prepare_constant_getters(VParser *p) {
         if (id < 0 && cf_str_eq(initializer.text, CF_STR_LIT("arguments"))) {
             value->initializer.kind = 0;
             value->process_arguments = true;
-            value->type = array_tag(VT_STRING, initializer.line);
+            value->type = array_tag(VT_STRING, 0, initializer.line);
             continue;
         }
         if (id < 0 || id == g_cf.main_core_id || functions[id].param_count ||
@@ -3668,6 +3753,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     enum_members.count = 0;
     enum_cases.count = 0;
     constants.count = 0;
+    global_arrays.count = 0;
     array_constants.count = 0;
     callbacks.count = 0;
     pointer_types.count = 0;

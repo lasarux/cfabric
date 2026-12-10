@@ -67,9 +67,11 @@ When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar and read-only array fields, including nested arrays
 such as `[][]string`. Arrays can be passed to functions and stored in local
-structs. Array slices borrow the original elements. The current
-representation borrows elements from the creating
-frame, so array-bearing values are immutable and cannot be returned.
+structs. Array slices borrow the original elements. Local array literals
+use the creating frame for storage. Array-bearing values are immutable and
+cannot be returned.
+Zero-initialized fixed global arrays provide stable storage for word-sized
+values. Their element addresses can be passed through the C ABI.
 Scalar-only structs support value returns into caller-owned storage.
 Mutable parameters and receivers borrow scalar-only structs from callers.
 Fields declared in a `mut` section can be updated through those borrows.
@@ -152,9 +154,8 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
-On macOS ARM64, compilation reaches the fixed-array `__global` in
-`vlib/os/execute_lock_nix.c.v`. The app also needs mutable structs with owned
-array storage.
+On macOS ARM64, compilation reaches the foreign C struct declaration in
+`vlib/os/fd.c.v`. The app also needs mutable structs with owned array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests
