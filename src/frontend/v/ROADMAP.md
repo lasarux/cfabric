@@ -126,6 +126,8 @@ referenced locally or through imports, including from other constants.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
 They can refer to other compile-time constants, including forward references
 and constants imported from another module.
+`sizeof(T)` returns a `u32` byte count for native scalars, pointers, and
+fixed arrays of those types. CFabric currently lowers `int` to 32 bits.
 In applications and tests, constant initializers can call functions, use a
 result fallback, construct scalar-only structs, and read their fields.
 Runtime constant initializers run once before module initialization.
@@ -235,8 +237,9 @@ the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
 `vlib/sync/waitgroup.c.v`. It accepts the fixed-array constants `long_days`
 and `month_days` and resolves the dependencies among the integer constants
 in `vlib/time/time.v`, and accepts `@[markused]` on the `Time` struct.
-The next diagnostic is the `sizeof(int)` expression in the `int_size`
-initializer in `vlib/strconv/atoi.v`.
+It evaluates `sizeof(int)` in the `int_size` initializer in
+`vlib/strconv/atoi.v`. The next diagnostic is an unsupported sum type in
+`vlib/strconv/format_thousands.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -1189,6 +1189,7 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static VStaticValue parse_sizeof(VParser *p, int at);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
@@ -1752,6 +1753,10 @@ static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
+    if (local && cf_str_eq(name.text, CF_STR_LIT("sizeof"))) {
+        VStaticValue size = parse_sizeof(p, name.line);
+        return scalar_value(p, size.type, size.value);
+    }
     VType cast = local ? bound_type(p, name.text) : VT_VOID;
     if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
@@ -2284,6 +2289,10 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = coerce(p, VT_INT, lhs, tok.line, false);
             if (lhs.type == VT_INT && narrow_integer(rhs.type))
                 rhs = coerce(p, VT_INT, rhs, tok.line, false);
+            if (lhs.type == VT_RUNE && rhs.type == VT_INT)
+                rhs = coerce(p, VT_RUNE, rhs, tok.line, false);
+            if (lhs.type == VT_INT && rhs.type == VT_RUNE)
+                lhs = coerce(p, VT_RUNE, lhs, tok.line, false);
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || array_type(lhs.type) || record_type(lhs.type) ||
                 ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
@@ -3596,6 +3605,11 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         expect(p, '.', "'.' before C symbol");
         entry = c_integer_constant(expect(p, V_NAME, "a C integer constant"));
         if (negative) entry = integer_bits(entry.type, 0 - (uint64_t)entry.value.integer);
+    } else if (kind(p) == V_NAME && cf_str_eq(literal_token.text, CF_STR_LIT("sizeof"))) {
+        v_advance(&p->lex);
+        expect(p, '(', "'(' after sizeof");
+        entry = parse_sizeof(p, literal_token.line);
+        if (negative) entry = signed_static_value(entry, literal_token, true);
     } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
         VType type = constant_cast_type(literal_token);
         if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
@@ -3668,6 +3682,7 @@ static void register_constant(VParser *p, bool public, bool markused) {
     VLexer expression = p->lex;
     if (kind(p) == V_NAME &&
         !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
+        !cf_str_eq(token(p).text, CF_STR_LIT("sizeof")) &&
         !constant_cast_type(token(p))) {
         VToken target = expect(p, V_NAME, "a constant initializer");
         VToken member = {0};
@@ -3805,6 +3820,32 @@ static void skip_alias_target(VParser *p) {
             p->depth--;
         }
     }
+}
+
+static uint32_t v_type_size(VParser *p, VType type, int at) {
+    VType base = underlying(type);
+    if (array_type(base) && array_of(base)->length) {
+        const VArrayType *array = array_of(base);
+        enter(p);
+        uint64_t size = (uint64_t)array->length * v_type_size(p, array->element, at);
+        p->depth--;
+        if (size > UINT32_MAX) cf_die(at, "V: sizeof exceeds u32");
+        return (uint32_t)size;
+    }
+    if (base != VT_VOID && (c_abi_scalar(base) || c_pointer(base)))
+        return cf_type_size(abi_type(base));
+    cf_die(at, "V: sizeof is unsupported for '%s'", type_name(type));
+}
+
+static VStaticValue parse_sizeof(VParser *p, int at) {
+    if (p->scanning_static) {
+        skip_alias_target(p);
+        expect(p, ')', "')' after sizeof type");
+        return (VStaticValue){0};
+    }
+    VType type = parse_type(p);
+    expect(p, ')', "')' after sizeof type");
+    return (VStaticValue){.type = VT_RUNE, .value.integer = v_type_size(p, type, at)};
 }
 
 static void register_alias(VParser *p, bool public) {
