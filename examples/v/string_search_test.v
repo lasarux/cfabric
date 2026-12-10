@@ -122,3 +122,9 @@ fn test_runes_string() {
 		assert decoded[i] == point
 	}
 }
+
+fn test_ascii_capital_bytes() {
+	for code in 0 .. 256 {
+		assert u8(code).is_capital() == (code >= 65 && code <= 90)
+	}
+}

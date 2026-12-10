@@ -4449,6 +4449,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = parse_interface_method(p, value, member);
                 continue;
             }
+            if (method < 0 && underlying(value.type) == VT_BYTE && cf_str_eq(member.text, CF_STR_LIT("is_capital"))) {
+                expect(p, ')', "')' after is_capital");
+                VValue first = compare(p, CC_GE, value, constant(p, VT_BYTE, 'A'));
+                VValue last = compare(p, CC_LE, value, constant(p, VT_BYTE, 'Z'));
+                value = (VValue){.type = VT_BOOL, .wire = op(p, OP_AND, first.wire, last.wire)};
+                continue;
+            }
             if (method < 0 && underlying(value.type) == VT_STRING) {
                 VStringSearch search = string_search_method(member.text);
                 if (search != V_STRING_NO_SEARCH) {
