@@ -3848,13 +3848,28 @@ static void check_utf8_continuation(VParser *p, VValue byte, uint32_t invalid) {
     branch(p, OP_BRNZ, compare(p, CC_NE, high, constant(p, VT_USIZE, 0x80)).wire, invalid);
 }
 
-static VValue utf8_split_width(VParser *p, VValue text, VValue remaining) {
+static VValue append_utf8_bits(VParser *p, VValue prefix, VValue byte) {
+    byte.type = VT_USIZE;
+    VValue bits = int_op(p, OP_AND, byte, constant(p, VT_USIZE, 0x3f));
+    return int_op(p, OP_OR, int_op(p, OP_SHL, prefix, constant(p, VT_USIZE, 6)), bits);
+}
+
+static VValue decode_utf8(VParser *p, VValue text, VValue remaining, VValue *code) {
     /* A malformed UTF-8 sequence consumes one byte, as in V's rune decoder. */
     VValue one = constant(p, VT_USIZE, 1), two = constant(p, VT_USIZE, 2);
     uint16_t result = typed_slot(p, VT_USIZE);
+    uint16_t decoded = WIRE_NONE, prefix = WIRE_NONE;
     uint32_t done = label(p);
     write_slot(p, result, one);
     VValue lead = load_element(p, text, constant(p, VT_USIZE, 0));
+    if (code) {
+        decoded = typed_slot(p, VT_RUNE);
+        prefix = typed_slot(p, VT_USIZE);
+        VValue ascii = compare(p, CC_LT, lead, constant(p, VT_BYTE, 0x80));
+        VValue replacement = constant(p, VT_RUNE, 0xfffd);
+        uint16_t initial = emit(p, OP_MUX, FLAG_PURE, 0, lead.wire, replacement.wire, ascii.wire, 0);
+        write_slot(p, decoded, (VValue){.type = VT_RUNE, .wire = initial});
+    }
     branch(p, OP_BRNZ, compare(p, CC_LT, lead, constant(p, VT_BYTE, 0xc2)).wire, done);
     branch(p, OP_BRNZ, compare(p, CC_GT, lead, constant(p, VT_BYTE, 0xf4)).wire, done);
     VValue third = compare(p, CC_GE, lead, constant(p, VT_BYTE, 0xe0));
@@ -3872,15 +3887,59 @@ static VValue utf8_split_width(VParser *p, VValue text, VValue remaining) {
         VValue outside = compare(p, bounds[i].comparison, next, constant(p, VT_BYTE, bounds[i].limit));
         branch(p, OP_BRNZ, op(p, OP_AND, limited.wire, outside.wire), done);
     }
+    if (code) {
+        VValue mask = int_op(p, OP_LSR, constant(p, VT_USIZE, 0x7f), width);
+        lead.type = VT_USIZE;
+        write_slot(p, prefix, append_utf8_bits(p, int_op(p, OP_AND, lead, mask), next));
+    }
     uint32_t valid = label(p);
     branch(p, OP_BRZ, third.wire, valid);
-    check_utf8_continuation(p, load_element(p, text, two), done);
+    next = load_element(p, text, two);
+    check_utf8_continuation(p, next, done);
+    if (code) write_slot(p, prefix, append_utf8_bits(p, read_slot(p, VT_USIZE, prefix), next));
     branch(p, OP_BRZ, fourth.wire, valid);
-    check_utf8_continuation(p, load_element(p, text, constant(p, VT_USIZE, 3)), done);
+    next = load_element(p, text, constant(p, VT_USIZE, 3));
+    check_utf8_continuation(p, next, done);
+    if (code) write_slot(p, prefix, append_utf8_bits(p, read_slot(p, VT_USIZE, prefix), next));
     mark(p, valid);
     write_slot(p, result, width);
+    if (code) write_slot(p, decoded, read_slot(p, VT_RUNE, prefix));
     mark(p, done);
+    if (code) *code = read_slot(p, VT_RUNE, decoded);
     return read_slot(p, VT_USIZE, result);
+}
+
+static VValue string_runes(VParser *p, VValue text, int at) {
+    expect(p, ')', "')' after runes");
+    VValue length = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
+    guard_or_panic(p, compare(p, CC_LE, length, constant(p, VT_USIZE, INT32_MAX)).wire, "rune array is too large");
+    VType type = array_tag(VT_RUNE, 0, at);
+    VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
+    uint16_t result = typed_slot(p, type);
+    uint32_t loop = label(p), finish = label(p), done = label(p);
+    write_slot(p, result, empty_array(p, type));
+    branch(p, OP_BRZ, length.wire, done);
+    VValue array = allocate_array(p, type, zero, length, p->array_scope);
+    p->array_scope_used = true;
+    uint16_t cursor = typed_slot(p, VT_USIZE), count = typed_slot(p, VT_USIZE);
+    write_slot(p, cursor, zero);
+    write_slot(p, count, zero);
+    mark(p, loop);
+    VValue start = read_slot(p, VT_USIZE, cursor);
+    branch(p, OP_BRNZ, compare(p, CC_GE, start, length).wire, finish);
+    VValue part = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    VValue rune;
+    VValue width = decode_utf8(p, part, int_op(p, OP_SUB, length, start), &rune);
+    VValue index = read_slot(p, VT_USIZE, count);
+    store_field(p, element_address(p, array, index), &(VField){.type = VT_RUNE}, rune);
+    write_slot(p, count, int_op(p, OP_ADD, index, one));
+    write_slot(p, cursor, int_op(p, OP_ADD, start, width));
+    jump(p, loop);
+    mark(p, finish);
+    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, read_slot(p, VT_INT, count));
+    write_slot(p, result, array);
+    mark(p, done);
+    return read_slot(p, type, result);
 }
 
 static VValue split_string(VParser *p, VValue text, int at) {
@@ -3906,7 +3965,7 @@ static VValue split_string(VParser *p, VValue text, int at) {
     VValue part = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
     branch(p, OP_BRNZ, sep_size.wire, delimiter);
     branch(p, OP_BRNZ, compare(p, CC_EQ, start, length).wire, end_pass);
-    VValue width = utf8_split_width(p, part, int_op(p, OP_SUB, length, start));
+    VValue width = decode_utf8(p, part, int_op(p, OP_SUB, length, start), NULL);
     VValue rune_end = int_op(p, OP_ADD, start, width);
     write_slot(p, part_end, rune_end);
     write_slot(p, cursor, rune_end);
@@ -4228,6 +4287,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
                 if (cf_str_eq(member.text, CF_STR_LIT("split"))) {
                     value = split_string(p, value, member.line);
+                    continue;
+                }
+                if (cf_str_eq(member.text, CF_STR_LIT("runes"))) {
+                    value = string_runes(p, value, member.line);
                     continue;
                 }
             }

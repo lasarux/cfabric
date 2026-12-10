@@ -77,3 +77,20 @@ fn test_string_join() {
 	labels := ['skip', 'a', 'β', 'skip']
 	assert labels[1..3].join('—') == 'a—β'
 }
+
+fn decode_runes(text string) []rune {
+	return text.runes()
+}
+
+fn test_string_runes() {
+	points := decode_runes('Aé€😀')
+	assert points.len == 4 && points[0] == `A` && points[1] == `é`
+	assert points[2] == `€` && points[3] == `😀`
+	assert ''.runes().len == 0
+
+	broken := '\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xf0\x9f'.runes()
+	assert broken.len == 11
+	for point in broken {
+		assert point == `�`
+	}
+}

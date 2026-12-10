@@ -255,6 +255,8 @@ copy into application-owned storage.
 delimiter is empty. The parts share a single backing buffer when copying
 is needed. `[]string.join` allocates a single result buffer and reuses the
 original string for a one-element array.
+`string.runes()` decodes Unicode code points and yields U+FFFD for each
+malformed byte, using the same UTF-8 validation as `split('')`.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Structs, type declarations, and functions also accept `@[markused]`. Normal
