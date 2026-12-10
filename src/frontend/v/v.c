@@ -103,6 +103,7 @@ typedef struct {
     uint32_t arguments_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
+    bool scanning_static, saving_static;
 } VParser;
 
 typedef struct {
@@ -214,7 +215,7 @@ typedef struct {
     CfStr name;
     VScalar value;
     VToken initializer, reference;
-    VLexer expression;
+    VLexer expression, static_initializer;
     CfStr qualifier;
     VType type;
     uint16_t module, file, initializer_id, getter;
@@ -914,6 +915,19 @@ static const VConstant *accessible_constant(VParser *p, int module, VToken name)
     if (value && module != current_module(p) && !value->public)
         cf_die(name.line, "V: constant '%.*s' is private", CF_STR_FMT(name.text));
     return value;
+}
+
+static VConstant *constant_reference(VParser *p, CfStr qualifier, VToken name) {
+    const VFile *scope = &p->program->files[p->file];
+    const VConstant *target = NULL;
+    if (qualifier.len) {
+        target = accessible_constant(p, v_find_import(scope, qualifier, false), name);
+    } else {
+        target = find_constant(scope->module, name.text);
+        if (!target) target = accessible_constant(p, v_find_import(scope, name.text, true), name);
+    }
+    if (!target) cf_die(name.line, "V: unknown constant '%.*s'", CF_STR_FMT(name.text));
+    return &constants.data[target - constants.data];
 }
 
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver) {
@@ -3424,15 +3438,17 @@ static VType constant_cast_type(VToken token) {
 }
 
 static VStaticValue parse_static_value(VParser *p, CfStr name);
+static void resolve_constant(VParser *p, VConstant *value);
 
 static VStaticValue parse_static_condition(VParser *p, CfStr name) {
     VStaticValue value = {0};
-    bool otherwise = false;
+    bool otherwise = false, chosen = false;
     enter(p);
     do {
         bool enabled = otherwise || comptime_condition(p, 1);
         if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time constant branch");
-        if (enabled && !value.type) {
+        if (enabled && !chosen) {
+            chosen = true;
             v_advance(&p->lex);
             value = parse_static_value(p, name);
             expect(p, '}', "'}' after compile-time constant");
@@ -3443,7 +3459,7 @@ static VStaticValue parse_static_condition(VParser *p, CfStr name) {
         otherwise = !take(p, V_CT_IF);
     } while (true);
     p->depth--;
-    if (!value.type) cf_die(line(p), "V: no selected branch for constant '%.*s'", CF_STR_FMT(name));
+    if (!chosen) cf_die(line(p), "V: no selected branch for constant '%.*s'", CF_STR_FMT(name));
     return value;
 }
 
@@ -3458,7 +3474,8 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     expect(p, '[', "'[' in constant array");
     uint32_t count = literal_elements(p->lex);
     size_t first = array_constants.count;
-    if (p->declaring_records) {
+    bool save = p->declaring_records || p->saving_static;
+    if (save) {
         if (count > UINT32_MAX - first) cf_die(at, "V: too many constant array elements");
         VStaticValue *data = cf_vec_reserve(array_constants.data, &array_constants.capacity, first + count,
                                             sizeof(*data));
@@ -3469,18 +3486,22 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     enter(p);
     VType element = VT_VOID;
     uint32_t i = 0;
+    bool pending = false;
     do {
         VStaticValue value = parse_static_value(p, name);
-        if (i == 0) element = value.type;
-        if (i >= count || value.type != element)
+        if (!element) element = value.type;
+        if (i >= count || (value.type && value.type != element))
             cf_die(at, "V: constant array elements must have one type");
-        if (p->declaring_records) array_constants.data[first + i] = value;
+        if (save) array_constants.data[first + i] = value;
+        pending |= !value.type;
         i++;
     } while (take(p, ',') && kind(p) != ']');
     expect(p, ']', "']' after constant array");
     if (i != count) cf_die(at, "V: invalid constant array literal");
     p->depth--;
-    VType type = array_tag(element, take(p, '!') ? count : 0, at);
+    bool fixed = take(p, '!');
+    if (pending) return (VStaticValue){0};
+    VType type = array_tag(element, fixed ? count : 0, at);
     return (VStaticValue){.type = type, .first = (uint32_t)first, .count = count};
 }
 
@@ -3506,6 +3527,35 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
     return (VStaticValue){.type = type, .value.integer = n};
 }
 
+static VStaticValue signed_static_value(VStaticValue value, VToken token, bool negative) {
+    if (integer_width(value.type)) {
+        uint64_t bits = (uint64_t)value.value.integer;
+        return integer_bits(value.type, negative ? 0 - bits : bits);
+    }
+    if (floating(value.type)) {
+        if (negative) value.value.real = -value.value.real;
+    } else if (value.type) {
+        cf_die(token.line, "V: unary sign requires a numeric constant");
+    }
+    return value;
+}
+
+static VStaticValue static_constant_reference(VParser *p, VToken name) {
+    CfStr qualifier = {0};
+    if (take(p, '.')) {
+        qualifier = name.text;
+        name = expect(p, V_NAME, "a qualified constant name");
+    }
+    if (p->scanning_static) return (VStaticValue){0};
+    VConstant *value = constant_reference(p, qualifier, name);
+    resolve_constant(p, value);
+    if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+    if (!value->type || runtime_constant(value) || value->process_arguments)
+        cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
+    return (VStaticValue){.type = value->type, .value = value->value,
+                          .first = value->array_first, .count = value->array_count};
+}
+
 static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     if (take(p, V_CT_IF)) return parse_static_condition(p, name);
     bool negative = take(p, '-');
@@ -3520,25 +3570,17 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry = parse_static_value(p, name);
         expect(p, ')', "')' after constant expression");
         p->depth--;
-        if (negative || positive) {
-            if (integer_width(entry.type))
-                entry = integer_bits(entry.type, negative ? 0 - (uint64_t)entry.value.integer
-                                                         : (uint64_t)entry.value.integer);
-            else if (floating(entry.type))
-                entry.value.real = negative ? -entry.value.real : entry.value.real;
-            else
-                cf_die(literal_token.line, "V: unary sign requires a numeric constant");
-        }
+        if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
     } else if (take(p, V_FLOAT)) {
         entry.type = VT_F64;
         double value = float_literal(literal_token);
         entry.value.real = negative ? -value : value;
     } else if (!negative && !positive && take(p, V_STRING)) {
         entry.type = VT_STRING;
-        if (p->declaring_records) entry.value.string = v_store_string(literal_token);
+        if (p->declaring_records || p->saving_static) entry.value.string = v_store_string(literal_token);
     } else if (!negative && !positive && take(p, V_CT_VMOD_FILE)) {
         entry.type = VT_STRING;
-        if (p->declaring_records)
+        if (p->declaring_records || p->saving_static)
             entry.value.string = v_manifest_literal(p->program, p->file, literal_token.line);
     } else if (!negative && !positive && take(p, V_RUNE)) {
         entry.type = VT_INT;
@@ -3565,7 +3607,10 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
             ? (VStaticValue){.type = type, .value.integer = literal} : parse_static_value(p, name);
         p->depth--;
         expect(p, ')', "')' after constant cast operand");
-        return cast_static_value(value, type, literal_token.line);
+        return value.type ? cast_static_value(value, type, literal_token.line) : value;
+    } else if (take(p, V_NAME)) {
+        entry = static_constant_reference(p, literal_token);
+        if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
     } else {
         cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
     }
@@ -3580,7 +3625,7 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
         enter(p);
         VStaticValue right = parse_static_expression(p, name, prec + 1);
         p->depth--;
-        value = fold_integer(value, right, op);
+        value = value.type && right.type ? fold_integer(value, right, op) : (VStaticValue){0};
     }
     return value;
 }
@@ -3604,6 +3649,13 @@ static void skip_constant_fallback(VParser *p) {
     skip_block(&p->lex);
 }
 
+static void set_static_constant(VConstant *entry, VStaticValue value) {
+    entry->type = value.type;
+    entry->value = value.value;
+    entry->array_first = value.first;
+    entry->array_count = value.count;
+}
+
 static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
     if (cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.')) {
@@ -3613,10 +3665,10 @@ static void register_constant(VParser *p, bool public, bool markused) {
     expect(p, '=', "'=' in constant declaration");
     uint16_t module = current_module(p);
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};
+    VLexer expression = p->lex;
     if (kind(p) == V_NAME &&
         !(cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') &&
         !constant_cast_type(token(p))) {
-        VLexer expression = p->lex;
         VToken target = expect(p, V_NAME, "a constant initializer");
         VToken member = {0};
         if (take(p, '.')) member = expect(p, V_NAME, "a constant initializer member");
@@ -3632,6 +3684,8 @@ static void register_constant(VParser *p, bool public, bool markused) {
         } else if (kind(p) == '{') {
             entry.expression = expression;
             skip_block(&p->lex);
+        } else if (arith_op(kind(p)) && (!member.kind || imported)) {
+            p->lex = expression;
         } else if (member.kind && (!imported || kind(p) == '.')) {
             entry.expression = expression;
         } else {
@@ -3640,12 +3694,18 @@ static void register_constant(VParser *p, bool public, bool markused) {
         }
         if (entry.expression.token.kind)
             while (take(p, '.')) expect(p, V_NAME, "a field name in the constant initializer");
-    } else {
+    }
+    if (!entry.initializer.kind && !entry.reference.kind && !entry.expression.token.kind) {
+        size_t first_array = array_constants.count;
+        p->scanning_static = true;
         VStaticValue value = parse_static_value(p, name.text);
-        entry.type = value.type;
-        entry.value = value.value;
-        entry.array_first = value.first;
-        entry.array_count = value.count;
+        p->scanning_static = false;
+        if (value.type) {
+            set_static_constant(&entry, value);
+        } else {
+            array_constants.count = first_array;
+            entry.static_initializer = expression;
+        }
     }
     if (precedence(kind(p)) || kind(p) == '.' || kind(p) == '(' || kind(p) == '[')
         cf_die(line(p), "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name.text));
@@ -3659,33 +3719,36 @@ static void register_constant(VParser *p, bool public, bool markused) {
     data[constants.count++] = entry;
 }
 
-static void resolve_constant_reference(VParser *p, VConstant *value) {
-    if (!value->reference.kind || value->aliased_constant) return;
+static void resolve_constant(VParser *p, VConstant *value) {
+    bool pending = value->static_initializer.token.kind != 0;
+    if (!pending && (!value->reference.kind || value->aliased_constant)) return;
     if (value->resolving)
-        cf_die(value->reference.line, "V: circular reference in constant '%.*s'", CF_STR_FMT(value->name));
+        cf_die(pending ? value->static_initializer.token.line : value->reference.line,
+               "V: circular reference in constant '%.*s'", CF_STR_FMT(value->name));
     value->resolving = true;
     enter(p);
     uint16_t file = p->file;
+    VLexer after = p->lex;
     const char *path = g_cf.diagnostic_file;
     p->file = value->file;
-    const VFile *scope = &p->program->files[value->file];
-    g_cf.diagnostic_file = scope->path;
-    const VConstant *target;
-    if (value->qualifier.len) {
-        target = accessible_constant(p, v_find_import(scope, value->qualifier, false), value->reference);
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    if (pending) {
+        bool saving = p->saving_static;
+        p->saving_static = true;
+        p->lex = value->static_initializer;
+        set_static_constant(value, parse_static_value(p, value->name));
+        value->static_initializer.token.kind = 0;
+        p->saving_static = saving;
     } else {
-        target = find_constant(value->module, value->reference.text);
-        if (!target)
-            target = accessible_constant(p, v_find_import(scope, value->reference.text, true), value->reference);
+        VConstant *target = constant_reference(p, value->qualifier, value->reference);
+        resolve_constant(p, target);
+        value->aliased_constant = target->aliased_constant ? target->aliased_constant
+                                                          : (size_t)(target - constants.data) + 1;
+        if (value->markused) constants.data[value->aliased_constant - 1].markused = true;
     }
-    if (!target)
-        cf_die(value->reference.line, "V: unknown constant '%.*s'", CF_STR_FMT(value->reference.text));
-    size_t id = (size_t)(target - constants.data);
-    resolve_constant_reference(p, &constants.data[id]);
-    value->aliased_constant = target->aliased_constant ? target->aliased_constant : id + 1;
-    if (value->markused) constants.data[value->aliased_constant - 1].markused = true;
     value->resolving = false;
     p->file = file;
+    p->lex = after;
     g_cf.diagnostic_file = path;
     p->depth--;
 }
@@ -5294,7 +5357,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
-    for (size_t i = 0; i < constants.count; i++) resolve_constant_reference(&p, &constants.data[i]);
+    for (size_t i = 0; i < constants.count; i++) resolve_constant(&p, &constants.data[i]);
     prepare_constant_getters(&p);
     prepare_globals(&p);
     prepare_program_init(&p);

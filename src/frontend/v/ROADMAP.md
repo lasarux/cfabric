@@ -122,6 +122,8 @@ when the constant is unused.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
+They can refer to other compile-time constants, including forward references
+and constants imported from another module.
 In applications and tests, constant initializers can call functions, use a
 result fallback, construct scalar-only structs, and read their fields.
 Runtime constant initializers run once before module initialization.
@@ -229,8 +231,9 @@ the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
 `@[noreturn]` declarations in `vlib/sync/sync.c.v`. CFabric also accepts
 `@[trusted]` on the Darwin pthread binding and `@[ignore_overflow]` in
 `vlib/sync/waitgroup.c.v`. It accepts the fixed-array constants `long_days`
-and `month_days` in `vlib/time/time.v`. The next diagnostic is the reference
-to another constant in the initializer of `seconds_per_hour` in that file.
+and `month_days` and resolves the dependencies among the integer constants
+in `vlib/time/time.v`. The next diagnostic is `@[markused]` on the `Time`
+struct in that file.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

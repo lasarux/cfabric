@@ -183,14 +183,16 @@ def test_modules():
         files = {
             "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
             "app/main.v": (
-                "module main\nimport geom as g { answer, Pair, Digits, marker }\nimport probe\n"
+                "module main\nimport geom as g { answer, Pair, Digits, marker, answer_id }\nimport probe\n"
                 "import geom.scalar as _\nimport probe.util as _\n"
                 "const public_id = g.answer_id\n"
+                "const combined = g.answer_id + answer_id * 2\n"
                 "struct Bag { entries Digits }\n"
                 "fn echo(pair Pair) int { return pair.value }\n"
                 "fn main() {\n"
                 "    assert Bag{}.entries.len == 0\n"
                 "    assert public_id == 42 && marker == `!`\n"
+                "    assert combined == 126\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
@@ -688,6 +690,13 @@ const chunk = (128 * (1024 + 1)) - (1 << 7)
 const words = [['desktop', 'help'], []string{}, ['version']]
 const magic = u32(0xf000)
 const missing = $if freestanding || syscalls { 2 } $else $if windows { 2 } $else { int(C.ENOENT) }
+const seconds_per_hour = 60 * seconds_per_minute
+const hour = seconds_per_hour
+const seconds_per_minute = 60
+const seconds_per_day = 24 * hour
+const time_units = [[seconds_per_minute, seconds_per_hour]!, [seconds_per_day, 1]!]!
+const negative_hour = i64(-seconds_per_hour)
+const selected = $if native { seconds_per_hour } $else { 0 }
 
 fn prepare() int {
     print('prepare ')
@@ -708,6 +717,8 @@ fn main() {
     assert words[0][1] == 'help' && words[1].len == 0 && words[2][0] == 'version'
     assert int(magic) == 61440
     assert missing == 2 && C.O_RDONLY == 0
+    assert time_units[0][0] == 60 && time_units[0][1] == 3600 && time_units[1][0] == 86400
+    assert negative_hour == i64(-3600) && selected == 3600
     println(saved)
 }
 """
@@ -726,6 +737,12 @@ fn main() {
         check=False,
     )
     assert failed.returncode == 1 and "circular constant initialization" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "const start = next + 1\nconst next = start\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode == 1 and "circular reference in constant 'start'" in failed.stderr, failed
 
 
 def test_program_arguments():
