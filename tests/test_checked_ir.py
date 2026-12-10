@@ -643,6 +643,26 @@ long long checked_shared_workers(long long count) {
     }
     return -1;
 }
+
+long long checked_shared_origin(_Bool use_left) {
+    __checked_slice left;
+    __checked_slice right;
+    __checked_shared_thread choice;
+    if (__checked_alloc_slice(left, 2)) {
+        if (__checked_alloc_slice(right, 2)) {
+            if (use_left) {
+                if (__checked_spawn_thread(choice, left, inspect)) {} else return 17;
+            } else {
+                if (__checked_spawn_thread(choice, right, inspect)) {} else return 17;
+            }
+            __checked_join_thread(choice);
+            __checked_mut_view result = &right;
+            result[0] = 42;
+            return result[0];
+        }
+    }
+    return -1;
+}
 """
     join = "__checked_join_thread(handle, owner);"
     for mode in ("-O0", "-O2"):
@@ -675,6 +695,9 @@ long long checked_shared_workers(long long count) {
              "thread handle and worker must agree on slice access"),
             (shared.replace("long long saved = reader[0];", "long long saved = before[0];"),
              "access conflicts with an active loan"),
+            *((shared.replace("__checked_join_thread(choice);",
+                              f"__checked_release_slice({owner}); __checked_join_thread(choice);"),
+               "access conflicts with an unjoined shared worker") for owner in ("left", "right")),
         ):
             rejected = run(compiler, "--arch=arm64", "--checked", mode, "--emit-only", "-e", bad, check=False)
             assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected
@@ -706,6 +729,7 @@ int pthread_join(pthread_t thread, void **result) {
 long long checked_thread(long long, long long);
 long long checked_rejoin(long long);
 long long checked_shared_workers(long long);
+long long checked_shared_origin(_Bool);
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) {
@@ -715,10 +739,12 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 30; i++) {
         if (checked_thread(2, 0) != 42 || checked_thread(2, 1) != 2) return 1;
     }
-    if (checked_rejoin(2) != 42 || checked_shared_workers(2) != 42) return 1;
+    if (checked_rejoin(2) != 42 || checked_shared_workers(2) != 42 ||
+        checked_shared_origin(0) != 42 || checked_shared_origin(1) != 42) return 1;
     fail_start = 1;
     return checked_thread(2, 0) != 17 || checked_thread(0, 0) != -1 ||
-           checked_rejoin(2) != -1 || checked_shared_workers(2) != 42;
+           checked_rejoin(2) != -1 || checked_shared_workers(2) != 42 ||
+           checked_shared_origin(0) != 17 || checked_shared_origin(1) != 17;
 }
 """)
             run(compiler, "--checked", mode, "-c", "-o", obj, path)

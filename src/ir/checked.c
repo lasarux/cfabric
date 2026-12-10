@@ -6,15 +6,24 @@
 
 enum { UNREACHED, QUEUED, PROCESSED };
 
+#define THREAD_LOAN_WORDS ((CF_CHECKED_MAX_BLOCKS + 63) / 64)
+
+typedef struct {
+    /* Each shared spawn edge originates one loan tied to its handle. */
+    uint64_t bits[THREAD_LOAN_WORDS];
+} ThreadLoans;
+
 typedef struct {
     uint64_t owners[CF_CHECKED_PLACE_WORDS];
     uint64_t threads[CF_CHECKED_PLACE_WORDS];
     uint64_t possible[CF_CHECKED_MAX_BLOCKS][CF_CHECKED_PLACE_WORDS];
     uint64_t conditional[CF_CHECKED_PLACE_WORDS];
-    uint16_t flags[MAX_LOCALS], thread_origins[MAX_LOCALS];
+    uint16_t flags[MAX_LOCALS];
+    ThreadLoans thread_loans[CF_CHECKED_MAX_BLOCKS];
     bool has_heap;
     bool has_slices;
     bool has_threads;
+    bool has_thread_loans;
     bool has_strong;
 } CleanupFacts;
 
@@ -238,11 +247,11 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             return reject(error, no_span, "invalid cleanup order", no_place);
         memset(cleanup->owners, 0, sizeof(cleanup->owners));
         memset(cleanup->threads, 0, sizeof(cleanup->threads));
-        memset(cleanup->thread_origins, 0xff, fn->place_count * sizeof(*cleanup->thread_origins));
         memset(cleanup->conditional, 0, sizeof(cleanup->conditional));
         cleanup->has_heap = false;
         cleanup->has_slices = false;
         cleanup->has_threads = false;
+        cleanup->has_thread_loans = false;
         cleanup->has_strong = false;
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t place = fn->drop_order[i];
@@ -458,13 +467,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             uint8_t mode = shared ? CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
             if (g_cf.cores[fn->thread_worker_core].checked_thread_worker != mode)
                 return reject(error, term->span, "thread handle and worker must agree on slice access", no_place);
-            if (shared) {
-                uint16_t *origin = &cleanup->thread_origins[term->value];
-                if (*origin != WIRE_NONE && *origin != term->length)
-                    return reject(error, term->span, "shared thread handle requires one owner origin",
-                                  fn->places[term->value].name);
-                *origin = term->length;
-            }
+            cleanup->has_thread_loans |= shared;
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count ||
                 term->target == term->otherwise)
                 return reject(error, term->span, "invalid spawn edges", no_place);
@@ -782,18 +785,28 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
     return true;
 }
 
+static void end_thread_loans(const CfCheckedFunction *fn, ThreadLoans *loans, uint16_t handle) {
+    unsigned words = (fn->block_count + 63u) / 64u;
+    for (unsigned w = 0; w < words; w++) {
+        for (uint64_t bits = loans->bits[w]; bits; bits &= bits - 1) {
+            unsigned origin = w * 64 + __builtin_ctzll(bits);
+            if (fn->blocks[origin].term.value == handle)
+                clear_place(loans->bits, origin);
+        }
+    }
+}
+
 static bool check_thread_loan(const CfCheckedFunction *fn, const CleanupFacts *cleanup,
                               uint16_t block, uint16_t owner, CfCheckedSpan span, CfCheckedError *error) {
-    if (!cleanup || !cleanup->has_threads) return true;
-    unsigned words = (fn->place_count + 63u) / 64u;
+    if (!cleanup || !cleanup->has_thread_loans) return true;
+    const ThreadLoans *loans = &cleanup->thread_loans[block];
+    unsigned words = (fn->block_count + 63u) / 64u;
     for (unsigned w = 0; w < words; w++) {
-        uint64_t handles = cleanup->threads[w] & cleanup->possible[block][w];
-        while (handles) {
-            unsigned handle = w * 64 + __builtin_ctzll(handles);
-            if (cleanup->thread_origins[handle] == owner)
+        for (uint64_t bits = loans->bits[w]; bits; bits &= bits - 1) {
+            unsigned origin = w * 64 + __builtin_ctzll(bits);
+            if (fn->blocks[origin].term.length == owner)
                 return reject(error, span, "access conflicts with an unjoined shared worker",
                               fn->places[owner].name);
-            handles &= handles - 1;
         }
     }
     return true;
@@ -829,6 +842,8 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
             if (!check_borrow_accesses(fn, op, source, borrows, state, active, error)) return false;
             transfer_borrows(fn, op, borrows, state);
         }
+        if (cleanup && cleanup->has_thread_loans && op->opcode == CF_CHECKED_JOIN_THREAD)
+            end_thread_loans(fn, &cleanup->thread_loans[b], source);
         if (cleanup && updates_owner(op, cleanup)) {
             if (writes_value(op) && is_initialized(cleanup->possible[b], op->dest))
                 return reject(error, op->span, "write would replace a possibly live owner",
@@ -927,13 +942,14 @@ static bool merge_borrows(BorrowState *input, const BorrowState *state, unsigned
 
 static void merge_predecessor(CfCheckedScratch *scratch, unsigned *pending,
                               unsigned words, uint16_t target, const uint64_t *facts,
-                              CleanupFacts *cleanup, const uint64_t *possible,
+                              CleanupFacts *cleanup, const uint64_t *possible, const ThreadLoans *scoped,
                               BorrowFacts *borrows, const BorrowState *state) {
     uint64_t *input = scratch->initialized[target];
     bool changed = scratch->status[target] == UNREACHED;
     if (changed) {
         memcpy(input, facts, words * sizeof(*facts));
         if (cleanup) memcpy(cleanup->possible[target], possible, words * sizeof(*possible));
+        if (scoped) cleanup->thread_loans[target] = *scoped;
         if (borrows) borrows->inputs[target] = *state;
     } else {
         for (unsigned w = 0; w < words; w++) {
@@ -942,6 +958,7 @@ static void merge_predecessor(CfCheckedScratch *scratch, unsigned *pending,
             input[w] = joined;
         }
         if (cleanup) changed |= merge_possible(cleanup->possible[target], possible, words);
+        if (scoped) changed |= merge_possible(cleanup->thread_loans[target].bits, scoped->bits, THREAD_LOAN_WORDS);
         if (borrows) changed |= merge_borrows(&borrows->inputs[target], state, words, borrows->reference_count);
     }
     if (changed && scratch->status[target] != QUEUED) {
@@ -967,13 +984,16 @@ static bool verify_flow(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
     }
     memset(scratch->status, UNREACHED, fn->block_count * sizeof(scratch->status[0]));
     unsigned pending = 0;
-    merge_predecessor(scratch, &pending, words, 0, facts, cleanup, possible, borrows, state);
+    ThreadLoans loans = {0};
+    ThreadLoans *scoped = cleanup && cleanup->has_thread_loans ? &loans : NULL;
+    merge_predecessor(scratch, &pending, words, 0, facts, cleanup, possible, scoped, borrows, state);
     while (pending) {
         uint16_t b = scratch->pending[--pending];
         const CfCheckedBlock *block = &fn->blocks[b];
         scratch->status[b] = PROCESSED;
         memcpy(facts, scratch->initialized[b], words * sizeof(*facts));
         if (cleanup) memcpy(possible, cleanup->possible[b], words * sizeof(*possible));
+        if (scoped) *scoped = cleanup->thread_loans[b];
         if (borrows) *state = borrows->inputs[b];
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
             const CfCheckedOp *op = &fn->ops[i];
@@ -981,22 +1001,27 @@ static bool verify_flow(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
             if (cleanup && updates_owner(op, cleanup))
                 transfer_availability(possible, op);
             if (borrows) transfer_borrows(fn, op, borrows, state);
+            if (scoped && op->opcode == CF_CHECKED_JOIN_THREAD)
+                end_thread_loans(fn, scoped, op->value.source);
         }
         const CfCheckedTerm *term = &block->term;
         if (creates_owner(term->kind) || term->kind == CF_CHECKED_SPAWN_THREAD) {
-            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, borrows, state);
-            if (term->kind == CF_CHECKED_SPAWN_THREAD &&
-                fn->places[term->value].type == CF_CHECKED_THREAD_I64) {
-                clear_place(facts, term->length);
-                clear_place(possible, term->length);
+            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, scoped, borrows, state);
+            if (term->kind == CF_CHECKED_SPAWN_THREAD) {
+                if (fn->places[term->value].type == CF_CHECKED_THREAD_I64) {
+                    clear_place(facts, term->length);
+                    clear_place(possible, term->length);
+                } else {
+                    initialize_place(scoped->bits, b);
+                }
             }
             initialize_place(facts, term->value);
             initialize_place(possible, term->value);
         }
         if (term->kind != CF_CHECKED_RETURN)
-            merge_predecessor(scratch, &pending, words, term->target, facts, cleanup, possible, borrows, state);
+            merge_predecessor(scratch, &pending, words, term->target, facts, cleanup, possible, scoped, borrows, state);
         if (term->kind == CF_CHECKED_BRANCH || term->kind == CF_CHECKED_RESIZE_SLICE)
-            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, borrows, state);
+            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, scoped, borrows, state);
     }
 
     /* Check every reachable read with the converged input facts. Solving
@@ -1403,7 +1428,8 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             nodes += 2u * (slots - first_flag);
             for (uint32_t i = 0; i < fn->op_count; i++) {
                 const CfCheckedOp *op = &fn->ops[i];
-                if (updates_owner(op, cleanup) && cleanup->flags[op->dest] != WIRE_NONE) nodes += 2;
+                if (op->dest != WIRE_NONE && updates_owner(op, cleanup) && cleanup->flags[op->dest] != WIRE_NONE)
+                    nodes += 2;
                 if (op->opcode == CF_CHECKED_MOVE && cleanup->flags[op->value.source] != WIRE_NONE)
                     nodes += 2;
             }
