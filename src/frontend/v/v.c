@@ -831,6 +831,12 @@ static void require_type(int at, VType expected, VValue value) {
     if (value.type != expected) cf_die(at, "V: expected %s, got %s", type_name(expected), type_name(value.type));
 }
 
+static bool is_int_zero(VValue value) {
+    if (value.type != VT_INT) return false;
+    const Node *node = &g_cf.nodes[value.wire];
+    return node->op == OP_CONST && g_cf.consts[node->imm] == 0;
+}
+
 static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver);
@@ -940,7 +946,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     } else if ((type == VT_POINTER && c_pointer(value.type)) ||
                ((pointer_type(type) || underlying(type) == VT_C_STRING) && underlying(value.type) == VT_POINTER) ||
-               (c_pointer(type) && value.type == VT_NIL)) {
+               (c_pointer(type) && (value.type == VT_NIL || (explicit && is_int_zero(value))))) {
         value.type = type;
         return value;
     }
@@ -5508,6 +5514,10 @@ static VValue expression(VParser *p, int min_prec) {
                     cf_die(tok.line, "V: none requires an option or IError for comparison");
                 }
                 continue;
+            }
+            if (tok.kind == V_EQ || tok.kind == V_NE) {
+                if (c_pointer(lhs.type) && is_int_zero(rhs)) rhs.type = VT_NIL;
+                if (c_pointer(rhs.type) && is_int_zero(lhs)) lhs.type = VT_NIL;
             }
             if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
                 lhs = coerce(p, VT_USIZE, lhs, tok.line, false);

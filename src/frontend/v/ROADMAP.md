@@ -434,6 +434,20 @@ with their original owners. Aliases of a released string must no longer be
 used. Explicit array release, ownership moves, and general autofree still
 need lifetime tracking that preserves outstanding views.
 
+### Standard-library overrides
+
+A proposed sparse overlay in `src/frontend/v/vlib` would replace individual
+files by their vlib-relative paths and load the remaining files from the
+installed V library. Apply replacements before platform and architecture
+selection. Resolve shipped overrides independently of the caller's working
+directory.
+
+Use the overlay for verified library changes that need CFabric's allocation
+model. Keep each replacement's upstream revision and license alongside the
+reason for the change. Language and C ABI compatibility belong in the
+frontend. For example, reference V accepts pointer equality with integer
+zero, so `Builder.free` can retain its original null check.
+
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
 allocator. `memdup_noscan` copies bytes into a buffer with the same ownership
 rules. Tracking survives conversion between `voidptr` and `&u8`, so a string

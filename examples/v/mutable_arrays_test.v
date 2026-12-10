@@ -522,6 +522,16 @@ fn test_voidptr_arguments() {
 	assert has_char_pointer(voidptr(c'ok'))
 }
 
+fn test_pointer_comparisons_with_zero() {
+	null_pointer := voidptr(0)
+	assert null_pointer == 0 && 0 == null_pointer
+	assert !(null_pointer != 0)
+	bytes := [u8(11)]
+	assert bytes.data != 0 && 0 != bytes.data
+	typed := unsafe { &u8(null_pointer) }
+	assert typed == 0 && 0 == typed
+}
+
 fn test_mutable_array_parameters() {
 	mut bytes := [u8(1), 2, 3]
 	view := unsafe { bytes[1..] }

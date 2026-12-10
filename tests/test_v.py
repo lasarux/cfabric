@@ -1072,6 +1072,13 @@ fn main() {
         check=False,
     )
     assert failed.returncode and "expected &u8, got &string" in failed.stderr, failed
+    for comparison in ("pointer == 1", "pointer == number"):
+        failed = run(
+            CFABRIC, "--lang=v", "-e",
+            f"fn compare(pointer voidptr, number int) bool {{ return {comparison} }}\nfn main() {{}}",
+            check=False,
+        )
+        assert failed.returncode and "expected voidptr, got int" in failed.stderr, failed
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
     mut bytes := []u8{cap: 8}
