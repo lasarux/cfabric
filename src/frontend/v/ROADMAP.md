@@ -124,6 +124,15 @@ The complete renderer also needs standard-library imports, writable
 fields and arrays, reference receivers, option and result values, and
 generic presenter functions.
 
+## VTK desktop integration
+
+From the VTK checkout, use `cfabric app/desktop.v` for the native integration
+check. With `v` on PATH, CFabric discovers the standard library and loads the
+desktop's dependencies. On macOS ARM64, compilation currently stops at the
+`[][]string` field in `vlib/strings/tabwriter.v`. The app entry point also
+needs argument slices through `os.args`, mutable calls, and a function literal.
+VTK's terminal backend uses C types and constants from system headers.
+
 ## Upstream tests
 
 Run the selected upstream fixtures from a V source checkout.
