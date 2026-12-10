@@ -8,6 +8,7 @@
 
 #define V_MAX_FILES 512
 #define V_MAX_MODULES 128
+#define V_BUILTIN_NAMESPACE (V_MAX_MODULES + 2)
 #define V_MATH_MODULE UINT16_MAX
 
 typedef struct {
@@ -55,6 +56,7 @@ bool v_source_override(const char *common, const char *specialized);
 uint32_t v_manifest_literal(VProgram *program, uint16_t file, int line);
 bool v_has_define(CfStr name);
 const char *v_library_root(VProgram *program);
+int v_builtin_source_file(VProgram *program, const char *name);
 const char *v_host_platform(void);
 const char *v_target_platform(void);
 

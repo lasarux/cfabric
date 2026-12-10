@@ -5,7 +5,7 @@ static uint16_t byte_in_range(VParser *p, VValue byte, uint8_t first, uint8_t la
     return compare(p, CC_LE, offset, constant(p, VT_USIZE, last - first)).wire;
 }
 
-static VValue byte_predicate(VParser *p, VValue byte, CfStr method) {
+static VValue byte_predicate(VParser *p, VValue byte, VToken method) {
     static const struct {
         CfStr name;
         uint8_t count;
@@ -21,7 +21,9 @@ static VValue byte_predicate(VParser *p, VValue byte, CfStr method) {
         {CF_STR_INIT("is_capital"), 1, {{'A', 'Z'}}},
     };
     for (size_t i = 0; i < sizeof(predicates) / sizeof(*predicates); i++) {
-        if (!cf_str_eq(method, predicates[i].name)) continue;
+        if (!cf_str_eq(method.text, predicates[i].name)) continue;
+        int function = find_vlib_byte_predicate(p, method);
+        if (function >= 0) return parse_function_args(p, function, &byte);
         expect(p, ')', "')' after byte predicate");
         uint16_t match = byte_in_range(p, byte, predicates[i].ranges[0].first, predicates[i].ranges[0].last);
         for (uint8_t range = 1; range < predicates[i].count; range++) {
@@ -80,7 +82,7 @@ static VValue escaped_byte(VParser *p, VValue byte, int at) {
 }
 
 static VValue byte_method(VParser *p, VValue byte, VToken method) {
-    VValue predicate = byte_predicate(p, byte, method.text);
+    VValue predicate = byte_predicate(p, byte, method);
     if (predicate.type) return predicate;
     int at = method.line;
     if (cf_str_eq(method.text, CF_STR_LIT("repeat"))) {

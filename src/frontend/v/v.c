@@ -51,7 +51,7 @@ enum {
     V_ARRAY_SLICE_MARKER = 48, V_ARRAY_HAS_SLICES = 56, V_ARRAY_EXTERNAL_DATA = 57, V_ARRAY_HEADER = 64,
     V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_NOFREE = 1 << 3,
     V_ARRAY_MANAGED = 1 << 4, V_ARRAY_NOSCAN_DATA = 1 << 5, V_ARRAY_IS_SLICE = 1 << 6,
-    V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
+    V_C_NAMESPACE = V_MAX_MODULES + 1,
     V_STRING_MEMBER = UINT16_MAX,
 };
 typedef uint32_t VType;
@@ -4194,6 +4194,7 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
+static int find_vlib_byte_predicate(VParser *p, VToken name);
 #include "byte_lowering.inc"
 #include "string_lowering.inc"
 
@@ -8077,7 +8078,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         function.receiver = parse_type(p);
         if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
-        if (method_module(function.receiver) != module)
+        if (method_module(function.receiver) != module &&
+            !(module == V_BUILTIN_NAMESPACE && function.receiver == VT_BYTE))
             cf_die(line(p), "V: method receiver must be a local type");
         if (mutable) {
             check_mutable_parameter(function.receiver, line(p));
@@ -8167,6 +8169,60 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     functions[id] = function;
     skip_block(&p->lex);
     return (uint16_t)id;
+}
+
+static bool matching_byte_predicate(VLexer lex, CfStr name) {
+    if (lex.token.kind != V_FN) return false;
+    v_advance(&lex);
+    if (lex.token.kind != '(') return false;
+    v_advance(&lex);
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    if (builtin_type(lex.token) != VT_BYTE) return false;
+    v_advance(&lex);
+    if (lex.token.kind != ')') return false;
+    v_advance(&lex);
+    if (!cf_str_eq(lex.token.text, name)) return false;
+    v_advance(&lex);
+    if (lex.token.kind != '(') return false;
+    v_advance(&lex);
+    if (lex.token.kind != ')') return false;
+    v_advance(&lex);
+    return builtin_type(lex.token) == VT_BOOL;
+}
+
+static int find_vlib_byte_predicate(VParser *p, VToken name) {
+    int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, VT_BYTE);
+    if (function >= 0) return function;
+    const char *filename = cf_str_eq(name.text, CF_STR_LIT("is_capital")) ? "int.v" : "string.v";
+    int id = v_builtin_source_file(p->program, filename);
+    if (id < 0) return -1;
+    const VFile *file = &p->program->files[id];
+    const char *saved_path = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = file->path;
+    VLexer lex = file->declarations;
+    while (lex.token.kind) {
+        if (lex.token.kind == '{') {
+            if (!skip_group(&lex, '{', '}')) break;
+            continue;
+        }
+        bool public = lex.token.kind == V_PUB;
+        v_advance(&lex);
+        if (!public || !matching_byte_predicate(lex, name.text)) continue;
+        VLexer saved = p->lex;
+        uint16_t saved_file = p->file, saved_bindings = p->bindings;
+        p->lex = lex;
+        p->file = (uint16_t)id;
+        p->bindings = 0;
+        function = register_function(p, true, (VAttributes){.inline_hint = true}, 0);
+        queue_function(function, name.line);
+        p->lex = saved;
+        p->file = saved_file;
+        p->bindings = saved_bindings;
+        break;
+    }
+    g_cf.diagnostic_file = saved_path;
+    return function;
 }
 
 static int parameter_index(const VTypeParams *params, CfStr name) {
@@ -9228,6 +9284,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     wrap_entry(&p);
+    v_check_output(&program, output_path);
     collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_pkg_config_free(p.packages);

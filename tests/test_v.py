@@ -907,6 +907,19 @@ def test_string_search():
         exe = Path(tmp) / "string-search"
         run(CFABRIC, "-o", exe, source)
         run(exe)
+        builtin = Path(tmp) / "builtin"
+        builtin.mkdir()
+        builtin_source = builtin / "string.v"
+        builtin_source.write_text(
+            "module builtin\nimport unrelated\n"
+            "pub fn (value u8) is_space() bool { return value == 42 }\n"
+            "pub fn unrelated_function() { unsupported_statement() }\n"
+        )
+        env = {**os.environ, "VLIBROOT": tmp}
+        program = "fn main() { assert u8(42).is_space() && !u8(32).is_space() && u8(49).is_digit() }"
+        run(CFABRIC, "--lang=v", "-e", program, env=env)
+        failed = run(CFABRIC, "--lang=v", "-o", builtin_source, "-e", program, env=env, check=False)
+        assert failed.returncode and "is an input file" in failed.stderr, failed
     failed = run(CFABRIC, "--lang=v", "-e", "fn main() { text := 'a'\nprintln(text[..2]) }", check=False)
     assert failed.returncode and "slice out of range" in failed.stderr, failed
     cases = (

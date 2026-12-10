@@ -539,6 +539,31 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     file->declarations = lex;
 }
 
+int v_builtin_source_file(VProgram *program, const char *name) {
+    discover_vlib(program);
+    if (!program->vlib[0]) return -1;
+    char directory[PATH_MAX], path[PATH_MAX];
+    join_path(directory, program->vlib, "builtin");
+    join_path(path, directory, name);
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        const VFile *file = &program->files[i];
+        if (file->module == V_BUILTIN_NAMESPACE && !strcmp(file->path, path)) return i;
+    }
+    if (!regular_file(path)) return -1;
+    if (program->file_count == V_MAX_FILES) cf_die(0, "V: too many source files");
+    char *source = cf_load_source_owned(path);
+    if (!source) cf_die(0, "V: cannot read builtin source '%s'", path);
+    uint16_t id = program->file_count++;
+    VFile *file = &program->files[id];
+    *file = (VFile){.path = duplicate(path), .owned_source = source, .module = V_BUILTIN_NAMESPACE};
+    const char *saved = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = file->path;
+    file->declarations = (VLexer){.next = source, .token.line = 1};
+    v_advance(&file->declarations);
+    g_cf.diagnostic_file = saved;
+    return id;
+}
+
 static int compare_paths(const void *a, const void *b) {
     const char *left = *(char *const *)a, *right = *(char *const *)b;
     CfStr ignored;
