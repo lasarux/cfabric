@@ -10,6 +10,22 @@ mut:
 	item Item
 }
 
+const default_x = f32(1)
+
+struct Axis {
+	x f32
+	y f32
+	z f32
+}
+
+struct Transform {
+mut:
+	scale Axis = Axis{default_x, 1, 1}
+	box   Box  = Box{
+		item: Item{ count: 2 }
+	}
+}
+
 struct Envelope {
 	Error
 	Box
@@ -51,4 +67,17 @@ fn test_embedded_records() {
 	value.item.count++
 	assert value.Box.item.count == 41
 	assert value.msg() == '' && value.code() == 0
+}
+
+fn test_record_field_defaults() {
+	default_x := f32(4)
+	mut first := Transform{}
+	second := Transform{
+		scale: Axis{default_x, 2, 3}
+	}
+	first.box.item.increment()
+	assert first.scale.x == 1 && first.scale.y == 1 && first.scale.z == 1
+	assert second.scale.x == 4 && second.scale.y == 2 && second.scale.z == 3
+	assert first.box.item.count == 3 && second.box.item.count == 2
+	assert second.box.item.label == 'item' && second.box.index == u8(0)
 }

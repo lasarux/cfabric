@@ -166,6 +166,7 @@ typedef struct {
     CfStr name;
     uint32_t offset;
     VType type;
+    uint16_t default_literal;
     bool public, mutable, embedded;
     bool has_default;
     VScalar initial;
@@ -246,6 +247,7 @@ static CF_VEC(VType) foreign_params;
 static unsigned foreign_count;
 static VRecord records[V_MAX_RECORDS];
 static uint8_t record_count;
+static CF_VEC(VLexer) field_defaults;
 static CF_VEC(VGenericRecord) generic_records;
 static CF_VEC(VTypeBindings) type_bindings;
 static VArrayType arrays[V_MAX_ARRAY_TYPES];
@@ -1546,13 +1548,41 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
 }
 
 static VValue default_value(VParser *p, VType type);
+static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line);
+
+static VValue initialize_record_default(VParser *p, const VRecord *owner, const VField *field) {
+    VLexer after = p->lex;
+    uint16_t file = p->file, bindings = p->bindings;
+    int local = p->local;
+    bool unsafe = p->unsafe, direct = p->direct_array_access;
+    const char *path = g_cf.diagnostic_file;
+    p->lex = field_defaults.data[field->default_literal - 1];
+    p->file = owner->file;
+    p->bindings = owner->bindings;
+    p->local = -1;
+    p->unsafe = p->direct_array_access = false;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    enter(p);
+    VValue value = record_init(p, record_of(field->type), '}', expect(p, '{', "'{' in field default").line);
+    p->depth--;
+    g_cf.diagnostic_file = path;
+    p->unsafe = unsafe;
+    p->direct_array_access = direct;
+    p->local = local;
+    p->bindings = bindings;
+    p->file = file;
+    p->lex = after;
+    return value;
+}
 
 static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized) {
     for (uint8_t i = 0; i < record->field_count; i++) {
         if (initialized && initialized[i]) continue;
         const VField *field = &record->fields[i];
-        VValue initial = field->has_default ? scalar_value(p, field->type, field->initial)
-                                            : default_value(p, field->type);
+        VValue initial;
+        if (field->default_literal) initial = initialize_record_default(p, record, field);
+        else if (field->has_default) initial = scalar_value(p, field->type, field->initial);
+        else initial = default_value(p, field->type);
         store_field(p, value, field, initial);
     }
 }
@@ -4664,7 +4694,15 @@ static void layout_fields(VParser *p, VRecord *record) {
                 if (!cf_str_eq(none.text, CF_STR_LIT("none")))
                     cf_die(none.line, "V: expected none as an option field default");
             } else if (nested) {
-                cf_die(field.line, "V: explicit defaults for struct-valued fields are unsupported");
+                if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
+                    cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
+                VLexer *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
+                                              field_defaults.count + 1, sizeof(*data));
+                if (!data) cf_die(field.line, "V: out of memory for struct field defaults");
+                field_defaults.data = data;
+                data[field_defaults.count++] = p->lex;
+                member->default_literal = (uint16_t)field_defaults.count;
+                skip_block(&p->lex);
             } else if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
                 expect(p, '{', "'{' after array type");
@@ -6099,6 +6137,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     records[0] = (VRecord){.name = "Error", .module = V_MAX_MODULES, .public = true, .laid_out = true,
                            .size = 1, .alignment = 1};
     record_count = 1;
+    field_defaults.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;
     named_types.count = 0;
