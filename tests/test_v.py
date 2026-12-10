@@ -648,9 +648,10 @@ def test_source_linker_inputs():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         main = root / "main.v"
-        (root / "c helper.c").write_text("int answer(void) { return 42; }\n")
+        (root / "c helper.c").write_text("int answer(void) { return ANSWER; }\n")
         main.write_text("""
 #flag windows @VMODROOT/missing.o
+#flag -DANSWER=42
 #flag "@VMODROOT/c helper.o"
 fn C.answer() int
 
@@ -666,6 +667,66 @@ fn main() {
         run(CFABRIC, "-o", exe, main)
         hosted = run(exe, "argument", check=False)
         assert hosted.returncode == 7 and hosted.stdout == "42\n", hosted
+
+        headers = root / "include dir"
+        headers.mkdir()
+        (headers / "dep.h").write_text("int source_dep(void);\n")
+        dep = root / "dep.c"
+        dep.write_text("int source_dep(void) { return 38; }\n")
+        obj = root / "dep.o"
+        library = root / "libcfabric_v_flag_probe.a"
+        run("cc", "-fPIC", "-c", "-o", obj, dep)
+        run("ar", "rcs", library, obj)
+        binding = """
+#flag -I "@DIR/include dir" -DDELTA=4
+#flag -L@DIR -l cfabric_v_flag_probe
+#include "dep.h"
+#define CF_ANSWER() (source_dep() + DELTA)
+fn C.CF_ANSWER() int
+
+@[export: 'cf_flag_answer']
+fn answer() int { return C.CF_ANSWER() }
+"""
+        main.write_text(binding + "\nfn main() { assert answer() == 42 }\n")
+        run(CFABRIC, main)
+        run(CFABRIC, "-o", exe, main)
+        run(exe)
+
+        main.write_text(binding)
+        shared = root / ("libflag_probe.dylib" if sys.platform == "darwin" else "libflag_probe.so")
+        run(CFABRIC, "-shared", "-o", shared, main)
+        consumer = root / "client.c"
+        consumer.write_text("int cf_flag_answer(void);\nint main(void) { return cf_flag_answer() != 42; }\n")
+        run("cc", "-o", exe, consumer, shared)
+        run(exe)
+
+        (root / "cfabric_v_flag_probe.pc").write_text("""
+Name: CFabric V flag probe
+Description: private library and compile flags
+Version: 2.0
+Cflags: -I"${pcfiledir}/include dir" -DDELTA=4
+Libs: -L"${pcfiledir}"
+Libs.private: -lcfabric_v_flag_probe
+""")
+        packages = """
+$if $pkgconfig('cfabric_v_flag_probe >= 3.0') {
+    #include "@DIR/missing.h"
+} $else $if $pkgconfig('cfabric_v_flag_probe') {
+    #pkgconfig --cflags cfabric_v_flag_probe
+    #pkgconfig --static --libs cfabric_v_flag_probe
+} $else {
+    #include "@DIR/missing.h"
+}
+#pkgconfig cfabric_v_missing_package
+"""
+        pkg_binding = packages + binding[binding.index('#include'):]
+        env = {**os.environ, "PKG_CONFIG_PATH": str(root), "PKG_CONFIG_LIBDIR": str(root)}
+        main.write_text(pkg_binding + "\nfn main() { assert answer() == 42 }\n")
+        run(CFABRIC, main, env=env)
+        main.write_text(pkg_binding)
+        run(CFABRIC, "-shared", "-o", shared, main, env=env)
+        run("cc", "-o", exe, consumer, shared)
+        run(exe)
 
 
 def test_global_array_storage():

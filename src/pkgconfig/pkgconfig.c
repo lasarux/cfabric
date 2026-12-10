@@ -24,13 +24,15 @@ typedef struct {
     char *private_requires;
     char *cflags;
     char *libs;
-    bool emitted_cflags, emitted_libs;
+    char *private_libs;
+    unsigned emitted, probe_id;
 } Package;
 
 struct CfPkgConfig {
     Strings directories, requests, cflags, libs, optional;
     Package *packages;
     size_t count, capacity;
+    unsigned probe_id;
 };
 
 static void *grow(void *memory, size_t *capacity, size_t needed, size_t size) {
@@ -154,6 +156,32 @@ CfPkgConfig *cf_pkg_config_new(void) {
     return config;
 }
 
+static void free_strings(Strings list) {
+    for (size_t i = 0; i < list.count; i++) free(list.items[i]);
+    free(list.items);
+}
+
+void cf_pkg_config_free(CfPkgConfig *config) {
+    if (!config) return;
+    for (size_t i = 0; i < config->count; i++) {
+        Package *pkg = &config->packages[i];
+        free(pkg->name);
+        free(pkg->version);
+        free(pkg->requires);
+        free(pkg->private_requires);
+        free(pkg->cflags);
+        free(pkg->libs);
+        free(pkg->private_libs);
+    }
+    free(config->packages);
+    free_strings(config->directories);
+    free_strings(config->requests);
+    free_strings(config->cflags);
+    free_strings(config->libs);
+    free_strings(config->optional);
+    free(config);
+}
+
 void cf_pkg_config_add(CfPkgConfig *config, const char *package) {
     if (!*package || package[0] == '-') cf_die(0, "--pkg requires a package name");
     push(&config->requests, duplicate(package, strlen(package)), true);
@@ -246,6 +274,7 @@ static void read_package(Package *pkg, FILE *file, const char *directory, const 
     pkg->private_requires = field(entries, count, "Requires.private", path);
     pkg->cflags = field(entries, count, "Cflags", path);
     pkg->libs = field(entries, count, "Libs", path);
+    pkg->private_libs = field(entries, count, "Libs.private", path);
     free(entries);
     free(source.text);
 }
@@ -321,7 +350,7 @@ static int version_compare(CfStr a, CfStr b) {
     return (i < a.len) - (j < b.len);
 }
 
-static void collect(CfPkgConfig *config, const char *requires, bool link);
+static bool collect(CfPkgConfig *config, const char *requires, unsigned outputs, bool probing);
 
 static void collect_flags(Strings *flags, const char *line) {
     const char *sysroot = getenv("PKG_CONFIG_SYSROOT_DIR");
@@ -360,19 +389,20 @@ static void collect_flags(Strings *flags, const char *line) {
     }
 }
 
-static void visit(CfPkgConfig *config, size_t id, bool link) {
+static void visit(CfPkgConfig *config, size_t id, unsigned outputs) {
     Package *pkg = &config->packages[id];
-    bool emit_cflags = !pkg->emitted_cflags;
-    bool emit_libs = link && !pkg->emitted_libs;
-    if (!(emit_cflags || emit_libs)) return;
-
-    pkg->emitted_cflags |= emit_cflags;
-    pkg->emitted_libs |= emit_libs;
-    if (emit_cflags) collect_flags(&config->cflags, pkg->cflags);
-    if (emit_libs) collect_flags(&config->libs, pkg->libs);
+    unsigned fresh = outputs & ~pkg->emitted;
+    if (!fresh) return;
+    pkg->emitted |= fresh;
+    if (fresh & CF_PKG_CFLAGS) collect_flags(&config->cflags, pkg->cflags);
+    if (fresh & CF_PKG_LIBS) collect_flags(&config->libs, pkg->libs);
+    if (fresh & CF_PKG_STATIC) collect_flags(&config->libs, pkg->private_libs);
     const char *requires = pkg->requires, *private_requires = pkg->private_requires;
-    collect(config, requires, link);
-    if (emit_cflags) collect(config, private_requires, false);
+    if (fresh & CF_PKG_STATIC) fresh |= CF_PKG_LIBS;
+    collect(config, requires, fresh, false);
+    unsigned private_outputs = fresh & CF_PKG_CFLAGS;
+    if (fresh & CF_PKG_STATIC) private_outputs |= CF_PKG_LIBS | CF_PKG_STATIC;
+    if (private_outputs) collect(config, private_requires, private_outputs, false);
 }
 
 static bool matches(CfStr op, int order) {
@@ -385,18 +415,22 @@ static bool matches(CfStr op, int order) {
     cf_die(0, "invalid pkg-config version operator '%.*s'", CF_STR_FMT(op));
 }
 
-static void collect(CfPkgConfig *config, const char *requires, bool link) {
+static bool collect(CfPkgConfig *config, const char *requires, unsigned outputs, bool probing) {
     const char *p = requires;
     while (*p) {
         while (*p == ',' || isspace((unsigned char)*p)) p++;
         if (!*p) break;
         const char *start = p;
         while (package_char((unsigned char)*p)) p++;
-        if (p == start || *start == '-') cf_die(0, "invalid pkg-config dependency near '%s'", p);
+        if (p == start || *start == '-') {
+            if (probing) return false;
+            cf_die(0, "invalid pkg-config dependency near '%s'", p);
+        }
         CfStr name = cf_str_between(start, p);
         size_t id = load_package(config, name);
         while (isspace((unsigned char)*p)) p++;
         if (id == SIZE_MAX) {
+            if (probing) return false;
             bool versioned = *p && strchr("<>=!", *p);
             bool optional = false;
             for (size_t i = 0; !versioned && i < config->optional.count; i++)
@@ -413,22 +447,43 @@ static void collect(CfPkgConfig *config, const char *requires, bool link) {
             while (*p && *p != ',' && !isspace((unsigned char)*p)) p++;
             CfStr required = cf_str_between(start, p);
             const char *version = config->packages[id].version;
-            if (!required.len || !*version || !matches(op, version_compare(cf_str_cstr(version), required)))
+            if (!required.len || !*version || !matches(op, version_compare(cf_str_cstr(version), required))) {
+                if (probing) return false;
                 cf_die(0, "pkg-config found '%.*s' %s, but requires %.*s %.*s",
                        CF_STR_FMT(name), version, CF_STR_FMT(op), CF_STR_FMT(required));
+            }
         }
-        visit(config, id, link);
+        if (probing) {
+            Package *pkg = &config->packages[id];
+            if (pkg->probe_id == config->probe_id) continue;
+            pkg->probe_id = config->probe_id;
+            const char *public_deps = pkg->requires, *private_deps = pkg->private_requires;
+            if (!collect(config, public_deps, 0, true) || !collect(config, private_deps, 0, true)) return false;
+        } else {
+            visit(config, id, outputs);
+        }
     }
+    return true;
 }
 
 void cf_pkg_config_resolve(CfPkgConfig *config) {
     for (size_t i = 0; i < config->requests.count; i++)
-        collect(config, config->requests.items[i], true);
+        collect(config, config->requests.items[i], CF_PKG_CFLAGS | CF_PKG_LIBS, false);
+}
+
+bool cf_pkg_config_query(CfPkgConfig *config, const char *packages, unsigned outputs) {
+    if (!++config->probe_id) {
+        for (size_t i = 0; i < config->count; i++) config->packages[i].probe_id = 0;
+        config->probe_id = 1;
+    }
+    if (!*packages || !collect(config, packages, 0, true)) return false;
+    if (outputs) collect(config, packages, outputs, false);
+    return true;
 }
 
 bool cf_pkg_config_has(const CfPkgConfig *config, const char *package) {
     for (size_t i = 0; config && i < config->count; i++)
-        if (config->packages[i].emitted_libs && !strcmp(config->packages[i].name, package)) return true;
+        if ((config->packages[i].emitted & CF_PKG_LIBS) && !strcmp(config->packages[i].name, package)) return true;
     return false;
 }
 

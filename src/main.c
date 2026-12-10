@@ -18,6 +18,7 @@
 #include "frontend/vala/cli.h"
 #endif
 #if CF_FRONTEND_V
+#include "cf_vec.h"
 #include "frontend/v/cbridge.h"
 #endif
 #include "pkgconfig/pkgconfig.h"
@@ -636,7 +637,10 @@ static int merge_vala_header_bridges(const char *path) {
 #if CF_FRONTEND_V
 static int compile_v_header_bridge(const char *source, const char *object) {
     size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
-    char **args = calloc(12 + includes * 2 + defines, sizeof(*args));
+    size_t flag_count, pkg_count;
+    char *const *flags = v_source_cflags(&flag_count);
+    char *const *pkg_flags = cf_pkg_config_cflags(g_cf.packages, &pkg_count);
+    char **args = calloc(12 + includes * 2 + defines + flag_count + pkg_count, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate V C header compiler arguments");
     size_t argc = 0;
     args[argc++] = "cc";
@@ -659,6 +663,10 @@ static int compile_v_header_bridge(const char *source, const char *object) {
         snprintf(definitions[i], sizeof(definitions[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
         args[argc++] = definitions[i];
     }
+    if (pkg_count) memcpy(args + argc, pkg_flags, pkg_count * sizeof(*args));
+    argc += pkg_count;
+    if (flag_count) memcpy(args + argc, flags, flag_count * sizeof(*args));
+    argc += flag_count;
     args[argc++] = "-c";
     args[argc++] = (char *)source;
     args[argc++] = "-o";
@@ -666,6 +674,73 @@ static int compile_v_header_bridge(const char *source, const char *object) {
     int result = run_cc(args, "compile a V C header bridge");
     free(args);
     return result;
+}
+
+static char *const *v_cflags_for_link(char *const *inputs, size_t count, size_t *flags) {
+    for (size_t i = 0; i < count; i++)
+        if (inputs[i][0] == '/' && source_suffix(inputs[i], ".c")) return v_source_cflags(flags);
+    *flags = 0;
+    return NULL;
+}
+
+typedef CF_VEC(char *) NativeLinkArgs;
+
+static void v_link_manifest_path(const char *object, char path[PATH_MAX + 32]) {
+    snprintf(path, PATH_MAX + 32, "%s.vlink", object);
+}
+
+static bool write_v_link_manifest(const char *object) {
+    size_t links, flags;
+    char *const *inputs = v_link_artifacts(&links);
+    if (!links) return true;
+    char *const *cflags = v_cflags_for_link(inputs, links, &flags);
+    char path[PATH_MAX + 32];
+    v_link_manifest_path(object, path);
+    FILE *file = fopen(path, "wb");
+    bool ok = file != NULL;
+    for (size_t i = 0; ok && i < flags + links; i++) {
+        const char *arg = i < flags ? cflags[i] : inputs[i - flags];
+        size_t length = strlen(arg) + 1;
+        ok = fwrite(arg, 1, length, file) == length;
+    }
+    if (file && fclose(file) != 0) ok = false;
+    if (!ok) fprintf(stderr, "cfabric: cannot stage V linker arguments for '%s'\n", object);
+    return ok;
+}
+
+static bool read_v_link_manifest(const char *object, NativeLinkArgs *args) {
+    char path[PATH_MAX + 32];
+    v_link_manifest_path(object, path);
+    FILE *file = fopen(path, "rb");
+    if (!file && errno == ENOENT) return true;
+    bool ok = file != NULL;
+    char *arg = NULL;
+    size_t capacity = 0;
+    for (ssize_t n; ok && (n = getdelim(&arg, &capacity, '\0', file)) >= 0;) {
+        if (n < 2 || arg[n - 1]) {
+            ok = false;
+            break;
+        }
+        bool seen = false;
+        if (arg[0] == '/') {
+            for (size_t i = 0; i < args->count; i++)
+                if (!strcmp(args->data[i], arg)) { seen = true; break; }
+        }
+        if (seen) continue;
+        char **data = cf_vec_reserve(args->data, &args->capacity, args->count + 1, sizeof(*data));
+        if (!data) { ok = false; break; }
+        args->data = data;
+        data[args->count++] = arg;
+        arg = NULL;
+        capacity = 0;
+    }
+    free(arg);
+    if (file) {
+        ok = ok && feof(file) && !ferror(file);
+        if (fclose(file) != 0) ok = false;
+    }
+    if (!ok) fprintf(stderr, "cfabric: cannot read V linker arguments for '%s'\n", object);
+    return ok;
 }
 
 static int merge_v_header_bridges(const char *path, size_t count) {
@@ -850,10 +925,12 @@ static int link_hosted(char *const base[], const char *dir) {
     if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
-    size_t artifacts = 0;
+    size_t artifacts = 0, cflags = 0;
     char *const *v_inputs = NULL;
+    char *const *v_flags = NULL;
 #if CF_FRONTEND_V
     v_inputs = v_link_artifacts(&artifacts);
+    v_flags = v_cflags_for_link(v_inputs, artifacts, &cflags);
 #endif
     char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
 #if CF_FRONTEND_TS
@@ -869,14 +946,15 @@ static int link_hosted(char *const base[], const char *dir) {
     if (!count && !roots && !artifacts && !ts_archive[0]) return run_cc(base, "link executable");
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + artifacts + count + roots + 2, sizeof(*args));
+    char **args = calloc(argc + artifacts + cflags + count + roots + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
     size_t first_lib = 0;
     while (first_lib < argc && strcmp(base[first_lib], "-lm")) first_lib++;
     memcpy(args, base, first_lib * sizeof(*args));
-    if (artifacts) memcpy(args + first_lib, v_inputs, artifacts * sizeof(*args));
-    memcpy(args + first_lib + artifacts, base + first_lib, (argc - first_lib) * sizeof(*args));
-    argc += artifacts;
+    if (cflags) memcpy(args + first_lib, v_flags, cflags * sizeof(*args));
+    if (artifacts) memcpy(args + first_lib + cflags, v_inputs, artifacts * sizeof(*args));
+    memcpy(args + first_lib + cflags + artifacts, base + first_lib, (argc - first_lib) * sizeof(*args));
+    argc += cflags + artifacts;
     native_root_flags(args + argc, roots);
     if (count) memcpy(args + argc + roots, libs, count * sizeof(*args));
     if (ts_archive[0]) args[argc + roots + count] = ts_archive;
@@ -1104,12 +1182,18 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
     (void)vala_count;
 #endif
     CfLanguage language = input_language(source);
+#if CF_FRONTEND_V
+    if (language == CF_LANG_V) v_set_output_path(object, false);
+#endif
     const char *text = language == CF_LANG_V ? NULL : cf_load_source(source);
     if (!text && language != CF_LANG_V) {
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
     cf_frontend_compile(language, text, source);
+#if CF_FRONTEND_V
+    if (language == CF_LANG_V && !write_v_link_manifest(object)) _exit(1);
+#endif
     _exit(write_hosted_object(object));
 }
 
@@ -1240,6 +1324,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         const char *suffix = strrchr(inputs[i], '.');
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
         CfLanguage language = input_language(inputs[i]);
+#if defined(__APPLE__) && CF_FRONTEND_V
+        if (language == CF_LANG_V) can_overlap = false;
+#endif
         if (!c_source && language != CF_LANG_VALA && language != CF_LANG_V && language != CF_LANG_TS &&
             language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH && language != CF_LANG_ASM)
             continue;
@@ -1290,20 +1377,35 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         }
     }
     while (active-- > 0) rc |= wait_for_tool(-1, action);
+    size_t v_arg_count = 0;
+#if CF_FRONTEND_V
+    NativeLinkArgs v_args = {0};
+    for (int i = 0; i < count && rc == 0; i++) {
+        if (!args[i + first] || args[i + first] == inputs[i]) continue;
+        if (!read_v_link_manifest(args[i + first], &v_args)) rc = 1;
+    }
+    v_arg_count = v_args.count;
+#endif
     bool linked = false;
 #ifdef __APPLE__
     if (link.pid) linked = wait_native_link(link, args[source_index], rc == 0);
 #endif
-    if (rc == 0 && !linked && vala_count <= 1) {
+    if (rc == 0 && !linked && vala_count <= 1 && !v_arg_count) {
         rc = run_cc(args, shared ? "link shared library" : "link executable");
     } else if (rc == 0 && !linked) {
-        char **link_args = calloc((size_t)link_arg_count + 1, sizeof(*link_args));
+        char **link_args = calloc((size_t)link_arg_count + v_arg_count + 1, sizeof(*link_args));
         if (!link_args) {
             fprintf(stderr, "cfabric: cannot allocate native linker arguments\n");
             rc = 1;
         } else {
-            int used = 0;
-            for (int i = 0; i < link_arg_count; i++)
+            size_t used = 0;
+            for (int i = 0; i < arg_end; i++)
+                if (args[i]) link_args[used++] = args[i];
+#if CF_FRONTEND_V
+            if (v_arg_count) memcpy(link_args + used, v_args.data, v_arg_count * sizeof(*link_args));
+            used += v_arg_count;
+#endif
+            for (int i = arg_end; i < link_arg_count; i++)
                 if (args[i]) link_args[used++] = args[i];
             rc = run_cc(link_args, shared ? "link shared library" : "link executable");
             free(link_args);
@@ -1321,9 +1423,18 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
     for (int i = 0; i < count; i++) {
         if (!args[i + first] || args[i + first] == inputs[i]) continue;
+#if CF_FRONTEND_V
+        char manifest[PATH_MAX + 32];
+        v_link_manifest_path(args[i + first], manifest);
+        unlink(manifest);
+#endif
         unlink(args[i + first]);
         free(args[i + first]);
     }
+#if CF_FRONTEND_V
+    for (size_t i = 0; i < v_args.count; i++) free(v_args.data[i]);
+    free(v_args.data);
+#endif
     free(vala_paths);
     unlink(binary);
     if (par_rt_path[0]) unlink(par_rt_path);

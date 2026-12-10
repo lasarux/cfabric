@@ -113,10 +113,13 @@ types. Callbacks involving V records, arrays, or strings use the private V
 calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
 opaque pointers.
-`#flag` accepts a C source, object, archive, or shared library in hosted
-executable builds. A missing `.o` can use its neighboring `.c` source. When
-running a V app directly, CFabric links and runs a temporary native executable
-if the source declares a linker input.
+`#flag` can select C compiler options, library search paths, linker options,
+and C source, object, archive, or shared library inputs for a hosted link.
+A missing `.o` can use its neighboring `.c` source. `#pkgconfig` uses the
+shared CFabric package resolver to supply C and linker flags. It accepts
+`--cflags`, `--libs`, and `--static`, and `$pkgconfig('name')` tests package
+availability. When running a V app directly, CFabric links and runs a
+temporary native executable if the source declares a linker input.
 `c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
 handles can be paired with their release functions using `defer`.
 
@@ -181,7 +184,8 @@ and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
 instrumentation and conditional function attributes on the process and race
 helpers. Compilation accepts the signal macro and callback in
-`vlib/os/signal.c.v` and reaches `#flag -lpthread` in
+`vlib/os/signal.c.v` and the `-lpthread` linker flag. It reaches the scalar
+global `g_main_thread_id` and its runtime initializer in
 `vlib/os/signal_darwin.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.

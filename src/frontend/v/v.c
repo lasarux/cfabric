@@ -4,6 +4,7 @@
 #include "cbridge.h"
 #include "lexer.h"
 #include "module.h"
+#include "pkgconfig/pkgconfig.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -75,6 +76,7 @@ typedef struct {
     VLexer lex;
     IPCore *core;
     VProgram *program;
+    CfPkgConfig *packages;
     uint16_t file;
     bool bridge_context;
     VLocal locals[MAX_LOCALS];
@@ -227,6 +229,7 @@ static uint32_t empty_array_offset;
 static const char *output_path;
 static bool cli_input, cli_object;
 static CF_VEC(char *) link_artifacts;
+static CF_VEC(char *) source_cflags;
 
 void v_set_output_path(const char *path, bool object) {
     output_path = path;
@@ -237,6 +240,11 @@ void v_set_output_path(const char *path, bool object) {
 char *const *v_link_artifacts(size_t *count) {
     *count = link_artifacts.count;
     return link_artifacts.data;
+}
+
+char *const *v_source_cflags(size_t *count) {
+    *count = source_cflags.count;
+    return source_cflags.data;
 }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
@@ -2269,6 +2277,11 @@ static bool comptime_flag(VParser *p, VToken name) {
     cf_die(name.line, "V: unsupported compile-time flag '%.*s'", CF_STR_FMT(flag));
 }
 
+static CfPkgConfig *source_packages(VParser *p) {
+    if (!p->packages) p->packages = cf_pkg_config_new();
+    return p->packages;
+}
+
 static bool comptime_condition(VParser *p, int min_prec) {
     enter(p);
     bool value;
@@ -2280,6 +2293,14 @@ static bool comptime_condition(VParser *p, int min_prec) {
     } else if (kind(p) == V_TRUE || kind(p) == V_FALSE) {
         value = take(p, V_TRUE);
         if (!value) take(p, V_FALSE);
+    } else if (take(p, V_CT_PKGCONFIG)) {
+        expect(p, '(', "'(' after $pkgconfig");
+        VToken query = expect(p, V_STRING, "a pkg-config query string");
+        expect(p, ')', "')' after the pkg-config query");
+        char *package = strndup(query.text.ptr + 1, query.text.len - 2);
+        if (!package) cf_die(query.line, "V: cannot allocate a pkg-config query");
+        value = cf_pkg_config_query(source_packages(p), package, 0);
+        free(package);
     } else {
         VToken flag = expect(p, V_NAME, "a compile-time flag");
         value = take(p, '?') ? v_has_define(flag.text) : comptime_flag(p, flag);
@@ -3513,24 +3534,27 @@ static int directive_platform(CfStr word) {
     return -1;
 }
 
+static bool take_directive_root(CfStr *path, CfStr marker) {
+    if (path->len < marker.len || !cf_str_eq(cf_str_clip(*path, marker.len), marker)) return false;
+    if (path->len > marker.len && path->ptr[marker.len] != '/') return false;
+    size_t prefix = marker.len + (path->len > marker.len);
+    *path = cf_str(path->ptr + prefix, path->len - prefix);
+    return true;
+}
+
 static void directive_path(VParser *p, CfStr input, bool source_relative, char path[PATH_MAX], int at) {
-    static const CfStr vexeroot = CF_STR_INIT("@VEXEROOT/");
-    static const CfStr vmodroot = CF_STR_INIT("@VMODROOT/");
-    static const CfStr dir = CF_STR_INIT("@DIR/");
+    if (!input.len) cf_die(at, "V: expected a directive path");
     const char *root = p->program->root;
     size_t root_len = strlen(root);
     bool from_source = source_relative;
-    if (input.len >= vexeroot.len && !memcmp(input.ptr, vexeroot.ptr, vexeroot.len)) {
+    if (take_directive_root(&input, CF_STR_LIT("@VEXEROOT"))) {
         root = v_library_root(p->program);
         root_len = strlen(root);
-        input = cf_str(input.ptr + vexeroot.len, input.len - vexeroot.len);
         if (!root_len) cf_die(at, "V: cannot expand @VEXEROOT");
         from_source = false;
-    } else if (input.len >= vmodroot.len && !memcmp(input.ptr, vmodroot.ptr, vmodroot.len)) {
-        input = cf_str(input.ptr + vmodroot.len, input.len - vmodroot.len);
+    } else if (take_directive_root(&input, CF_STR_LIT("@VMODROOT"))) {
         from_source = false;
-    } else if (input.len >= dir.len && !memcmp(input.ptr, dir.ptr, dir.len)) {
-        input = cf_str(input.ptr + dir.len, input.len - dir.len);
+    } else if (take_directive_root(&input, CF_STR_LIT("@DIR"))) {
         from_source = true;
     } else if (input.len && *input.ptr == '/') {
         root_len = 0;
@@ -3542,10 +3566,28 @@ static void directive_path(VParser *p, CfStr input, bool source_relative, char p
         root = source;
         root_len = slash ? (size_t)(slash - source + 1) : 0;
     }
-    if (!input.len) cf_die(at, "V: expected a directive path");
-    const char *separator = root_len && root[root_len - 1] != '/' ? "/" : "";
+    if (!root_len && !input.len) {
+        strcpy(path, ".");
+        return;
+    }
+    const char *separator = input.len && root_len && root[root_len - 1] != '/' ? "/" : "";
     int n = snprintf(path, PATH_MAX, "%.*s%s%.*s", (int)root_len, root, separator, CF_STR_FMT(input));
     if (n < 0 || n >= PATH_MAX) cf_die(at, "V: directive path is too long");
+}
+
+static void add_source_flag(CfStr flag, const char *prefix, bool link, int at) {
+    size_t leading = prefix ? strlen(prefix) : 0;
+    char *arg = malloc(leading + flag.len + 1);
+    if (!arg) cf_die(at, "V: cannot allocate a native build argument");
+    if (leading) memcpy(arg, prefix, leading);
+    cf_str_terminate(arg + leading, flag);
+    char ***items = link ? &link_artifacts.data : &source_cflags.data;
+    size_t *count = link ? &link_artifacts.count : &source_cflags.count;
+    size_t *capacity = link ? &link_artifacts.capacity : &source_cflags.capacity;
+    char **data = cf_vec_reserve(*items, capacity, *count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate native build arguments");
+    *items = data;
+    data[(*count)++] = arg;
 }
 
 static void add_link_artifact(VParser *p, CfStr input, int at) {
@@ -3562,13 +3604,94 @@ static void add_link_artifact(VParser *p, CfStr input, int at) {
         cf_die(at, "V: cannot open #flag linker input '%s'", path);
     for (size_t i = 0; i < link_artifacts.count; i++)
         if (!strcmp(link_artifacts.data[i], path)) return;
-    char **data = cf_vec_reserve(link_artifacts.data, &link_artifacts.capacity, link_artifacts.count + 1,
-                                 sizeof(*data));
-    if (!data) cf_die(at, "V: cannot allocate linker inputs");
-    link_artifacts.data = data;
-    char *copy = strdup(path);
-    if (!copy) cf_die(at, "V: cannot allocate linker input path");
-    data[link_artifacts.count++] = copy;
+    add_source_flag(cf_str_cstr(path), NULL, true, at);
+}
+
+static bool flag_starts(CfStr flag, CfStr prefix) {
+    return flag.len >= prefix.len && cf_str_eq(cf_str_clip(flag, prefix.len), prefix);
+}
+
+static void register_c_flag(VParser *p, CfStr flag, CfStr *rest, int at) {
+    static const char *const prefixes[] = {"-isystem", "-iquote", "-I", "-L", "-F", "-l", "-D", "-U"};
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
+        CfStr prefix = cf_str_cstr(prefixes[i]);
+        if (!flag_starts(flag, prefix)) continue;
+        CfStr value = cf_str(flag.ptr + prefix.len, flag.len - prefix.len);
+        if (!value.len) value = directive_word(rest, at);
+        if (!value.len) cf_die(at, "V: #flag %s requires an argument", prefixes[i]);
+        char path[PATH_MAX];
+        bool library = cf_str_eq(prefix, CF_STR_LIT("-l"));
+        bool link = library || cf_str_eq(prefix, CF_STR_LIT("-L")) || cf_str_eq(prefix, CF_STR_LIT("-F"));
+        if (!library && prefix.ptr[1] != 'D' && prefix.ptr[1] != 'U') {
+            directive_path(p, value, false, path, at);
+            value = cf_str_cstr(path);
+        }
+        if (!link || !cli_object) add_source_flag(value, prefixes[i], link, at);
+        if (cf_str_eq(prefix, CF_STR_LIT("-F"))) add_source_flag(value, "-F", false, at);
+        return;
+    }
+    if (cf_str_eq(flag, CF_STR_LIT("-framework"))) {
+        CfStr name = directive_word(rest, at);
+        if (!name.len) cf_die(at, "V: #flag -framework requires a name");
+        if (!cli_object) {
+            add_source_flag(flag, NULL, true, at);
+            add_source_flag(name, NULL, true, at);
+        }
+    } else if (cf_str_eq(flag, CF_STR_LIT("-pthread"))) {
+        add_source_flag(flag, NULL, false, at);
+        if (!cli_object) add_source_flag(flag, NULL, true, at);
+    } else if (flag_starts(flag, CF_STR_LIT("-Wl,"))) {
+        if (!cli_object) add_source_flag(flag, NULL, true, at);
+    } else if (flag_starts(flag, CF_STR_LIT("-std=")) || flag_starts(flag, CF_STR_LIT("-W")) ||
+               flag_starts(flag, CF_STR_LIT("-f")) || flag_starts(flag, CF_STR_LIT("-O")) ||
+               flag_starts(flag, CF_STR_LIT("-g"))) {
+        add_source_flag(flag, NULL, false, at);
+    } else if (flag.ptr[0] != '-') {
+        if (cli_object) cf_die(at, "V: #flag file inputs require a hosted link");
+        add_link_artifact(p, flag, at);
+    } else {
+        cf_die(at, "V: unsupported #flag argument '%.*s'", CF_STR_FMT(flag));
+    }
+}
+
+static void register_pkgconfig(VParser *p, CfStr input, int at) {
+    unsigned outputs = 0;
+    bool static_link = false;
+    char *packages = malloc(input.len + 1);
+    if (!packages) cf_die(at, "V: cannot allocate a pkg-config query");
+    size_t length = 0;
+    for (CfStr word; (word = directive_word(&input, at)).len;) {
+        if (flag_starts(word, CF_STR_LIT("//"))) break;
+        if (cf_str_eq(word, CF_STR_LIT("--cflags"))) outputs |= CF_PKG_CFLAGS;
+        else if (cf_str_eq(word, CF_STR_LIT("--libs"))) outputs |= CF_PKG_LIBS;
+        else if (cf_str_eq(word, CF_STR_LIT("--static"))) static_link = true;
+        else {
+            if (word.ptr[0] == '-') cf_die(at, "V: unsupported #pkgconfig option '%.*s'", CF_STR_FMT(word));
+            if (length) packages[length++] = ' ';
+            memcpy(packages + length, word.ptr, word.len);
+            length += word.len;
+        }
+    }
+    if (!length) cf_die(at, "V: #pkgconfig requires a package name");
+    packages[length] = '\0';
+    if (!outputs) outputs = CF_PKG_CFLAGS | CF_PKG_LIBS;
+    CfPkgConfig *config = source_packages(p);
+    size_t first_flag, first_lib;
+    cf_pkg_config_cflags(config, &first_flag);
+    cf_pkg_config_libs(config, &first_lib);
+    if (static_link && (outputs & CF_PKG_LIBS)) outputs |= CF_PKG_STATIC;
+    if (cf_pkg_config_query(config, packages, outputs)) {
+        size_t count;
+        char *const *cflags = cf_pkg_config_cflags(config, &count);
+        for (size_t i = first_flag; i < count; i++)
+            add_source_flag(cf_str_cstr(cflags[i]), NULL, false, at);
+        if (!cli_object) {
+            char *const *libs = cf_pkg_config_libs(config, &count);
+            for (size_t i = first_lib; i < count; i++)
+                add_source_flag(cf_str_cstr(libs[i]), NULL, true, at);
+        }
+    }
+    free(packages);
 }
 
 static void register_c_header(VParser *p, CfStr text, int at) {
@@ -3597,7 +3720,11 @@ static void register_c_header(VParser *p, CfStr text, int at) {
     } else {
         char relative[PATH_MAX];
         directive_path(p, header, true, relative, at);
-        if (!realpath(relative, path)) cf_die(at, "V: cannot open C header '%s'", relative);
+        if (!realpath(relative, path)) {
+            if (header.ptr[0] == '@' || header.ptr[0] == '/' || header.len >= sizeof(path))
+                cf_die(at, "V: cannot open C header '%s'", relative);
+            cf_str_terminate(path, header);
+        }
     }
     if (strpbrk(path, "\"\\<>\r\n")) cf_die(at, "V: invalid character in C header path");
     v_add_bridge_header(p->file, path, system, at);
@@ -3632,6 +3759,10 @@ static void register_directive(VParser *p) {
         }
         return;
     }
+    if (cf_str_eq(directive, CF_STR_LIT("pkgconfig"))) {
+        if (p->declaring_records) register_pkgconfig(p, text, at);
+        return;
+    }
     if (!cf_str_eq(directive, CF_STR_LIT("flag")))
         cf_die(at, "V: unsupported directive '#%.*s'", CF_STR_FMT(directive));
     if (!p->declaring_records) return;
@@ -3639,11 +3770,14 @@ static void register_directive(VParser *p) {
     int platform = directive_platform(input);
     if (platform == 0) return;
     if (platform > 0) input = directive_word(&text, at);
-    if (directive_word(&text, at).len) cf_die(at, "V: #flag expects one linker input path");
-    if (!cli_input || cli_object || g_cf.target_arch != HOST_ARCH ||
+    if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
         strcmp(v_target_platform(), v_host_platform()) != 0)
-        cf_die(at, "V: #flag linker inputs require a hosted executable build for this host");
-    add_link_artifact(p, input, at);
+        cf_die(at, "V: #flag requires a hosted build for this host");
+    if (!input.len) cf_die(at, "V: expected an argument after #flag");
+    do {
+        register_c_flag(p, input, &text, at);
+        input = directive_word(&text, at);
+    } while (input.len && !flag_starts(input, CF_STR_LIT("//")));
 }
 
 static void register_global_array(VParser *p) {
@@ -4095,6 +4229,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_reset_header_bridges();
     for (size_t i = 0; i < link_artifacts.count; i++) free(link_artifacts.data[i]);
     link_artifacts.count = 0;
+    for (size_t i = 0; i < source_cflags.count; i++) free(source_cflags.data[i]);
+    source_cflags.count = 0;
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
@@ -4156,6 +4292,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     wrap_entry_with_arguments(&p);
     collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
+    cf_pkg_config_free(p.packages);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
     v_free_program(&program);
