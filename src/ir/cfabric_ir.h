@@ -1259,6 +1259,7 @@ static inline bool cf_arm64_encode_logical_imm(uint64_t val, bool is64,
 
 /* --- Cross-Module Pipeline Entry Points --- */
 const char *cf_load_source(const char *path);
+char     *cf_load_source_owned(const char *path);
 char     *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity);
 int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);

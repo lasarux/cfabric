@@ -147,6 +147,12 @@ fn main() {
         invalid.write_text("fn main() {\n    exit(7)\n}\n")
         assert run(CFABRIC, invalid, check=False).returncode == 7
 
+        large = directory / "large.v"
+        large.write_text("/*" + " " * (1024 * 1024) + "*/\nfn main() { println('loaded') }\n")
+        failed = run(CFABRIC, large, check=False)
+        assert failed.returncode and "source exceeds the 1 MiB static buffer" in failed.stderr, failed
+        assert run(CFABRIC, "--grow-buffers", large).stdout == "loaded\n"
+
     print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
 
 

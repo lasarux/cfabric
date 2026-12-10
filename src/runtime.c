@@ -129,24 +129,21 @@ char *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity) {
     return grown;
 }
 
-/* The returned text is valid until the next file is loaded. */
-const char *cf_load_source(const char *path) {
-    static char initial[SRC_BUF_INITIAL_SIZE];
-    static char *buf;
-    static size_t capacity = sizeof(initial);
-    if (!buf) buf = initial;
-
+static int open_source(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot open '%s'", path);
-        return NULL;
     }
+    return fd;
+}
 
+/* Read into either the compiler's scratch buffer or a caller-owned buffer. */
+static bool read_source(int fd, const char *path, char **buf, const char *initial, size_t *capacity) {
     size_t len = 0;
     const char *error = NULL;
     for (;;) {
-        size_t room = capacity - len;
-        ssize_t n = read(fd, buf + len, room < sizeof(initial) ? room : sizeof(initial));
+        size_t room = *capacity - len;
+        ssize_t n = read(fd, *buf + len, room < SRC_BUF_INITIAL_SIZE ? room : SRC_BUF_INITIAL_SIZE);
         if (n < 0) {
             if (errno == EINTR) continue;
             error = "cannot read";
@@ -154,23 +151,59 @@ const char *cf_load_source(const char *path) {
         }
         if (n == 0) break;
         len += (size_t)n;
-        if (len == capacity) {
-            char *grown = cf_grow_source_buffer(buf, initial, &capacity);
+        if (len == *capacity) {
+            char *grown;
+            if (*capacity < SRC_BUF_INITIAL_SIZE) {
+                grown = realloc(*buf, SRC_BUF_INITIAL_SIZE);
+                if (grown) *capacity = SRC_BUF_INITIAL_SIZE;
+            } else {
+                grown = cf_grow_source_buffer(*buf, initial, capacity);
+            }
             if (!grown) {
-                error = g_cf.allow_buffer_growth
+                error = g_cf.allow_buffer_growth || *capacity < SRC_BUF_INITIAL_SIZE
                       ? "cannot grow source buffer while reading"
                       : "source exceeds the 1 MiB static buffer (use --grow-buffers)";
                 break;
             }
-            buf = grown;
+            *buf = grown;
         }
     }
-    close(fd);
     if (error) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s '%s'", error, path);
-        return NULL;
+        return false;
     }
-    buf[len] = '\0';
+    (*buf)[len] = '\0';
+    return true;
+}
+
+char *cf_load_source_owned(const char *path) {
+    int fd = open_source(path);
+    if (fd < 0) return NULL;
+    struct stat status;
+    size_t capacity = SRC_BUF_INITIAL_SIZE;
+    if (fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size >= 0 &&
+        (uintmax_t)status.st_size < SIZE_MAX &&
+        ((uintmax_t)status.st_size < capacity || g_cf.allow_buffer_growth))
+        capacity = (size_t)status.st_size + 1;
+    char *buf = malloc(capacity);
+    if (!buf) snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot allocate source '%s'", path);
+    bool ok = buf && read_source(fd, path, &buf, NULL, &capacity);
+    close(fd);
+    if (ok) return buf;
+    free(buf);
+    return NULL;
+}
+
+/* The returned text is valid until the next file is loaded. */
+const char *cf_load_source(const char *path) {
+    static char initial[SRC_BUF_INITIAL_SIZE];
+    static char *buf = initial;
+    static size_t capacity = sizeof(initial);
+    int fd = open_source(path);
+    if (fd < 0) return NULL;
+    bool ok = read_source(fd, path, &buf, initial, &capacity);
+    close(fd);
+    if (!ok) return NULL;
 
     /* Resolve quoted includes relative to the translation unit first. */
     const char *slash = strrchr(path, '/');

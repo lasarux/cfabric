@@ -394,11 +394,17 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     VFile *file = &program->files[program->file_count++];
     file->module = module_id;
     file->path = path ? duplicate(path) : NULL;
-    if (!source) source = cf_load_source(path);
-    if (!source) cf_die(0, "V: cannot read source '%s'", path);
-    file->source = duplicate(source);
+    if (!source) {
+        file->owned_source = cf_load_source_owned(path);
+        if (!file->owned_source) {
+            char message[sizeof(g_cf.last_err)];
+            memcpy(message, g_cf.last_err, sizeof(message));
+            cf_die(0, "V: %s", message + sizeof("cfabric: ") - 1);
+        }
+        source = file->owned_source;
+    }
     g_cf.diagnostic_file = file->path;
-    VLexer lex = {.next = file->source, .token.line = 1};
+    VLexer lex = {.next = source, .token.line = 1};
     v_advance(&lex);
     if (lex.token.kind == '@') {
         VLexer header = lex;
@@ -496,7 +502,7 @@ void v_check_output(const VProgram *program, const char *path) {
 void v_free_program(VProgram *program) {
     for (uint16_t i = 0; i < program->file_count; i++) {
         free(program->files[i].path);
-        free(program->files[i].source);
+        free(program->files[i].owned_source);
         free(program->files[i].imports);
     }
     for (uint16_t i = 0; i < program->module_count; i++) free(program->modules[i].directory);

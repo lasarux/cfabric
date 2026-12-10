@@ -17,7 +17,7 @@ typedef struct {
 } VImport;
 
 typedef struct {
-    char *path, *source;
+    char *path, *owned_source;
     VLexer declarations;
     VImport *imports;
     size_t import_count, import_capacity;
