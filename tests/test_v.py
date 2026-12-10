@@ -814,6 +814,12 @@ fn main() {}
     )
     assert failed.returncode and "negative array length or capacity" in failed.stderr, failed
     failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn read(bytes &[]u8) u8 { return bytes[0] }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "indexing an array pointer requires unsafe" in failed.stderr, failed
+    failed = run(
         CFABRIC, "--lang=v", "-e", """
 interface IntReader { read() int }
 interface TextReader { read() string }

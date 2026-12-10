@@ -158,7 +158,7 @@ typedef struct {
 
 typedef struct {
     char name[CF_IDENT_SIZE + 4];
-    VType record;
+    VType target;
     uint8_t depth;
     bool c_typedef;
 } VPointerType;
@@ -396,6 +396,11 @@ static VArrayType array_of(VType type) { return arrays.data[underlying(type) - V
 static bool pointer_type(VType type) {
     type = underlying(type);
     return type >= VT_POINTER_BASE && type < VT_CALLBACK_BASE;
+}
+static VType array_pointer_target(VType type) {
+    if (!pointer_type(type)) return VT_VOID;
+    const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+    return pointer->depth == 1 && array_type(pointer->target) ? pointer->target : VT_VOID;
 }
 static bool callback_type(VType type) {
     type = underlying(type);
@@ -673,36 +678,36 @@ static VType channel_tag(VType element, int at) {
     return (VType)(VT_CHANNEL_BASE + channels.count++);
 }
 
-static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType record) {
+static VType pointer_tag(VToken name_token, unsigned depth, bool opaque, VType target) {
     char name[sizeof(pointer_types.data[0].name)];
     int n = snprintf(name, sizeof(name), "%s%s%.*s", depth == 2 ? "&&" : "&", opaque ? "C." : "",
-                     CF_STR_FMT(target.text));
-    if (n < 0 || (size_t)n >= sizeof(name)) cf_die(target.line, "V: pointer type name is too long");
+                     CF_STR_FMT(name_token.text));
+    if (n < 0 || (size_t)n >= sizeof(name)) cf_die(name_token.line, "V: pointer type name is too long");
     for (size_t i = 0; i < pointer_types.count; i++) {
         const VPointerType *type = &pointer_types.data[i];
-        if (type->record == record && type->depth == depth && !strcmp(type->name, name))
+        if (type->target == target && type->depth == depth && !strcmp(type->name, name))
             return (VType)(VT_POINTER_BASE + i);
     }
-    if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(target.line, "V: too many pointer types");
+    if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(name_token.line, "V: too many pointer types");
     VPointerType *data = cf_vec_reserve(pointer_types.data, &pointer_types.capacity, pointer_types.count + 1,
                                        sizeof(*data));
-    if (!data) cf_die(target.line, "V: cannot allocate pointer types");
+    if (!data) cf_die(name_token.line, "V: cannot allocate pointer types");
     pointer_types.data = data;
-    data[pointer_types.count] = (VPointerType){.record = record, .depth = (uint8_t)depth};
+    data[pointer_types.count] = (VPointerType){.target = target, .depth = (uint8_t)depth};
     strcpy(data[pointer_types.count].name, name);
     return (VType)(VT_POINTER_BASE + pointer_types.count++);
 }
 
-static VType record_pointer_tag(VType record, unsigned depth, int at) {
-    const VRecord *shape = record_of(record);
-    if (shape->module == V_C_NAMESPACE) {
-        VToken target = {cf_str_cstr(shape->name + 2), V_NAME, at};
-        VType pointer = pointer_tag(target, depth, true, VT_VOID);
+static VType typed_pointer_tag(VType target, unsigned depth, int at) {
+    const VRecord *shape = record_type(target) ? record_of(target) : NULL;
+    if (shape && shape->module == V_C_NAMESPACE) {
+        VToken name = {cf_str_cstr(shape->name + 2), V_NAME, at};
+        VType pointer = pointer_tag(name, depth, true, VT_VOID);
         if (shape->opaque_c) pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
         return pointer;
     }
-    VToken target = {cf_str_cstr(type_name(record)), V_NAME, at};
-    return pointer_tag(target, depth, false, record);
+    VToken name = {cf_str_cstr(type_name(target)), V_NAME, at};
+    return pointer_tag(name, depth, false, target);
 }
 
 static VType array_tag(VType element, uint32_t length, int at) {
@@ -773,8 +778,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (pointer_type(type) && pointer_type(value.type)) {
         const VPointerType *expected = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
         const VPointerType *actual = &pointer_types.data[underlying(value.type) - VT_POINTER_BASE];
-        if (expected->record && expected->depth == actual->depth &&
-            underlying(expected->record) == underlying(actual->record)) {
+        if (expected->target && expected->depth == actual->depth &&
+            underlying(expected->target) == underlying(actual->target)) {
             value.type = type;
             return value;
         }
@@ -1007,7 +1012,7 @@ static const VField interface_data_field = {.type = VT_POINTER, .offset = 8};
 static VType interface_tag(VType type) {
     if (pointer_type(type)) {
         const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
-        if (pointer->depth == 1 && pointer->record) return pointer->record;
+        if (pointer->depth == 1 && record_type(pointer->target)) return pointer->target;
     }
     return type;
 }
@@ -3213,7 +3218,7 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     VType target = parse_type(p);
     VValue matches = interface_test(p, value, target, op);
     guard_or_panic(p, matches.wire, "interface cast failed");
-    VField field = {.type = record_type(target) ? record_pointer_tag(target, 1, op.line) : target, .offset = 8};
+    VField field = {.type = record_type(target) ? typed_pointer_tag(target, 1, op.line) : target, .offset = 8};
     VValue cast = load_field(p, value, &field);
     cast.type = target;
     return cast;
@@ -3270,6 +3275,11 @@ static VValue map_index(VParser *p, VValue map, int at) {
 }
 
 static VValue indexed_value(VParser *p, VValue collection, int at) {
+    VType target = array_pointer_target(collection.type);
+    if (target) {
+        if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
+        collection.type = target;
+    }
     if (map_type(collection.type)) return map_index(p, collection, at);
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
@@ -3313,10 +3323,11 @@ static VValue variable_address(VParser *p, int at) {
     int local = find_local(p, name.text);
     if (local >= 0) {
         VValue value = local_value(p, local);
-        if (!p->unsafe || !record_type(value.type))
-            cf_die(at, "V: taking the address of a local struct requires unsafe");
+        if (!p->unsafe || (!record_type(value.type) && !array_type(value.type)))
+            cf_die(at, "V: taking a local struct or array address requires unsafe");
         while (take(p, '.')) {
             VToken member = expect(p, V_NAME, "a field name after '.'");
+            if (!record_type(value.type)) cf_die(member.line, "V: address-taking requires an inline struct field");
             VField field;
             const VRecord *owner = select_field(record_of(value.type), member, &field);
             if (!owner) cf_die(member.line, "V: unknown field '%.*s'", CF_STR_FMT(member.text));
@@ -3324,7 +3335,7 @@ static VValue variable_address(VParser *p, int at) {
             if (!record_type(field.type)) cf_die(member.line, "V: address-taking requires an inline struct field");
             value = record_at(p, value, field.type, field.offset);
         }
-        value.type = record_pointer_tag(value.type, 1, at);
+        value.type = typed_pointer_tag(value.type, 1, at);
         value.writable = false;
         return value;
     }
@@ -3547,6 +3558,20 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
 
 static VValue prefix(VParser *p) {
     VToken tok = token(p);
+    uint32_t start = g_cf.node_count;
+    if (tok.kind == '&' && peek(p) == '[') {
+        VType pointer = parse_type(p);
+        VType target = array_pointer_target(pointer);
+        expect(p, '(', "'(' after array pointer type");
+        VValue value = expression(p, 1);
+        expect(p, ')', "')' after array pointer operand");
+        VType array = array_type(value.type) ? value.type : array_pointer_target(value.type);
+        if (!array || underlying(array) != underlying(target))
+            cf_die(tok.line, "V: array pointer conversion requires an array with the same type");
+        value.type = pointer;
+        value.writable = false;
+        return postfix(p, value, start, false);
+    }
     if (take(p, '&')) return variable_address(p, tok.line);
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
@@ -3568,7 +3593,6 @@ static VValue prefix(VParser *p) {
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
     }
-    uint32_t start = g_cf.node_count;
     if (take(p, V_ARROW)) {
         VValue channel = postfix(p, operand(p), start, true);
         bool optional = kind(p) == V_OR_BLOCK || kind(p) == '?';
@@ -4605,6 +4629,10 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
 static VType parse_pointer_type(VParser *p) {
     unsigned depth = take(p, V_AND) ? 2 : 1;
     if (depth == 1) expect(p, '&', "'&' in pointer type");
+    if (kind(p) == '[') {
+        int at = line(p);
+        return typed_pointer_tag(parse_type(p), depth, at);
+    }
     VToken target = expect(p, V_NAME, "a pointer target type");
     int module = -1;
     if (take(p, '.')) {
@@ -4619,14 +4647,16 @@ static VType parse_pointer_type(VParser *p) {
         VType builtin = builtin_type(target);
         if (builtin && builtin != VT_STRING) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
-        if (record_type(bound)) return record_pointer_tag(bound, depth, target.line);
+        if (record_type(bound) || array_type(bound)) return typed_pointer_tag(bound, depth, target.line);
     }
     int generic = module < 0 ? unqualified_generic_record(p, target.text)
                              : find_generic_record((uint16_t)module, target.text);
     if (generic >= 0)
-        return record_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
+        return typed_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
+    VType alias = module < 0 ? unqualified_alias(p, target) : accessible_alias(p, (uint16_t)module, target);
+    if (array_type(alias)) return typed_pointer_tag(alias, depth, target.line);
     VType record = record_name_type(p, module < 0 ? current_module(p) : (uint16_t)module, target);
-    if (record) return record_pointer_tag(record, depth, target.line);
+    if (record) return typed_pointer_tag(record, depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
 }
 
@@ -5886,7 +5916,12 @@ static void skip_alias_target(VParser *p) {
         p->depth--;
         return;
     }
-    if (!take(p, '&')) take(p, V_AND);
+    if ((take(p, '&') || take(p, V_AND)) && kind(p) == '[') {
+        enter(p);
+        skip_alias_target(p);
+        p->depth--;
+        return;
+    }
     if (take(p, V_FN)) {
         enter(p);
         expect(p, '(', "'(' in callback type");
@@ -6583,8 +6618,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         names[1] = expect(p, V_NAME, "a method receiver name").text;
         function.borrow_receiver = take(p, '&');
         function.receiver = parse_type(p);
-        if (function.borrow_receiver && !record_type(function.receiver))
-            cf_die(line(p), "V: a borrowed receiver must be a struct");
+        if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
+            cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
         if (alias_type(function.receiver)) {
             if (alias_of(function.receiver)->module != module) cf_die(line(p), "V: method receiver must be a local type");
         } else if (record_type(function.receiver)) {

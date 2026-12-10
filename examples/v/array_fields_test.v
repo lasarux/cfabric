@@ -23,6 +23,18 @@ fn (row ByteRow) checksum() int {
     return total
 }
 
+fn (row &ByteRow) byte_at(index int) u8 {
+    return unsafe { (&[]u8(row))[index] }
+}
+
+fn first_byte(row &[]u8) u8 {
+    return unsafe { row[0] }
+}
+
+fn first_named_byte(row &ByteRow) u8 {
+    return unsafe { row[0] }
+}
+
 fn (t Table) cell(row int, column int) string {
     return t.rows[row][column]
 }
@@ -71,6 +83,11 @@ fn test_named_byte_array() {
     row := ByteRow([u8(250), 5, 6])
     assert row.len == 3 && row[1] == u8(5)
     assert row.checksum() == 261
+    assert row.byte_at(1) == 5
+    raw := [u8(42)]
+    raw_ref := unsafe { &raw }
+    named_ref := unsafe { &row }
+    assert first_byte(raw_ref) == 42 && first_named_byte(named_ref) == 250
     assert row[0] + 10 == u8(4)
     assert u8(-1) == 255
 }
