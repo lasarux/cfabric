@@ -2727,6 +2727,29 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     return id;
 }
 
+static int find_comparison_method(VParser *p, VValue receiver, VToken operator) {
+    if (!record_type(receiver.type) && !alias_type(receiver.type)) return -1;
+    switch (operator.kind) {
+    case V_EQ: case V_NE: operator.text = CF_STR_LIT("=="); break;
+    case '<': case '>': case V_LE: case V_GE: operator.text = CF_STR_LIT("<"); break;
+    default: return -1;
+    }
+    return find_method(p, receiver, operator, false);
+}
+
+static VValue invoke_comparison_method(VParser *p, int id, VToken operator, VValue lhs, VValue rhs) {
+    const VFunction *function = &functions[id];
+    bool reverse = operator.kind == '>' || operator.kind == V_LE;
+    VValue args[] = {
+        coerce(p, function->params[0], reverse ? rhs : lhs, operator.line, false),
+        coerce(p, function->params[1], reverse ? lhs : rhs, operator.line, false),
+    };
+    VValue value = invoke_function(p, id, args, operator.line);
+    if (operator.kind == V_NE || operator.kind == V_LE || operator.kind == V_GE)
+        value.wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
+    return value;
+}
+
 static VValue parse_variadic_args(VParser *p, VType type) {
     int at = line(p);
     if (take(p, V_INCLUSIVE)) {
@@ -3731,8 +3754,13 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = read_slot(p, VT_BOOL, result);
             continue;
         }
+        int comparison_method = prec == 3 ? find_comparison_method(p, lhs, tok) : -1;
+        if (comparison_method >= 0 && record_type(lhs.type) && lhs.writable)
+            lhs = snapshot_record(p, lhs);
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
-        if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
+        if (comparison_method >= 0) {
+            lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
+        } else if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
             if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
             if (!array_type(rhs.type) || array_type(array_of(rhs.type).element) ||
                 record_type(array_of(rhs.type).element))
@@ -6755,6 +6783,10 @@ static void queue_function(uint16_t id, int at) {
     data[deferred_functions.count++] = id;
 }
 
+static bool operator_method_name(int kind) {
+    return kind == '+' || kind == '-' || kind == V_EQ || kind == '<';
+}
+
 static uint16_t register_function(VParser *p, bool public, VAttributes attrs, uint16_t generic) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
@@ -6787,8 +6819,9 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         expect(p, ')', "')' after method receiver");
     }
     VToken name = token(p);
-    bool operator = function.receiver && (take(p, '+') || take(p, '-'));
-    if (!operator) name = expect(p, V_NAME, "a function or method name");
+    bool operator = function.receiver && operator_method_name(name.kind);
+    if (operator) v_advance(&p->lex);
+    else name = expect(p, V_NAME, "a function or method name");
     int replaced = generic ? -1 : find_function(p, module, name.text, function.receiver);
     if (name.text.len >= CF_IDENT_SIZE || (replaced < 0 && g_cf.core_count == MAX_CORES))
         cf_die(name.line, "V: function or name limit exceeded");
@@ -6820,6 +6853,10 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         cf_die(name.line, "V: conditional functions cannot return values");
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
+    if (operator && (name.kind == V_EQ || name.kind == '<') &&
+        (result != VT_BOOL || function.params[1] != function.receiver ||
+         function.mutable_params || function.borrow_receiver))
+        cf_die(name.line, "V: a comparison method requires two values of the same type and returns bool");
     bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
     if (!function.receiver && cf_str_eq(name.text, CF_STR_LIT("init")) && (count || result != VT_VOID))
@@ -6902,8 +6939,8 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     expect(p, V_FN, "a function declaration");
     if (take(p, '(')) read_generic_receiver(p, &generic);
     VToken name = token(p);
-    if (!generic.receiver.len || (!take(p, '+') && !take(p, '-')))
-        name = expect(p, V_NAME, "a function or method name");
+    if (generic.receiver.len && operator_method_name(name.kind)) v_advance(&p->lex);
+    else name = expect(p, V_NAME, "a function or method name");
     generic.name = name.text;
     if (take(p, '[')) {
         VTypeParams explicit = type_parameter_names(p);

@@ -157,6 +157,8 @@ Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar, array, and struct types support explicit conversions and methods.
+Value comparison methods can define `==` and `<`. The frontend derives
+`!=`, `>`, `<=`, and `>=` from those methods.
 Named arrays can be borrowed method receivers. Array references such as
 `&[]u8` share the existing buffer and allow indexing in `unsafe` blocks.
 Struct aliases reuse the original layout and can call methods on the original

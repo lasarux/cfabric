@@ -932,6 +932,23 @@ def test_variadic_functions():
         assert failed.returncode and diagnostic in failed.stderr, failed
 
 
+def test_comparison_methods():
+    source = EXAMPLES / "comparison_methods_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "comparison-methods"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "struct Time {}\nfn (a Time) == (b Time) int { return 0 }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "a comparison method requires two values of the same type and returns bool" in failed.stderr, failed
+
+
 def test_mutable_maps():
     source = EXAMPLES / "mutable_maps_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
@@ -2067,6 +2084,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_comparison_methods()
     test_mutable_maps()
     test_untyped_array_views()
     test_record_table_growth()
