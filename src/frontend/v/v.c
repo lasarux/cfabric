@@ -6970,8 +6970,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     int replaced = generic ? -1 : find_qualified_function(p, module, name.text, function.receiver, function.owner);
     if (name.text.len >= CF_IDENT_SIZE || (replaced < 0 && g_cf.core_count == MAX_CORES))
         cf_die(name.line, "V: function or name limit exceeded");
-    if (replaced >= 0 && !v_c_source_override(p->program->files[functions[replaced].file].path,
-                                               p->program->files[p->file].path))
+    if (replaced >= 0 && !v_source_override(p->program->files[functions[replaced].file].path,
+                                            p->program->files[p->file].path))
         cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
     if (generic && take(p, '[')) type_parameter_names(p);
     expect(p, '(', "'(' in function signature");
@@ -7115,7 +7115,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         const VGenericFunction *other = &generic_functions.data[i];
         if (other->module == generic.module && cf_str_eq(other->name, generic.name) &&
             cf_str_eq(other->receiver, generic.receiver) && cf_str_eq(other->owner, generic.owner)) {
-            if (!v_c_source_override(p->program->files[other->file].path, p->program->files[p->file].path))
+            if (!v_source_override(p->program->files[other->file].path, p->program->files[p->file].path))
                 cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
             break;
         }

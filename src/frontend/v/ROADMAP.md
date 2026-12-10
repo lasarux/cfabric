@@ -88,8 +88,10 @@ Run `cfabric --help-v` for V frontend options.
 Use `-Dname=value` to override a scalar `$d('name', default)` value.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
-A function in a `.c.v` file overrides the matching declaration in the
-same-basename `.v` file. Other declarations in both files remain available.
+Architecture suffixes such as `.arm64.v` and `.amd64.v` select sources for
+the target. A matching declaration in the same file family can override a
+portable function. When both an architecture-specific implementation and a
+`.c.v` implementation are available, the C implementation takes precedence.
 On the host target, active `#include`, `#insert`, and `#define` directives
 provide C bindings. `#insert` copies the contents of a quoted C source or
 header into the bridge. Fixed-signature C declarations following a directive in the same

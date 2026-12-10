@@ -73,9 +73,45 @@ static CfStr source_stem(const char *name) {
     return cf_str(name, strlen(name) - (suffix(name, ".c.v") ? 4 : 2));
 }
 
-bool v_c_source_override(const char *common, const char *specialized) {
-    return common && specialized && suffix(common, ".v") && !suffix(common, ".c.v") &&
-        suffix(specialized, ".c.v") && cf_str_eq(source_stem(common), source_stem(specialized));
+static size_t arch_suffix(CfStr stem, int *arch) {
+    static const struct { CfStr name; int arch; } names[] = {
+        {CF_STR_INIT("arm64"), ARCH_ARM64}, {CF_STR_INIT("aarch64"), ARCH_ARM64},
+        {CF_STR_INIT("amd64"), ARCH_X64}, {CF_STR_INIT("x64"), ARCH_X64}, {CF_STR_INIT("x86_64"), ARCH_X64},
+        {CF_STR_INIT("x86"), -1}, {CF_STR_INIT("i386"), -1}, {CF_STR_INIT("i486"), -1},
+        {CF_STR_INIT("i586"), -1}, {CF_STR_INIT("i686"), -1}, {CF_STR_INIT("x32"), -1},
+        {CF_STR_INIT("x86_32"), -1}, {CF_STR_INIT("ia-32"), -1}, {CF_STR_INIT("ia32"), -1},
+        {CF_STR_INIT("arm32"), -1}, {CF_STR_INIT("rv32"), -1}, {CF_STR_INIT("riscv32"), -1},
+        {CF_STR_INIT("rv64"), -1}, {CF_STR_INIT("riscv64"), -1}, {CF_STR_INIT("ppc"), -1},
+        {CF_STR_INIT("ppc64"), -1}, {CF_STR_INIT("ppc64le"), -1}, {CF_STR_INIT("s390x"), -1},
+        {CF_STR_INIT("loongarch64"), -1}, {CF_STR_INIT("sparc64"), -1}, {CF_STR_INIT("wasm32"), -1},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        size_t len = names[i].name.len;
+        if (stem.len <= len) continue;
+        const char *marker = stem.ptr + stem.len - len - 1;
+        if ((*marker == '.' || *marker == '_') && cf_str_eq(cf_str(marker + 1, len), names[i].name)) {
+            *arch = names[i].arch;
+            return len + 1;
+        }
+    }
+    return 0;
+}
+
+static int source_rank(const char *path, CfStr *family) {
+    *family = source_stem(path);
+    int arch;
+    size_t tail = arch_suffix(*family, &arch);
+    bool specialized = tail && family->ptr[family->len - tail] == '.';
+    if (specialized) family->len -= tail;
+    return suffix(path, ".c.v") ? 2 : specialized;
+}
+
+bool v_source_override(const char *common, const char *specialized) {
+    if (!common || !specialized || !suffix(common, ".v") || !suffix(specialized, ".v")) return false;
+    CfStr common_family, specialized_family;
+    int common_rank = source_rank(common, &common_family);
+    int specialized_rank = source_rank(specialized, &specialized_family);
+    return common_rank < specialized_rank && cf_str_eq(common_family, specialized_family);
 }
 
 bool v_has_define(CfStr name) {
@@ -109,6 +145,12 @@ static bool module_file(const char *name) {
         suffix(name, ".js.v") || suffix(name, ".wasm.v") || suffix(name, ".native.v") ||
         !strcmp(name, "alias.v")) return false;
     CfStr stem = source_stem(name);
+    int arch;
+    size_t tail = arch_suffix(stem, &arch);
+    if (tail) {
+        if (arch < 0 || (unsigned)arch != (unsigned)g_cf.target_arch) return false;
+        stem.len -= tail;
+    }
     bool negated;
     const char *marker = define_marker(name, &negated);
     if (marker) {
@@ -499,8 +541,10 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
 
 static int compare_paths(const void *a, const void *b) {
     const char *left = *(char *const *)a, *right = *(char *const *)b;
-    int backend_order = (int)suffix(left, ".c.v") - (int)suffix(right, ".c.v");
-    return backend_order ? backend_order : strcmp(left, right);
+    CfStr ignored;
+    int left_rank = source_rank(left, &ignored);
+    int right_rank = source_rank(right, &ignored);
+    return left_rank == right_rank ? strcmp(left, right) : left_rank - right_rank;
 }
 
 static bool overridden_default(const char *path, char **paths, size_t count) {

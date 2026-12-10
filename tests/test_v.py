@@ -339,6 +339,55 @@ fn main() {
         assert failed.returncode and "duplicate function 'common_only'" in failed.stderr, failed
 
 
+def test_arch_source_overrides():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        overrides = root / "overrides"
+        overrides.mkdir()
+        (overrides / "choose.v").write_text("""
+module overrides
+pub fn selected() string { return 'portable-choice' }
+pub fn common_only() string { return 'portable-helper' }
+pub fn generic[T](item T) string { return 'portable-generic' }
+""")
+        for arch in ("arm64", "amd64"):
+            (overrides / f"choose.{arch}.v").write_text(f"""
+module overrides
+pub fn selected() string {{ return '{arch}-choice' }}
+pub fn generic[T](item T) string {{ return '{arch}-generic' }}
+""")
+        (overrides / "unsupported.riscv64.v").write_text("module overrides\nimport unavailable\n")
+        main = root / "main.v"
+        main.write_text("""
+module main
+import overrides
+fn main() {
+    println(overrides.selected())
+    println(overrides.generic[int](1))
+    println(overrides.common_only())
+}
+""")
+        obj = root / "choose.o"
+        for arch, selected, excluded in (
+            ("arm64", b"arm64", b"amd64"),
+            ("x64", b"amd64", b"arm64"),
+        ):
+            run(CFABRIC, "--os=linux", f"--arch={arch}", "-c", "-o", obj, main)
+            artifact = obj.read_bytes()
+            assert selected + b"-choice\0" in artifact and selected + b"-generic\0" in artifact
+            assert excluded + b"-choice\0" not in artifact
+            assert b"portable-choice\0" not in artifact and b"portable-helper\0" in artifact
+
+        (overrides / "choose.c.v").write_text("""
+module overrides
+pub fn selected() string { return 'c-choice' }
+""")
+        assert run(CFABRIC, main).stdout.splitlines() in (
+            ["c-choice", "arm64-generic", "portable-helper"],
+            ["c-choice", "amd64-generic", "portable-helper"],
+        )
+
+
 def test_manifest_literal():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2104,6 +2153,7 @@ def main():
     test_examples()
     test_modules()
     test_c_source_overrides()
+    test_arch_source_overrides()
     test_manifest_literal()
     test_results()
     test_manifest_constants()
