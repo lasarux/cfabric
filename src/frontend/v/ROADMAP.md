@@ -129,8 +129,10 @@ Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Empty interfaces store a concrete type tag and an inline scalar or existing
 pointer. They work in parameter, return, and option types, and support `is`,
-`!is`, and checked `as` expressions. Structs passed by value, implicit smart
-casts, and interface methods still need support.
+`!is`, and checked `as` expressions. Interfaces with methods accept pointers to
+structs with matching signatures and dispatch through native function pointers.
+Mutable methods require a mutable interface receiver. Passing a struct by
+value, implicit smart casts, and interface fields still need support.
 Sum types store a tag and the active variant inline. A variant converts to
 its sum type at a typed parameter, field, or return, or through an explicit
 conversion such as `SeparatorOptions(',')`. A `match` on a local sum value
@@ -293,8 +295,10 @@ alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
 pointer type in `vlib/time/zoneinfo.c.v` and folds the `zoneinfo_vroot_zip`
 initializer and the `@[cinit]` mutex declaration in
 `vlib/time/zoneinfo_files_nix.c.v`. It parses the comma-free constant table in
-`vlib/encoding/utf8/utf8_tables.v` and VTK's `ControlContext` interface. It
-reaches `@[markused]` on a function in `vlib/json2/attr_utils.v`.
+`vlib/encoding/utf8/utf8_tables.v` and VTK's `ControlContext` interface.
+It accepts the `@[markused]` function in `vlib/json2/attr_utils.v` and
+the interfaces with methods in `vlib/json2/custom.v`. The build reaches
+`vlib/json2/decode.v`, where the compiler exceeds its limit on record types.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

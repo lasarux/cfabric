@@ -617,6 +617,7 @@ static void require_type(int at, VType expected, VValue value) {
 
 static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
+static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at);
@@ -860,7 +861,26 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
     if (record_type(payload.type) || array_type(payload.type) || result_type(payload.type) ||
         payload.type == VT_VOID || payload.type == VT_NIL || payload.type == VT_NONE)
         cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
-    return interface_value(p, type, interface_tag(payload.type), payload);
+    VType tag = interface_tag(payload.type);
+    VValue value = interface_value(p, type, tag, payload);
+    const VRecord *interface = record_of(type);
+    for (uint8_t i = 0; i < interface->field_count; i++) {
+        const VField *method = &interface->fields[i];
+        if (!record_type(tag) || tag == payload.type)
+            cf_die(at, "V: interface '%s' requires a pointer to a struct with methods", interface->name);
+        int id = find_function(p, record_of(tag)->module, method->name, tag);
+        const VCallback *signature = callback_of(method->type);
+        const VFunction *function = id < 0 ? NULL : &functions[id];
+        if (!function || function->result != signature->result || function->param_count != signature->count ||
+            function->mutable_params != (method->mutable ? 1u : 0u) || function->inactive || function->unsafe_call ||
+            memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
+            cf_die(at, "V: '%s' does not implement %s.%.*s", type_name(payload.type), interface->name,
+                   CF_STR_FMT(method->name));
+        VValue callable = {.type = method->type,
+            .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
+        store_field(p, value, method, callable);
+    }
+    return value;
 }
 
 static int sum_variant_index(const VRecord *sum, VType type, int at) {
@@ -1552,6 +1572,7 @@ static int field_index(const VRecord *record, CfStr name) {
 }
 
 static const VRecord *select_field(const VRecord *record, VToken name, VField *field) {
+    if (record->is_interface) return NULL;
     int direct = field_index(record, name.text);
     if (direct >= 0) {
         *field = record->fields[direct];
@@ -1993,6 +2014,22 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     parse_args(p, signature.params, 0, signature.count, 0, args);
     uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
     guard_or_panic(p, valid, "cannot call a nil function");
+    return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
+}
+
+static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
+    const VRecord *interface = record_of(receiver.type);
+    int index = field_index(interface, name.text);
+    if (index < 0) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text), interface->name);
+    const VField *method = &interface->fields[index];
+    if (method->mutable && !receiver.writable) cf_die(name.line, "V: method requires a mutable receiver");
+    VCallback signature = *callback_of(method->type);
+    VValue args[V_MAX_PARAMS];
+    args[0] = load_field(p, receiver, &(VField){.type = VT_POINTER, .offset = 8});
+    parse_args(p, signature.params, 1, signature.count, 0, args);
+    VValue tag = load_field(p, receiver, &sum_tag_field);
+    guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
+    VValue callable = load_field(p, receiver, method);
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
 }
 
@@ -2499,8 +2536,17 @@ static VValue bytestr(VParser *p, VValue array, int at) {
     return result;
 }
 
-static VValue global_element_pointer(VParser *p, int at) {
-    VToken name = expect(p, V_NAME, "a global variable name");
+static VValue variable_address(VParser *p, int at) {
+    VToken name = expect(p, V_NAME, "a variable name");
+    int local = find_local(p, name.text);
+    if (local >= 0) {
+        VValue value = local_value(p, local);
+        if (!p->unsafe || !record_type(value.type))
+            cf_die(at, "V: taking the address of a local struct requires unsafe");
+        value.type = record_pointer_tag(value.type, 1, at);
+        value.writable = false;
+        return value;
+    }
     const VGlobal *global = find_global(current_module(p), name.text);
     if (global && global->c_initializer.kind) return global_address(p, global);
     if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
@@ -2589,7 +2635,7 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
 
 static VValue prefix(VParser *p) {
     VToken tok = token(p);
-    if (take(p, '&')) return global_element_pointer(p, tok.line);
+    if (take(p, '&')) return variable_address(p, tok.line);
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
             VToken number = expect(p, V_INTEGER, "an integer");
@@ -2645,6 +2691,10 @@ static VValue prefix(VParser *p) {
                 method = specialize_function(p, alias_of(value.type)->module, member, value.type, true);
         }
         if (take(p, '(')) {
+            if (interface_type(value.type)) {
+                value = parse_interface_method(p, value, member);
+                continue;
+            }
             if (array_type(value.type) && underlying(array_of(value.type)->element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
                 value = bytestr(p, value, member.line);
@@ -4457,17 +4507,15 @@ static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, b
 static void register_interface(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "an interface name");
     VLexer body = p->lex;
-    expect(p, '{', "'{' after interface name");
-    if (!take(p, '}')) cf_die(line(p), "V: interface methods and fields are unsupported");
+    if (kind(p) != '{') cf_die(line(p), "V: expected '{' after interface name");
+    skip_block(&p->lex);
     if (!p->declaring_records) return;
     uint16_t module = current_module(p);
     if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
         find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
     VRecord *record = register_concrete_record(p, name, body, public);
-    record->is_interface = record->laid_out = true;
-    record->size = 16;
-    record->alignment = 8;
+    record->is_interface = true;
 }
 
 static void skip_alias_target(VParser *p) {
@@ -4744,6 +4792,33 @@ static void layout_sum(VParser *p, VRecord *sum) {
     } while (take(p, '|'));
 }
 
+static void layout_interface(VParser *p, VRecord *record) {
+    expect(p, '{', "'{' after interface name");
+    record->size = 16;
+    record->alignment = 8;
+    bool mutable = false;
+    while (!take(p, '}')) {
+        if (take(p, V_MUT)) {
+            expect(p, ':', "':' after mut");
+            mutable = true;
+            continue;
+        }
+        VToken name = expect(p, V_NAME, "an interface method name");
+        if (kind(p) != '(') cf_die(name.line, "V: interface fields and embedding are unsupported");
+        if (record->field_count == V_MAX_FIELDS || field_index(record, name.text) >= 0)
+            cf_die(name.line, "V: duplicate interface method or method limit exceeded");
+        VCallback sig = parse_callback_signature(p, NULL);
+        if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
+        memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
+        sig.params[0] = VT_POINTER;
+        VType callback = callback_tag(sig.result, sig.params, sig.count + 1, name.line);
+        record->fields[record->field_count++] = (VField){.name = name.text, .offset = record->size,
+                                                        .type = callback, .mutable = mutable};
+        record->size += 8;
+        take(p, ';');
+    }
+}
+
 static void layout_fields(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
@@ -4826,6 +4901,7 @@ static void layout_record(VParser *p, VRecord *record) {
     p->lex = record->body;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (record->is_sum) layout_sum(p, record);
+    else if (record->is_interface) layout_interface(p, record);
     else layout_fields(p, record);
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
     record->laid_out = true;
@@ -5608,7 +5684,8 @@ static void register_declarations(VParser *p) {
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
-             attrs.conditional || attrs.ignore_overflow || attrs.deprecated.present || attrs.deprecated.deadline.len))
+             attrs.conditional || attrs.ignore_overflow || (kind(p) != V_INTERFACE &&
+             (attrs.deprecated.present || attrs.deprecated.deadline.len))))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p, attrs.c_typedef);

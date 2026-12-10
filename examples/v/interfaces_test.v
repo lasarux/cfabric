@@ -8,7 +8,25 @@ struct ContextSlot {
 }
 
 struct State {
+	mut:
 	count int
+}
+
+interface Counter {
+	read() int
+mut:
+	increase(by int) !
+}
+
+fn (state &State) read() int {
+	return state.count
+}
+
+fn (mut state State) increase(by int) ! {
+	if by < 0 {
+		return error('negative increment')
+	}
+	state.count += by
 }
 
 __global shared_state &State
@@ -28,4 +46,16 @@ fn test_empty_interface() {
 	assert ref is State && ref is &State
 	assert (ref as &State) == shared_state
 	assert ContextSlot{}.data == none
+}
+
+fn test_interface_methods() {
+	mut state := State{count: 2}
+	ref := unsafe { &state }
+	mut counter := Counter(ref)
+	copied := counter
+	assert counter.read() == 2
+	counter.increase(40) or { panic(err.msg()) }
+	assert copied.read() == 42 && state.count == 42
+	counter.increase(-1) or { assert err.msg() == 'negative increment' }
+	assert counter.read() == 42
 }
