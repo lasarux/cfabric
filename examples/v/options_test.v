@@ -2,6 +2,11 @@ struct WalkEntry {
 	err ?IError
 }
 
+struct CloseState {
+mut:
+	failure IError = none
+}
+
 const error_code_not_set = int(-1)
 
 @[params]
@@ -31,6 +36,15 @@ fn test_optional_error_field() {
 	assert entry.err != none
 	failure := entry.err or { panic('missing error') }
 	assert failure.msg() == 'directory unavailable'
+}
+
+fn test_absent_error() {
+	mut state := CloseState{}
+	assert state.failure == none && state.failure.msg() == '' && state.failure.code() == 0
+	state.failure = error('closed')
+	assert state.failure != none && state.failure.msg() == 'closed'
+	state.failure = none
+	assert none == state.failure
 }
 
 fn test_option_propagation() {

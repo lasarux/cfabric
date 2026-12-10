@@ -714,6 +714,7 @@ static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (underlying(type) == VT_ERROR && value.type == VT_NONE) return constant(p, type, 0);
     if ((record_type(type) || channel_type(type)) && underlying(type) == underlying(value.type)) {
         value.type = type;
         return value;
@@ -3240,13 +3241,22 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = bytestr(p, value, member.line);
                 continue;
             }
-            if (value.type == VT_ERROR && cf_str_eq(member.text, CF_STR_LIT("msg"))) {
-                expect(p, ')', "')' after err.msg");
-                value.type = VT_STRING;
+            bool message = cf_str_eq(member.text, CF_STR_LIT("msg"));
+            bool error_code = cf_str_eq(member.text, CF_STR_LIT("code"));
+            if (underlying(value.type) == VT_ERROR && (message || error_code)) {
+                expect(p, ')', "')' after error method");
+                if (message) {
+                    VValue absent = constant(p, VT_ERROR, 0);
+                    VValue present = compare(p, CC_NE, value, absent);
+                    VValue empty = string_constant(p, "");
+                    value = (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
+                        value.wire, empty.wire, present.wire, 0)};
+                } else {
+                    value = constant(p, VT_INT, 0);
+                }
                 continue;
             }
-            bool message = cf_str_eq(member.text, CF_STR_LIT("msg"));
-            if (method < 0 && (message || cf_str_eq(member.text, CF_STR_LIT("code"))) &&
+            if (method < 0 && (message || error_code) &&
                 embeds_error(value.type) &&
                 find_function(p, record_of(value.type)->module, member.text, value.type) < 0) {
                 expect(p, ')', "')' after Error method");
@@ -3356,10 +3366,16 @@ static VValue expression(VParser *p, int min_prec) {
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
-                if (!option_type(option.type) || (tok.kind != V_EQ && tok.kind != V_NE))
-                    cf_die(tok.line, "V: none can only be compared for equality with an option");
-                VValue tag = load_field(p, option, &sum_tag_field);
-                lhs = compare(p, comparison(tok.kind), tag, constant(p, VT_INT, 0));
+                if (tok.kind != V_EQ && tok.kind != V_NE)
+                    cf_die(tok.line, "V: none can only be used in an equality comparison");
+                if (option_type(option.type)) {
+                    VValue tag = load_field(p, option, &sum_tag_field);
+                    lhs = compare(p, comparison(tok.kind), tag, constant(p, VT_INT, 0));
+                } else if (underlying(option.type) == VT_ERROR) {
+                    lhs = compare(p, comparison(tok.kind), option, constant(p, VT_ERROR, 0));
+                } else {
+                    cf_die(tok.line, "V: none requires an option or IError for comparison");
+                }
                 continue;
             }
             if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
@@ -4642,6 +4658,11 @@ static void save_field_default(VField *field, VLexer expression) {
 static bool c_constant_reference(VLexer lex);
 
 static void register_field_default(VParser *p, VField *field) {
+    if (underlying(field->type) == VT_ERROR && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
+        v_advance(&p->lex);
+        field->has_default = true;
+        return;
+    }
     if (c_constant_reference(p->lex)) {
         VLexer after = p->lex;
         for (int i = 0; i < 3; i++) v_advance(&after);

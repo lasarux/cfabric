@@ -355,6 +355,7 @@ passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.
 The frontend accepts the `chan Time` and `chan bool` fields in `time.Ticker`.
 The host layout accepts `sync.Mutex` and the atomic fields in `sync.Channel`.
+It also accepts `sync.Channel.close_err` with an `IError` default of `none`.
 The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
