@@ -54,6 +54,24 @@ calls respect module visibility, and `alias.v` can redirect an import
 through `@VMODROOT`, including for nested modules.
 An unresolved local `math` import can use the native implementations of
 `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
+Structs with scalar fields support literals, field reads, value parameters
+and returns, methods, and overloaded binary `+` and `-`. The internal
+calling convention copies struct values into the callee's frame and
+returns them into caller-owned storage.
+
+## v3d integration
+
+The Vec3 probe compiles the original `lib/v3d/vector.v` and resolves the
+repository's `v3d/alias.v` through the local module loader. It exercises
+vector arithmetic, dot and cross products, length, and normalization.
+
+```sh
+python3 tests/test_v.py --v3d ~/prg/v3d
+```
+
+The complete renderer also needs standard-library imports, writable
+fields and arrays, reference receivers, option and result values, and
+generic presenter functions.
 
 ## Upstream tests
 

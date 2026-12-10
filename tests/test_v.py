@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -192,13 +193,97 @@ fn main() {
         run(exe)
 
 
+def test_records():
+    source = """
+module main
+
+struct Point {
+    x f32
+    y f32
+}
+
+fn (a Point) + (b Point) Point {
+    return Point{a.x + b.x, a.y + b.y}
+}
+
+fn (a Point) length_squared() f32 {
+    return a.x * a.x + a.y * a.y
+}
+
+fn moved(a Point, dx f32) Point {
+    mut result := Point{x: a.x + dx, y: a.y}
+    defer { result = Point{} }
+    return result
+}
+
+fn main() {
+    original := Point{3.0, 4.0}
+    assert moved(original, 1).x == 4
+    assert original.length_squared() == 25
+    shifted := if original.x > 0 { original + Point{x: 2} } else { Point{} }
+    assert shifted.x == 5 && shifted.y == 4
+    mut a := original
+    mut b := shifted
+    a, b = b, a
+    assert a.x == 5 && b.x == 3 && original.x == 3
+    for i in 0 .. 3 {
+        a = moved(a, i + 1)
+    }
+    assert a.x == 11 && b.x == 3
+}
+"""
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, "--lang=v", "-e", source, env=env)
+
+
+def test_v3d(checkout):
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        for name in ("v.mod", "v3d/alias.v", "lib/v3d/vector.v"):
+            source = checkout / name
+            if not source.is_file():
+                raise AssertionError(f"v3d input is missing: {source}")
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, path)
+        app = project / "app"
+        app.mkdir()
+        (app / "main.v").write_text("""
+module main
+import v3d
+
+fn main() {
+    x := v3d.vec3(1, 0, 0)
+    y := v3d.Vec3{y: 1}
+    z := x.cross(y)
+    assert z.x == 0 && z.y == 0 && z.z == 1
+    assert x.dot(y) == 0
+    assert (x + y - x).y == 1
+    diagonal := v3d.vec3(3, 4, 0)
+    assert diagonal.length() == 5
+    assert diagonal.normalized().x == f32(0.6)
+    println('v3d Vec3 ok')
+}
+""")
+        for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+            assert run(CFABRIC, app, env=env).stdout == "v3d Vec3 ok\n"
+        binary = project / "vec3"
+        run(CFABRIC, "-o", binary, app)
+        assert run(binary).stdout == "v3d Vec3 ok\n"
+    print("PASS: v3d Vec3 with its original module alias and vector source")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vroot", type=Path, help="run selected upstream tests from this V checkout")
+    parser.add_argument("--v3d", type=Path, help="run the Vec3 probe using this v3d checkout")
     args = parser.parse_args()
     test_examples()
     test_modules()
     test_floats()
+    test_records()
+    if args.v3d:
+        test_v3d(args.v3d)
     if args.vroot:
         tests = args.vroot / "vlib/v/tests"
         for name, expected in UPSTREAM.items():

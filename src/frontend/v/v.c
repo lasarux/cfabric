@@ -12,9 +12,9 @@
  * local int literals with a statically known length. Neither uses the V ABI. */
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
-    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_ARRAY = 255,
+    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_RECORD_BASE = 32, VT_ARRAY = 255,
 };
-enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128 };
+enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32 };
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
@@ -66,28 +66,59 @@ typedef struct {
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
-    bool in_defer, unsafe, tests;
+    uint8_t result_type;
+    bool in_defer, unsafe, tests, declaring_records;
 } VParser;
 
 typedef struct {
     uint16_t slot;
     uint8_t type;
+    uint32_t offset;
 } VJoin;
 
 typedef struct {
     CfStr name;
     VLexer body;
     uint16_t file;
+    uint8_t result, receiver, param_count, params[V_MAX_PARAMS];
     bool public;
 } VFunction;
 
+typedef struct {
+    CfStr name;
+    uint32_t offset;
+    uint8_t type;
+    bool public;
+} VField;
+
+typedef struct {
+    char name[CF_IDENT_SIZE];
+    VField fields[V_MAX_FIELDS];
+    uint32_t size, alignment;
+    uint16_t module;
+    uint8_t field_count;
+    bool public;
+} VRecord;
+
 static VProgram program;
 static VFunction functions[MAX_CORES];
+static VRecord records[V_MAX_RECORDS];
+static uint8_t record_count;
 static const char *output_path;
 
 void v_set_output_path(const char *path) { output_path = path; }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
+static bool record_type(uint8_t type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
+static VRecord *record_of(uint8_t type) { return &records[type - VT_RECORD_BASE]; }
+
+static VRecord *find_record(uint16_t module, CfStr name) {
+    for (uint8_t i = 0; i < record_count; i++)
+        if (records[i].module == module && cf_str_eq(cf_str_cstr(records[i].name), name)) return &records[i];
+    return NULL;
+}
+
+static uint8_t record_tag(const VRecord *record) { return (uint8_t)(VT_RECORD_BASE + (record - records)); }
 
 static VToken token(const VParser *p) { return p->lex.token; }
 static int kind(const VParser *p) { return p->lex.token.kind; }
@@ -193,6 +224,7 @@ static void write_slot(VParser *p, uint16_t index, VValue value) {
 }
 
 static const char *type_name(uint8_t type) {
+    if (record_type(type)) return record_of(type)->name;
     switch (type) {
     case VT_INT: return "int";
     case VT_BOOL: return "bool";
@@ -228,7 +260,60 @@ static VValue coerce(VParser *p, uint8_t type, VValue value, int at, bool explic
 }
 
 static CType abi_type(uint8_t type) {
+    if (record_type(type)) return (CType){.base = TY_VOID, .ptr_depth = 1};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
+}
+
+static uint32_t reserve_stack(VParser *p, uint32_t size, uint32_t alignment) {
+    uint32_t offset = (p->core->local_mem_bytes + alignment - 1) & ~(alignment - 1);
+    if ((uint64_t)offset + size > INT32_MAX - 16u) cf_die(line(p), "V: local frame too large");
+    p->core->local_mem_bytes = offset + size;
+    return offset;
+}
+
+static VValue stack_record(VParser *p, uint8_t type, uint32_t offset) {
+    return (VValue){.type = type, .wire = emit(p, OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE,
+                                              WIRE_NONE, WIRE_NONE, (int32_t)offset)};
+}
+
+static VValue new_record(VParser *p, uint8_t type) {
+    const VRecord *record = record_of(type);
+    return stack_record(p, type, reserve_stack(p, record->size, record->alignment));
+}
+
+static uint8_t field_memory(uint8_t type) {
+    switch (type) {
+    case VT_F32: return MEM_F32;
+    case VT_F64: return MEM_F64;
+    case VT_INT: return MEM_I32;
+    case VT_BOOL: return MEM_U8;
+    default: return MEM_I64; /* String pointer. */
+    }
+}
+
+static VValue load_field(VParser *p, VValue base, const VField *field) {
+    uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(field->type), field_memory(field->type),
+                         base.wire, WIRE_NONE, WIRE_NONE, (int32_t)field->offset);
+    return (VValue){.type = field->type, .wire = wire};
+}
+
+static void store_field(VParser *p, VValue base, const VField *field, VValue value) {
+    emit(p, OP_MEM_ST, flags(field->type), field_memory(field->type), base.wire,
+         WIRE_NONE, value.wire, (int32_t)field->offset);
+}
+
+static void copy_record(VParser *p, VValue to, VValue from) {
+    const VRecord *record = record_of(to.type);
+    for (uint8_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        store_field(p, to, field, load_field(p, from, field));
+    }
+}
+
+static VValue snapshot_record(VParser *p, VValue from) {
+    VValue to = new_record(p, from.type);
+    copy_record(p, to, from);
+    return to;
 }
 
 static int find_local(const VParser *p, CfStr name) {
@@ -259,6 +344,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_ARRAY && mutable) cf_die(name.line, "V: mutable arrays are unsupported");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
     uint16_t index = add_local(p, name, value.type, mutable, value.length);
+    if (record_type(value.type)) value = snapshot_record(p, value);
     write_slot(p, index, value);
 }
 
@@ -271,9 +357,10 @@ static VValue string_constant(VParser *p, const char *s) {
     return literal(p, cf_store_literal(s, strlen(s) + 1));
 }
 
-static int find_function(const VParser *p, uint16_t module, CfStr name) {
+static int find_function(const VParser *p, uint16_t module, CfStr name, uint8_t receiver) {
     for (uint32_t i = 0; i < g_cf.core_count; i++)
-        if (p->program->files[functions[i].file].module == module && cf_str_eq(name, functions[i].name))
+        if (functions[i].receiver == receiver && p->program->files[functions[i].file].module == module &&
+            cf_str_eq(name, functions[i].name))
             return (int)i;
     return -1;
 }
@@ -444,7 +531,7 @@ static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
 }
 
 static VValue array_literal(VParser *p) {
-    uint32_t offset = p->core->local_mem_bytes;
+    uint32_t offset = reserve_stack(p, 0, 4);
     uint16_t address = emit(p, OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset);
     uint32_t count = 0;
     do {
@@ -453,7 +540,7 @@ static VValue array_literal(VParser *p) {
         uint32_t bytes = p->core->local_mem_bytes;
         if (bytes != offset + count * 4)
             cf_die(line(p), "V: nested array temporaries in an array literal are unsupported");
-        p->core->local_mem_bytes = bytes + 4;
+        reserve_stack(p, 4, 4);
         int at = line(p);
         VValue item = expression(p, 1);
         require_type(at, VT_INT, item);
@@ -464,8 +551,63 @@ static VValue array_literal(VParser *p) {
 }
 
 static VValue join_value(VParser *p, VJoin join) {
-    if (join.slot == WIRE_NONE) cf_die(line(p), "V: expression has no value-producing branch");
+    if (join.type == VT_VOID) cf_die(line(p), "V: expression has no value-producing branch");
+    if (record_type(join.type)) return stack_record(p, join.type, join.offset);
     return read_slot(p, join.type, join.slot);
+}
+
+static int field_index(const VRecord *record, CfStr name) {
+    for (uint8_t i = 0; i < record->field_count; i++)
+        if (cf_str_eq(name, record->fields[i].name)) return i;
+    return -1;
+}
+
+static void check_field_access(VParser *p, const VRecord *record, const VField *field, int at) {
+    if (!field->public && record->module != current_module(p))
+        cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
+}
+
+static VValue record_literal(VParser *p, const VRecord *record) {
+    VValue value = new_record(p, record_tag(record));
+    bool named = kind(p) == V_NAME && peek(p) == ':';
+    unsigned position = 0;
+    bool initialized[V_MAX_FIELDS] = {0};
+    while (kind(p) != '}') {
+        int at = line(p), index;
+        if (named) {
+            VToken name = expect(p, V_NAME, "a field name");
+            expect(p, ':', "':' after field name");
+            index = field_index(record, name.text);
+            if (index < 0) cf_die(at, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(name.text), record->name);
+        } else {
+            if (position == record->field_count) cf_die(at, "V: too many fields in '%s' literal", record->name);
+            index = (int)position++;
+        }
+        if (initialized[index]) cf_die(at, "V: duplicate field in '%s' literal", record->name);
+        initialized[index] = true;
+        const VField *field = &record->fields[index];
+        check_field_access(p, record, field, at);
+        store_field(p, value, field, coerce(p, field->type, expression(p, 1), at, false));
+        if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == at))
+            cf_die(line(p), "V: expected ',' or '}' after field value");
+    }
+    expect(p, '}', "'}' after struct fields");
+    if (position && position != record->field_count)
+        cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
+    for (uint8_t i = 0; i < record->field_count; i++) {
+        if (initialized[i]) continue;
+        const VField *field = &record->fields[i];
+        VValue zero = field->type == VT_STRING ? string_constant(p, "") : constant(p, field->type, 0);
+        store_field(p, value, field, zero);
+    }
+    return value;
+}
+
+static VRecord *accessible_record(VParser *p, uint16_t module, VToken name) {
+    VRecord *record = find_record(module, name.text);
+    if (record && !record->public && module != current_module(p))
+        cf_die(name.line, "V: struct '%s' is private", record->name);
+    return record;
 }
 
 static VValue print_value(VParser *p, VValue value, bool newline) {
@@ -521,6 +663,47 @@ static VValue math_call(VParser *p, VToken name) {
                                                 a.wire, b.wire, choose_a.wire, 0)};
 }
 
+/* Private V calls pass record arguments by address. The callee copies each
+ * argument into its own frame and returns records to caller-owned storage. */
+static VValue invoke_function(VParser *p, int id, const VValue *args) {
+    const VFunction *function = &functions[id];
+    if (!record_type(function->result)) {
+        uint8_t count = function->param_count;
+        return call(p, OP_CORE_CALL, id, function->result, args, count, count);
+    }
+    VValue abi_args[V_MAX_PARAMS + 1];
+    VValue result = new_record(p, function->result);
+    abi_args[0] = result;
+    memcpy(abi_args + 1, args, function->param_count * sizeof(*args));
+    uint8_t count = function->param_count + 1;
+    call(p, OP_CORE_CALL, id, VT_VOID, abi_args, count, count);
+    return result;
+}
+
+static int find_method(VParser *p, VValue receiver, VToken name) {
+    if (!record_type(receiver.type)) cf_die(name.line, "V: method receiver must be a struct value");
+    uint16_t module = record_of(receiver.type)->module;
+    int id = find_function(p, module, name.text, receiver.type);
+    if (id < 0) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text), type_name(receiver.type));
+    if (module != current_module(p) && !functions[id].public)
+        cf_die(name.line, "V: method '%.*s' is private", CF_STR_FMT(name.text));
+    return id;
+}
+
+static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
+    const VFunction *function = &functions[id];
+    VValue args[V_MAX_PARAMS];
+    uint8_t first = receiver ? 1 : 0;
+    if (receiver) args[0] = *receiver;
+    for (uint8_t i = first; i < function->param_count; i++) {
+        if (i > first) expect(p, ',', "',' between arguments");
+        int at = line(p);
+        args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
+    }
+    expect(p, ')', "')' after function arguments");
+    return invoke_function(p, id, args);
+}
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
@@ -537,20 +720,12 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         expect(p, ')', "')' after print argument");
         return print_value(p, value, name.text.len == 7);
     }
-    int id = find_function(p, module, name.text);
+    int id = find_function(p, module, name.text, VT_VOID);
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
     if (!local && !functions[id].public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
-    const IPCore *callee = &g_cf.cores[id];
-    VValue args[V_MAX_PARAMS];
-    for (uint8_t i = 0; i < callee->num_params; i++) {
-        if (i) expect(p, ',', "',' between arguments");
-        int at = line(p);
-        args[i] = coerce(p, g_cf.param_types[callee->param_offset + i].base, expression(p, 1), at, false);
-    }
-    expect(p, ')', "')' after function arguments");
-    return call(p, OP_CORE_CALL, id, callee->ret_type.base, args, callee->num_params, callee->num_params);
+    return parse_function_args(p, id, NULL);
 }
 
 static int64_t integer_literal(VToken tok, bool negative) {
@@ -627,11 +802,23 @@ static VValue operand(VParser *p) {
     if (take(p, V_NAME)) {
         if (take(p, '(')) return parse_call(p, tok, current_module(p));
         int index = find_local(p, tok.text);
+        if (index < 0 && kind(p) == '{') {
+            VRecord *record = find_record(current_module(p), tok.text);
+            if (record) {
+                v_advance(&p->lex);
+                return record_literal(p, record);
+            }
+        }
         if (index < 0 && kind(p) == '.') {
             int module = v_find_import(&p->program->files[p->file], tok.text);
             if (module >= 0) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
+                if (take(p, '{')) {
+                    VRecord *record = accessible_record(p, (uint16_t)module, member);
+                    if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
+                    return record_literal(p, record);
+                }
                 expect(p, '(', "'(' after module function");
                 return parse_call(p, member, (uint16_t)module);
             }
@@ -674,10 +861,22 @@ static VValue prefix(VParser *p) {
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wire, WIRE_NONE)};
     }
     VValue value = operand(p);
-    if (take(p, '.')) {
+    while (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a member name");
-        if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
-        return collection_length(p, value, member.line);
+        if (take(p, '(')) {
+            int method = find_method(p, value, member);
+            value = parse_function_args(p, method, &value);
+        } else if (record_type(value.type)) {
+            const VRecord *record = record_of(value.type);
+            int index = field_index(record, member.text);
+            if (index < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+            const VField *field = &record->fields[index];
+            check_field_access(p, record, field, member.line);
+            value = load_field(p, value, field);
+        } else {
+            if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
+            value = collection_length(p, value, member.line);
+        }
     }
     return value;
 }
@@ -713,10 +912,14 @@ static VValue expression(VParser *p, int min_prec) {
                 rhs = coerce(p, type, rhs, tok.line, false);
             }
             require_type(tok.line, lhs.type, rhs);
-            if (lhs.type == VT_VOID || lhs.type == VT_ARRAY ||
+            if (lhs.type == VT_VOID || lhs.type == VT_ARRAY || record_type(lhs.type) ||
                 (lhs.type == VT_BOOL && tok.kind != V_EQ && tok.kind != V_NE))
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
+        } else if (record_type(lhs.type) && (tok.kind == '+' || tok.kind == '-')) {
+            int method = find_method(p, lhs, tok);
+            VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
+            lhs = invoke_function(p, method, args);
         } else {
             uint8_t type = numeric_width(lhs, rhs);
             lhs = coerce(p, type, lhs, tok.line, false);
@@ -758,6 +961,7 @@ static void assignment(VParser *p, VAssignment context) {
     for (unsigned i = 0; i < count; i++) {
         if (i) expect(p, ',', "',' between assignment values");
         values[i] = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
+        if (count > 1 && record_type(values[i].type)) values[i] = snapshot_record(p, values[i]);
     }
     for (unsigned i = 0; i < count; i++) {
         VToken name = names[i];
@@ -777,7 +981,8 @@ static void assignment(VParser *p, VAssignment context) {
             if (!floating(value.type)) require_type(oper.line, VT_INT, value);
             value = numeric_op(p, arithmetic, local_value(p, index), value, oper.line);
         }
-        write_slot(p, index, value);
+        if (record_type(value.type)) copy_record(p, local_value(p, index), value);
+        else write_slot(p, index, value);
     }
 }
 
@@ -856,9 +1061,15 @@ static void return_statement(VParser *p, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
     bool entry = p->core == &g_cf.cores[g_cf.main_core_id];
     VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
-    if (entry) value = constant(p, VT_INT, 0);
-    else if (p->core->ret_type.base != VT_VOID) value = expression(p, 1);
-    value = coerce(p, p->core->ret_type.base, value, at, false);
+    if (entry) {
+        value = constant(p, VT_INT, 0);
+    } else if (p->result_type != VT_VOID) {
+        value = coerce(p, p->result_type, expression(p, 1), at, false);
+        if (record_type(value.type)) {
+            copy_record(p, read_slot(p, value.type, 0), value);
+            value = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+        }
+    }
     emit_return(p, value);
 }
 
@@ -922,12 +1133,18 @@ static bool block(VParser *p, VJoin *join) {
                 cf_die(at, "V: branch value must be the final expression");
             if (kind(p) == '}' && value.type != VT_VOID) {
                 if (value.type == VT_ARRAY) cf_die(at, "V: array-valued branches are unsupported");
-                if (join->slot == WIRE_NONE) {
-                    join->slot = typed_slot(p, value.type);
+                if (join->type == VT_VOID) {
                     join->type = value.type;
+                    if (record_type(value.type)) {
+                        const VRecord *record = record_of(value.type);
+                        join->offset = reserve_stack(p, record->size, record->alignment);
+                    } else {
+                        join->slot = typed_slot(p, value.type);
+                    }
                 }
                 value = coerce(p, join->type, value, at, false);
-                write_slot(p, join->slot, value);
+                if (record_type(value.type)) copy_record(p, stack_record(p, value.type, join->offset), value);
+                else write_slot(p, join->slot, value);
                 yielded = true;
             }
         } else {
@@ -980,8 +1197,8 @@ static bool if_control(VParser *p, VJoin *join) {
 static bool match_control(VParser *p, VJoin *join) {
     int at = line(p);
     VValue subject = expression(p, 1);
-    if (subject.type == VT_VOID || subject.type == VT_ARRAY)
-        cf_die(at, "V: match requires an int, bool or string subject");
+    if (subject.type == VT_VOID || subject.type == VT_ARRAY || record_type(subject.type))
+        cf_die(at, "V: match requires a scalar subject");
     expect(p, '{', "'{' in match");
     uint32_t end = label(p);
     unsigned bool_cases = 0;
@@ -1327,65 +1544,146 @@ static bool statement(VParser *p) {
     return false;
 }
 
-static uint8_t scalar_type(VParser *p) {
-    VToken name = expect(p, V_NAME, "a scalar type");
+static uint8_t builtin_type(VToken name) {
     if (cf_str_eq(name.text, CF_STR_LIT("int"))) return VT_INT;
     if (cf_str_eq(name.text, CF_STR_LIT("bool"))) return VT_BOOL;
     if (cf_str_eq(name.text, CF_STR_LIT("string"))) return VT_STRING;
     if (cf_str_eq(name.text, CF_STR_LIT("f32"))) return VT_F32;
     if (cf_str_eq(name.text, CF_STR_LIT("f64"))) return VT_F64;
-    cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
+    return VT_VOID;
 }
 
-static void register_function(VParser *p) {
-    bool public = take(p, V_PUB);
+static uint8_t parse_type(VParser *p) {
+    VToken name = expect(p, V_NAME, "a type");
+    uint8_t builtin = builtin_type(name);
+    if (builtin != VT_VOID) return builtin;
+    uint16_t module = current_module(p);
+    if (take(p, '.')) {
+        int imported = v_find_import(&p->program->files[p->file], name.text);
+        if (imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
+        module = (uint16_t)imported;
+        name = expect(p, V_NAME, "a type name after module qualifier");
+    }
+    const VRecord *record = accessible_record(p, module, name);
+    if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
+    return record_tag(record);
+}
+
+static void register_record(VParser *p, bool public) {
+    expect(p, V_STRUCT, "'struct'");
+    VToken name = expect(p, V_NAME, "a struct name");
+    if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
+        cf_die(name.line, "V: struct or name limit exceeded");
+    uint16_t module = current_module(p);
+    if (find_record(module, name.text)) cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
+    VRecord *record = &records[record_count++];
+    *record = (VRecord){.module = module, .public = public, .alignment = 1};
+    cf_str_terminate(record->name, name.text);
+    expect(p, '{', "'{' after struct name");
+    bool public_fields = false;
+    while (!take(p, '}')) {
+        if (kind(p) == V_PUB || kind(p) == V_MUT) {
+            public_fields = take(p, V_PUB);
+            take(p, V_MUT);
+            expect(p, ':', "':' after field visibility");
+            continue;
+        }
+        VToken field = expect(p, V_NAME, "a struct field name");
+        if (record->field_count == V_MAX_FIELDS) cf_die(field.line, "V: too many fields in '%s'", record->name);
+        if (field_index(record, field.text) >= 0)
+            cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
+        VToken spelling = expect(p, V_NAME, "a scalar field type");
+        uint8_t type = builtin_type(spelling);
+        if (type == VT_VOID) cf_die(spelling.line, "V: unsupported struct field type '%.*s'", CF_STR_FMT(spelling.text));
+        CType abi = abi_type(type);
+        uint32_t alignment = cf_type_align(abi);
+        uint32_t offset = (record->size + alignment - 1) & ~(alignment - 1);
+        record->fields[record->field_count++] = (VField){field.text, offset, type, public_fields};
+        record->size = offset + cf_type_size(abi);
+        if (alignment > record->alignment) record->alignment = alignment;
+    }
+    record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
+}
+
+static void register_function(VParser *p, bool public) {
     expect(p, V_FN, "a function declaration");
-    VToken name = expect(p, V_NAME, "a function name");
+    VFunction function = {.file = p->file, .public = public};
+    CfStr names[V_MAX_PARAMS + 1] = {0};
+    uint8_t count = 0;
+    uint16_t module = current_module(p);
+    if (take(p, '(')) {
+        names[1] = expect(p, V_NAME, "a method receiver name").text;
+        function.receiver = parse_type(p);
+        if (!record_type(function.receiver) || record_of(function.receiver)->module != module)
+            cf_die(line(p), "V: method receiver must be a local struct type");
+        function.params[count++] = function.receiver;
+        expect(p, ')', "')' after method receiver");
+    }
+    VToken name = token(p);
+    bool operator = function.receiver && (take(p, '+') || take(p, '-'));
+    if (!operator) name = expect(p, V_NAME, "a function or method name");
     if (name.text.len >= CF_IDENT_SIZE || g_cf.core_count == MAX_CORES)
         cf_die(name.line, "V: function or name limit exceeded");
-    uint16_t module = current_module(p);
-    if (find_function(p, module, name.text) >= 0)
+    if (find_function(p, module, name.text, function.receiver) >= 0)
         cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
-    CfStr names[V_MAX_PARAMS];
-    CType types[V_MAX_PARAMS];
-    uint8_t count = 0;
     expect(p, '(', "'(' in function signature");
     if (kind(p) != ')') {
         do {
             uint8_t first = count;
             do {
                 if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many parameters");
-                names[count++] = expect(p, V_NAME, "a parameter name").text;
+                names[++count] = expect(p, V_NAME, "a parameter name").text;
             } while (take(p, ','));
-            CType type = abi_type(scalar_type(p));
-            for (uint8_t i = first; i < count; i++) types[i] = type;
+            uint8_t type = parse_type(p);
+            for (uint8_t i = first; i < count; i++) function.params[i] = type;
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' in function signature");
-    uint8_t result = kind(p) == '{' ? VT_VOID : scalar_type(p);
-    bool is_main = module == 0 && cf_str_eq(name.text, CF_STR_LIT("main"));
+    uint8_t result = kind(p) == '{' ? VT_VOID : parse_type(p);
+    if (operator && (count != 2 || result == VT_VOID))
+        cf_die(name.line, "V: a binary operator method requires one argument and a return value");
+    bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
-    if (module == 0) cf_str_terminate(core->name, name.text);
+    if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
     core->is_static = !is_main;
-    core->ret_type = abi_type(is_main ? VT_INT : result);
-    core->num_params = count;
-    core->param_offset = cf_reserve_param_types(count);
-    if (count) memcpy(g_cf.param_types + core->param_offset, types, count * sizeof(*types));
-    core->body_param_offset = cf_save_body_params(names, count);
+    uint8_t hidden = record_type(result);
+    core->ret_type = abi_type(is_main ? VT_INT : hidden ? VT_VOID : result);
+    core->num_params = count + hidden;
+    core->param_offset = cf_reserve_param_types(core->num_params);
+    if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
+    for (uint8_t i = 0; i < count; i++)
+        g_cf.param_types[core->param_offset + hidden + i] = abi_type(function.params[i]);
+    core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
-    functions[id] = (VFunction){name.text, p->lex, p->file, public};
+    function.name = name.text;
+    function.body = p->lex;
+    function.result = result;
+    function.param_count = count;
+    functions[id] = function;
     skip_block(&p->lex);
 }
 
 static void register_declarations(VParser *p) {
     while (kind(p) && kind(p) != '}') {
-        if (take(p, V_CT_IF)) comptime_control(p, NULL, true);
-        else register_function(p);
+        if (take(p, V_CT_IF)) {
+            comptime_control(p, NULL, true);
+            continue;
+        }
+        bool public = take(p, V_PUB);
+        if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
+        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public);
+        else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
+            while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
+            if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
+            skip_block(&p->lex);
+        } else {
+            cf_die(line(p), "V: expected a function or struct declaration");
+        }
     }
 }
 
@@ -1431,18 +1729,24 @@ static void lower_function(VParser *p, uint32_t id) {
     VFunction function = functions[id];
     p->lex = function.body;
     p->file = function.file;
+    p->result_type = function.result;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
     p->function_defer_base = p->return_slot = WIRE_NONE;
-    for (uint8_t i = 0; i < p->core->num_params; i++) {
-        CfStr name = g_cf.body_params[p->core->body_param_offset + i].name;
-        uint8_t type = g_cf.param_types[p->core->param_offset + i].base;
+    uint8_t hidden = record_type(function.result);
+    if (hidden) slot(p);
+    for (uint8_t i = 0; i < function.param_count; i++) {
+        uint16_t index = i + hidden;
+        CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
+        uint8_t type = function.params[i];
         add_local(p, (VToken){name, V_NAME, line(p)}, type, false, 0);
         if (type == VT_INT) {
-            VValue arg = read_slot(p, type, i);
+            VValue arg = read_slot(p, type, index);
             arg.wire = op(p, OP_SXTW, arg.wire, WIRE_NONE);
-            write_slot(p, i, arg);
+            write_slot(p, index, arg);
+        } else if (record_type(type)) {
+            write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }
     unsigned function_defers = count_function_defers(p->lex);
@@ -1456,7 +1760,7 @@ static void lower_function(VParser *p, uint32_t id) {
         for (unsigned i = 0; i < function_defers; i++) write_slot(p, slot(p), zero);
     }
     if (!block(p, NULL)) {
-        if (p->core->ret_type.base != VT_VOID && (int32_t)id != g_cf.main_core_id)
+        if (p->result_type != VT_VOID && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
                    CF_STR_FMT(function.name));
         return_statement(p, line(p));
@@ -1489,8 +1793,8 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     strcpy(p->core->name, "main");
     p->core->ret_type = abi_type(VT_INT);
     p->core->start_node = g_cf.node_count;
-    int begin = find_function(p, 0, CF_STR_LIT("testsuite_begin"));
-    int end = find_function(p, 0, CF_STR_LIT("testsuite_end"));
+    int begin = find_function(p, 0, CF_STR_LIT("testsuite_begin"), VT_VOID);
+    int end = find_function(p, 0, CF_STR_LIT("testsuite_end"), VT_VOID);
     if (begin >= 0) test_call(p, begin);
     unsigned tests = 0;
     for (uint32_t i = 0; i < id; i++) {
@@ -1519,12 +1823,16 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path)};
-    for (uint16_t i = 0; i < program.file_count; i++) {
-        p.file = i;
-        p.lex = program.files[i].declarations;
-        g_cf.diagnostic_file = program.files[i].path;
-        register_declarations(&p);
-        expect(&p, 0, "end of source");
+    record_count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        p.declaring_records = pass == 0;
+        for (uint16_t i = 0; i < program.file_count; i++) {
+            p.file = i;
+            p.lex = program.files[i].declarations;
+            g_cf.diagnostic_file = program.files[i].path;
+            register_declarations(&p);
+            expect(&p, 0, "end of source");
+        }
     }
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
