@@ -1,16 +1,3 @@
-static VValue call_vlib_string_method(VParser *p, VValue text, VToken method) {
-    int id = register_vlib_function(p, VT_STRING, method);
-    if (id < 0)
-        cf_die(method.line, "V: string.%.*s requires builtin/string.v from vlib", CF_STR_FMT(method.text));
-    expect(p, ')', "')' after ASCII case conversion");
-    text.type = VT_STRING;
-    VValue length = collection_length(p, text, method.line);
-    VValue args[] = {text, length};
-    VValue result = call(p, OP_CORE_CALL, id, VT_STRING, args, 2, 2);
-    result.string_size = length.wire + 1;
-    return result;
-}
-
 static VValue copy_string_part(VParser *p, VValue target, VValue text, VValue size) {
     target.type = text.type = VT_POINTER;
     size.type = VT_USIZE;

@@ -320,11 +320,12 @@ Byte methods classify letters, digits, and whitespace independently of the
 host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.
 A `rune` coerces to `u8` by retaining its low eight bits.
-The frontend loads `int_min` and `int_max` on demand from the installed
-`vlib/builtin/int.v`. `vlib.string.c` selects individual methods from the
-installed builtin sources. `to_lower_ascii` and `to_upper_ascii` use the vlib bodies with
-CFabric's buffer allocator. Their private call convention carries the
-receiver's byte length so the conversions also process embedded NULs.
+When a call has no native implementation, the frontend looks for the
+requested function or scalar method in the installed `vlib/builtin`
+sources selected for the target. It registers individual declarations as
+they are needed. Source-backed string methods such as `repeat` and
+`to_lower_ascii` receive the receiver's byte length and return a byte length
+with string results, including results with embedded NULs.
 `ascii_str` and `repeat` preserve raw byte values and their
 length, including NUL. `str`, `str_escaped`, `hex`, and `hex_full`
 produce the corresponding text representations.

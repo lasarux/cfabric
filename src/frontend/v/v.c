@@ -4,7 +4,6 @@
 #include "cbridge.h"
 #include "lexer.h"
 #include "module.h"
-#include "vlib.h"
 #include "pkgconfig/pkgconfig.h"
 
 #include <ctype.h>
@@ -626,6 +625,10 @@ static unsigned integer_width(VType type) {
 
 static bool unsigned_integer(VType type) {
     return type == VT_BYTE || type == VT_U16 || type == VT_RUNE || type == VT_USIZE;
+}
+
+static bool vlib_scalar_receiver(VType type) {
+    return type == VT_STRING || type == VT_BOOL || integer_width(type) || floating(type);
 }
 
 static bool fits_narrow_integer(VType type, int64_t value, bool explicit) {
@@ -3294,6 +3297,8 @@ static VValue terminating_call(VParser *p, VValue value) {
     return value;
 }
 
+static VValue collection_length(VParser *p, VValue value, int at);
+
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
     report_deprecation(p, function, at);
@@ -3301,7 +3306,29 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
         warning_prefix(p, at);
         fprintf(stderr, "call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
     }
-    VValue value = invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
+    uint8_t count = function->param_count;
+    VValue string_args[MAX_CALL_ARGS], size_out = {0};
+    if (vlib_string_receiver(function->receiver, p->program->files[function->file].module)) {
+        memcpy(string_args, args, count * sizeof(*args));
+        VValue length = collection_length(p, args[0], at);
+        string_args[count++] = length;
+        if (function->param_count == 2 && function->params[1] == VT_INT &&
+            cf_str_eq(function->name, CF_STR_LIT("repeat"))) {
+            VValue copies = {.type = VT_I64, .wire = args[1].wire};
+            length.type = VT_I64;
+            VValue bytes = int_op(p, OP_MUL, length, copies);
+            guard_or_panic(p, compare(p, CC_LT, bytes, constant(p, VT_I64, INT32_MAX)).wire,
+                           "V string is too long");
+        }
+        if (underlying(function->result) == VT_STRING) {
+            size_out = stack_value(p, VT_POINTER, reserve_stack(p, 4, 4));
+            string_args[count++] = size_out;
+        }
+        args = string_args;
+    }
+    VValue value = invoke(p, OP_CORE_CALL, id, function->result, args, count);
+    if (size_out.type)
+        value.string_size = load_field(p, size_out, &(VField){.type = VT_INT}).wire + 1;
     return function->noreturn && !function->inactive ? terminating_call(p, value) : value;
 }
 
@@ -3767,7 +3794,6 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
-    if (id < 0 && local) id = register_vlib_function(p, VT_VOID, name);
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);
@@ -3803,6 +3829,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         expect(p, ')', "')' after error message");
         return message_error(p, message, code, name.line);
     }
+    if (id < 0 && local) id = register_vlib_function(p, VT_VOID, name);
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
     if (!local && !functions[id].public)
@@ -4764,10 +4791,6 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             if (method < 0 && underlying(value.type) == VT_STRING) {
-                if (vlib_string_method_name(member.text)) {
-                    value = call_vlib_string_method(p, value, member);
-                    continue;
-                }
                 if (cf_str_eq(member.text, CF_STR_LIT("free"))) {
                     method = find_method(p, value, member, false);
                     if (method < 0) {
@@ -4918,7 +4941,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     }
                 }
             }
-            if (method < 0) method = find_method(p, value, member, true);
+            if (method < 0) method = find_method(p, value, member, false);
+            if (method < 0 && vlib_scalar_receiver(underlying(value.type))) {
+                method = register_vlib_function(p, underlying(value.type), member);
+                if (method >= 0) value.type = functions[method].receiver;
+            }
+            if (method < 0) find_method(p, value, member, true);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
@@ -6025,6 +6053,11 @@ static void return_statement(VParser *p, int at) {
         return;
     } else if (p->result_type != VT_VOID) {
         value = coerce(p, p->result_type, return_expression(p, p->result_type, at), at, false);
+        const VFunction *function = &functions[p->core - g_cf.cores];
+        if (underlying(value.type) == VT_STRING && vlib_string_receiver(function->receiver, current_module(p))) {
+            VValue size_out = read_slot(p, VT_POINTER, p->core->num_params - 1);
+            store_field(p, size_out, &(VField){.type = VT_INT}, collection_length(p, value, at));
+        }
         value = transfer_returned_array(p, value);
         if (record_type(value.type)) {
             copy_record(p, read_slot(p, value.type, 0), value);
@@ -8220,12 +8253,13 @@ static void lower_function(VParser *p, uint32_t id) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }
-    if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
     if (vlib_string_receiver(function.receiver, current_module(p))) {
         uint16_t length = slot(p);
         write_slot(p, length, normalize_register(p, read_slot(p, VT_INT, length)));
         p->locals[0].string_size = length + 1;
+        if (underlying(function.result) == VT_STRING) slot(p);
     }
+    if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
     for (uint8_t i = 0; i < function.param_count; i++) {
         VType type = function.params[i];
         uint16_t index = i + hidden;

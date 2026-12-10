@@ -557,72 +557,68 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     file->declarations = lex;
 }
 
-static int builtin_source_file(VProgram *program, const char *name) {
-    discover_vlib(program);
-    if (!program->vlib[0]) return -1;
-    char directory[PATH_MAX], path[PATH_MAX];
-    join_path(directory, program->vlib, "builtin");
-    join_path(path, directory, name);
-    for (uint16_t i = 0; i < program->file_count; i++) {
-        const VFile *file = &program->files[i];
-        if (file->module == V_BUILTIN_NAMESPACE && !strcmp(file->path, path)) return i;
-    }
-    if (!regular_file(path)) return -1;
-    if (program->file_count == V_MAX_FILES) cf_die(0, "V: too many source files");
-    char *source = cf_load_source_owned(path);
-    if (!source) cf_die(0, "V: cannot read builtin source '%s'", path);
-    uint16_t id = program->file_count++;
-    VFile *file = &program->files[id];
-    *file = (VFile){.path = duplicate(path), .owned_source = source, .module = V_BUILTIN_NAMESPACE};
-    const char *saved = g_cf.diagnostic_file;
-    g_cf.diagnostic_file = file->path;
-    file->declarations = (VLexer){.next = source, .token.line = 1};
-    v_advance(&file->declarations);
-    g_cf.diagnostic_file = saved;
-    return id;
-}
-
-static bool take_name(VLexer *lex, CfStr name) {
-    return cf_str_eq(lex->token.text, name) && take(lex, V_NAME);
-}
-
-static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver, CfStr result) {
+static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver) {
     if (!take(&lex, V_FN)) return false;
-    if (!receiver.len) return take_name(&lex, name) && lex.token.kind == '(';
-    return take(&lex, '(') && take(&lex, V_NAME) && take_name(&lex, receiver) && take(&lex, ')') &&
-           take_name(&lex, name) && take(&lex, '(') && take(&lex, ')') && take_name(&lex, result) &&
-           lex.token.kind == '{';
+    if (receiver.len) {
+        if (!take(&lex, '(') || !take(&lex, V_NAME) || !cf_str_eq(lex.token.text, receiver) ||
+            !take(&lex, V_NAME) || !take(&lex, ')')) return false;
+    }
+    return lex.token.kind == V_NAME && cf_str_eq(lex.token.text, name) &&
+           take(&lex, V_NAME) && lex.token.kind == '(';
 }
 
-int v_find_builtin_function(VProgram *program, const char *filename, CfStr name,
-                            CfStr receiver, CfStr result, VLexer *declaration) {
-    int id = builtin_source_file(program, filename);
-    if (id < 0) return -1;
-    const VFile *file = &program->files[id];
+static void skip_builtin_group(VLexer *lex, int open, int close) {
+    unsigned depth = 0;
+    do {
+        if (lex->token.kind == open) depth++;
+        if (lex->token.kind == close) depth--;
+        v_advance(lex);
+    } while (depth && lex->token.kind);
+}
+
+static int find_builtin_in_file(VProgram *program, const char *path, const char *symbol, CfStr name,
+                                CfStr receiver, bool local, VLexer *declaration) {
+    uint16_t id = 0;
+    for (; id < program->file_count; id++) {
+        const VFile *file = &program->files[id];
+        if (file->module == V_BUILTIN_NAMESPACE && !strcmp(file->path, path)) break;
+    }
+    bool loaded = id < program->file_count;
+    char *source = loaded ? program->files[id].owned_source : cf_load_source_owned(path);
+    if (!source) return -1;
+    if (!strstr(source, symbol)) {
+        if (!loaded) free(source);
+        return -1;
+    }
+
     const char *saved = g_cf.diagnostic_file;
-    g_cf.diagnostic_file = file->path;
-    VLexer lex = file->declarations;
+    g_cf.diagnostic_file = path;
+    VLexer lex = {.next = source, .token.line = 1};
+    v_advance(&lex);
     int found = -1;
-    /* Other builtin declarations can depend on the reference backend's layouts. */
     while (lex.token.kind) {
         if (lex.token.kind == '{') {
-            unsigned depth = 0;
-            do {
-                if (lex.token.kind == '{') depth++;
-                if (lex.token.kind == '}') depth--;
-                v_advance(&lex);
-            } while (depth && lex.token.kind);
+            skip_builtin_group(&lex, '{', '}');
             continue;
         }
-        bool public = lex.token.kind == V_PUB;
-        v_advance(&lex);
-        if (public && matching_builtin_function(lex, name, receiver, result)) {
-            *declaration = lex;
+        VLexer start = lex;
+        while (take(&lex, '@') && lex.token.kind == '[') skip_builtin_group(&lex, '[', ']');
+        bool public = take(&lex, V_PUB);
+        if ((public || local) && matching_builtin_function(lex, name, receiver)) {
+            if (!loaded) {
+                if (id == V_MAX_FILES) cf_die(0, "V: too many source files");
+                program->file_count++;
+                program->files[id] = (VFile){.path = duplicate(path), .owned_source = source,
+                                              .module = V_BUILTIN_NAMESPACE};
+            }
+            *declaration = start;
             found = id;
             break;
         }
+        if (lex.token.kind && lex.token.text.ptr == start.token.text.ptr) v_advance(&lex);
     }
     g_cf.diagnostic_file = saved;
+    if (!loaded && found < 0) free(source);
     return found;
 }
 
@@ -653,11 +649,13 @@ static bool overridden_default(const char *path, char **paths, size_t count) {
     return false;
 }
 
-static void load_directory(VProgram *program, uint16_t id) {
-    const char *path = program->modules[id].directory;
-    DIR *dir = opendir(path);
-    if (!dir) cf_die(0, "V: cannot open module directory '%s': %s", path, strerror(errno));
-    CF_VEC(char *) files = {0};
+typedef struct {
+    char **data;
+    size_t count, capacity;
+} VSourceFiles;
+
+static VSourceFiles list_sources(const char *path, DIR *dir) {
+    VSourceFiles files = {0};
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         if (!module_file(entry->d_name)) continue;
@@ -670,14 +668,49 @@ static void load_directory(VProgram *program, uint16_t id) {
         files.data[files.count++] = duplicate(full);
     }
     closedir(dir);
+    if (files.count) qsort(files.data, files.count, sizeof(*files.data), compare_paths);
+    return files;
+}
+
+static void free_source_list(VSourceFiles files) {
+    for (size_t i = 0; i < files.count; i++) free(files.data[i]);
+    free(files.data);
+}
+
+int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
+                            VLexer *declaration) {
+    char symbol[CF_IDENT_SIZE];
+    if (name.len >= sizeof(symbol)) return -1;
+    cf_str_terminate(symbol, name);
+    discover_vlib(program);
+    if (!program->vlib[0]) return -1;
+    char directory[PATH_MAX];
+    join_path(directory, program->vlib, "builtin");
+    DIR *dir = opendir(directory);
+    if (!dir) return -1;
+
+    VSourceFiles files = list_sources(directory, dir);
+    int found = -1;
+    /* More specialized source files override their common counterparts. */
+    for (size_t i = files.count; i && found < 0; i--) {
+        if (!overridden_default(files.data[i - 1], files.data, files.count))
+            found = find_builtin_in_file(program, files.data[i - 1], symbol, name, receiver, local, declaration);
+    }
+    free_source_list(files);
+    return found;
+}
+
+static void load_directory(VProgram *program, uint16_t id) {
+    const char *path = program->modules[id].directory;
+    DIR *dir = opendir(path);
+    if (!dir) cf_die(0, "V: cannot open module directory '%s': %s", path, strerror(errno));
+    VSourceFiles files = list_sources(path, dir);
     if (!files.count) cf_die(0, "V: no source files in module directory '%s'", path);
-    qsort(files.data, files.count, sizeof(*files.data), compare_paths);
     for (size_t i = 0; i < files.count; i++) {
         if (!overridden_default(files.data[i], files.data, files.count))
             load_file(program, id, files.data[i], NULL);
     }
-    for (size_t i = 0; i < files.count; i++) free(files.data[i]);
-    free(files.data);
+    free_source_list(files);
 }
 
 void v_load_program(VProgram *program, const char *path, const char *source) {

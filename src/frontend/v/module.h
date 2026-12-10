@@ -56,8 +56,8 @@ bool v_source_override(const char *common, const char *specialized);
 uint32_t v_manifest_literal(VProgram *program, uint16_t file, int line);
 bool v_has_define(CfStr name);
 const char *v_library_root(VProgram *program);
-int v_find_builtin_function(VProgram *program, const char *filename, CfStr name,
-                            CfStr receiver, CfStr result, VLexer *declaration);
+int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
+                            VLexer *declaration);
 const char *v_host_platform(void);
 const char *v_target_platform(void);
 int v_platform_match(CfStr name);

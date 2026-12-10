@@ -676,6 +676,10 @@ def test_vroot():
                 "pub fn int_min(a int, b int) int { return a - b }\n"
                 "pub fn int_max(a int, b int) int { return a + b }\n"
             ),
+            "vcheckout/vlib/builtin/extra.v": (
+                "module builtin\nfn twice(value int) int { return value * 2 }\n"
+                "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
+            ),
         }
         for name, source in files.items():
             path = scratch / name
@@ -744,6 +748,7 @@ fn main() {
     minimum := int_min
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42
+    assert total.test_scale(5) == 89
 }
 """)
         for compile_env in (env, {**env, "CF_NO_OPT": "1"}):
@@ -1011,6 +1016,16 @@ pub fn (value string) to_upper_ascii() string {
         return tos(out, value.len)
     }
 }
+pub fn (value string) repeat(count int) string {
+    mut result := ''
+    for _ in 0 .. count {
+        result += value
+    }
+    return result
+}
+pub fn (value string) first_bytes() []u8 {
+    return [value[0], value[1]]
+}
 pub fn unrelated_function() { unsupported_statement() }
 """
         )
@@ -1029,12 +1044,21 @@ fn main() {
     assert lower.len == 3 && lower[2] == 98
     assert upper.len == 3 && upper[0] == 97 && upper[1] == 0 && upper[2] == 90
     assert unsafe { upper.str[3] } == 0
+    repeated := text.repeat(2)
+    assert repeated.len == 6 && repeated[1] == 0 && repeated[4] == 0 && repeated[5] == 98
+    assert unsafe { repeated.str[6] } == 0
+    assert text.repeat(0).len == 0
+    bytes := text.first_bytes()
+    assert bytes.len == 2 && bytes[0] == 97 && bytes[1] == 0
 }
 """)
         for case_env in (env, {**env, "CF_NO_OPT": "1"}):
             run(CFABRIC, cases, env=case_env)
         run(CFABRIC, "-o", exe, cases, env=env)
         run(exe)
+        failed = run(CFABRIC, "--lang=v", "-e", "fn main() { _ = 'ab'.repeat(1073741824) }",
+                     env=env, check=False)
+        assert failed.returncode and "V string is too long" in failed.stderr, failed
     failed = run(CFABRIC, "--lang=v", "-e", "fn main() { text := 'a'\nprintln(text[..2]) }", check=False)
     assert failed.returncode and "slice out of range" in failed.stderr, failed
     cases = (

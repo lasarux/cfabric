@@ -169,8 +169,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
         if (method_module(function.receiver) != module &&
-            !(module == V_BUILTIN_NAMESPACE && function.receiver == VT_BYTE) &&
-            !vlib_string_receiver(function.receiver, module))
+            !(module == V_BUILTIN_NAMESPACE && vlib_scalar_receiver(function.receiver)))
             cf_die(line(p), "V: method receiver must be a local type");
         if (mutable) {
             check_mutable_parameter(function.receiver, line(p));
@@ -214,7 +213,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     expect(p, ')', "')' in function signature");
     VType result = parse_return_type(p);
     bool sized_receiver = vlib_string_receiver(function.receiver, module);
-    uint8_t num_params = native_parameter_count(result, count + sized_receiver, name.line);
+    bool sized_result = sized_receiver && underlying(result) == VT_STRING;
+    uint8_t num_params = native_parameter_count(result, count + sized_receiver + sized_result, name.line);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
@@ -248,8 +248,10 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
     for (uint8_t i = 0; i < count; i++)
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(function.params[i]);
-    if (owns) g_cf.param_types[core->param_offset + hidden + count] = abi_type(VT_POINTER);
-    if (sized_receiver) g_cf.param_types[core->param_offset + num_params - 1] = abi_type(VT_INT);
+    uint32_t extra = core->param_offset + hidden + count;
+    if (sized_receiver) g_cf.param_types[extra++] = abi_type(VT_INT);
+    if (sized_result) g_cf.param_types[extra++] = abi_type(VT_POINTER);
+    if (owns) g_cf.param_types[extra] = abi_type(VT_POINTER);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
@@ -266,15 +268,12 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
 }
 
 static int register_vlib_function(VParser *p, VType receiver, VToken name) {
-    if (!receiver && !cf_str_eq(name.text, CF_STR_LIT("int_min")) && !cf_str_eq(name.text, CF_STR_LIT("int_max")))
-        return -1;
     int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, receiver);
-    if (function >= 0) return function;
+    bool local = current_module(p) == V_BUILTIN_NAMESPACE;
+    if (function >= 0) return local || functions[function].public ? function : -1;
     VLexer declaration;
-    int id;
-    if (receiver == VT_STRING) id = vlib_find_string_method(p->program, name.text, &declaration);
-    else if (receiver == VT_BYTE) id = vlib_find_byte_predicate(p->program, name.text, &declaration);
-    else id = v_find_builtin_function(p->program, "int.v", name.text, (CfStr){0}, (CfStr){0}, &declaration);
+    CfStr receiver_name = receiver ? cf_str_cstr(receiver == VT_USIZE ? "u64" : type_name(receiver)) : (CfStr){0};
+    int id = v_find_builtin_function(p->program, name.text, receiver_name, local, &declaration);
     if (id < 0) return -1;
     VLexer saved = p->lex;
     uint16_t saved_file = p->file, saved_bindings = p->bindings;
@@ -283,7 +282,9 @@ static int register_vlib_function(VParser *p, VType receiver, VToken name) {
     p->lex = declaration;
     p->file = (uint16_t)id;
     p->bindings = 0;
-    function = register_function(p, true, (VAttributes){.inline_hint = true}, 0);
+    VAttributes attrs = declaration_attributes(p);
+    bool public = take(p, V_PUB);
+    function = register_function(p, public, attrs, 0);
     p->lex = saved;
     p->file = saved_file;
     p->bindings = saved_bindings;
