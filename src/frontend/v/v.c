@@ -4615,6 +4615,57 @@ static VValue prefix(VParser *p) {
     return postfix(p, operand(p), start, false);
 }
 
+static VValue array_equality(VParser *p, VValue lhs, VValue rhs, int at) {
+    require_type(at, lhs.type, rhs);
+    enter(p);
+    VType element = array_of(lhs.type).element;
+    VValue length = array_length(p, lhs), other_length = array_length(p, rhs);
+    uint16_t result = typed_slot(p, VT_BOOL);
+    uint32_t done = label(p);
+    VValue no = constant(p, VT_BOOL, 0), yes = constant(p, VT_BOOL, 1);
+    write_slot(p, result, no);
+    branch(p, OP_BRNZ, compare(p, CC_NE, length, other_length).wire, done);
+    write_slot(p, result, yes);
+    branch(p, OP_BRZ, length.wire, done);
+    if (integer_width(underlying(element)) || underlying(element) == VT_BOOL) {
+        /* Integer elements have one stored representation for each value. */
+        VValue stride = constant(p, VT_USIZE, element_stride(element));
+        VValue args[] = {
+            {.type = VT_POINTER, .wire = array_data(p, lhs)},
+            {.type = VT_POINTER, .wire = array_data(p, rhs)},
+            {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)},
+        };
+        VValue order = native_call(p, "memcmp", VT_INT, args, 3, 3);
+        write_slot(p, result, compare(p, CC_EQ, order, constant(p, VT_INT, 0)));
+    } else {
+        uint16_t cursor = typed_slot(p, VT_INT);
+        uint32_t compare_next = label(p), different = label(p);
+        write_slot(p, cursor, constant(p, VT_INT, 0));
+        mark(p, compare_next);
+        VValue index = read_slot(p, VT_INT, cursor);
+        branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, done);
+        VValue a = load_element(p, lhs, index), b = load_element(p, rhs, index), equal;
+        if (array_type(element)) {
+            equal = array_equality(p, a, b, at);
+        } else {
+            VToken op = {CF_STR_LIT("=="), V_EQ, at};
+            int method = find_comparison_method(p, a, op);
+            if (method >= 0) equal = invoke_comparison_method(p, method, op, a, b);
+            else if (record_type(element))
+                cf_die(at, "V: comparing arrays of %s requires an equality method", type_name(element));
+            else equal = compare(p, CC_EQ, a, b);
+        }
+        branch(p, OP_BRZ, equal.wire, different);
+        write_slot(p, cursor, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+        jump(p, compare_next);
+        mark(p, different);
+        write_slot(p, result, no);
+    }
+    mark(p, done);
+    p->depth--;
+    return read_slot(p, VT_BOOL, result);
+}
+
 static VValue expression(VParser *p, int min_prec) {
     enter(p);
     VValue lhs = prefix(p);
@@ -4659,6 +4710,9 @@ static VValue expression(VParser *p, int min_prec) {
             comparison_method = find_comparison_method(p, lhs, tok);
         if (comparison_method >= 0) {
             lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
+        } else if (array_type(lhs.type) && (tok.kind == V_EQ || tok.kind == V_NE)) {
+            lhs = array_equality(p, lhs, rhs, tok.line);
+            if (tok.kind == V_NE) lhs.wire = op(p, OP_LNOT, lhs.wire, WIRE_NONE);
         } else if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
             if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
             if (!array_type(rhs.type) || array_type(array_of(rhs.type).element) ||

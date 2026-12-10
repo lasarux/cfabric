@@ -258,6 +258,8 @@ reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
 Clamped array and string slices use `#[start..end]`. Negative bounds count
 from the end, and reversed ranges produce an empty slice.
+Array equality compares the lengths and elements, including string values
+and nested arrays.
 `string.split` preserves empty fields and splits into UTF-8 runes when the
 delimiter is empty. The parts share a single backing buffer when copying
 is needed. `[]string.join` allocates a single result buffer and reuses the

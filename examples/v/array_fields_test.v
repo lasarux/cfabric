@@ -139,3 +139,23 @@ fn test_clamped_array_slices() {
     assert []int{}#[-1..].len == 0
     assert [4, 5, 6]!#[-2..][0] == 5
 }
+
+fn quotient(numerator f64, denominator f64) f64 {
+    return numerator / denominator
+}
+
+fn test_array_equality() {
+    runes := 'aéβ'.runes()
+    assert runes#[-2..] == 'éβ'.runes()
+    assert runes#[2..20] != 'βx'.runes()
+    assert []int{} == []int{} && []int{} != [0]
+    assert [4, 5, 6]! == [4, 5, 6]! && [4, 5, 6]! != [4, 5, 7]!
+    assert ['a' + 'b', 'é'] == ['ab', 'é']
+    assert [[1], [2, 3]] != [[1], [2, 4]]
+    assert [[1], [2, 3]] == [[1], [2, 3]]
+
+    negative_zero := quotient(0.0, -1.0)
+    assert [negative_zero] == [0.0]
+    nan := quotient(0.0, 0.0)
+    assert [nan] != [nan]
+}
