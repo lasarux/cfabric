@@ -67,7 +67,7 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t wire, string_binding;
-    bool writable, terminates;
+    bool writable, terminates, shared_owner;
 } VValue;
 
 typedef struct {
@@ -1449,8 +1449,14 @@ static bool runtime_constant(const VConstant *value) {
 static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->process_arguments) return program_arguments(p);
-    if (runtime_constant(value))
-        return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+    if (runtime_constant(value)) {
+        VValue result = call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+        if (borrows_array(result.type)) {
+            p->array_scope_used = true;
+            result = transfer_array_value(p, result, p->array_scope);
+        }
+        return result;
+    }
     if (array_type(value->type) || map_type(value->type))
         return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
                                                   .count = value->array_count, .repeated = value->array_repeated});
@@ -1691,18 +1697,20 @@ static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
 static const VField allocation_link = {.type = VT_POINTER};
 
-static VValue application_allocations(VParser *p) {
-    return (VValue){.type = VT_POINTER, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
-                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, p->allocations_offset)};
+static VValue application_allocations(VParser *p, int at) {
+    if (p->allocations_offset == UINT32_MAX)
+        p->allocations_offset = reserve_global_storage(VT_POINTER, 8, at);
+    return (VValue){.type = VT_POINTER, .shared_owner = true,
+        .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p->allocations_offset)};
 }
 
-static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure, bool shared) {
+static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
     VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
     VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
     VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
     guard_or_panic(p, present.wire, failure);
-    if (shared) {
-        /* Channels and strings can be allocated by callbacks on different threads. */
+    if (head.shared_owner) {
+        /* Application storage can be allocated by callbacks on different threads. */
         VValue expected = stack_value(p, VT_POINTER, reserve_stack(p, 8, 8));
         VValue previous = {.type = VT_POINTER, .wire = emit(p, OP_ATOMIC_LD, 0, MEM_I64,
                            head.wire, WIRE_NONE, WIRE_NONE, ATOMIC_RELAXED)};
@@ -1723,9 +1731,7 @@ static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const ch
 /* Buffers that can escape their creating function live until application exit. */
 static VValue allocate_application(VParser *p, VValue capacity, const char *what, int at) {
     if (g_cf.main_core_id < 0) cf_die(at, "V: runtime %s require a V application or test entry point", what);
-    if (p->allocations_offset == UINT32_MAX)
-        p->allocations_offset = reserve_global_storage(VT_POINTER, 8, at);
-    return allocate_linked(p, application_allocations(p), capacity, "cannot allocate V application storage", true);
+    return allocate_linked(p, application_allocations(p, at), capacity, "cannot allocate V application storage");
 }
 
 static VValue allocate_string(VParser *p, VValue capacity, int at) {
@@ -1883,7 +1889,7 @@ static VValue allocate_array(VParser *p, VType type, VValue length, VValue capac
     uint16_t stride = constant(p, VT_USIZE, element_stride(array_of(type).element)).wire;
     VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, capacity.wire, stride)};
     VValue size = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_ARRAY_HEADER));
-    VValue array = allocate_linked(p, owner, size, "cannot allocate V array", false);
+    VValue array = allocate_linked(p, owner, size, "cannot allocate V array");
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
     array.type = type;
     init_array_capacity(p, array, data.wire, length, capacity);
@@ -8277,8 +8283,8 @@ static void prepare_constant_getters(VParser *p) {
         if (g_cf.main_core_id < 0 && !p->tests)
             cf_die(at, "V: runtime constants need a V application or test entry point");
         VType type = infer_constant_type(p, value);
-        if (type == VT_VOID || borrows_array(type) || result_type(type))
-            cf_die(at, "V: constant initializer must yield a scalar or a scalar-only struct");
+        if (type == VT_VOID || result_type(type))
+            cf_die(at, "V: constant initializer must yield a value");
         uint32_t size = record_type(type) ? record_of(type)->size : cf_type_size(abi_type(type));
         value->value_offset = reserve_global_storage(type, size, at);
         value->state_offset = reserve_global_storage(VT_BYTE, 1, at);
@@ -8326,6 +8332,8 @@ static void lower_constant_getter(VParser *p, const VConstant *value) {
     VValue result = value->expression.token.kind ? typed_expression(p, 1, value->type)
         : invoke(p, OP_CORE_CALL, value->initializer_id, value->type, NULL, 0);
     result = coerce(p, value->type, result, line(p), false);
+    if (borrows_array(result.type))
+        result = transfer_array_value(p, result, application_allocations(p, line(p)));
     uint8_t memory = field_memory(value->type), attrs = flags(value->type);
     bool record = record_type(value->type);
     if (record) copy_record(p, (VValue){.type = value->type, .wire = address}, result);
@@ -8588,7 +8596,7 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
-    if (allocations) release_allocations(p, application_allocations(p));
+    if (allocations) release_allocations(p, application_allocations(p, 0));
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;

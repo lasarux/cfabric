@@ -263,8 +263,10 @@ fixed arrays of those types. CFabric currently lowers `int` to 32 bits.
 Explicit floating-point to integer casts truncate toward zero. At compile
 time, CFabric diagnoses values that exceed the destination integer range.
 In applications and tests, constant initializers can call V and C functions, use a
-result fallback, construct scalar-only structs, and read their fields.
-Runtime constant initializers run once before module initialization.
+result fallback, construct structs, and read their fields. Runtime constant
+initializers run once before module initialization. Collections and structs
+containing collections are copied into application-owned storage. Reading
+such a constant produces an owned copy in the current function scope.
 
 ## C ABI and lifetimes
 
