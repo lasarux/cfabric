@@ -448,6 +448,7 @@ const dependency = prepare()
 const chunk = (128 * (1024 + 1)) - (1 << 7)
 const words = [['desktop', 'help'], []string{}, ['version']]
 const magic = u32(0xf000)
+const missing = $if freestanding || syscalls { 2 } $else $if windows { 2 } $else { int(C.ENOENT) }
 
 fn prepare() int {
     print('prepare ')
@@ -467,6 +468,7 @@ fn main() {
     assert saved == 42 && dependency == 40 && chunk == 131072
     assert words[0][1] == 'help' && words[1].len == 0 && words[2][0] == 'version'
     assert int(magic) == 61440
+    assert missing == 2 && C.O_RDONLY == 0
     println(saved)
 }
 """

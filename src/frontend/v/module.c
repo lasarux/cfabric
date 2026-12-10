@@ -44,11 +44,13 @@ bool v_is_source_directory(const char *path) {
     return found;
 }
 
-const char *v_target_platform(void) {
-    if (g_cf.target_platform) return g_cf.target_platform;
-    if (cf_target_windows()) return "windows";
+const char *v_host_platform(void) {
 #if defined(__ANDROID__)
     return "android";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(_WIN32)
+    return "windows";
 #elif defined(__FreeBSD__)
     return "freebsd";
 #elif defined(__OpenBSD__)
@@ -56,8 +58,15 @@ const char *v_target_platform(void) {
 #elif defined(__NetBSD__)
     return "netbsd";
 #else
-    return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
+    return "linux";
 #endif
+}
+
+const char *v_target_platform(void) {
+    if (g_cf.target_platform) return g_cf.target_platform;
+    if (cf_target_windows()) return "windows";
+    if (g_cf.target_os == HOST_OS) return v_host_platform();
+    return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
 }
 
 static CfStr source_stem(const char *name) {

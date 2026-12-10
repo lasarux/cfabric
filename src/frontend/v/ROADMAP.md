@@ -145,8 +145,8 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-platform-selected error constants in `vlib/os/const_error.c.v`. The app entry
-point also needs mutable calls.
+constant references in `vlib/os/const_nix.c.v`. The app entry point also
+needs mutable calls.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

@@ -5,10 +5,18 @@
 #include "module.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <termios.h>
 #include <time.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* Strings are immutable, NUL-terminated literals. Arrays are borrowed
  * descriptors over immutable elements stored in the creating frame. */
@@ -607,6 +615,36 @@ static VValue scalar_value(VParser *p, VType type, VScalar initial) {
     }
     if (floating(type)) return float_constant(p, type, initial.real);
     return constant(p, type, initial.integer);
+}
+
+static VStaticValue c_integer_constant(VToken name) {
+#define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
+    static const struct { CfStr name; int64_t value; } entries[] = {
+        V_C_INT(EACCES), V_C_INT(EAGAIN), V_C_INT(EBADF), V_C_INT(EEXIST), V_C_INT(EINTR),
+        V_C_INT(EINVAL), V_C_INT(EIO), V_C_INT(ENOENT), V_C_INT(ENOMEM), V_C_INT(ENOSYS),
+        V_C_INT(ENOTDIR), V_C_INT(EPERM), V_C_INT(EPIPE), V_C_INT(EWOULDBLOCK),
+        V_C_INT(STDIN_FILENO), V_C_INT(STDOUT_FILENO), V_C_INT(STDERR_FILENO),
+        V_C_INT(SIGHUP), V_C_INT(SIGINT), V_C_INT(SIGPIPE), V_C_INT(SIGSTOP), V_C_INT(SIGTERM),
+        V_C_INT(SIGTSTP), V_C_INT(SIGWINCH), V_C_INT(WNOHANG),
+        V_C_INT(F_GETFL), V_C_INT(F_SETFL), V_C_INT(O_NONBLOCK),
+        V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
+        V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
+        V_C_INT(POLLIN), V_C_INT(POLLOUT), V_C_INT(POLLERR), V_C_INT(POLLHUP),
+        V_C_INT(BRKINT), V_C_INT(ICANON), V_C_INT(ICRNL), V_C_INT(INPCK), V_C_INT(ISTRIP),
+        V_C_INT(IXON), V_C_INT(ECHO), V_C_INT(IEXTEN), V_C_INT(ISIG), V_C_INT(CS8),
+        V_C_INT(VMIN), V_C_INT(VTIME), V_C_INT(TCSAFLUSH), V_C_INT(TCSANOW),
+        V_C_INT(TCIFLUSH), V_C_INT(TCOFLUSH), V_C_INT(TIOCGWINSZ), V_C_INT(TIOCSWINSZ), V_C_INT(TIOCSCTTY),
+    };
+#undef V_C_INT
+    if (g_cf.target_arch == HOST_ARCH && !strcmp(v_target_platform(), v_host_platform())) {
+        for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); i++) {
+            if (!cf_str_eq(name.text, entries[i].name)) continue;
+            int64_t value = entries[i].value;
+            VType type = value < INT32_MIN || value > INT32_MAX ? VT_USIZE : VT_INT;
+            return (VStaticValue){.type = type, .value.integer = value};
+        }
+    }
+    cf_die(name.line, "V: unknown C integer constant '%.*s' for this target", CF_STR_FMT(name.text));
 }
 
 static const VConstant *find_constant(uint16_t module, CfStr name) {
@@ -1391,9 +1429,10 @@ static VValue operand(VParser *p) {
             return constant(p, VT_NIL, 0);
         }
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
-            VToken symbol = expect(p, V_NAME, "a C function name");
-            expect(p, '(', "'(' after C function name");
-            return foreign_call(p, symbol);
+            VToken symbol = expect(p, V_NAME, "a C symbol name");
+            if (take(p, '(')) return foreign_call(p, symbol);
+            VStaticValue value = c_integer_constant(symbol);
+            return scalar_value(p, value.type, value.value);
         }
         int index = find_local(p, tok.text);
         if (take(p, '(')) {
@@ -1955,6 +1994,12 @@ static bool comptime_flag(VParser *p, VToken name) {
     const char *platform = v_target_platform();
     CfStr flag = name.text;
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
+    if (cf_str_eq(flag, CF_STR_LIT("native"))) return true;
+    if (cf_str_eq(flag, CF_STR_LIT("cross")))
+        return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
+    if (cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
+        cf_str_eq(flag, CF_STR_LIT("tinyc")) || cf_str_eq(flag, CF_STR_LIT("msvc")) ||
+        cf_str_eq(flag, CF_STR_LIT("i386"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("x64")) || cf_str_eq(flag, CF_STR_LIT("little_endian"))) return true;
     if (cf_str_eq(flag, CF_STR_LIT("x32")) || cf_str_eq(flag, CF_STR_LIT("big_endian"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("amd64"))) return g_cf.target_arch == ARCH_X64;
@@ -2509,6 +2554,28 @@ static VType constant_cast_type(VToken token) {
 
 static VStaticValue parse_static_value(VParser *p, CfStr name);
 
+static VStaticValue parse_static_condition(VParser *p, CfStr name) {
+    VStaticValue value = {0};
+    bool otherwise = false;
+    enter(p);
+    do {
+        bool enabled = otherwise || comptime_condition(p, 1);
+        if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time constant branch");
+        if (enabled && !value.type) {
+            v_advance(&p->lex);
+            value = parse_static_value(p, name);
+            expect(p, '}', "'}' after compile-time constant");
+        } else {
+            skip_block(&p->lex);
+        }
+        if (otherwise || !take(p, V_CT_ELSE)) break;
+        otherwise = !take(p, V_CT_IF);
+    } while (true);
+    p->depth--;
+    if (!value.type) cf_die(line(p), "V: no selected branch for constant '%.*s'", CF_STR_FMT(name));
+    return value;
+}
+
 static VStaticValue parse_static_array(VParser *p, CfStr name) {
     int at = line(p);
     if (peek(p) == ']') {
@@ -2565,6 +2632,7 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
 }
 
 static VStaticValue parse_static_value(VParser *p, CfStr name) {
+    if (take(p, V_CT_IF)) return parse_static_condition(p, name);
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
@@ -2593,6 +2661,11 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
         entry.value.integer = literal_token.kind == V_TRUE;
     } else if (!negative && !positive && kind(p) == '[') {
         return parse_static_array(p, name);
+    } else if (!negative && !positive && kind(p) == V_NAME &&
+               cf_str_eq(literal_token.text, CF_STR_LIT("C")) && peek(p) == '.') {
+        v_advance(&p->lex);
+        expect(p, '.', "'.' before C symbol");
+        return c_integer_constant(expect(p, V_NAME, "a C integer constant"));
     } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
         VType type = constant_cast_type(literal_token);
         if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
