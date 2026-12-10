@@ -504,6 +504,18 @@ static VToken expect(VParser *p, int k, const char *what) {
     return found;
 }
 
+static bool word_token(VToken name) {
+    return name.kind == V_NAME || (name.kind >= V_MODULE && name.kind <= V_AS &&
+           name.text.len && isalpha((unsigned char)name.text.ptr[0]));
+}
+
+static VToken expect_member_name(VParser *p, const char *what) {
+    VToken name = token(p);
+    if (!word_token(name)) return expect(p, V_NAME, what);
+    v_advance(&p->lex);
+    return name;
+}
+
 static int peek(const VParser *p) {
     VLexer next = p->lex;
     v_advance(&next);
@@ -2970,7 +2982,7 @@ static int find_static_method(VParser *p, uint16_t module, VToken owner, VToken 
 }
 
 static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
-    VToken name = expect(p, V_NAME, "a type member name");
+    VToken name = expect_member_name(p, "a type member name");
     bool generic = type_application_followed_by(p->lex, '(');
     bool call = generic || kind(p) == '(';
     VType type = find_alias(module, owner.text);
@@ -3707,7 +3719,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             continue;
         }
         v_advance(&p->lex);
-        VToken member = expect(p, V_NAME, "a member name");
+        VToken member = expect_member_name(p, "a member name");
         if (channel_type(value.type)) {
             value = channel_member(p, value, member);
             continue;
@@ -6057,7 +6069,7 @@ static bool c_constant_reference(VLexer lex) {
 static bool dotted_call(VLexer lex) {
     if (lex.token.kind != '.') return false;
     v_advance(&lex);
-    if (lex.token.kind != V_NAME) return false;
+    if (!word_token(lex.token)) return false;
     v_advance(&lex);
     return lex.token.kind == '(';
 }
@@ -6077,11 +6089,11 @@ static void register_constant(VParser *p, bool public, bool markused) {
         !constant_cast_type(token(p))) {
         VToken target = expect(p, V_NAME, "a constant initializer");
         VToken member = {0};
-        if (take(p, '.')) member = expect(p, V_NAME, "a constant initializer member");
+        if (take(p, '.')) member = expect_member_name(p, "a constant initializer member");
         bool imported = member.kind && v_find_import(&p->program->files[p->file], target.text, false) >= 0;
         if (imported && dotted_call(p->lex)) {
             v_advance(&p->lex);
-            member = expect(p, V_NAME, "a static method name");
+            member = expect_member_name(p, "a static method name");
         }
         if (take(p, '(')) {
             bool parameterless = kind(p) == ')';
@@ -6585,7 +6597,7 @@ static void layout_interface(VParser *p, VRecord *record) {
             continue;
         }
         VLexer start = p->lex;
-        VToken name = expect(p, V_NAME, "an interface method or embedded type name");
+        VToken name = expect_member_name(p, "an interface method or embedded type name");
         if (kind(p) == '(') {
             VCallback sig = parse_callback_signature(p, NULL);
             if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
@@ -6949,7 +6961,7 @@ static CfStr static_method_owner(VParser *p, bool has_receiver, VToken *name) {
     VToken owner = *name;
     if (!declared_type(current_module(p), owner.text))
         cf_die(owner.line, "V: unknown local type '%.*s' for static method", CF_STR_FMT(owner.text));
-    *name = expect(p, V_NAME, "a static method name");
+    *name = expect_member_name(p, "a static method name");
     return owner.text;
 }
 
@@ -6987,6 +6999,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VToken name = token(p);
     bool operator = function.receiver && operator_method_name(name.kind);
     if (operator) v_advance(&p->lex);
+    else if (function.receiver) name = expect_member_name(p, "a method name");
     else name = expect(p, V_NAME, "a function or method name");
     function.owner = static_method_owner(p, function.receiver != VT_VOID, &name);
     int replaced = generic ? -1 : find_qualified_function(p, module, name.text, function.receiver, function.owner);
@@ -7109,6 +7122,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     if (take(p, '(')) read_generic_receiver(p, &generic);
     VToken name = token(p);
     if (generic.receiver.len && operator_method_name(name.kind)) v_advance(&p->lex);
+    else if (generic.receiver.len) name = expect_member_name(p, "a method name");
     else name = expect(p, V_NAME, "a function or method name");
     generic.owner = static_method_owner(p, generic.receiver.len != 0, &name);
     generic.name = name.text;
@@ -7859,7 +7873,7 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         owner = name;
         owner_module = qualified ? module : type_member_module(p, owner.text);
         v_advance(&p->lex);
-        name = expect(p, V_NAME, "a static method name");
+        name = expect_member_name(p, "a static method name");
     }
 
     VType type;
