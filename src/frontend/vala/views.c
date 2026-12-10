@@ -257,8 +257,28 @@ static void check_call_error_edge(ViewCheck *check) {
     check->block = normal;
 }
 
+static void check_thread_call(ViewCheck *check, VToken token) {
+    VParser *p = check->parser;
+    vala_expect(p, '(', "'(' after __checked_thread");
+    (void)vala_checked_worker(p, token.line);
+    vala_expect(p, ',', "',' before the checked thread array");
+    VToken array = vala_peek(p);
+    vala_expect(p, V_ID, "a local owned array for the checked worker");
+    uint16_t owner = local_index(check, array);
+    if (check->locals[owner].kind != VIEW_OWNER || check->locals[owner].rank != 1)
+        cf_die(array.line, "Vala: a checked thread requires a local owned int array");
+    vala_expect(p, ')', "')' after the checked thread array");
+    record_write_access(check, owner, token.line, false);
+}
+
 static uint16_t check_call(ViewCheck *check, VToken token, bool view_result, bool waits) {
     VParser *p = check->parser;
+    if (vala_word(token, CF_STR_LIT("__checked_thread"))) {
+        if (view_result || waits)
+            cf_die(token.line, "Vala: a checked thread returns a scalar after joining");
+        check_thread_call(check, token);
+        return V_NONE;
+    }
     const VFunction *target = vala_function(p, V_NO_RECORD, (CfStr){0}, token.text, false);
     if (!target || target->external || target->entry)
         cf_die(token.line, "Vala: unknown call effects for '%.*s' in --checked-views", CF_STR_FMT(token.text));

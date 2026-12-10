@@ -209,6 +209,16 @@ call. The checker rejects an unowned view used after either suspension,
 including uses in a catch handler. Checked `try` supports one catch clause.
 An async `main` handles its errors locally.
 
+In the GObject profile, `__checked_thread (worker, array)` lends a local
+owned `int[]` exclusively to a named checked `int worker (int[] array)`.
+The call joins before returning the scalar result and restoring access to
+the array. A view used later cannot overlap this handoff. If GLib cannot
+create the thread, the same checked worker runs on the caller's thread.
+Workers use the checked function subset, including its restrictions on
+foreign calls.
+[GLib thread creation](https://docs.gtk.org/glib/ctor.Thread.try_new.html) ·
+[GLib join](https://docs.gtk.org/glib/method.Thread.join.html)
+
 The compiler drops bounds checks it can prove from a stable array shape and
 constant indices. A remaining multidimensional access emits one guard for
 all unproven indices. Flat `foreach` computes the element count once and

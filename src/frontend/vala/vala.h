@@ -417,7 +417,7 @@ typedef struct {
     uint16_t namespace_count;
     uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
-    uint16_t collection_retain, collection_release, thread_pool_worker;
+    uint16_t collection_retain, collection_release, thread_pool_worker, checked_worker;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
     VSignalClosure *closures;
@@ -590,6 +590,9 @@ static inline void *vala_reserve_scratch(void *data, size_t *capacity, size_t co
 void vala_lex(VUnit *unit, const char *source, const char *path);
 void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...);
 void vala_check_views(VParser *p);
+const VFunction *vala_checked_worker(VParser *p, int line);
+VExpr vala_checked_thread(VParser *p, int line);
+void vala_emit_checked_worker(VParser *p);
 void vala_note_assignment(VParser *p, VExpr value, enum VAssignmentKind kind);
 void vala_check_assignments(VParser *p);
 void vala_note_fallthrough(VParser *p);

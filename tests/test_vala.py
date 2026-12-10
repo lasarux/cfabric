@@ -3829,6 +3829,38 @@ def test_checked_async(directory):
             assert result.returncode == 1 and error in result.stderr, result
 
 
+def test_checked_thread(directory):
+    source = """
+        int fill (int[] array) { array[0] = 42; return array[0]; }
+        int main () {
+            int[] array = {1};
+            unowned int[] view = array[:];
+            int before = view[0];
+            int result = __checked_thread (fill, array);
+            if (before == 1 && result == array[0]) return result;
+            return 1;
+        }
+    """
+    path = fixture(directory, "checked_thread.vala", source)
+    held = fixture(directory, "checked_thread_held_view.vala", source.replace("result == array[0]", "result == view[0]"))
+    capture = fixture(directory, "checked_thread_capture.vala", source.replace("(fill, array)", "(fill, view)"))
+    args = (CFABRIC, "--checked-views", "--profile=gobject")
+    for optimized in (True, False):
+        env = dict(os.environ)
+        if optimized:
+            env.pop("CF_NO_OPT", None)
+        else:
+            env["CF_NO_OPT"] = "1"
+        expect(run(*args, path, env=env), code=42)
+        for bad, error in ((held, "conflicts with a live unowned view"),
+                           (capture, "checked thread requires a local owned int array")):
+            result = run(*args, bad, env=env)
+            assert result.returncode == 1 and error in result.stderr, result
+    result = run(*args, "--emit-only", "--netlist", path)
+    expect(result)
+    assert "g_thread_try_new" in result.stderr and "g_thread_join" in result.stderr, result
+
+
 def test_owned_async_arrays(directory, hosted):
     source = fixture(directory, "owned_async_arrays.vala", """
         async int sum (owned int[] numbers) {
@@ -9025,6 +9057,7 @@ def main():
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
         test_checked_async(directory)
+        test_checked_thread(directory)
         test_owned_async_arrays(directory, hosted)
         test_async_borrowed_compact(directory, hosted)
         test_native_async_strv(directory, hosted)

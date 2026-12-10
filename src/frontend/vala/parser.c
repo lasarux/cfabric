@@ -4876,7 +4876,7 @@ static void compile_sources(const char *source, const char *path, const char *co
     unit.native_result_bridge_count = 0;
     unit.native_signal_count = 0;
     unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;
-    unit.thread_pool_worker = V_NONE;
+    unit.thread_pool_worker = unit.checked_worker = V_NONE;
     unit.token_count = 0;
     unit.lex_source = 0;
     unit.source_path = path;
@@ -4980,6 +4980,7 @@ static void compile_sources(const char *source, const char *path, const char *co
     vala_emit_error_domains(&p);
     vala_emit_enum_types(&p);
     vala_emit_async_callback(&p);
+    vala_emit_checked_worker(&p);
     vala_save_object_batch(&p, false);
     if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])
         vala_emit_public_api(&p);

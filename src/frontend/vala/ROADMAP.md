@@ -191,9 +191,9 @@ verification is tracked in the [optional safety verification RFC](../../../docs/
 
 ## Checked threads and coroutines
 
-- [ ] Verify captures and results through a checked joinable GLib worker.
-  Qualify payloads and their cleanup for transfer independently of their
-  reference-count implementation. Keep context-bound state on its owner.
+- [x] Check the exclusive handoff of a local integer array to a named
+  joinable GLib worker, then return its scalar result to the caller.
+- [ ] Qualify retained payloads, shared captures, and context affinity.
   [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
 - [x] Check owned integer arrays and unowned views across GIO idle suspension
   and yielded checked calls. Cover error propagation into a checked catch.

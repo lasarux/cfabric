@@ -2333,6 +2333,8 @@ static VExpr regex_literal(VParser *p) {
 
 static VExpr primary(VParser *p) {
     VToken token = vala_peek(p);
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && vala_take_word(p, CF_STR_LIT("__checked_thread")))
+        return vala_checked_thread(p, token.line);
     if (token.kind == V_REGEX) return regex_literal(p);
     if (token.kind == V_INT || token.kind == V_REAL || token.kind == V_CHAR) {
         p->pos++;
