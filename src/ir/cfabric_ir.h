@@ -1347,6 +1347,7 @@ void     cf_add_include_dir(const char *dir);
 void     cf_reset_ir(void);
 void     cf_reset_core(IPCore *core);
 uint32_t cf_reserve_param_types(uint8_t count);
+uint16_t cf_append_fn_sig(FnSig sig, int line);
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
 void     cf_record_global_initializer(GlobalInit init);
 uint32_t cf_add_const(int64_t value);

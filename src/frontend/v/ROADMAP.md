@@ -84,7 +84,7 @@ Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Options structs use `@[params]` and can receive named fields or defaults.
 Function values can reference named functions or noncapturing function
-literals. Callbacks use the private V calling convention.
+literals.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled
@@ -106,6 +106,11 @@ normal native linker. The accepted C ABI types include `int` or `i32`,
 `bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), and pointers
 such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 Variadic C calls apply the default C argument promotions.
+Named and inline function types can cross the C interface when their
+parameters and results use ABI-compatible scalars, `voidptr`, or `&char`.
+Header wrappers preserve those callback signatures with C function pointer
+types. Callbacks involving V records, arrays, or strings use the private V
+calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
 opaque pointers.
 `#flag` accepts a C source, object, archive, or shared library in hosted
@@ -175,9 +180,9 @@ and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`, the
 eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
 instrumentation and conditional function attributes on the process and race
-helpers. Compilation accepts the function-like `#define` in
-`vlib/os/signal.c.v` and reaches the `SignalHandler` callback parameter in
-the following C declaration.
+helpers. Compilation accepts the signal macro and callback in
+`vlib/os/signal.c.v` and reaches `#flag -lpthread` in
+`vlib/os/signal_darwin.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
@@ -203,7 +208,7 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
    their representations land, and channel `select` with channel support.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
-   callbacks with mixed-language ABI tests.
+   richer callback signatures.
 3. **V strings and data.** Keep V strings NUL-terminated and track byte
    lengths and lifetimes. Add interpolation and writable, growable arrays.
    Keep conversions to C strings and pointers explicit.

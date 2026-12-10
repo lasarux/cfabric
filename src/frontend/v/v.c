@@ -116,6 +116,7 @@ typedef struct {
 
 typedef struct {
     VType result, params[V_MAX_PARAMS];
+    uint16_t c_signature;
     uint8_t count;
 } VCallback;
 
@@ -484,10 +485,17 @@ static void require_type(int at, VType expected, VValue value) {
 }
 
 static VValue normalize_register(VParser *p, VValue value);
+static bool c_abi_type(VType type);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
-    if (callback_type(type) && underlying(type) == underlying(value.type)) {
+    if (callback_type(type) &&
+        (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
+         (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
+        value.type = type;
+        return value;
+    }
+    if (type == VT_POINTER && explicit && callback_type(value.type) && c_abi_type(value.type)) {
         value.type = type;
         return value;
     }
@@ -564,6 +572,21 @@ static CType abi_type(VType type) {
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
+}
+
+static CType foreign_abi_type(VType type, int at) {
+    CType abi = abi_type(type);
+    if (!callback_type(type)) return abi;
+    VCallback *callback = &callbacks.data[underlying(type) - VT_CALLBACK_BASE];
+    if (!callback->c_signature) {
+        FnSig signature = {.ret_type = abi_type(callback->result), .num_params = callback->count,
+                           .param_offset = cf_reserve_param_types(callback->count)};
+        for (uint8_t i = 0; i < callback->count; i++)
+            g_cf.param_types[signature.param_offset + i] = abi_type(callback->params[i]);
+        callback->c_signature = cf_append_fn_sig(signature, at);
+    }
+    abi.fn_sig = callback->c_signature;
+    return abi;
 }
 
 static VValue normalize_register(VParser *p, VValue value) {
@@ -754,7 +777,8 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
                             (int32_t)cf_type_size(abi_type(args[i].type)));
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
-    uint8_t result_flags = code == OP_EXTERN_CALL && result == VT_BOOL ? 0 : flags(result);
+    uint8_t result_flags = (code == OP_EXTERN_CALL || code == OP_CALL_IND) && underlying(result) == VT_BOOL
+        ? 0 : flags(result);
     uint16_t target = code == OP_CALL_IND ? (uint16_t)id : WIRE_NONE;
     if (code == OP_CALL_IND)
         id = result == VT_VOID ? 0 : result_flags & FLAG_F32 ? 3 : result_flags & FLAG_FLOAT ? 2 : 1;
@@ -778,17 +802,31 @@ static VValue constant_value(VParser *p, const VConstant *value) {
     return scalar_value(p, value->type, value->value);
 }
 
-static bool same_abi_type(CType a, CType b) { return a.base == b.base && a.ptr_depth == b.ptr_depth; }
+static bool same_abi_type(CType a, CType b) {
+    if (a.base != b.base || a.ptr_depth != b.ptr_depth) return false;
+    if (a.fn_sig == b.fn_sig) return true;
+    if (!a.fn_sig || !b.fn_sig) return false;
+    FnSig left = g_cf.fn_sigs[a.fn_sig - 1], right = g_cf.fn_sigs[b.fn_sig - 1];
+    if (left.num_params != right.num_params || left.is_variadic != right.is_variadic ||
+        !same_abi_type(left.ret_type, right.ret_type)) return false;
+    for (uint8_t i = 0; i < left.num_params; i++)
+        if (!same_abi_type(g_cf.param_types[left.param_offset + i], g_cf.param_types[right.param_offset + i]))
+            return false;
+    return true;
+}
 
 static uint16_t declare_external(VParser *p, CfStr name, VType result,
                                  const VType *params, uint8_t count, bool variadic) {
     uint32_t id = 0;
     while (id < g_cf.extern_count && !cf_str_eq(name, cf_str_cstr(g_cf.externs[id].name))) id++;
-    CType return_type = abi_type(result);
+    int at = line(p);
+    CType return_type = foreign_abi_type(result, at);
+    CType param_types[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) param_types[i] = foreign_abi_type(params[i], at);
     if (id == g_cf.extern_count) {
         if (id >= MAX_EXTERNS) cf_die(line(p), "V: too many external functions");
         uint32_t param = cf_reserve_param_types(count);
-        for (uint8_t i = 0; i < count; i++) g_cf.param_types[param + i] = abi_type(params[i]);
+        if (count) memcpy(g_cf.param_types + param, param_types, count * sizeof(*param_types));
         g_cf.externs[id] = (ExternFn){.ret_type = return_type, .num_params = count,
                                       .param_offset = param, .is_variadic = variadic};
         cf_str_terminate(g_cf.externs[id].name, name);
@@ -798,7 +836,7 @@ static uint16_t declare_external(VParser *p, CfStr name, VType result,
         bool matches = same_abi_type(existing->ret_type, return_type) &&
                        existing->num_params == count && existing->is_variadic == variadic;
         for (uint8_t i = 0; matches && i < count; i++)
-            matches = same_abi_type(g_cf.param_types[existing->param_offset + i], abi_type(params[i]));
+            matches = same_abi_type(g_cf.param_types[existing->param_offset + i], param_types[i]);
         if (!matches) cf_die(line(p), "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(name));
     }
     return (uint16_t)id;
@@ -969,7 +1007,6 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
-static bool c_abi_type(VType type);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
@@ -1468,6 +1505,7 @@ static VValue foreign_call(VParser *p, VToken symbol) {
             if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C arguments");
             int at = line(p);
             VValue value = expression(p, 1);
+            value.type = underlying(value.type);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
             else if (value.type == VT_BOOL || narrow_integer(value.type)) value.type = VT_INT;
             if (value.type == VT_NIL) value.type = VT_POINTER;
@@ -2616,10 +2654,26 @@ static VType parse_type(VParser *p) {
     return record_tag(record);
 }
 
-static bool c_abi_type(VType type) {
+static bool c_abi_scalar(VType type) {
     return type == VT_VOID || type == VT_INT || type == VT_I64 || type == VT_BOOL ||
-           type == VT_USIZE || narrow_integer(type) || type == VT_RUNE || floating(type) ||
-           (type != VT_NIL && c_pointer(type));
+           type == VT_USIZE || narrow_integer(type) || type == VT_RUNE || floating(type);
+}
+
+static bool c_callback_component(VType type) {
+    type = underlying(type);
+    return c_abi_scalar(type) || type == VT_POINTER || type == VT_C_STRING;
+}
+
+static bool c_abi_type(VType type) {
+    if (callback_type(type)) {
+        const VCallback *signature = callback_of(type);
+        if (!c_callback_component(signature->result)) return false;
+        for (uint8_t i = 0; i < signature->count; i++)
+            if (!c_callback_component(signature->params[i])) return false;
+        return true;
+    }
+    type = underlying(type);
+    return c_abi_scalar(type) || (type != VT_NIL && c_pointer(type));
 }
 
 static bool c_symbol(CfStr name) {
@@ -2638,13 +2692,15 @@ static bool foreign_declaration(VLexer lex) {
     return lex.token.kind == '.';
 }
 
+static void skip_alias_target(VParser *p);
+
 static VType foreign_type(VParser *p) {
     int at = line(p);
-    VType type;
-    if (kind(p) == '&' || kind(p) == V_AND) type = parse_pointer_type(p);
-    else {
-        type = builtin_type(expect(p, V_NAME, "a C ABI type"));
+    if (p->declaring_records) {
+        skip_alias_target(p);
+        return VT_VOID;
     }
+    VType type = parse_type(p);
     if (type == VT_VOID || !c_abi_type(type))
         cf_die(at, "V: unsupported C ABI type");
     return type;
@@ -2668,13 +2724,13 @@ static void register_foreign(VParser *p, bool c_extern) {
                 break;
             }
             if (signature.count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C parameters");
-            if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&' || peek(p) == V_AND))
+            if (kind(p) == V_NAME && type_starts(peek(p)))
                 v_advance(&p->lex);
             params[signature.count++] = foreign_type(p);
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after C parameters");
-    if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&' || kind(p) == V_AND))
+    if (line(p) == close.line && type_starts(kind(p)))
         signature.result = foreign_type(p);
     if (p->declaring_records) return;
     VForeign *previous = find_foreign(signature.name);
@@ -2682,9 +2738,11 @@ static void register_foreign(VParser *p, bool c_extern) {
         const VType *previous_params = signature.count && previous->count
             ? foreign_params.data + previous->param_offset : NULL;
         bool matches = previous->count == signature.count && previous->variadic == signature.variadic &&
-                       same_abi_type(abi_type(previous->result), abi_type(signature.result));
+                       same_abi_type(foreign_abi_type(previous->result, symbol.line),
+                                     foreign_abi_type(signature.result, symbol.line));
         for (uint8_t i = 0; matches && i < signature.count; i++)
-            matches = same_abi_type(abi_type(previous_params[i]), abi_type(params[i]));
+            matches = same_abi_type(foreign_abi_type(previous_params[i], symbol.line),
+                                    foreign_abi_type(params[i], symbol.line));
         if (!matches) cf_die(symbol.line, "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(symbol.text));
         if (previous->result != signature.result ||
             (signature.count && memcmp(previous_params, params, signature.count * sizeof(*params))))

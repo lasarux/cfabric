@@ -327,6 +327,22 @@ uint32_t cf_reserve_param_types(uint8_t count) {
     return offset;
 }
 
+uint16_t cf_append_fn_sig(FnSig sig, int line) {
+    static uint32_t capacity;
+    if (!g_cf.fn_sigs) capacity = 0;
+    if (g_cf.fn_sig_count == capacity) {
+        if (capacity == UINT16_MAX) cf_die(line, "too many function pointer signatures");
+        uint32_t next = capacity ? capacity * 2 : 64;
+        if (next > UINT16_MAX) next = UINT16_MAX;
+        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
+        if (!signatures) cf_die(line, "cannot grow function signature table");
+        g_cf.fn_sigs = signatures;
+        capacity = next;
+    }
+    g_cf.fn_sigs[g_cf.fn_sig_count++] = sig;
+    return (uint16_t)g_cf.fn_sig_count;
+}
+
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count) {
     uint32_t offset = s_body_param_count;
     /* At most MAX_CORES functions with MAX_CALL_ARGS parameters per unit. */

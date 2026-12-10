@@ -895,6 +895,81 @@ int main(void) {
             run(exe)
 
 
+def test_c_callbacks():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bindings = root / "bindings.c.v"
+        bindings.write_text("""
+module main
+
+fn C.invoke_event(EventHandler, i32) i32
+fn C.capture_signal(i32)
+fn C.caught_signal() i32
+fn C.signal_number() i32
+fn C.raise(i32) i32
+
+#include "@DIR/callbacks.h"
+#define SET_HANDLER(sig, handler) signal((sig), (void (*)(int))(handler))
+
+fn C.SET_HANDLER(sig i32, handler SignalHandler) voidptr
+fn C.blend(Blend) f64
+fn C.get_blend() Blend
+""")
+        (root / "callbacks.h").write_text("""
+typedef double (*Blend)(float, int32_t);
+static inline double blend(Blend callback) { return callback(1.25f, 40); }
+static inline double default_blend(float a, int32_t b) { return a + b; }
+static inline Blend get_blend(void) { return default_blend; }
+""")
+        (root / "main.v").write_text("""
+module main
+
+enum Event { ready = 7 }
+type EventHandler = fn (Event) i32
+type SignalHandler = fn (Event)
+type Blend = fn (f32, i32) f64
+
+fn handle(event Event) i32 { return int(event) * 6 }
+fn trap(event Event) { C.capture_signal(int(event)) }
+
+fn main() {
+    assert C.invoke_event(handle, 7) == 42
+    assert C.blend(fn (gain f32, value i32) f64 { return f64(gain) + value }) == 41.25
+    from_c := C.get_blend()
+    assert from_c(f32(0.5), 4) == 4.5
+
+    number := C.signal_number()
+    previous := SignalHandler(C.SET_HANDLER(number, trap))
+    assert C.raise(number) == 0
+    assert C.caught_signal() == number
+    C.SET_HANDLER(number, previous)
+}
+""")
+        provider = root / "callbacks.c"
+        provider.write_text("""
+#include <signal.h>
+#include <stdint.h>
+
+static volatile sig_atomic_t caught;
+int32_t invoke_event(int32_t (*handler)(int32_t), int32_t event) { return handler(event); }
+void capture_signal(int32_t value) { caught = value; }
+int32_t caught_signal(void) { return caught; }
+int32_t signal_number(void) { return SIGUSR1; }
+""")
+        obj, exe = root / "callbacks.o", root / "app"
+        run("cc", "-c", "-o", obj, provider)
+        run(CFABRIC, "-o", exe, root, obj)
+        run(exe)
+
+    failed = run(CFABRIC, "--lang=v", "-e", """
+struct Record { field int }
+type Invalid = fn (Record)
+fn C.invalid(Invalid)
+fn main() {}
+""", check=False)
+    assert failed.returncode and "unsupported C ABI type" in failed.stderr, failed
+
+
 def test_c_exports():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
@@ -1040,6 +1115,7 @@ def main():
     test_global_array_storage()
     test_c_imports()
     test_c_headers()
+    test_c_callbacks()
     test_c_exports()
     if args.v3d:
         test_v3d(args.v3d)

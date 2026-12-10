@@ -67,7 +67,13 @@ void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, int line)
 
 size_t v_header_bridge_units(void) { return unit_count; }
 
-static const char *bridge_type(CType type) {
+enum { V_BRIDGE_TYPE_NAME = 32 };
+
+static const char *bridge_type(CType type, char name[V_BRIDGE_TYPE_NAME]) {
+    if (type.fn_sig) {
+        snprintf(name, V_BRIDGE_TYPE_NAME, "__cf_v_callback_%u", type.fn_sig);
+        return name;
+    }
     if (type.ptr_depth) return "void *";
     static const char *const types[] = {
         [TY_VOID] = "void", [TY_BOOL] = "_Bool", [TY_I32] = "int32_t",
@@ -78,14 +84,36 @@ static const char *bridge_type(CType type) {
     return type.base < sizeof(types) / sizeof(*types) ? types[type.base] : NULL;
 }
 
+static const char *callback_component(CType type) {
+    if (type.fn_sig) return NULL;
+    if (type.ptr_depth == 1 && type.base == TY_I8) return "char *";
+    return bridge_type(type, NULL);
+}
+
+static bool write_callback_type(FILE *out, uint16_t id) {
+    const FnSig *signature = &g_cf.fn_sigs[id - 1];
+    const char *result = callback_component(signature->ret_type);
+    if (!result) return false;
+    fprintf(out, "typedef %s (*__cf_v_callback_%u)(", result, id);
+    if (!signature->num_params) fputs("void", out);
+    for (uint8_t i = 0; i < signature->num_params; i++) {
+        const char *type = callback_component(g_cf.param_types[signature->param_offset + i]);
+        if (!type) return false;
+        fprintf(out, "%s%s", i ? ", " : "", type);
+    }
+    return fputs(");\n", out) != EOF;
+}
+
 static bool write_bridge(FILE *out, const VBridge *bridge) {
     const ExternFn *external = &g_cf.externs[bridge->external];
-    const char *result = bridge_type(external->ret_type);
+    char result_name[V_BRIDGE_TYPE_NAME];
+    const char *result = bridge_type(external->ret_type, result_name);
     if (!result) return false;
     fprintf(out, "\n__attribute__((visibility(\"hidden\")))\n%s %s(", result, external->name);
     if (!external->num_params) fputs("void", out);
     for (uint8_t i = 0; i < external->num_params; i++) {
-        const char *type = bridge_type(g_cf.param_types[external->param_offset + i]);
+        char name[V_BRIDGE_TYPE_NAME];
+        const char *type = bridge_type(g_cf.param_types[external->param_offset + i], name);
         if (!type) return false;
         fprintf(out, "%s%s a%u", i ? ", " : "", type, i);
     }
@@ -99,7 +127,8 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
 
 bool v_write_header_bridges(FILE *out, size_t unit) {
     uint16_t file = units[unit];
-    fputs("#include <stdint.h>\n", out);
+    /* V's hosted C preamble declares signal() for source macros. */
+    fputs("#include <stdint.h>\n#include <signal.h>\n", out);
     for (size_t i = 0; i < directives.count; i++) {
         const VDirective *directive = &directives.data[i];
         if (directive->file != file) continue;
@@ -108,6 +137,22 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
         case V_SYSTEM_HEADER: fprintf(out, "#include <%s>\n", directive->text); break;
         case V_QUOTED_HEADER: fprintf(out, "#include \"%s\"\n", directive->text); break;
         }
+    }
+    if (g_cf.fn_sig_count) {
+        bool *used = calloc(g_cf.fn_sig_count + 1, sizeof(*used));
+        if (!used) return false;
+        for (size_t i = 0; i < bridges.count; i++) {
+            if (bridges.data[i].file != file) continue;
+            const ExternFn *external = &g_cf.externs[bridges.data[i].external];
+            used[external->ret_type.fn_sig] = true;
+            for (uint8_t j = 0; j < external->num_params; j++)
+                used[g_cf.param_types[external->param_offset + j].fn_sig] = true;
+        }
+        bool ok = true;
+        for (uint32_t i = 1; ok && i <= g_cf.fn_sig_count; i++)
+            if (used[i]) ok = write_callback_type(out, (uint16_t)i);
+        free(used);
+        if (!ok) return false;
     }
     for (size_t i = 0; i < bridges.count; i++)
         if (bridges.data[i].file == file && !write_bridge(out, &bridges.data[i])) return false;

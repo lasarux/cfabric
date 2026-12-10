@@ -490,20 +490,7 @@ uint16_t cf_register_fn_sig(FnSig sig) {
             return (uint16_t)(i + 1);
         }
     }
-    static uint32_t capacity;
-    if (!g_cf.fn_sigs) capacity = 0;
-    if (g_cf.fn_sig_count == capacity) {
-        if (capacity == UINT16_MAX) cf_die((int)cur_line(), "too many function pointer signatures");
-        uint32_t next = capacity ? capacity * 2 : 64;
-        if (next > UINT16_MAX) next = UINT16_MAX;
-        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
-        if (!signatures) cf_die((int)cur_line(), "cannot grow function signature table");
-        g_cf.fn_sigs = signatures;
-        capacity = next;
-    }
-    uint32_t id = g_cf.fn_sig_count++;
-    g_cf.fn_sigs[id] = sig;
-    return (uint16_t)(id + 1);
+    return cf_append_fn_sig(sig, (int)cur_line());
 }
 
 CfStr cf_parse_declarator_name(void) {
