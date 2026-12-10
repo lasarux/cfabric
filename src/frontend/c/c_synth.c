@@ -2277,7 +2277,11 @@ static CF_NOINLINE ExprVal finish_indirect_call(ExprVal fn_ev, uint32_t line, co
                            : (sig->ret_type.base == TY_VOID) ? 0
                            : ty_is_f32(sig->ret_type) ? 3
                            : ty_is_float(sig->ret_type) ? 2 : 1;
-    ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, sig->ret_type), sig->ret_type };
+    /* A wide integer result is an address.  On IA-32 the call writes the pair to
+     * the hidden result slot and leaves nothing in a register, so the slot is
+     * the value; elsewhere the call's own result wire already carries it. */
+    ExprVal r = { (g_cf.target_arch == ARCH_X86 && wide != WIRE_NONE) ? wide
+                   : quad != WIRE_NONE ? quad : normalize_incoming(call_w, sig->ret_type), sig->ret_type };
     return r;
 }
 
@@ -3502,7 +3506,11 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)nargs,
                                     WIRE_NONE, WIRE_NONE, slot, cid);
         g_cf.nodes[call_w].next = vararg_cnt;   /* nvarargs, not an operand */
-        ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, cal->ret_type), cal->ret_type };
+        /* A wide integer result is an address.  On IA-32 the call writes the pair to
+     * the hidden result slot and leaves nothing in a register, so the slot is
+     * the value; elsewhere the call's own result wire already carries it. */
+    ExprVal r = { (g_cf.target_arch == ARCH_X86 && wide != WIRE_NONE) ? wide
+                   : quad != WIRE_NONE ? quad : normalize_incoming(call_w, cal->ret_type), cal->ret_type };
         if (ty_is_struct(cal->ret_type)) {
             /* The callee returns the address of its own frame object. Copy it into a
              * caller temp immediately: the next callee's prologue reuses that memory,
@@ -3565,7 +3573,11 @@ static CF_NOINLINE ExprVal finish_call_by_name(CfStr name, uint32_t line, uint32
     uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)nargs,
                                 WIRE_NONE, WIRE_NONE, slot, eid);
     g_cf.nodes[call_w].next = vararg_cnt;
-    ExprVal r = { quad != WIRE_NONE ? quad : normalize_incoming(call_w, ef->ret_type), ef->ret_type };
+    /* A wide integer result is an address.  On IA-32 the call writes the pair to
+     * the hidden result slot and leaves nothing in a register, so the slot is
+     * the value; elsewhere the call's own result wire already carries it. */
+    ExprVal r = { (g_cf.target_arch == ARCH_X86 && wide != WIRE_NONE) ? wide
+                   : quad != WIRE_NONE ? quad : normalize_incoming(call_w, ef->ret_type), ef->ret_type };
     return r;
 }
 

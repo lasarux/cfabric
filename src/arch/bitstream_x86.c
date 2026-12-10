@@ -1121,7 +1121,9 @@ static void emit_core_code(IPCore *core) {
                     push_r((uint8_t)r);
                 }
             }
-            uint32_t cleanup = ((uint32_t)s_argc + pad) * 4u;
+            /* Count the words actually pushed: a 64-bit integer argument
+             * occupies two, so `(s_argc + pad)` under-cleans the stack. */
+            uint32_t cleanup = (words + pad) * 4u;
             s_argc = 0;
             if (op == OP_CALL_IND) {
                 uint32_t fn = load_int_op(n->in0, pick_scratch(8, 8, 8));

@@ -89,8 +89,27 @@ static uint16_t va_storage(IPCore *core, uint16_t storage, uint32_t size, int li
     return cf_ir_append(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
 }
 
+/* Stack words an IA-32 argument occupies: cdecl pushes everything, floating
+ * point included, and the emitter counts 64-bit integers and fp64 as two
+ * words.  Structs travel as their address (one word). */
+static unsigned x86_arg_words(CType type) {
+    if (ty_is_struct(type)) return 1;
+    if (ty_is_float(type)) return ty_is_f32(type) ? 1u : 2u;
+    if (ty_is_wide_int(type)) return 2;
+    return 1;
+}
+
 uint16_t cf_ir_va_start(IPCore *core, uint16_t storage, int line) {
     check_va_space(13, line);
+    if (g_cf.target_arch == ARCH_X86) {
+        /* Every named argument is a stack word (no register bank): the first
+         * variadic argument starts right after them.  va_list is a plain
+         * pointer into the argument area. */
+        unsigned words = 0;
+        for (uint8_t i = 0; i < core->num_params; i++)
+            words += x86_arg_words(g_cf.param_types[core->param_offset + i]);
+        return va_base(VA_STACK, words * 4u);
+    }
     if (cf_target_windows()) {
         /* Windows: va_list points at 8-byte argument slots, the homed
          * register arguments first; the named parameters take the first. */
@@ -149,7 +168,7 @@ uint16_t cf_ir_va_arg(uint16_t list, CType type, uint16_t *next_list, int line) 
     check_va_space(22, line);
     *next_list = WIRE_NONE;
     if (!va_record_size()) {
-        *next_list = va_add(list, va_int(8));
+        *next_list = va_add(list, va_int(g_cf.target_arch == ARCH_X86 ? x86_arg_words(type) * 4u : 8u));
         return list;
     }
     bool arm = cf_ir_uses_arm_va_record();
