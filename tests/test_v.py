@@ -662,7 +662,11 @@ fn main() {
             "Box *borrow_box(void) { static Box box = {42}; return &box; }\n"
             "int read_box(Box *value) { return value->value; }\n"
             "int64_t wide_delta(int64_t value) { return value + 25; }\n"
+            "int sum11(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k) {\n"
+            "    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i + 10*j + 11*k;\n"
+            "}\n"
         )
+        (root / "typed.h").write_text("#define sum11(...) (-1)\n#define header_only(x) ((x) + 1)\n")
         main = root / "typed.v"
         main.write_text("""
 fn C.borrow_word() &u16
@@ -672,6 +676,13 @@ struct C.Box {}
 fn C.borrow_box() &C.Box
 fn C.read_box(value &C.Box) int
 fn C.wide_delta(i64) i64
+
+#include "@DIR/typed.h"
+fn C.sum11(int, int, int, int, int, int, int, int, int, int, int) int
+@[c_extern]
+fn C.sum11(int, int, int, int, int, int, int, int, int, int, int) int
+fn C.header_only(int) int
+
 const big_negative = i64(-9_000_000_000)
 
 fn main() {
@@ -683,6 +694,8 @@ fn main() {
     assert -wide == i64(8_999_999_975)
     assert i64(-9_223_372_036_854_775_808) >> 62 == -2
     assert int(C.wide_delta(17)) == 42
+    assert C.sum11(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) == 506
+    assert C.header_only(41) == 42
 }
 """)
         obj, exe = root / "typed.o", root / "typed"

@@ -66,7 +66,8 @@ files before falling back to the corresponding `_default` sources.
 On the host target, active `#include` directives provide C header bindings.
 Fixed-signature C declarations following an include in the same file can call
 header functions and macros through compiled C wrappers. The V functions still
-emit native code directly. Variadic declarations call separately linked C symbols.
+emit native code directly. Declarations marked `@[c_extern]` and variadic
+declarations call separately linked C symbols.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar and read-only array fields, including nested arrays
@@ -167,8 +168,9 @@ On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `FileBufferMode` resolves its C enum values through the host's standard headers,
 `os.args` accepts its `@[markused]` attribute, and `C.sysconf` accepts its
-`i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`; the next
-diagnostic is `@[c_extern]` on `v_os_posix_spawn` in `vlib/os/process_nix.c.v`.
+`i64` return type. The frontend accepts `@[noinit]` on `os.Pipe` and the
+eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`. The next
+diagnostic is `@[no_profile]` in `vlib/os/process_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

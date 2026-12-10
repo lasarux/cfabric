@@ -126,9 +126,10 @@ typedef struct {
 typedef struct {
     CfStr name;
     uint16_t id, header_file;
-    VType result, params[V_MAX_PARAMS];
+    VType result;
+    uint32_t param_offset;
     uint8_t count;
-    bool variadic, bridge_used;
+    bool variadic, bridge_used, c_extern;
 } VForeign;
 
 typedef union {
@@ -205,6 +206,7 @@ typedef struct {
 static VProgram program;
 static VFunction functions[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
+static CF_VEC(VType) foreign_params;
 static unsigned foreign_count;
 static VRecord records[V_MAX_RECORDS];
 static uint8_t record_count;
@@ -1452,17 +1454,17 @@ static VValue foreign_call(VParser *p, VToken symbol) {
         v_use_header_bridge(function->header_file - 1, function->id, function->name, symbol.line);
         function->bridge_used = true;
     }
-    VValue args[V_MAX_PARAMS];
+    VValue args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
         int at = line(p);
-        args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
+        args[i] = coerce(p, foreign_params.data[function->param_offset + i], expression(p, 1), at, false);
     }
     uint8_t count = function->count;
     if (function->variadic && kind(p) != ')') {
         if (count) expect(p, ',', "',' before C variadic arguments");
         do {
-            if (count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C arguments");
+            if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C arguments");
             int at = line(p);
             VValue value = expression(p, 1);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
@@ -2645,13 +2647,14 @@ static VType foreign_type(VParser *p) {
     return type;
 }
 
-static void register_foreign(VParser *p) {
+static void register_foreign(VParser *p, bool c_extern) {
     expect(p, V_FN, "'fn'");
     expect(p, V_NAME, "'C'");
     expect(p, '.', "'.' in C declaration");
     VToken symbol = expect(p, V_NAME, "a C function name");
     if (!c_symbol(symbol.text)) cf_die(symbol.line, "V: invalid C function name");
-    VForeign signature = {.name = symbol.text};
+    VForeign signature = {.name = symbol.text, .c_extern = c_extern};
+    VType params[MAX_CALL_ARGS];
     expect(p, '(', "'(' in C declaration");
     if (kind(p) != ')') {
         do {
@@ -2661,10 +2664,10 @@ static void register_foreign(VParser *p) {
                 if (kind(p) != ')') foreign_type(p);
                 break;
             }
-            if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C parameters");
+            if (signature.count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C parameters");
             if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&' || peek(p) == V_AND))
                 v_advance(&p->lex);
-            signature.params[signature.count++] = foreign_type(p);
+            params[signature.count++] = foreign_type(p);
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after C parameters");
@@ -2673,16 +2676,20 @@ static void register_foreign(VParser *p) {
     if (p->declaring_records) return;
     VForeign *previous = find_foreign(signature.name);
     if (previous) {
+        const VType *previous_params = signature.count && previous->count
+            ? foreign_params.data + previous->param_offset : NULL;
         bool matches = previous->count == signature.count && previous->variadic == signature.variadic &&
                        same_abi_type(abi_type(previous->result), abi_type(signature.result));
         for (uint8_t i = 0; matches && i < signature.count; i++)
-            matches = same_abi_type(abi_type(previous->params[i]), abi_type(signature.params[i]));
+            matches = same_abi_type(abi_type(previous_params[i]), abi_type(params[i]));
         if (!matches) cf_die(symbol.line, "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(symbol.text));
         if (previous->result != signature.result ||
-            memcmp(previous->params, signature.params, signature.count * sizeof(*signature.params)))
+            (signature.count && memcmp(previous_params, params, signature.count * sizeof(*params))))
             cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
+        if (previous->c_extern) return;
+        signature.param_offset = previous->param_offset;
     }
-    if (p->header_seen && !signature.variadic) {
+    if (p->header_seen && !signature.variadic && !c_extern) {
         if (previous && previous->header_file) return;
         const VFile *file = &p->program->files[p->file];
         char canonical[PATH_MAX];
@@ -2691,17 +2698,26 @@ static void register_foreign(VParser *p) {
         char bridge[CF_IDENT_SIZE];
         snprintf(bridge, sizeof(bridge), "__cf_v_h_%08x_%08x",
                  cf_str_hash(cf_str_cstr(path)), cf_str_hash(signature.name));
-        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, signature.params,
+        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, params,
                                         signature.count, false);
         signature.header_file = p->file + 1;
     } else {
-        if (previous) return;
-        signature.id = declare_external(p, signature.name, signature.result, signature.params,
+        if (previous && !c_extern) return;
+        signature.id = declare_external(p, signature.name, signature.result, params,
                                         signature.count, signature.variadic);
     }
     if (previous) *previous = signature;
     else {
         if (foreign_count == MAX_EXTERNS) cf_die(symbol.line, "V: too many C function declarations");
+        signature.param_offset = (uint32_t)foreign_params.count;
+        if (signature.count) {
+            size_t end = foreign_params.count + signature.count;
+            VType *data = cf_vec_reserve(foreign_params.data, &foreign_params.capacity, end, sizeof(*data));
+            if (!data) cf_die(symbol.line, "V: cannot allocate C function parameters");
+            foreign_params.data = data;
+            memcpy(data + foreign_params.count, params, signature.count * sizeof(*params));
+            foreign_params.count = end;
+        }
         foreign_functions[foreign_count++] = signature;
     }
 }
@@ -3196,7 +3212,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused, noinit;
+    bool markused, noinit, c_extern;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3239,6 +3255,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.markused = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noinit"))) {
                 attrs.noinit = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("c_extern"))) {
+                attrs.c_extern = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -3571,11 +3589,13 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if (attrs.markused && kind(p) != V_CONST)
             cf_die(line(p), "V: markused is currently supported on constants");
+        if (attrs.c_extern && !foreign)
+            cf_die(line(p), "V: c_extern is currently supported on C functions");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
-        if (foreign) register_foreign(p);
+        if (foreign) register_foreign(p, attrs.c_extern);
         else if (foreign_record) register_foreign_record(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
@@ -3981,6 +4001,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     array_count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;
+    foreign_params.count = 0;
     for (int pass = 0; pass < 2; pass++) {
         p.declaring_records = pass == 0;
         for (uint16_t i = 0; i < program.file_count; i++) {
