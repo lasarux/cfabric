@@ -56,7 +56,7 @@ static bool slice_reference(CfCheckedType type) {
 static bool checked_declaration(void) {
     return at_word(CF_STR_LIT("__checked_slice")) || at_word(CF_STR_LIT("__checked_view")) ||
            at_word(CF_STR_LIT("__checked_mut_view")) || at_word(CF_STR_LIT("__checked_thread")) ||
-           at_word(CF_STR_LIT("__checked_ref"));
+           at_word(CF_STR_LIT("__checked_ref")) || at_word(CF_STR_LIT("__checked_shared_thread"));
 }
 
 static CfCheckedType pointee(CfCheckedType type) {
@@ -200,6 +200,8 @@ static void parse_local(CheckedC *c) {
         type = CF_CHECKED_STRONG_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_thread"))) {
         type = CF_CHECKED_THREAD_I64;
+    } else if (!shared && take_word(CF_STR_LIT("__checked_shared_thread"))) {
+        type = CF_CHECKED_SHARED_THREAD_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_view"))) {
         type = CF_CHECKED_SHARED_SLICE_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_mut_view"))) {
@@ -214,7 +216,7 @@ static void parse_local(CheckedC *c) {
                                             (shared ? CF_CHECKED_SHARED_I64 : CF_CHECKED_EXCLUSIVE_I64);
     }
     uint16_t dest = bind_place(c, type, parse_name());
-    if (type == CF_CHECKED_THREAD_I64) {
+    if (type == CF_CHECKED_THREAD_I64 || type == CF_CHECKED_SHARED_THREAD_I64) {
         if (c->depth != 1)
             cf_die((int)cur_line(), "declare checked thread handles in the outer function block");
     } else if (type == CF_CHECKED_STRONG_I64) {
@@ -436,8 +438,11 @@ static void parse_statement(CheckedC *c) {
     } else if (take_word(CF_STR_LIT("__checked_join_thread"))) {
         expect_tok(TOK_LPAREN, "'(' after __checked_join_thread");
         uint16_t handle = find_place(c, parse_name());
-        expect_tok(TOK_COMMA, "',' before the joined slice destination");
-        uint16_t dest = find_place(c, parse_name());
+        uint16_t dest = WIRE_NONE;
+        if (c->places[handle].type != CF_CHECKED_SHARED_THREAD_I64) {
+            expect_tok(TOK_COMMA, "',' before the joined slice destination");
+            dest = find_place(c, parse_name());
+        }
         expect_tok(TOK_RPAREN, "')' after checked join operands");
         expect_tok(TOK_SEMI, "';' after checked join");
         write_place(c, dest, (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_JOIN_THREAD,
@@ -698,8 +703,13 @@ static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
         do {
             if (c->fn.param_count == MAX_CALL_ARGS)
                 cf_die((int)cur_line(), "--checked C parameter capacity exceeded");
-            CfCheckedType type = worker && c->fn.param_count == 0 &&
-                take_word(CF_STR_LIT("__checked_mut_view")) ? CF_CHECKED_EXCLUSIVE_SLICE_I64 : parse_scalar_type();
+            CfCheckedType type;
+            if (worker && c->fn.param_count == 0 && take_word(CF_STR_LIT("__checked_mut_view")))
+                type = CF_CHECKED_EXCLUSIVE_SLICE_I64;
+            else if (worker && c->fn.param_count == 0 && take_word(CF_STR_LIT("__checked_view")))
+                type = CF_CHECKED_SHARED_SLICE_I64;
+            else
+                type = parse_scalar_type();
             bind_place(c, type, parse_name());
             c->fn.param_count++;
         } while (take(TOK_COMMA));

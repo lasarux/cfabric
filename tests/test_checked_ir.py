@@ -615,6 +615,35 @@ long long checked_rejoin(long long count) {
     return -1;
 }
 """
+    shared = """\
+__checked_worker void inspect(__checked_view data, long long count) {
+    long long index = data[0];
+    long long value = data[index];
+}
+long long checked_shared_workers(long long count) {
+    __checked_slice owner;
+    __checked_shared_thread first;
+    __checked_shared_thread second;
+    if (__checked_alloc_slice(owner, count)) {
+        __checked_mut_view before = &owner;
+        before[0] = 1;
+        if (__checked_spawn_thread(first, owner, inspect)) {
+            if (__checked_spawn_thread(second, owner, inspect)) {
+                __checked_view reader = &owner;
+                long long saved = reader[0];
+                __checked_join_thread(first);
+                __checked_join_thread(second);
+            } else {
+                __checked_join_thread(first);
+            }
+        }
+        __checked_mut_view after = &owner;
+        after[0] = 42;
+        return after[0];
+    }
+    return -1;
+}
+"""
     join = "__checked_join_thread(handle, owner);"
     for mode in ("-O0", "-O2"):
         for bad, diagnostic in (
@@ -627,7 +656,25 @@ long long checked_rejoin(long long count) {
             (source.replace("handle, owner, fill", "handle, writer, fill"),
              "spawn requires a thread handle and an owned slice"),
             (source.replace("fill(__checked_mut_view", "fill(__checked_view"),
-             "supports _Bool and signed long long types"),
+             "cannot write through a shared reference"),
+            (shared.replace("__checked_join_thread(second);", "return 0;"),
+             "return with a possibly unjoined thread"),
+            (shared.replace("__checked_join_thread(second);",
+                            "__checked_mut_view illegal = &owner; __checked_join_thread(second);"),
+             "access conflicts with an unjoined shared worker"),
+            (shared.replace("__checked_join_thread(second);",
+                            "__checked_release_slice(owner); __checked_join_thread(second);"),
+             "access conflicts with an unjoined shared worker"),
+            (shared.replace("__checked_join_thread(second);",
+                            "if (__checked_resize_slice(owner, count)) {} __checked_join_thread(second);"),
+             "access conflicts with an unjoined shared worker"),
+            (shared.replace("__checked_join_thread(second);",
+                            "__checked_join_thread(first); __checked_join_thread(second);"),
+             "join requires a live thread handle"),
+            (shared.replace("inspect(__checked_view", "inspect(__checked_mut_view"),
+             "thread handle and worker must agree on slice access"),
+            (shared.replace("long long saved = reader[0];", "long long saved = before[0];"),
+             "access conflicts with an active loan"),
         ):
             rejected = run(compiler, "--arch=arm64", "--checked", mode, "--emit-only", "-e", bad, check=False)
             assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected
@@ -636,7 +683,7 @@ long long checked_rejoin(long long count) {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path, obj, harness = (root / name for name in ("thread.c", "thread.o", "main.c"))
-            path.write_text(source)
+            path.write_text(source + shared)
             harness.write_text("""\
 #include <dlfcn.h>
 #include <errno.h>
@@ -658,6 +705,7 @@ int pthread_join(pthread_t thread, void **result) {
 
 long long checked_thread(long long, long long);
 long long checked_rejoin(long long);
+long long checked_shared_workers(long long);
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) {
@@ -667,9 +715,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 30; i++) {
         if (checked_thread(2, 0) != 42 || checked_thread(2, 1) != 2) return 1;
     }
-    if (checked_rejoin(2) != 42) return 1;
+    if (checked_rejoin(2) != 42 || checked_shared_workers(2) != 42) return 1;
     fail_start = 1;
-    return checked_thread(2, 0) != 17 || checked_thread(0, 0) != -1 || checked_rejoin(2) != -1;
+    return checked_thread(2, 0) != 17 || checked_thread(0, 0) != -1 ||
+           checked_rejoin(2) != -1 || checked_shared_workers(2) != 42;
 }
 """)
             run(compiler, "--checked", mode, "-c", "-o", obj, path)

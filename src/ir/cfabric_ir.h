@@ -796,7 +796,7 @@ typedef struct {
     bool     has_volatile_memory;
     bool     has_contract_checks;
     bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
-    bool     checked_thread_worker;
+    uint8_t  checked_thread_worker; /* Zero, or the checked worker's capture mode. */
     bool     checked_borrow_result;
     bool     private_abi;     /* Skip public JIT lookup for an internal calling convention. */
     uint32_t start_node;

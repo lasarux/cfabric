@@ -11,7 +11,7 @@ typedef struct {
     uint64_t threads[CF_CHECKED_PLACE_WORDS];
     uint64_t possible[CF_CHECKED_MAX_BLOCKS][CF_CHECKED_PLACE_WORDS];
     uint64_t conditional[CF_CHECKED_PLACE_WORDS];
-    uint16_t flags[MAX_LOCALS];
+    uint16_t flags[MAX_LOCALS], thread_origins[MAX_LOCALS];
     bool has_heap;
     bool has_slices;
     bool has_threads;
@@ -63,6 +63,10 @@ static bool reference_type(CfCheckedType type) {
 
 static bool slice_type(CfCheckedType type) {
     return type >= CF_CHECKED_OWNED_SLICE_I64 && type <= CF_CHECKED_EXCLUSIVE_SLICE_I64;
+}
+
+static bool thread_type(CfCheckedType type) {
+    return type == CF_CHECKED_THREAD_I64 || type == CF_CHECKED_SHARED_THREAD_I64;
 }
 
 static bool heap_type(CfCheckedType type) {
@@ -225,14 +229,16 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         (fn->param_count != 1 || fn->places[0].type != CF_CHECKED_SHARED_I64))
         return reject(error, no_span, "borrowed result requires one shared i64 reference parameter", no_place);
     if (fn->thread_entry && (fn->param_count != 2 || fn->result != CF_CHECKED_I64 ||
-                            fn->places[0].type != CF_CHECKED_EXCLUSIVE_SLICE_I64 ||
+                            (fn->places[0].type != CF_CHECKED_EXCLUSIVE_SLICE_I64 &&
+                             fn->places[0].type != CF_CHECKED_SHARED_SLICE_I64) ||
                             fn->places[1].type != CF_CHECKED_I64 || fn->drop_count))
-        return reject(error, no_span, "thread worker requires an exclusive slice and its signed length", no_place);
+        return reject(error, no_span, "thread worker requires a slice view and its signed length", no_place);
     if (cleanup) {
         if (!fn->drop_order || fn->drop_count > fn->place_count)
             return reject(error, no_span, "invalid cleanup order", no_place);
         memset(cleanup->owners, 0, sizeof(cleanup->owners));
         memset(cleanup->threads, 0, sizeof(cleanup->threads));
+        memset(cleanup->thread_origins, 0xff, fn->place_count * sizeof(*cleanup->thread_origins));
         memset(cleanup->conditional, 0, sizeof(cleanup->conditional));
         cleanup->has_heap = false;
         cleanup->has_slices = false;
@@ -254,7 +260,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
     for (uint16_t p = 0; p < fn->place_count; p++) {
         const CfCheckedPlace *place = &fn->places[p];
         if (scalar_type(place->type)) continue;
-        if (place->type == CF_CHECKED_THREAD_I64) {
+        if (thread_type(place->type)) {
             if (!cleanup || p < fn->param_count)
                 return reject(error, no_span, "thread handle requires a local in a checked owner function", place->name);
             initialize_place(cleanup->owners, p);
@@ -291,11 +297,18 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                     return reject(error, op->span, "invalid loan to end", no_place);
                 continue;
             }
+            if (op->opcode == CF_CHECKED_JOIN_THREAD && op->dest == WIRE_NONE) {
+                if (op->value.source >= fn->place_count ||
+                    fn->places[op->value.source].type != CF_CHECKED_SHARED_THREAD_I64)
+                    return reject(error, op->span, "join without a destination requires a shared thread handle",
+                                  no_place);
+                continue;
+            }
             if (op->dest >= fn->place_count)
                 return reject(error, op->span, "invalid destination place", no_place);
             const CfCheckedPlace *dest = &fn->places[op->dest];
             CfCheckedType type = dest->type;
-            if (type == CF_CHECKED_THREAD_I64)
+            if (thread_type(type))
                 return reject(error, op->span, "a thread handle can only be initialized by spawn", dest->name);
             switch (op->opcode) {
             case CF_CHECKED_CONST:
@@ -433,18 +446,30 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 return reject(error, term->span, "invalid allocation edges", no_place);
             break;
         }
-        case CF_CHECKED_SPAWN_THREAD:
-            if (term->value >= fn->place_count || fn->places[term->value].type != CF_CHECKED_THREAD_I64 ||
+        case CF_CHECKED_SPAWN_THREAD: {
+            if (term->value >= fn->place_count || !thread_type(fn->places[term->value].type) ||
                 term->length >= fn->place_count || fn->places[term->length].type != CF_CHECKED_OWNED_SLICE_I64)
                 return reject(error, term->span, "spawn requires a thread handle and an owned slice", no_place);
             if (fn->thread_worker_core >= g_cf.core_count ||
                 !g_cf.cores[fn->thread_worker_core].checked_thread_worker ||
                 !cf_core_has_body(&g_cf.cores[fn->thread_worker_core]))
                 return reject(error, term->span, "spawn requires a verified thread worker", no_place);
+            bool shared = fn->places[term->value].type == CF_CHECKED_SHARED_THREAD_I64;
+            uint8_t mode = shared ? CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
+            if (g_cf.cores[fn->thread_worker_core].checked_thread_worker != mode)
+                return reject(error, term->span, "thread handle and worker must agree on slice access", no_place);
+            if (shared) {
+                uint16_t *origin = &cleanup->thread_origins[term->value];
+                if (*origin != WIRE_NONE && *origin != term->length)
+                    return reject(error, term->span, "shared thread handle requires one owner origin",
+                                  fn->places[term->value].name);
+                *origin = term->length;
+            }
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count ||
                 term->target == term->otherwise)
                 return reject(error, term->span, "invalid spawn edges", no_place);
             break;
+        }
         case CF_CHECKED_RETURN:
             if (!borrowed_result(fn) && term->value < fn->place_count && reference_type(fn->places[term->value].type))
                 return reject(error, term->span, "cannot return a local reference", fn->places[term->value].name);
@@ -490,7 +515,9 @@ static bool writes_value(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_CONST: case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_BORROW:
     case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_CALL_BORROW: case CF_CHECKED_BORROW_INDEX:
-    case CF_CHECKED_JOIN_THREAD: case CF_CHECKED_RETAIN:
+    case CF_CHECKED_JOIN_THREAD:
+        return op->dest != WIRE_NONE;
+    case CF_CHECKED_RETAIN:
         return true;
     default:
         return false;
@@ -586,7 +613,8 @@ static void transfer_availability(uint64_t *facts, const CfCheckedOp *op) {
 }
 
 static bool updates_owner(const CfCheckedOp *op, const CleanupFacts *cleanup) {
-    return (writes_value(op) || op->opcode == CF_CHECKED_RELEASE) && is_initialized(cleanup->owners, op->dest);
+    return op->opcode == CF_CHECKED_JOIN_THREAD ||
+           ((writes_value(op) || op->opcode == CF_CHECKED_RELEASE) && is_initialized(cleanup->owners, op->dest));
 }
 
 static void transfer_borrows(const CfCheckedFunction *fn, const CfCheckedOp *op,
@@ -723,6 +751,11 @@ static bool check_reference(const CfCheckedPlace *places, uint16_t place, CfChec
     return true;
 }
 
+static bool exclusive_source_access(const CfCheckedFunction *fn, const CfCheckedOp *op) {
+    return op->opcode == CF_CHECKED_MOVE || op->opcode == CF_CHECKED_RELEASE ||
+           (op->opcode == CF_CHECKED_BORROW && exclusive_reference(fn->places[op->dest].type));
+}
+
 static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp *op, uint16_t source,
                                   const BorrowFacts *borrows, const BorrowState *state, uint64_t active,
                                   CfCheckedError *error) {
@@ -734,8 +767,7 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
                                borrows, loan);
     }
     if (source != WIRE_NONE) {
-        bool write = op->opcode == CF_CHECKED_MOVE || op->opcode == CF_CHECKED_RELEASE ||
-            (op->opcode == CF_CHECKED_BORROW && exclusive_reference(places[op->dest].type));
+        bool write = exclusive_source_access(fn, op);
         if (reference_type(places[source].type)) {
             if (!check_reference(places, source, op->span, borrows, state, error)) return false;
         } else if (!check_access(places, source, op->span, write, false, borrows, state, active, error)) {
@@ -747,6 +779,23 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
     if ((writes_value(op) || changes_lifetime(op)) && !reference_type(places[op->dest].type))
         return check_access(places, op->dest, op->span, true, op->opcode == CF_CHECKED_STORAGE_LIVE,
                             borrows, state, active, error);
+    return true;
+}
+
+static bool check_thread_loan(const CfCheckedFunction *fn, const CleanupFacts *cleanup,
+                              uint16_t block, uint16_t owner, CfCheckedSpan span, CfCheckedError *error) {
+    if (!cleanup || !cleanup->has_threads) return true;
+    unsigned words = (fn->place_count + 63u) / 64u;
+    for (unsigned w = 0; w < words; w++) {
+        uint64_t handles = cleanup->threads[w] & cleanup->possible[block][w];
+        while (handles) {
+            unsigned handle = w * 64 + __builtin_ctzll(handles);
+            if (cleanup->thread_origins[handle] == owner)
+                return reject(error, span, "access conflicts with an unjoined shared worker",
+                              fn->places[owner].name);
+            handles &= handles - 1;
+        }
+    }
     return true;
 }
 
@@ -764,6 +813,8 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
                 return reject(error, op->span, "join requires a live thread handle", fn->places[source].name);
             return reject_read(fn, scratch, b, i, source, op->span, error);
         }
+        if (source != WIRE_NONE && exclusive_source_access(fn, op) &&
+            !check_thread_loan(fn, cleanup, b, source, op->span, error)) return false;
         if (borrows) {
             uint64_t active = liveness ? needed_loans(state, liveness->at_op[i]) : state->active;
             if (indirect_store(op) && !is_initialized(facts, op->dest))
@@ -796,7 +847,9 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
         if (is_initialized(cleanup->possible[b], handle))
             return reject(error, term->span, "spawn would replace a possibly live thread handle",
                           fn->places[handle].name);
-        return !borrows || check_access(fn->places, owner, term->span, true, false,
+        bool exclusive = fn->places[handle].type == CF_CHECKED_THREAD_I64;
+        if (exclusive && !check_thread_loan(fn, cleanup, b, owner, term->span, error)) return false;
+        return !borrows || check_access(fn->places, owner, term->span, exclusive, false,
                                         borrows, state, active, error);
     }
     if (creates_owner(term->kind) || term->kind == CF_CHECKED_RESIZE_SLICE) {
@@ -811,6 +864,7 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
                                      borrows, state, active, error))
             return false;
         if (term->kind == CF_CHECKED_RESIZE_SLICE) {
+            if (!check_thread_loan(fn, cleanup, b, term->value, term->span, error)) return false;
             if (!is_initialized(facts, term->value))
                 return reject_read(fn, scratch, b, end, term->value, term->span, error);
             return true;
@@ -931,7 +985,8 @@ static bool verify_flow(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
         const CfCheckedTerm *term = &block->term;
         if (creates_owner(term->kind) || term->kind == CF_CHECKED_SPAWN_THREAD) {
             merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, borrows, state);
-            if (term->kind == CF_CHECKED_SPAWN_THREAD) {
+            if (term->kind == CF_CHECKED_SPAWN_THREAD &&
+                fn->places[term->value].type == CF_CHECKED_THREAD_I64) {
                 clear_place(facts, term->length);
                 clear_place(possible, term->length);
             }
@@ -1128,7 +1183,8 @@ static void lower_thread_start(const CfCheckedFunction *fn, const CfCheckedTerm 
     store_record_word(record, THREAD_SLICE_LENGTH, length);
     uint16_t status = hook->spawn(core, fn->thread_worker_core, record, hook->context);
     cf_ir_append(OP_BRNZ, 0, 0, status, WIRE_NONE, WIRE_NONE, label_base + term->otherwise);
-    if (cleanup->flags[owner] != WIRE_NONE) write_drop_flag(cleanup->flags[owner], values, false);
+    if (fn->places[term->value].type == CF_CHECKED_THREAD_I64 && cleanup->flags[owner] != WIRE_NONE)
+        write_drop_flag(cleanup->flags[owner], values, false);
     if (term->target != block + 1)
         cf_ir_append(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, label_base + term->target);
 }
@@ -1140,6 +1196,7 @@ static void lower_thread_join(const CfCheckedFunction *fn, const CfCheckedOp *op
     uint16_t thread = load_record_word(record, 0);
     uint16_t status = hook->join(core, thread, hook->context);
     cf_ir_append(OP_BRNZ, 0, 0, status, WIRE_NONE, WIRE_NONE, trap);
+    if (op->dest == WIRE_NONE) return;
     lower_value(fn, values, NULL, op->dest, load_record_word(record, THREAD_SLICE_ADDRESS), 0);
     write_length(values, length_slot, load_record_word(record, THREAD_SLICE_LENGTH));
     if (cleanup->flags[op->dest] != WIRE_NONE) write_drop_flag(cleanup->flags[op->dest], values, true);
@@ -1301,7 +1358,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         if (!hook->spawn || !hook->join || !hook->max_spawn_nodes || !hook->max_join_nodes)
             return reject(error, (CfCheckedSpan){0}, "checked thread transfers require spawn and join hooks", (CfStr){0});
         for (uint16_t p = 0; p < fn->place_count; p++) {
-            if (fn->places[p].type != CF_CHECKED_THREAD_I64) continue;
+            if (!thread_type(fn->places[p].type)) continue;
             thread_frames[p] = frame;
             frame += THREAD_RECORD_SIZE;
         }
@@ -1382,7 +1439,9 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     strcpy(core->name, fn->name);
     core->is_defined = true;
     core->checked_borrow_result = borrowed_result(fn);
-    core->checked_thread_worker = fn->thread_entry;
+    if (fn->thread_entry)
+        core->checked_thread_worker = fn->places[0].type == CF_CHECKED_SHARED_SLICE_I64 ?
+                                      CF_CHECKED_WORKER_SHARED : CF_CHECKED_WORKER_EXCLUSIVE;
     core->is_static = core->checked_borrow_result || core->checked_thread_worker;
     core->has_checked_memory = cleanup != NULL || offsets != NULL || fn->thread_entry;
     core->no_inline = core->has_checked_memory;
@@ -1439,7 +1498,8 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
             const CfCheckedOp *op = &fn->ops[i];
             if (op->opcode == CF_CHECKED_JOIN_THREAD) {
-                lower_thread_join(fn, op, cleanup, hook, core, values, lengths[op->dest],
+                uint16_t length = op->dest == WIRE_NONE ? WIRE_NONE : lengths[op->dest];
+                lower_thread_join(fn, op, cleanup, hook, core, values, length,
                                   thread_frames[op->value.source], failure);
                 continue;
             }

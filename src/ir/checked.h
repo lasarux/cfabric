@@ -25,6 +25,7 @@ typedef enum {
     CF_CHECKED_EXCLUSIVE_SLICE_I64,
     CF_CHECKED_THREAD_I64, /* Joinable thread uniquely holding an owned slice. */
     CF_CHECKED_STRONG_I64, /* Strong handle to an immutable i64 heap cell. */
+    CF_CHECKED_SHARED_THREAD_I64, /* Joinable worker with a scoped shared slice loan. */
 } CfCheckedType;
 
 typedef struct {
@@ -53,7 +54,7 @@ typedef enum {
     CF_CHECKED_STORE_INDEX, /* dest = exclusive slice, indexed.place = scalar. */
     CF_CHECKED_CALL_BORROW, /* Call a verified shared-i64-reference helper. */
     CF_CHECKED_MOVE_FIELDS, /* dest and source are aggregate IDs with matching field types. */
-    CF_CHECKED_JOIN_THREAD, /* source is the handle, dest receives the slice. */
+    CF_CHECKED_JOIN_THREAD, /* source is the handle, dest receives the owner or is WIRE_NONE for a shared worker. */
     CF_CHECKED_RETAIN, /* Create another strong handle from source. */
 } CfCheckedOpcode;
 
@@ -101,6 +102,8 @@ typedef struct {
     CfCheckedTerm term;
 } CfCheckedBlock;
 
+enum { CF_CHECKED_WORKER_EXCLUSIVE = 1, CF_CHECKED_WORKER_SHARED };
+
 typedef struct {
     const char *name;
     const CfCheckedPlace *places; /* Parameters occupy the first places. */
@@ -115,7 +118,7 @@ typedef struct {
     bool infer_loan_ends; /* Use reference liveness in addition to explicit END_LOAN operations. */
     const CfCheckedAggregate *aggregates;
     uint16_t aggregate_count;
-    bool thread_entry; /* The worker receives an exclusive slice and its length. */
+    bool thread_entry; /* The worker receives a slice view and its length. */
     uint16_t thread_worker_core; /* Verified worker used by this function's SPAWN_THREAD terminators. */
 } CfCheckedFunction;
 
