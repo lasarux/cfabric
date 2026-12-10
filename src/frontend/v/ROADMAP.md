@@ -103,8 +103,12 @@ and iterated over. A struct-valued field can use a typed struct literal
 as its default. The literal is evaluated in the declaring module whenever
 construction omits the field. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals
-use the creating frame for storage. Array-bearing values are immutable and
-cannot be returned. Read-only fixed arrays support `[value, ...]!` literals
+use the creating frame for storage. Returning an array or an array-bearing
+value copies the active data into storage owned by the caller. The caller
+releases that storage at function exit after its defers. This also applies
+to options, results, and calls through V function values. Arrays remain
+read-only, and returning recursively nested array types still needs support.
+Read-only fixed arrays support `[value, ...]!` literals
 and `[N]T` types in fields and parameters. Array literals also accept elements
 on separate lines without commas. Fixed array lengths can use
 compile-time integer expressions and are part of the type.
@@ -321,8 +325,10 @@ It accepts the `u16`-backed enum in `vlib/encoding/csv` and resolves the
 socket types and address families in `vlib/net/aasocket.c.v` from the host
 headers. It accepts the fixed-array initializers in `vlib/net/address.c.v` and
 the packed structures and union used by the Darwin socket address declarations.
-The app also needs C layout information and mutable structs with owned
-array storage.
+The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
+passes the `cube_faces()` array return declaration and reaches the tuple return
+type in `vlib/strings/cut.v`.
+The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

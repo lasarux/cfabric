@@ -101,13 +101,17 @@ typedef struct {
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
+    uint32_t exit_label;
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
+    uint16_t exit_slot, array_owner_slot;
+    VType exit_type;
+    VValue array_scope;
     int startup_core;
     uint32_t arguments_offset, strings_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
-    bool scanning_static, saving_static;
+    bool scanning_static, saving_static, array_scope_used;
 } VParser;
 
 typedef struct {
@@ -349,6 +353,9 @@ static bool indirect_result(VType type) { return record_type(type) || result_typ
 static bool borrows_array(VType type) {
     return array_type(type) || (record_type(type) && record_of(type)->has_array);
 }
+static bool owns_array_result(VType type) {
+    return borrows_array(result_type(type) ? result_payload_type(type) : type);
+}
 
 static VRecord *find_record(uint16_t module, CfStr name) {
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
@@ -583,7 +590,6 @@ static const char *type_name(VType type) {
 }
 
 static VType result_tag(VType payload, int at) {
-    if (borrows_array(payload)) cf_die(at, "V: a result cannot return a borrowed array");
     for (size_t i = 0; i < results.count; i++)
         if (results.data[i].payload == payload) return (VType)(VT_RESULT_BASE + i);
     if (results.count == VT_POINTER_BASE - VT_RESULT_BASE) cf_die(at, "V: too many result types");
@@ -1402,11 +1408,21 @@ static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
-static const VField string_link = {.type = VT_POINTER};
+static const VField allocation_link = {.type = VT_POINTER};
 
 static VValue string_list(VParser *p) {
     return (VValue){.type = VT_POINTER, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, p->strings_offset)};
+}
+
+static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
+    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
+    VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
+    VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
+    guard_or_panic(p, present.wire, failure);
+    store_field(p, allocation, &allocation_link, load_field(p, head, &allocation_link));
+    store_field(p, head, &allocation_link, allocation);
+    return record_at(p, allocation, VT_POINTER, 8);
 }
 
 /* The application owns the buffer even when a string escapes the creating function. */
@@ -1414,29 +1430,33 @@ static VValue allocate_string(VParser *p, VValue capacity, int at) {
     if (g_cf.main_core_id < 0) cf_die(at, "V: runtime strings require a V application or test entry point");
     if (p->strings_offset == UINT32_MAX)
         p->strings_offset = reserve_global_storage(VT_POINTER, 8, at);
-    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
-    VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
-    VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
-    guard_or_panic(p, present.wire, "cannot allocate V string");
-    VValue head = string_list(p);
-    store_field(p, allocation, &string_link, load_field(p, head, &string_link));
-    store_field(p, head, &string_link, allocation);
-    return record_at(p, allocation, VT_STRING, 8);
+    VValue result = allocate_linked(p, string_list(p), capacity, "cannot allocate V string");
+    result.type = VT_STRING;
+    return result;
 }
 
-static void release_strings(VParser *p) {
-    VValue head = string_list(p);
+static void release_allocations(VParser *p, VValue head) {
     uint16_t current = typed_slot(p, VT_POINTER);
-    write_slot(p, current, load_field(p, head, &string_link));
-    store_field(p, head, &string_link, constant(p, VT_POINTER, 0));
+    write_slot(p, current, load_field(p, head, &allocation_link));
+    store_field(p, head, &allocation_link, constant(p, VT_POINTER, 0));
     uint32_t loop = label(p), done = label(p);
     mark(p, loop);
     VValue allocation = read_slot(p, VT_POINTER, current);
     branch(p, OP_BRZ, allocation.wire, done);
-    write_slot(p, current, load_field(p, allocation, &string_link));
+    write_slot(p, current, load_field(p, allocation, &allocation_link));
     native_call(p, "free", VT_VOID, &allocation, 1, 1);
     jump(p, loop);
     mark(p, done);
+}
+
+static void begin_array_scope(VParser *p) {
+    p->array_scope = stack_value(p, VT_POINTER, reserve_stack(p, 8, 8));
+    store_field(p, p->array_scope, &allocation_link, constant(p, VT_POINTER, 0));
+    p->array_scope_used = false;
+}
+
+static void end_array_scope(VParser *p) {
+    if (p->array_scope_used) release_allocations(p, p->array_scope);
 }
 
 static VValue empty_array(VParser *p, VType type) {
@@ -1590,6 +1610,74 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
     VType element = array_of(list.type)->element;
     VValue address = {.type = VT_POINTER, .wire = offset_elements(p, array_data(p, list), index, element)};
     return load_field(p, address, &(VField){.type = element});
+}
+
+static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
+
+static VValue transfer_array(VParser *p, VValue source, VValue owner) {
+    VType element = array_of(source.type)->element;
+    VValue length = array_length(p, source);
+    uint16_t result = typed_slot(p, source.type);
+    uint32_t done = label(p);
+    write_slot(p, result, empty_array(p, source.type));
+    branch(p, OP_BRZ, length.wire, done);
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire,
+                                               constant(p, VT_USIZE, element_stride(element)).wire)};
+    VValue capacity = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_ARRAY_HEADER));
+    VValue array = allocate_linked(p, owner, capacity, "cannot allocate V array");
+    VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
+    array.type = source.type;
+    init_array(p, array, data.wire, length);
+    if (!borrows_array(element)) {
+        VValue input = {.type = VT_POINTER, .wire = array_data(p, source)};
+        VValue args[] = {data, input, bytes};
+        native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    } else {
+        uint16_t counter = slot(p);
+        uint32_t head = label(p), finish = label(p);
+        write_slot(p, counter, constant(p, VT_INT, 0));
+        mark(p, head);
+        VValue index = read_slot(p, VT_INT, counter);
+        branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, finish);
+        VValue item = transfer_array_value(p, load_element(p, source, index), owner);
+        VValue dest = {.type = VT_POINTER, .wire = offset_elements(p, data.wire, index, element)};
+        store_field(p, dest, &(VField){.type = element}, item);
+        write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+        jump(p, head);
+        mark(p, finish);
+    }
+    write_slot(p, result, array);
+    mark(p, done);
+    return read_slot(p, source.type, result);
+}
+
+static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
+    if (!borrows_array(value.type)) return value;
+    enter(p);
+    VValue result;
+    if (array_type(value.type)) {
+        result = transfer_array(p, value, owner);
+    } else {
+        const VRecord *record = record_of(value.type);
+        result = new_record(p, value.type);
+        if (record->is_sum) copy_record(p, result, value);
+        for (uint8_t i = 0; i < record->field_count; i++) {
+            const VField *field = &record->fields[i];
+            uint32_t skip = 0;
+            if (record->is_sum) {
+                if (!borrows_array(field->type)) continue;
+                VValue tag = load_field(p, value, &sum_tag_field);
+                uint16_t active = compare(p, CC_EQ, tag, constant(p, VT_INT, record->is_option ? 1 : i)).wire;
+                skip = label(p);
+                branch(p, OP_BRZ, active, skip);
+            }
+            VValue item = transfer_array_value(p, load_field(p, value, field), owner);
+            store_field(p, result, field, item);
+            if (record->is_sum) mark(p, skip);
+        }
+    }
+    p->depth--;
+    return result;
 }
 
 static VValue array_index_of(VParser *p, VValue value, VValue list) {
@@ -2001,13 +2089,21 @@ static VValue math_call(VParser *p, VToken name) {
 /* Private V calls pass record arguments by address. The callee copies each
  * argument into its own frame and returns records to caller-owned storage. */
 static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {
-    if (!indirect_result(type)) return call(p, op_code, target, type, args, count, count);
-    VValue abi_args[V_MAX_PARAMS + 1];
-    VValue result = result_type(type) ? new_result(p, type) : new_record(p, type);
-    abi_args[0] = result;
-    memcpy(abi_args + 1, args, count * sizeof(*args));
-    call(p, op_code, target, VT_VOID, abi_args, count + 1, count + 1);
-    return result;
+    bool indirect = indirect_result(type), owns = owns_array_result(type);
+    if (!indirect && !owns) return call(p, op_code, target, type, args, count, count);
+    VValue abi_args[V_MAX_PARAMS + 2], result = {0};
+    if (indirect) {
+        result = result_type(type) ? new_result(p, type) : new_record(p, type);
+        abi_args[0] = result;
+    }
+    if (count) memcpy(abi_args + indirect, args, count * sizeof(*args));
+    count += indirect;
+    if (owns) {
+        abi_args[count++] = p->array_scope;
+        p->array_scope_used = true;
+    }
+    VValue returned = call(p, op_code, target, indirect ? VT_VOID : type, abi_args, count, count);
+    return indirect ? result : returned;
 }
 
 static void warning_prefix(const VParser *p, int at) {
@@ -3122,7 +3218,18 @@ static void emit_return(VParser *p, VValue value) {
     emit_defers(p, 0);
     for (unsigned i = p->root_defer_count; i; i--) replay_defer(p, p->root_defers[i - 1]);
     if (saved != WIRE_NONE) value = read_slot(p, value.type, saved);
-    emit(p, OP_RET, flags(value.type), 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
+    if (p->exit_label == UINT32_MAX) p->exit_label = label(p);
+    if (value.type != VT_VOID) {
+        if (p->exit_slot == WIRE_NONE) p->exit_slot = typed_slot(p, value.type);
+        write_slot(p, p->exit_slot, value);
+    }
+    p->exit_type = value.type;
+    jump(p, p->exit_label);
+}
+
+static VValue transfer_returned_array(VParser *p, VValue value) {
+    if (!borrows_array(value.type)) return value;
+    return transfer_array_value(p, value, read_slot(p, VT_POINTER, p->array_owner_slot));
 }
 
 static void return_result(VParser *p, VValue value, int at) {
@@ -3138,11 +3245,12 @@ static void return_result(VParser *p, VValue value, int at) {
         if (result_payload_type(type) != VT_VOID) {
             uint32_t done = label(p);
             branch(p, OP_BRNZ, error.wire, done);
-            store_result_payload(p, destination, load_result_payload(p, value));
+            VValue payload = transfer_returned_array(p, load_result_payload(p, value));
+            store_result_payload(p, destination, payload);
             mark(p, done);
         }
     } else {
-        VValue payload = coerce(p, result_payload_type(type), value, at, false);
+        VValue payload = transfer_returned_array(p, coerce(p, result_payload_type(type), value, at, false));
         store_field(p, destination, &result_error_field, constant(p, VT_ERROR, 0));
         store_result_payload(p, destination, payload);
     }
@@ -3165,6 +3273,7 @@ static void return_statement(VParser *p, int at) {
         return;
     } else if (p->result_type != VT_VOID) {
         value = coerce(p, p->result_type, typed_expression(p, 1, p->result_type), at, false);
+        value = transfer_returned_array(p, value);
         if (record_type(value.type)) {
             copy_record(p, read_slot(p, value.type, 0), value);
             value = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
@@ -3790,7 +3899,6 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
     VToken close = expect(p, ')', "')' after callback parameters");
     if (line(p) == close.line && (type_starts(kind(p)) || kind(p) == '!'))
         signature.result = parse_return_type(p);
-    if (borrows_array(signature.result)) cf_die(close.line, "V: a callback cannot return a borrowed array");
     return signature;
 }
 
@@ -5489,7 +5597,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access,
                           .bindings = p->bindings, .generic = generic,
                           .unsafe_call = attrs.unsafe_call, .deprecated = attrs.deprecated};
-    CfStr names[V_MAX_PARAMS + 1] = {0};
+    CfStr names[V_MAX_PARAMS + 2] = {0};
     uint8_t count = 0;
     uint16_t module = current_module(p);
     if (take(p, '(')) {
@@ -5541,7 +5649,6 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VType result = parse_return_type(p);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
-    if (borrows_array(result)) cf_die(name.line, "V: a borrowed array cannot be returned");
     if (operator && (count != 2 || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
@@ -5560,12 +5667,14 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
     core->is_static = !is_main && !export_name.len;
     uint8_t hidden = indirect_result(result);
+    bool owns = owns_array_result(result);
     core->ret_type = abi_type(is_main ? VT_INT : hidden ? VT_VOID : result);
-    core->num_params = count + hidden;
+    core->num_params = count + hidden + owns;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
     for (uint8_t i = 0; i < count; i++)
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(function.params[i]);
+    if (owns) g_cf.param_types[core->param_offset + hidden + count] = abi_type(VT_POINTER);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
@@ -6141,7 +6250,7 @@ static void register_declarations(VParser *p) {
 
 static VValue parse_function_literal(VParser *p, int at) {
     if (kind(p) == '[') cf_die(at, "V: function literals with captures are unsupported");
-    CfStr names[V_MAX_PARAMS + 1] = {0};
+    CfStr names[V_MAX_PARAMS + 2] = {0};
     VCallback signature = parse_callback_signature(p, names + 1);
     if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
     if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
@@ -6152,12 +6261,14 @@ static VValue parse_function_literal(VParser *p, int at) {
     snprintf(core->name, sizeof(core->name), ".Lcf_v_lambda_%u", id);
     core->is_static = true;
     uint8_t hidden = indirect_result(signature.result);
+    bool owns = owns_array_result(signature.result);
     core->ret_type = abi_type(hidden ? VT_VOID : signature.result);
-    core->num_params = signature.count + hidden;
+    core->num_params = signature.count + hidden + owns;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(signature.result);
     for (uint8_t i = 0; i < signature.count; i++)
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(signature.params[i]);
+    if (owns) g_cf.param_types[core->param_offset + hidden + signature.count] = abi_type(VT_POINTER);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     VFunction *function = &functions[id];
     *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
@@ -6457,6 +6568,7 @@ static void lower_constant_getter(VParser *p, const VConstant *value) {
     p->in_constant = true;
     p->core = &g_cf.cores[value->getter];
     p->core->start_node = g_cf.node_count;
+    begin_array_scope(p);
     uint16_t state = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->state_offset);
     uint16_t address = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->value_offset);
     uint16_t current = emit(p, OP_MEM_LD, FLAG_PURE, MEM_U8, state, WIRE_NONE, WIRE_NONE, 0);
@@ -6480,6 +6592,7 @@ static void lower_constant_getter(VParser *p, const VConstant *value) {
     mark(p, load);
     uint16_t wire = record ? address
         : emit(p, OP_MEM_LD, FLAG_PURE | attrs, memory, address, WIRE_NONE, WIRE_NONE, 0);
+    end_array_scope(p);
     emit(p, OP_RET, attrs, 0, wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -6594,6 +6707,8 @@ static void lower_function(VParser *p, uint32_t id) {
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
     p->function_defer_base = p->return_slot = WIRE_NONE;
+    p->exit_label = UINT32_MAX;
+    p->exit_slot = p->array_owner_slot = WIRE_NONE;
     uint8_t hidden = indirect_result(function.result);
     if (hidden) slot(p);
     for (uint8_t i = 0; i < function.param_count; i++) {
@@ -6609,6 +6724,8 @@ static void lower_function(VParser *p, uint32_t id) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }
+    if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
+    begin_array_scope(p);
     unsigned function_defers = function.inactive ? 0 : count_function_defers(p->lex);
     if (function_defers) {
         if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
@@ -6633,6 +6750,12 @@ static void lower_function(VParser *p, uint32_t id) {
         else return_statement(p, line(p));
     }
     if (p->function_defer_base != WIRE_NONE) lower_function_defer_exit(p);
+    if (p->exit_label != UINT32_MAX) {
+        mark(p, p->exit_label);
+        end_array_scope(p);
+        uint16_t wire = p->exit_slot == WIRE_NONE ? WIRE_NONE : read_slot(p, p->exit_type, p->exit_slot).wire;
+        emit(p, OP_RET, flags(p->exit_type), 0, wire, WIRE_NONE, WIRE_NONE, 0);
+    }
     for (unsigned i = 0; i < p->label_count; i++) {
         VLabel entry = p->labels[i];
         if (!entry.defined) cf_die(entry.name.line, "V: unknown goto label '%.*s'", CF_STR_FMT(entry.name.text));
@@ -6716,7 +6839,7 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
-    if (strings) release_strings(p);
+    if (strings) release_allocations(p, string_list(p));
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;

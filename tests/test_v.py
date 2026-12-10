@@ -117,7 +117,8 @@ fn main() {
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
         for fixture in ("constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v", "nested_records_test.v",
-                        "options_test.v", "packed_records_test.v", "record_arrays_test.v", "record_pointers_test.v", "results_test.v",
+                        "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
+                        "record_pointers_test.v", "results_test.v",
                         "string_escapes_test.v", "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"
@@ -688,9 +689,10 @@ fn main() {
                  "struct Loop { child Loop }\nfn main() {}", check=False)
     assert failed.returncode and "recursive layout for 'Loop'" in failed.stderr, failed
     borrowed = "struct Inner { values []int }\nstruct Outer { inner Inner }\n"
-    failed = run(CFABRIC, "--lang=v", "-e",
-                 borrowed + "fn escape() Outer { return Outer{} }\nfn main() {}", check=False)
-    assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", borrowed + """
+fn make_outer() Outer { return Outer{inner: Inner{values: [42]}} }
+fn main() { assert make_outer().inner.values[0] == 42 }
+""")
 
 
 def test_sum_types():
@@ -736,12 +738,11 @@ def test_array_fields():
         run(CFABRIC, "-o", exe, EXAMPLES / "callbacks_test.v")
         run(exe)
 
-    failed = run(
+    run(
         CFABRIC, "--lang=v", "-e",
-        "struct Table { rows [][]string }\nfn escape() Table { return Table{rows: [['x']]} }\nfn main() {}",
-        check=False,
+        "struct Table { rows [][]string }\nfn create() Table { return Table{rows: [['x']]} }\n"
+        "fn main() { assert create().rows[0][0] == 'x' }",
     )
-    assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e", "type First = Second\ntype Second = []First\nfn main() {}",
         check=False,
