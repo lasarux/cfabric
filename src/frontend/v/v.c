@@ -1879,7 +1879,7 @@ static VValue array_index_of(VParser *p, VValue value, VValue list) {
     return read_slot(p, VT_INT, found);
 }
 
-static VValue array_literal(VParser *p) {
+static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']') {
         VType type = parse_type(p);
         expect(p, '{', "'{' after array type");
@@ -1889,12 +1889,12 @@ static VValue array_literal(VParser *p) {
     int at = line(p);
     expect(p, '[', "'['");
     size_t base = array_items.count;
-    VType element = VT_VOID;
+    VType element = expected ? array_of(expected)->element : VT_VOID;
     do {
         if (!kind(p)) cf_die(at, "V: unterminated array literal");
         int element_line = line(p);
         VValue value = typed_expression(p, 1, element);
-        if (array_items.count == base) element = value.type;
+        if (!expected && array_items.count == base) element = value.type;
         value = coerce(p, element, value, element_line, false);
         /* Later elements can call a function that changes a mutable record. */
         if (record_type(value.type) && value.writable) value = snapshot_record(p, value);
@@ -1908,6 +1908,7 @@ static VValue array_literal(VParser *p) {
     size_t count = array_items.count - base;
     if (count > UINT32_MAX) cf_die(at, "V: array literal is too large");
     VType type = array_tag(element, take(p, '!') ? (uint32_t)count : 0, at);
+    if (expected && type == underlying(expected)) type = expected;
     VValue array = reserve_array_literal(p, type, (uint32_t)count);
     for (uint32_t i = 0; i < count; i++) store_array_literal_element(p, array, i, array_items.data[base + i]);
     array_items.count = base;
@@ -2122,6 +2123,8 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
                        at, false);
     } else if (take(p, '{')) {
         value = record_init(p, record_of(field->type), '}', at);
+    } else if (array_type(field->type) && kind(p) == '[') {
+        value = coerce(p, field->type, array_literal(p, field->type), at, false);
     } else {
         value = coerce(p, field->type, typed_expression(p, 1, field->type), at, false);
     }
@@ -2933,7 +2936,7 @@ static VValue operand(VParser *p) {
         expect(p, ')', "')'");
         return value;
     }
-    if (kind(p) == '[') return array_literal(p);
+    if (kind(p) == '[') return array_literal(p, VT_VOID);
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
     if (take(p, V_RUNE)) return constant(p, VT_INT, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
@@ -3587,22 +3590,25 @@ static VValue expression(VParser *p, int min_prec) {
     return lhs;
 }
 
+static bool skip_bracket_group(VLexer *lex) {
+    unsigned depth = 1;
+    v_advance(lex);
+    while (depth) {
+        if (!lex->token.kind) return false;
+        if (lex->token.kind == '[') depth++;
+        if (lex->token.kind == ']') depth--;
+        v_advance(lex);
+    }
+    return true;
+}
+
 static bool assignment_path(VLexer *lex) {
     while (lex->token.kind == '.' || lex->token.kind == '[') {
         if (lex->token.kind == '.') {
             v_advance(lex);
             if (lex->token.kind != V_NAME) return false;
             v_advance(lex);
-        } else {
-            unsigned depth = 1;
-            v_advance(lex);
-            while (depth) {
-                if (!lex->token.kind) return false;
-                if (lex->token.kind == '[') depth++;
-                if (lex->token.kind == ']') depth--;
-                v_advance(lex);
-            }
-        }
+        } else if (!skip_bracket_group(lex)) return false;
     }
     return true;
 }
@@ -6244,9 +6250,15 @@ static void layout_fields(VParser *p, VRecord *record) {
                     save_field_default(member, p->lex);
                     skip_block(&p->lex);
                 } else if (array_type(type)) {
-                    if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
-                    expect(p, '{', "'{' after array type");
-                    expect(p, '}', "'}' for an empty array default");
+                    if (kind(p) == '[' && peek(p) != ']' && !fixed_array_initializer(p->lex)) {
+                        save_field_default(member, p->lex);
+                        if (!skip_bracket_group(&p->lex)) cf_die(field.line, "V: unterminated array default");
+                        take(p, '!');
+                    } else {
+                        if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
+                        expect(p, '{', "'{' after array type");
+                        expect(p, '}', "'}' for an empty array default");
+                    }
                 } else {
                     register_field_default(p, member);
                 }

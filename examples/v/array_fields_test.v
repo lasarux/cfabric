@@ -6,6 +6,14 @@ struct Table {
 
 type ByteRow = []u8
 
+struct Scratch {
+mut:
+    small []u8 = [u8(0), 0]
+    named ByteRow = [0, 7, 0, 0]
+    fixed [2]u8 = [1, 2]!
+    zeros [2]u8 = [2]u8{}
+}
+
 fn (row ByteRow) checksum() int {
     mut total := 0
     for cell in row {
@@ -64,4 +72,14 @@ fn test_named_byte_array() {
     assert row.checksum() == 261
     assert row[0] + 10 == u8(4)
     assert u8(-1) == 255
+}
+
+fn test_array_literal_field_defaults() {
+    mut first := Scratch{}
+    second := Scratch{}
+    first.small[0] = 42
+    assert first.small[0] == 42 && second.small[0] == 0
+    assert second.small.len == 2 && second.named.checksum() == 7
+    assert second.fixed[1] == 2 && second.zeros[1] == 0
+    assert Scratch{small: [u8(9)]}.small.len == 1
 }
