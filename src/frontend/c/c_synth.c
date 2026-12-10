@@ -2933,8 +2933,9 @@ static ExprVal synth_atomic_lock_free(void) {
 
 static ExprVal synth_atomic_fence(bool thread, uint32_t line) {
     if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64 &&
-         g_cf.target_arch != ARCH_METAL) || (g_cf.cli_flags & CLI_VERILOG))
-        cf_die((int)line, "atomic fences require ARM64, x86-64 or Metal");
+         g_cf.target_arch != ARCH_X86 && g_cf.target_arch != ARCH_METAL) ||
+        (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)line, "atomic fences require ARM64, x86-64, IA-32 or Metal");
     int order = ATOMIC_SEQ_CST;
     if (peek_kind() != TOK_RPAREN) order = synth_atomic_order(OP_ATOMIC_FENCE, line, ATOMIC_SEQ_CST);
     expect_tok(TOK_RPAREN, "')' after atomic fence");
@@ -3289,6 +3290,16 @@ static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_
         /* CFabric currently has no branch probability hints. */
         CType type = make_type(TY_I64);
         return (ExprVal){coerce_wire(value.wire, value.type, type), type};
+    }
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_return_address"))) {
+        if (g_cf.target_arch != ARCH_X86 || (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "__builtin_return_address requires the IA-32 emitter");
+        int64_t level = cf_parse_const_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        if (level != 0)
+            cf_die((int)line, "__builtin_return_address only supports level 0");
+        uint16_t address = emit_node(OP_RET_ADDR, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        return (ExprVal){address, addr_of_type(make_type(TY_VOID))};
     }
     if (cf_str_eq(name, CF_STR_LIT("__builtin_alloca"))) {
         if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||

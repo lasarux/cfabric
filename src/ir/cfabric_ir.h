@@ -611,7 +611,8 @@ enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
     return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT ||
-           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG || op == OP_ARM64_PTRAUTH;
+           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG || op == OP_ARM64_PTRAUTH ||
+           op == OP_ASM_BYTES || op == OP_X86_ASM_STAGE || op == OP_X86_ASM_STORE;
 }
 
 /* Pointer authentication; an authentication failure traps as arm64e's does. */

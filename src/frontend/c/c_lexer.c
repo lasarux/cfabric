@@ -2508,16 +2508,23 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 emit_tok(TOK_INT, 0, line, (int64_t)line);
                 continue;
             }
-            /* Build stamps: fixed 11-byte ("Mmm dd yyyy") and 9-byte
-             * ("hh:mm:ss") strings so the values are deterministic. */
+            /* Build stamps: fixed 11-byte ("Mmm dd yyyy") and 8-byte
+             * ("hh:mm:ss") strings so the values are deterministic.  They are
+             * ordinary string tokens; concat_string_tokens() later joins them
+             * with adjacent literals. */
             if (len == 8 && memcmp(st, "__DATE__", 8) == 0) {
                 uint32_t off = cf_store_literal("Jan 01 1970", 12);
-                emit_tok(TOK_STR, 1, line, (int64_t)off);
+                emit_tok(TOK_STR, 11, line, (int64_t)off);
                 continue;
             }
             if (len == 8 && memcmp(st, "__TIME__", 8) == 0) {
                 uint32_t off = cf_store_literal("00:00:00", 9);
-                emit_tok(TOK_STR, 1, line, (int64_t)off);
+                emit_tok(TOK_STR, 8, line, (int64_t)off);
+                continue;
+            }
+            if (len == 11 && memcmp(st, "__VERSION__", 11) == 0) {
+                uint32_t off = cf_store_literal("CFabric C99", 12);
+                emit_tok(TOK_STR, 11, line, (int64_t)off);
                 continue;
             }
             CfStr name = cf_str(st, len);
@@ -2767,6 +2774,49 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
 #include "c_lexer_prefix.inc"
 #endif
 
+/* Translation phase 6: adjacent ordinary string literal tokens concatenate,
+ * however they were produced.  Runs of plain "..." already merge while
+ * lexing, but predefined identifiers (__DATE__, __FILE__, ...) and macro
+ * expansions arrive as separate TOK_STR tokens, so `"built " __DATE__` used
+ * to be a syntax error. */
+static void concat_string_tokens(void) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < g_cf.tok_count; ) {
+        if (g_cf.tokens[i].kind != TOK_STR) {
+            g_cf.tokens[out++] = g_cf.tokens[i++];
+            continue;
+        }
+        uint32_t j = i, total = 0;
+        while (j < g_cf.tok_count && g_cf.tokens[j].kind == TOK_STR) {
+            total += g_cf.tokens[j].len;
+            j++;
+        }
+        if (j == i + 1) {   /* nothing to join */
+            g_cf.tokens[out++] = g_cf.tokens[i];
+            i = j;
+            continue;
+        }
+        if (total > UINT16_MAX)
+            cf_die((int)g_cf.tokens[i].line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
+        /* Reserve the whole joined literal first: the reservation may move the
+         * pool, and the source pieces are addressed by offset, not pointer. */
+        uint32_t off = cf_reserve_literal(total + 1u);
+        uint32_t at = off;
+        for (uint32_t k = i; k < j; k++) {
+            uint32_t at_src = (uint32_t)g_cf.tokens[k].val;
+            memcpy(g_cf.str_pool + at, g_cf.str_pool + at_src, g_cf.tokens[k].len);
+            at += g_cf.tokens[k].len;
+        }
+        g_cf.str_pool[at] = '\0';
+        g_cf.tokens[out] = g_cf.tokens[i];
+        g_cf.tokens[out].len = (uint16_t)total;
+        g_cf.tokens[out].val = (int64_t)off;
+        out++;
+        i = j;
+    }
+    g_cf.tok_count = out;
+}
+
 void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     preprocess_source(src, use_cli_defines);
 #ifdef CF_EMBED
@@ -2788,6 +2838,7 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
             try_reserve_tokens(estimated_tokens);
     }
     cursor = tokenize_text(base, base + start, base + s_pp_output.len, cursor);
+    concat_string_tokens();
     /* Errors found at the end of input belong to the last token's line, not
      * to the one after the final newline. */
     uint32_t eof_line = g_cf.tok_count ? g_cf.tokens[g_cf.tok_count - 1].line : cursor.line;
