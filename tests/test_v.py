@@ -43,6 +43,9 @@ def test_examples():
     assert "--help-v" in run(CFABRIC, "--help").stderr
     help_v = run(CFABRIC, "--help-v").stderr
     assert "CFabric V options" in help_v and "v env VROOT" in help_v, help_v
+    source = "fn main() { $if prod && opt_size ? { println('size') } $else { println('default') } }"
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == "default\n"
+    assert run(CFABRIC, "--lang=v", "-Dprod", "-Dopt_size", "-e", source).stdout == "size\n"
 
     attrs = "@[inline; unsafe; manualfree]\nfn value() int { return 42 }\n"
     unsafe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert value() == 42 }")

@@ -3548,6 +3548,7 @@ static bool comptime_flag(VParser *p, VToken name) {
     const char *platform = v_target_platform();
     CfStr flag = name.text;
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
+    if (cf_str_eq(flag, CF_STR_LIT("prod"))) return v_has_define(flag);
     if (cf_str_eq(flag, CF_STR_LIT("native"))) return true;
     if (cf_str_eq(flag, CF_STR_LIT("cross")))
         return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
