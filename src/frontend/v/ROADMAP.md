@@ -154,8 +154,8 @@ The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
-Struct declarations also accept `@[markused]` and participate in layout
-alongside the other declared types.
+Structs and functions also accept `@[markused]`. Normal compilation lays out
+all concrete structs and emits all concrete functions, including unused ones.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
 A constant array can use an explicit type on its first element and infer

@@ -8,6 +8,7 @@ fn trace(message string) {
 	println(message)
 }
 
+@[markused]
 fn greet(options Greeting) {
 	trace('greet called')
 	println(options.message)
