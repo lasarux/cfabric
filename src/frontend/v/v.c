@@ -260,6 +260,11 @@ typedef struct {
     int line;
 } VGlobal;
 
+typedef struct {
+    VLexer expression;
+    uint16_t function;
+} VFieldDefault;
+
 static VProgram program;
 static VFunction functions[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
@@ -268,7 +273,7 @@ static unsigned foreign_count;
 /* Layout can register more types while retaining pointers to earlier records. */
 static VRecord *record_blocks[V_MAX_RECORDS / V_RECORD_BLOCK];
 static unsigned record_count;
-static CF_VEC(VLexer) field_defaults;
+static CF_VEC(VFieldDefault) field_defaults;
 static CF_VEC(bool) initialized_fields;
 static CF_VEC(VGenericRecord) generic_records;
 static CF_VEC(VTypeBindings) type_bindings;
@@ -1510,7 +1515,9 @@ static VStaticValue parse_static_value(VParser *p, CfStr name);
 static VStaticValue parse_define_value(VParser *p, int at);
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
 static void resolve_alias_type(VParser *p, VType type);
+static uint16_t register_function_literal(VParser *p, int at);
 static VValue parse_function_literal(VParser *p, int at);
+static VValue function_reference(VParser *p, int id, VToken name);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
@@ -2065,7 +2072,8 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
     int local = p->local;
     bool unsafe = p->unsafe, direct = p->direct_array_access;
     const char *path = g_cf.diagnostic_file;
-    p->lex = field_defaults.data[field->default_expression - 1];
+    size_t index = field->default_expression - 1;
+    p->lex = field_defaults.data[index].expression;
     p->file = owner->file;
     p->bindings = owner->bindings;
     p->local = -1;
@@ -2073,8 +2081,20 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
     g_cf.diagnostic_file = p->program->files[p->file].path;
     enter(p);
     int at = line(p);
-    VValue value = take(p, '{') ? record_init(p, record_of(field->type), '}', at)
-                                : coerce(p, field->type, typed_expression(p, 1, field->type), at, false);
+    VValue value;
+    if (callback_type(field->type) && take(p, V_FN)) {
+        uint16_t id = field_defaults.data[index].function;
+        if (id == WIRE_NONE) {
+            id = register_function_literal(p, at);
+            field_defaults.data[index].function = id;
+        }
+        value = coerce(p, field->type, function_reference(p, id, (VToken){functions[id].name, V_FN, at}),
+                       at, false);
+    } else if (take(p, '{')) {
+        value = record_init(p, record_of(field->type), '}', at);
+    } else {
+        value = coerce(p, field->type, typed_expression(p, 1, field->type), at, false);
+    }
     p->depth--;
     g_cf.diagnostic_file = path;
     p->unsafe = unsafe;
@@ -3302,6 +3322,15 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (interface_type(value.type)) {
                 value = parse_interface_method(p, value, member);
                 continue;
+            }
+            if (method < 0 && record_type(value.type)) {
+                VField field;
+                const VRecord *owner = select_field(record_of(value.type), member, &field);
+                if (owner && callback_type(field.type)) {
+                    check_field_access(p, owner, &field, member.line);
+                    value = parse_callback_args(p, load_field(p, value, &field), member.line);
+                    continue;
+                }
             }
             if (array_type(value.type) && underlying(array_of(value.type)->element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
@@ -4715,17 +4744,24 @@ static void collect_c_header_bridges(const VProgram *program) {
 
 static void save_field_default(VField *field, VLexer expression) {
     if (field_defaults.count == UINT32_MAX) cf_die(expression.token.line, "V: too many field initializers");
-    VLexer *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
-                                 field_defaults.count + 1, sizeof(*data));
+    VFieldDefault *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
+                                       field_defaults.count + 1, sizeof(*data));
     if (!data) cf_die(expression.token.line, "V: out of memory for struct field defaults");
     field_defaults.data = data;
-    data[field_defaults.count++] = expression;
+    data[field_defaults.count++] = (VFieldDefault){.expression = expression, .function = WIRE_NONE};
     field->default_expression = (uint32_t)field_defaults.count;
 }
 
 static bool c_constant_reference(VLexer lex);
 
 static void register_field_default(VParser *p, VField *field) {
+    if (callback_type(field->type) && kind(p) == V_FN) {
+        save_field_default(field, p->lex);
+        skip_alias_target(p);
+        if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
+        skip_block(&p->lex);
+        return;
+    }
     if (underlying(field->type) == VT_ERROR && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
         v_advance(&p->lex);
         field->has_default = true;
@@ -6922,7 +6958,7 @@ static void register_declarations(VParser *p) {
     }
 }
 
-static VValue parse_function_literal(VParser *p, int at) {
+static uint16_t register_function_literal(VParser *p, int at) {
     if (kind(p) == '[') cf_die(at, "V: function literals with captures are unsupported");
     CfStr names[V_MAX_PARAMS + 2] = {0};
     VCallback signature = parse_callback_signature(p, names + 1);
@@ -6951,7 +6987,12 @@ static VValue parse_function_literal(VParser *p, int at) {
                             .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
     skip_block(&p->lex);
-    return function_reference(p, (int)id, (VToken){function->name, V_FN, at});
+    return (uint16_t)id;
+}
+
+static VValue parse_function_literal(VParser *p, int at) {
+    uint16_t id = register_function_literal(p, at);
+    return function_reference(p, id, (VToken){functions[id].name, V_FN, at});
 }
 
 static unsigned count_function_defers(VLexer lex) {

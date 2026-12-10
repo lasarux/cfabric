@@ -17,6 +17,23 @@ mut:
 
 type Change = fn (mut Control, mut App)
 
+struct Launcher {
+    start fn (mut App) = fn (mut _ App) {}
+}
+
+type AppHook = fn (mut App) int
+
+struct Hook {
+    call AppHook = fn (mut app App) int {
+        app.changes++
+        return app.changes
+    }
+}
+
+fn skip_changes(mut app App) int {
+    return app.changes
+}
+
 fn select_first(mut control Control, mut app App) {
     control.selected = control.labels.len - 1
     app.changes++
@@ -60,4 +77,18 @@ fn test_mutable_callback_parameters() {
     }, mut control, mut app)
     assert control.selected == 0 && app.changes == 2
     assert control.labels[1] == 'Edit'
+}
+
+fn test_callback_field_defaults() {
+    mut app := App{}
+    launcher := Launcher{}
+    launcher.start(mut app)
+    assert app.changes == 0
+
+    first := Hook{}
+    second := Hook{}
+    override := Hook{call: skip_changes}
+    assert first.call(mut app) == 1
+    assert second.call(mut app) == 2
+    assert override.call(mut app) == 2
 }

@@ -168,7 +168,8 @@ The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
 Function values can reference named functions or noncapturing function
 literals. Native callback signatures preserve `mut` parameters and require
-matching `mut` arguments at the call site.
+matching `mut` arguments at the call site. Function-valued fields can default
+to noncapturing literals and can be called directly on the struct.
 Functions can return tuples, including tuple payloads in options and results.
 Assignments can unpack those tuples into multiple variables.
 Channels support typed handles, `chan T{cap: n}`, blocking sends and receives,
