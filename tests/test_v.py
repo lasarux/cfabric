@@ -426,6 +426,47 @@ def test_array_fields():
         assert failed.returncode == 1 and "slice out of range" in failed.stderr, failed
 
 
+def test_constant_initialization():
+    source = """
+const saved = capture()
+const dependency = prepare()
+
+fn prepare() int {
+    print('prepare ')
+    return 40
+}
+
+fn capture() int {
+    print('capture ')
+    return dependency + 2
+}
+
+fn init() {
+    print('init ')
+}
+
+fn main() {
+    assert saved == 42 && dependency == 40
+    println(saved)
+}
+"""
+    expected = "prepare capture init 42\n"
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == expected
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "constants.v"
+        exe = Path(tmp) / "constants"
+        path.write_text(source)
+        run(CFABRIC, "-o", exe, path)
+        assert run(exe).stdout == expected
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "const start = make()\nfn make() int { return start }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode == 1 and "circular constant initialization" in failed.stderr, failed
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -592,6 +633,7 @@ def main():
     test_floats()
     test_records()
     test_array_fields()
+    test_constant_initialization()
     test_c_imports()
     test_c_exports()
     if args.v3d:

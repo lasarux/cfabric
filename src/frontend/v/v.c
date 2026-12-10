@@ -71,6 +71,7 @@ typedef struct {
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
+    int startup_core;
     VType result_type, expected_enum;
     bool in_defer, unsafe, tests, declaring_records, direct_array_access;
 } VParser;
@@ -144,8 +145,10 @@ typedef struct {
 typedef struct {
     CfStr name;
     VScalar value;
+    VToken initializer;
     VType type;
-    uint16_t module;
+    uint16_t module, file, initializer_id, getter;
+    uint32_t value_offset, state_offset;
     bool public;
 } VConstant;
 
@@ -564,6 +567,12 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
     g_cf.nodes[wire].next = count - fixed;
     p->core->has_calls = true;
     return normalize_register(p, (VValue){.type = result, .wire = wire});
+}
+
+static VValue constant_value(VParser *p, const VConstant *value) {
+    if (value->initializer.kind)
+        return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+    return scalar_value(p, value->type, value->value);
 }
 
 static bool same_abi_type(CType a, CType b) { return a.base == b.base && a.ptr_depth == b.ptr_depth; }
@@ -1254,7 +1263,7 @@ static VValue operand(VParser *p) {
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
                 const VConstant *value = accessible_constant(p, module, member);
                 if (!value) cf_die(member.line, "V: unknown module member '%.*s'", CF_STR_FMT(member.text));
-                return scalar_value(p, value->type, value->value);
+                return constant_value(p, value);
             }
         }
         if (index < 0) {
@@ -1262,7 +1271,7 @@ static VValue operand(VParser *p) {
             if (!value)
                 value = accessible_constant(p, v_find_import(&p->program->files[p->file], tok.text, true), tok);
             if (!value) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
-            return scalar_value(p, value->type, value->value);
+            return constant_value(p, value);
         }
         return local_value(p, index);
     }
@@ -2233,7 +2242,7 @@ static void register_constant(VParser *p, bool public) {
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
     uint16_t module = current_module(p);
-    VConstant entry = {.name = name.text, .module = module, .public = public};
+    VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
     if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
         entry.value.integer = integer_literal(literal_token, negative);
@@ -2250,11 +2259,15 @@ static void register_constant(VParser *p, bool public) {
     } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
         entry.type = VT_BOOL;
         entry.value.integer = literal_token.kind == V_TRUE;
+    } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
+        entry.initializer = expect(p, V_NAME, "a constant initializer function");
+        expect(p, '(', "'(' after initializer name");
+        expect(p, ')', "')' after a parameterless initializer");
     } else {
-        cf_die(literal_token.line, "V: constant '%.*s' requires a scalar literal", CF_STR_FMT(name.text));
+        cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name.text));
     }
     if (precedence(kind(p)) || kind(p) == '.' || kind(p) == '(' || kind(p) == '[')
-        cf_die(line(p), "V: constant '%.*s' requires a scalar literal", CF_STR_FMT(name.text));
+        cf_die(line(p), "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name.text));
     take(p, ';');
     if (!p->declaring_records) return;
     if (find_constant(module, name.text))
@@ -2613,24 +2626,154 @@ static void lower_function_defer_exit(VParser *p) {
     if (p->return_count) jump(p, p->return_targets[p->return_count - 1]);
 }
 
-static void emit_module_init(VParser *p, uint16_t module, bool visited[V_MAX_MODULES]) {
-    if (visited[module]) return;
-    visited[module] = true;
-    for (uint16_t i = 0; i < p->program->file_count; i++) {
-        const VFile *file = &p->program->files[i];
+static uint32_t reserve_constant_storage(VType type, int at) {
+    if (g_cf.global_count >= MAX_GLOBALS) cf_die(at, "V: too many constants requiring storage");
+    CType abi = abi_type(type);
+    uint32_t alignment = cf_type_align(abi), size = cf_type_size(abi);
+    uint32_t offset = (g_cf.data_used + alignment - 1) & ~(alignment - 1);
+    if ((uint64_t)offset + size > DATA_ARENA_SIZE) cf_die(at, "V: constant storage is full");
+    uint32_t id = g_cf.global_count++;
+    GlobalVar *global = &g_cf.globals[id];
+    *global = (GlobalVar){.type = abi, .data_off = offset, .byte_size = size, .is_static = true};
+    snprintf(global->name, sizeof(global->name), ".Lcf_v_const_%u", id);
+    memset(g_cf.data_arena + g_cf.data_used, 0, offset + size - g_cf.data_used);
+    g_cf.data_used = offset + size;
+    return offset;
+}
+
+static void prepare_constant_getters(VParser *p) {
+    for (size_t i = 0; i < constants.count; i++) {
+        VConstant *value = &constants.data[i];
+        VToken initializer = value->initializer;
+        if (!initializer.kind) continue;
+        g_cf.diagnostic_file = p->program->files[value->file].path;
+        if (g_cf.main_core_id < 0 && !p->tests)
+            cf_die(initializer.line, "V: runtime constants need a V application or test entry point");
+        int id = find_function(p, value->module, initializer.text, VT_VOID);
+        if (id < 0 || id == g_cf.main_core_id || functions[id].param_count ||
+            functions[id].result == VT_VOID || record_type(functions[id].result) ||
+            array_type(functions[id].result))
+            cf_die(initializer.line, "V: constant initializer must be a parameterless scalar function");
+        value->initializer_id = (uint16_t)id;
+        value->type = functions[id].result;
+        value->value_offset = reserve_constant_storage(value->type, initializer.line);
+        value->state_offset = reserve_constant_storage(VT_BYTE, initializer.line);
+        if (g_cf.core_count == MAX_CORES) cf_die(initializer.line, "V: too many constant initializer functions");
+        value->getter = (uint16_t)g_cf.core_count++;
+        functions[value->getter] = (VFunction){0};
+        IPCore *core = &g_cf.cores[value->getter];
+        cf_reset_core(core);
+        snprintf(core->name, sizeof(core->name), ".Lcf_v_const_get_%u", value->getter);
+        core->is_static = true;
+        core->ret_type = abi_type(value->type);
+    }
+}
+
+static void lower_constant_getter(VParser *p, const VConstant *value) {
+    p->file = value->file;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    p->lex.token = value->initializer;
+    p->core = &g_cf.cores[value->getter];
+    p->core->start_node = g_cf.node_count;
+    uint16_t state = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->state_offset);
+    uint16_t address = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, value->value_offset);
+    uint16_t current = emit(p, OP_MEM_LD, FLAG_PURE, MEM_U8, state, WIRE_NONE, WIRE_NONE, 0);
+    VValue busy = constant(p, VT_INT, 1), done = constant(p, VT_INT, 2);
+    VValue status = {.type = VT_INT, .wire = current};
+    uint32_t load = label(p), initialize = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, status, done).wire, load);
+    branch(p, OP_BRZ, current, initialize);
+    failure_exit(p, "V panic: ", string_constant(p, "circular constant initialization"));
+    emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    mark(p, initialize);
+    emit(p, OP_MEM_ST, 0, MEM_U8, state, WIRE_NONE, busy.wire, 0);
+    VValue result = call(p, OP_CORE_CALL, value->initializer_id, value->type, NULL, 0, 0);
+    uint8_t memory = field_memory(value->type), attrs = flags(value->type);
+    emit(p, OP_MEM_ST, attrs, memory, address, WIRE_NONE, result.wire, 0);
+    emit(p, OP_MEM_ST, 0, MEM_U8, state, WIRE_NONE, done.wire, 0);
+    mark(p, load);
+    uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | attrs, memory, address, WIRE_NONE, WIRE_NONE, 0);
+    emit(p, OP_RET, attrs, 0, wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
+typedef struct {
+    uint16_t modules[V_MAX_MODULES], module_count;
+    bool seen_module[V_MAX_MODULES];
+    bool seen_core[MAX_CORES];
+    VType constant_getter[MAX_CORES];
+} VStartup;
+
+static void order_module_init(const VProgram *program, uint16_t module, VStartup *startup) {
+    if (startup->seen_module[module]) return;
+    startup->seen_module[module] = true;
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        const VFile *file = &program->files[i];
         if (file->module != module) continue;
         for (size_t j = 0; j < file->import_count; j++) {
             uint16_t dependency = file->imports[j].module;
-            if (dependency != V_MATH_MODULE) emit_module_init(p, dependency, visited);
+            if (dependency != V_MATH_MODULE) order_module_init(program, dependency, startup);
         }
     }
-    int initializer = find_function(p, module, CF_STR_LIT("init"), VT_VOID);
-    if (initializer >= 0) call(p, OP_CORE_CALL, initializer, VT_VOID, NULL, 0, 0);
+    startup->modules[startup->module_count++] = module;
 }
 
-static void emit_program_init(VParser *p) {
-    bool visited[V_MAX_MODULES] = {0};
-    emit_module_init(p, 0, visited);
+/* The initializer may read a constant through several function calls.
+ * Walk those direct calls before running the initializer itself. */
+static void emit_constant_init(VParser *p, uint32_t core_id, VStartup *startup) {
+    if (startup->seen_core[core_id]) return;
+    startup->seen_core[core_id] = true;
+    const IPCore *core = &g_cf.cores[core_id];
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        const Node *node = &g_cf.nodes[i];
+        if (node->op == OP_CORE_CALL) emit_constant_init(p, (uint32_t)node->imm, startup);
+    }
+    VType type = startup->constant_getter[core_id];
+    if (type) call(p, OP_CORE_CALL, core_id, type, NULL, 0, 0);
+}
+
+static void prepare_program_init(VParser *p) {
+    bool needed = false;
+    for (uint32_t i = 0; !needed && i < g_cf.core_count; i++)
+        needed = !functions[i].receiver && cf_str_eq(functions[i].name, CF_STR_LIT("init"));
+    for (size_t i = 0; !needed && i < constants.count; i++)
+        needed = constants.data[i].initializer.kind != 0;
+    if (!needed || (g_cf.main_core_id < 0 && !p->tests)) return;
+    if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for module initialization");
+    p->startup_core = (int)g_cf.core_count++;
+    functions[p->startup_core] = (VFunction){0};
+    IPCore *core = &g_cf.cores[p->startup_core];
+    cf_reset_core(core);
+    strcpy(core->name, ".Lcf_v_startup");
+    core->is_static = true;
+    core->ret_type = abi_type(VT_VOID);
+}
+
+static void lower_program_init(VParser *p) {
+    if (p->startup_core < 0) return;
+    p->core = &g_cf.cores[p->startup_core];
+    p->core->start_node = g_cf.node_count;
+    VStartup startup = {0};
+    order_module_init(p->program, 0, &startup);
+    for (size_t i = 0; i < constants.count; i++) {
+        const VConstant *value = &constants.data[i];
+        if (value->initializer.kind) startup.constant_getter[value->getter] = value->type;
+    }
+    for (uint16_t i = 0; i < startup.module_count; i++) {
+        uint16_t module = startup.modules[i];
+        for (size_t j = 0; j < constants.count; j++) {
+            const VConstant *value = &constants.data[j];
+            if (value->module == module && value->initializer.kind) emit_constant_init(p, value->getter, &startup);
+        }
+    }
+    for (uint16_t i = 0; i < startup.module_count; i++) {
+        int initializer = find_function(p, startup.modules[i], CF_STR_LIT("init"), VT_VOID);
+        if (initializer >= 0) call(p, OP_CORE_CALL, initializer, VT_VOID, NULL, 0, 0);
+    }
+    emit(p, OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
 }
 
 static void lower_function(VParser *p, uint32_t id) {
@@ -2669,7 +2812,8 @@ static void lower_function(VParser *p, uint32_t id) {
         VValue zero = constant(p, VT_INT, 0);
         for (unsigned i = 0; i < function_defers; i++) write_slot(p, slot(p), zero);
     }
-    if ((int32_t)id == g_cf.main_core_id) emit_program_init(p);
+    if ((int32_t)id == g_cf.main_core_id && p->startup_core >= 0)
+        call(p, OP_CORE_CALL, p->startup_core, VT_VOID, NULL, 0, 0);
     if (!block(p, NULL)) {
         if (p->result_type != VT_VOID && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
@@ -2704,7 +2848,7 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     strcpy(p->core->name, "main");
     p->core->ret_type = abi_type(VT_INT);
     p->core->start_node = g_cf.node_count;
-    emit_program_init(p);
+    if (p->startup_core >= 0) call(p, OP_CORE_CALL, p->startup_core, VT_VOID, NULL, 0, 0);
     int begin = find_function(p, 0, CF_STR_LIT("testsuite_begin"), VT_VOID);
     int end = find_function(p, 0, CF_STR_LIT("testsuite_end"), VT_VOID);
     if (begin >= 0) test_call(p, begin);
@@ -2734,7 +2878,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_free_program(&program);
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
-    VParser p = {.program = &program, .tests = is_test_file(path)};
+    VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1};
     record_count = 0;
     named_types.count = 0;
     enum_members.count = 0;
@@ -2759,6 +2903,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     }
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
+    prepare_constant_getters(&p);
+    prepare_program_init(&p);
     if (p.tests) {
         if (g_cf.main_core_id >= 0) {
             IPCore *main = &g_cf.cores[g_cf.main_core_id];
@@ -2766,14 +2912,17 @@ void v_compile_pipeline(const char *source, const char *path) {
             main->is_static = true;
             main->ret_type = abi_type(VT_VOID);
         }
-        if (definitions == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
+        if (g_cf.core_count == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
         g_cf.main_core_id = (int32_t)g_cf.core_count++;
-        functions[definitions] = (VFunction){0};
+        functions[g_cf.main_core_id] = (VFunction){0};
     } else if (g_cf.main_core_id < 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active()) {
         cf_die(1, "V: expected fn main()");
     }
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
-    if (p.tests) lower_test_entry(&p, definitions);
+    for (size_t i = 0; i < constants.count; i++)
+        if (constants.data[i].initializer.kind) lower_constant_getter(&p, &constants.data[i]);
+    lower_program_init(&p);
+    if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
     v_free_program(&program);
