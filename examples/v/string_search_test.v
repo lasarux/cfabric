@@ -190,9 +190,12 @@ fn test_runes_string() {
 	}
 }
 
-fn test_ascii_capital_bytes() {
+fn test_ascii_letter_bytes() {
 	for code in 0 .. 256 {
-		assert u8(code).is_capital() == (code >= 65 && code <= 90)
+		upper := code >= 65 && code <= 90
+		lower := code >= 97 && code <= 122
+		assert u8(code).is_capital() == upper
+		assert u8(code).is_letter() == (upper || lower)
 	}
 }
 
