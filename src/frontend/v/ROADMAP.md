@@ -225,6 +225,9 @@ element type.
 Dynamic array constructors accept `len` and `cap`, including in field
 defaults. Returned arrays retain their capacity in caller-owned storage.
 Arrays and maps can be cloned into the current function's scope.
+Indexed assignment on mutable map bindings inserts missing keys and replaces
+existing values. Numeric updates start from the element's default when the
+key is absent, and nested collections stored as values use the map's owner.
 Local mutable arrays can be reassigned to another array of the same type.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.

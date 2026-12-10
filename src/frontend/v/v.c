@@ -3755,16 +3755,13 @@ static void check_index_bounds(VParser *p, VValue collection, VValue index, int 
     guard_or_panic(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
 }
 
-static VValue map_index(VParser *p, VValue map, int at) {
+static VValue map_entry_value(VParser *p, VValue map, VValue key, bool optional, int at) {
     const VRecord *type = record_of(map.type);
     VValue keys = load_field(p, map, &type->fields[0]);
-    VType key_type = array_of(keys.type).element;
-    VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), at, false);
-    expect(p, ']', "']' after map key");
     VValue index = array_index_of(p, key, keys);
     VValue values = load_field(p, map, &type->fields[1]);
     VType payload = array_of(values.type).element;
-    VType option = kind(p) == V_OR_BLOCK ? option_tag(p, payload, at) : VT_VOID;
+    VType option = optional ? option_tag(p, payload, at) : VT_VOID;
     uint32_t missing = label(p), done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_LT, index, constant(p, VT_INT, 0)).wire, missing);
     VJoin join = {.slot = WIRE_NONE};
@@ -3776,6 +3773,13 @@ static VValue map_index(VParser *p, VValue map, int at) {
     store_join_value(p, &join, value, at);
     mark(p, done);
     return join_value(p, join);
+}
+
+static VValue map_index(VParser *p, VValue map, int at) {
+    VType type = array_of(record_of(map.type)->fields[0].type).element;
+    VValue key = coerce(p, type, typed_expression(p, 1, type), at, false);
+    expect(p, ']', "']' after map key");
+    return map_entry_value(p, map, key, kind(p) == V_OR_BLOCK, at);
 }
 
 static VValue indexed_value(VParser *p, VValue collection, int at) {
@@ -4882,6 +4886,29 @@ static bool assignment_start(const VParser *p) {
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
+static VValue grown_array_capacity(VParser *p, VValue capacity) {
+    VValue growth = int_op(p, OP_ADD, int_op(p, OP_ADD, capacity, capacity), constant(p, VT_INT, 4));
+    VValue saturate = compare(p, CC_GT, capacity, constant(p, VT_INT, (INT32_MAX - 4) / 2));
+    VValue limit = constant(p, VT_INT, INT32_MAX);
+    growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, limit.wire, growth.wire, saturate.wire, 0);
+    return growth;
+}
+
+static VValue copy_array_storage(VParser *p, VValue source, VValue length, VValue capacity, VValue owner) {
+    VValue replacement = allocate_array(p, source.type, length, capacity, owner);
+    uint32_t done = label(p);
+    branch(p, OP_BRZ, length.wire, done);
+    VValue stride = constant(p, VT_USIZE, element_stride(array_of(source.type).element));
+    VValue args[] = {
+        {.type = VT_POINTER, .wire = array_data(p, replacement)},
+        {.type = VT_POINTER, .wire = array_data(p, source)},
+        {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)},
+    };
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    mark(p, done);
+    return replacement;
+}
+
 static void append_array(VParser *p, VValue array, VValue source, VValue item, VValue owner) {
     VType element = array_of(array.type).element;
     if (borrows_array(element)) item = transfer_array_value(p, item, owner);
@@ -4889,7 +4916,7 @@ static void append_array(VParser *p, VValue array, VValue source, VValue item, V
     VValue limit = constant(p, VT_INT, INT32_MAX);
     guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "array is too large");
     VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
-    uint32_t insert = label(p), grown = label(p);
+    uint32_t insert = label(p);
     VValue space = compare(p, CC_LT, length, capacity);
     uint16_t reuse = space.wire;
     if (array.wire != source.wire) {
@@ -4898,24 +4925,94 @@ static void append_array(VParser *p, VValue array, VValue source, VValue item, V
         reuse = op(p, OP_AND, reuse, owned.wire);
     }
     branch(p, OP_BRNZ, reuse, insert);
-    VValue growth = int_op(p, OP_ADD, int_op(p, OP_ADD, capacity, capacity), constant(p, VT_INT, 4));
-    VValue saturate = compare(p, CC_GT, capacity, constant(p, VT_INT, (INT32_MAX - 4) / 2));
-    growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, limit.wire, growth.wire, saturate.wire, 0);
+    VValue growth = grown_array_capacity(p, capacity);
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, growth.wire, space.wire, 0);
     /* Earlier slices can still refer to the old data after the array grows. */
-    VValue replacement = allocate_array(p, array.type, length, growth, owner);
-    VValue dest = {.type = VT_POINTER, .wire = array_data(p, replacement)};
-    branch(p, OP_BRZ, length.wire, grown);
-    VValue src = {.type = VT_POINTER, .wire = array_data(p, source)};
-    VValue stride = constant(p, VT_USIZE, element_stride(element));
-    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)};
-    VValue args[] = {dest, src, bytes};
-    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
-    mark(p, grown);
-    init_array_capacity(p, array, dest.wire, length, growth);
+    VValue replacement = copy_array_storage(p, source, length, growth, owner);
+    init_array_capacity(p, array, array_data(p, replacement), length, growth);
     mark(p, insert);
     store_field(p, element_address(p, array, length), &(VField){.type = element}, item);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+}
+
+static VValue map_allocation_owner(VParser *p, VValue map) {
+    VValue owner = load_field(p, map, &map_owner_field);
+    /* Maps can borrow storage owned by a caller or the whole application. */
+    owner.shared_owner = true;
+    return owner;
+}
+
+static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values, VValue owner,
+                             VValue key, VValue value) {
+    VValue length = array_length(p, keys), capacity = array_capacity(p, keys);
+    VValue limit = constant(p, VT_INT, INT32_MAX);
+    guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "map is too large");
+    uint16_t key_array = typed_slot(p, keys.type), value_array = typed_slot(p, values.type);
+    write_slot(p, key_array, keys);
+    write_slot(p, value_array, values);
+    uint32_t insert = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LT, length, capacity).wire, insert);
+    VValue growth = grown_array_capacity(p, capacity);
+    write_slot(p, key_array, copy_array_storage(p, keys, length, growth, owner));
+    write_slot(p, value_array, copy_array_storage(p, values, length, growth, owner));
+    mark(p, insert);
+    keys = read_slot(p, keys.type, key_array);
+    values = read_slot(p, values.type, value_array);
+    store_field(p, element_address(p, keys, length), &(VField){.type = key.type}, key);
+    store_field(p, element_address(p, values, length), &(VField){.type = value.type}, value);
+    VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
+    const VField array_len = {.type = VT_INT, .offset = V_ARRAY_LENGTH};
+    store_field(p, keys, &array_len, next);
+    store_field(p, values, &array_len, next);
+    const VRecord *record = record_of(map.type);
+    store_field(p, map, &record->fields[0], keys);
+    store_field(p, map, &record->fields[1], values);
+}
+
+static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
+    if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
+        require_type(at, VT_INT, value);
+    return numeric_op(p, arithmetic, before, value, at);
+}
+
+static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, uint8_t arithmetic) {
+    if (path.token.kind != '[' || oper.kind == V_DECLARE) return false;
+    int local = find_local(p, name.text);
+    if (local < 0 || !map_type(p->locals[local].type)) return false;
+    if (!p->locals[local].mutable)
+        cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
+    VValue map = local_value(p, local);
+    const VRecord *record = record_of(map.type);
+    VType key_type = array_of(record->fields[0].type).element;
+    VType value_type = array_of(record->fields[1].type).element;
+    VLexer rhs = p->lex;
+    p->lex = path;
+    v_advance(&p->lex);
+    VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), name.line, false);
+    expect(p, ']', "']' after map key");
+    if (token(p).text.ptr != oper.text.ptr)
+        cf_die(line(p), "V: assignment to a map entry requires a single index");
+    p->lex = rhs;
+    VValue before = arithmetic ? map_entry_value(p, map, key, false, oper.line) : (VValue){0};
+    VValue value = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1)
+        : typed_expression(p, 1, value_type);
+    value = coerce(p, value_type, value, oper.line, false);
+    if (arithmetic) value = updated_value(p, before, value, arithmetic, oper.line);
+    VValue owner = map_allocation_owner(p, map);
+    if (borrows_array(value_type)) value = transfer_array_value(p, value, owner);
+    VValue keys = load_field(p, map, &record->fields[0]);
+    VValue values = load_field(p, map, &record->fields[1]);
+    VValue index = array_index_of(p, key, keys);
+    uint32_t replace = label(p), done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire, replace);
+    insert_map_entry(p, map, keys, values, owner, key, value);
+    jump(p, done);
+    mark(p, replace);
+    VValue address = element_address(p, values, index);
+    VField field = {.type = value_type};
+    store_field(p, address, &field, value);
+    mark(p, done);
+    return true;
 }
 
 static void append_array_statement(VParser *p) {
@@ -4992,6 +5089,7 @@ static void assignment(VParser *p, VAssignment context) {
                         (oper.kind >= V_ADD_ASSIGN && oper.kind <= V_USHR_ASSIGN))))
         cf_die(oper.line, "V: expected an assignment or update");
     v_advance(&p->lex);
+    if (count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic)) return;
     VValue values[V_MAX_TUPLE_ITEMS];
     VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
     const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
@@ -5077,13 +5175,11 @@ static void assignment(VParser *p, VAssignment context) {
         if (map) {
             if (arithmetic) cf_die(oper.line, "V: a map assignment requires '='");
             VValue current = field ? load_field(p, base, field) : local_value(p, index);
-            value = transfer_array_value(p, value, load_field(p, current, &map_owner_field));
+            value = transfer_array_value(p, value, map_allocation_owner(p, current));
         }
         if (arithmetic) {
-            if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
-                require_type(oper.line, VT_INT, value);
             VValue before = field ? load_field(p, base, field) : local_value(p, index);
-            value = numeric_op(p, arithmetic, before, value, oper.line);
+            value = updated_value(p, before, value, arithmetic, oper.line);
         }
         if (field) store_field(p, base, field, value);
         else if (record_type(value.type)) copy_record(p, local_value(p, index), value);

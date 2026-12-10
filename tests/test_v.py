@@ -1183,6 +1183,8 @@ def test_mutable_maps():
         check=False,
     )
     assert failed.returncode and "mutable iteration requires a mutable array or map" in failed.stderr, failed
+    failed = run(CFABRIC, "--lang=v", "-e", "fn main() { data := map[string]int{}\ndata['key'] = 2 }", check=False)
+    assert failed.returncode and "cannot assign to immutable" in failed.stderr, failed
 
 
 def test_untyped_array_views():

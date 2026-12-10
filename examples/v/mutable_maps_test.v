@@ -56,3 +56,36 @@ fn test_mutable_array_iteration() {
 	}
 	assert values[0] == 2.25 && values[1] == 4.5
 }
+
+fn set_row(mut rows map[int][]int, key int) {
+	rows[key] = [key, key * 2]
+}
+
+fn test_map_index_assignment() {
+	mut rows := map[int][]int{}
+	for i in 0 .. 20 {
+		set_row(mut rows, i)
+	}
+	assert rows.len == 20
+	for i in 0 .. 20 {
+		assert rows[i][0] == i && rows[i][1] == i * 2
+	}
+	rows[4] = [91]
+	assert rows.len == 20 && rows[4].len == 1 && rows[4][0] == 91
+}
+
+fn change_count(mut counts map[string]int) int {
+	counts['count'] = 100
+	counts['new'] = 7
+	return 3
+}
+
+fn test_map_index_updates() {
+	mut counts := map[string]int{}
+	counts['count']++
+	assert counts['count'] == 1
+	counts['count'] += change_count(mut counts)
+	assert counts['count'] == 4 && counts['new'] == 7 && counts.len == 2
+	counts['missing'] -= 2
+	assert counts['missing'] == -2 && counts.len == 3
+}
