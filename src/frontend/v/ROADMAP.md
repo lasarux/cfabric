@@ -148,7 +148,8 @@ Dynamic global arrays can start empty and accept individual elements with
 appended elements live until application exit.
 Mutable local arrays accept individual elements with `<<`. The current
 function owns their appended storage and transfers any returned arrays to
-the caller. Borrowed mutable array parameters can update existing elements.
+the caller. Borrowed mutable array parameters and receivers can update
+existing elements and append using the caller's allocation scope.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte

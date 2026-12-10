@@ -5474,8 +5474,6 @@ static void reserve_array_append(VParser *p, VValue array, VValue length, VValue
     uint16_t can_grow = compare(p, CC_EQ, (VValue){.type = array_flags_type, .wire = nogrow},
                                  constant(p, array_flags_type, 0)).wire;
     guard_or_panic(p, op(p, OP_OR, space.wire, can_grow), "array cannot grow");
-    if (owner.shared_owner)
-        guard_or_panic(p, owner.wire, "cannot grow array storage without an allocation owner");
     VValue growth = grown_array_capacity(p, capacity);
     VValue sufficient = compare(p, CC_GE, growth, next);
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, growth.wire, next.wire, sufficient.wire, 0);
@@ -5507,6 +5505,7 @@ static VValue map_allocation_owner(VParser *p, VValue map) {
 
 static VValue array_binding_owner(VParser *p, VValue binding) {
     VValue owner = load_field(p, binding, &array_field_owner);
+    guard_or_panic(p, owner.wire, "cannot grow array storage without an allocation owner");
     owner.shared_owner = true;
     return owner;
 }
@@ -5631,6 +5630,13 @@ static VField mutable_field(VParser *p, VValue base, VToken member) {
     return field;
 }
 
+static void append_array_binding(VParser *p, VValue binding, VValue item, VValue owner) {
+    VValue writer = load_field(p, binding, &array_field_writer);
+    VValue owned = compare(p, CC_EQ, writer, binding);
+    append_array(p, binding, item, owner, owned.wire);
+    store_field(p, binding, &array_field_writer, binding);
+}
+
 static void append_array_field(VParser *p, VValue base, int at) {
     VField field;
     do {
@@ -5644,10 +5650,7 @@ static void append_array_field(VParser *p, VValue base, int at) {
     VType element = array_of(field.type).element;
     VValue item = coerce(p, element, typed_expression(p, 1, element), at, false);
     VValue binding = record_at(p, base, field.type, field.offset);
-    VValue writer = load_field(p, binding, &array_field_writer);
-    VValue owned = compare(p, CC_EQ, writer, binding);
-    append_array(p, binding, item, array_binding_owner(p, binding), owned.wire);
-    store_field(p, binding, &array_field_writer, binding);
+    append_array_binding(p, binding, item, array_binding_owner(p, binding));
 }
 
 static void append_array_statement(VParser *p) {
@@ -5663,17 +5666,14 @@ static void append_array_statement(VParser *p) {
     const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
     VType type = local ? local->type : global->type;
     if (array_of(type).length) cf_die(name.line, "V: cannot append to a fixed array");
-    if (local && (local->borrowed_array || local->element_ref))
+    if (local && local->element_ref)
         cf_die(name.line, "V: cannot append to borrowed array storage");
     VType element = array_of(type).element;
     VValue item = coerce(p, element, typed_expression(p, 1, element), name.line, false);
     if (local) {
         VValue array = read_slot(p, type, index);
-        VValue writer = load_field(p, array, &array_field_writer);
-        VValue owned = compare(p, CC_EQ, writer, array);
-        append_array(p, array, item, p->array_scope, owned.wire);
-        p->array_scope_used = true;
-        store_field(p, array, &array_field_writer, array);
+        VValue owner = local->borrowed_array ? array_binding_owner(p, array) : p->array_scope;
+        append_array_binding(p, array, item, owner);
     } else {
         if (g_cf.main_core_id < 0)
             cf_die(name.line, "V: appending to a global array requires an application or test entry point");

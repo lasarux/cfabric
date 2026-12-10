@@ -80,6 +80,20 @@ fn (mut bytes Bytes) reset_first() {
 	bytes[0] = 0
 }
 
+fn (mut bytes Bytes) write_byte(value u8) {
+	bytes << value
+}
+
+fn test_append_through_mutable_receiver() {
+	mut bytes := Bytes([u8(1), 2])
+	previous := unsafe { bytes[..] }
+	for i in 0 .. 64 {
+		bytes.write_byte(u8(i))
+	}
+	assert bytes.len == 66 && bytes[0] == 1 && bytes[1] == 2 && bytes[65] == 63
+	assert previous.len == 2 && previous[0] == 1 && previous[1] == 2
+}
+
 fn (mut bytes Bytes) allow_slices() {
 	bytes.flags.clear(.noslices)
 }
@@ -303,6 +317,17 @@ fn (mut c RowCollector) add(columns []string) {
 
 fn (mut c RowCollector) reset() {
 	c.rows = [][]string{}
+}
+
+fn append_row(mut rows [][]string) {
+	rows << ['borrowed', 'append']
+}
+
+fn test_append_through_mutable_parameter() {
+	mut rows := [['caller']]
+	append_row(mut rows)
+	assert rows.len == 2 && rows[0][0] == 'caller'
+	assert rows[1][0] == 'borrowed' && rows[1][1] == 'append'
 }
 
 fn make_collector() RowCollector {

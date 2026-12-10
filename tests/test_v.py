@@ -979,7 +979,6 @@ fn main() {
     for source, diagnostic in (
         ("fn main() { values := [1]\nvalues << 2 }", "cannot append to immutable"),
         ("fn main() { mut values := [1]!\nvalues << 2 }", "cannot append to a fixed array"),
-        ("fn push(mut values []int) { values << 2 }\nfn main() {}", "cannot append to borrowed array storage"),
         ("fn main() { mut values := []int{}\nvalues.flags.set(.nogrow)\nvalues << 1 }", "array cannot grow"),
         ("fn main() { values := [1]\nvalues.flags.clear(.noslices) }", "changing array flags requires a mutable array"),
     ):
