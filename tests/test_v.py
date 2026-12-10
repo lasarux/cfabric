@@ -925,6 +925,26 @@ fn main() {}
         check=False,
     )
     assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    mut first := []int{}
+    first << 1
+    before := first
+    mut second := first
+    second << 2
+    first << 3
+    assert before.len == 1 && before[0] == 1
+    assert second.len == 2 && second[1] == 2
+    assert first.len == 2 && first[1] == 3
+}
+""")
+    for source, diagnostic in (
+        ("fn main() { values := [1]\nvalues << 2 }", "cannot append to immutable"),
+        ("fn main() { mut values := [1]!\nvalues << 2 }", "cannot append to a fixed array"),
+        ("fn push(mut values []int) { values << 2 }\nfn main() {}", "cannot append to borrowed array storage"),
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn change(mut values []int) { values[0] = 2 }\nfn main() { values := [1]\nchange(mut values[..]) }",

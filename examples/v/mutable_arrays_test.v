@@ -107,3 +107,40 @@ fn test_mutable_array_parameters() {
 	named.reset_first()
 	assert named[0] == 0
 }
+
+fn args_after(args []string, marker string) []string {
+	if args.len == 0 || marker !in args {
+		return args.clone()
+	}
+	mut selected := []string{}
+	selected << args[0]
+	mut found := false
+	for arg in args[1..] {
+		if found {
+			selected << arg
+		} else if arg == marker {
+			found = true
+		}
+	}
+	return selected
+}
+
+fn test_local_array_append() {
+	args := args_after(['app', 'skip', '--', 'a', 'b', 'c', 'd', 'e'], '--')
+	assert args.len == 6 && args[0] == 'app' && args[5] == 'e'
+	assert args_after(['app', 'keep'], '--')[1] == 'keep'
+
+	mut first := []int{cap: 8}
+	first << 1
+	before := first.clone()
+	mut second := first.clone()
+	second << 2
+	first << 3
+	assert before.len == 1 && before[0] == 1
+	assert second.len == 2 && second[1] == 2
+	assert first.len == 2 && first[1] == 3
+
+	first = [8, 9]
+	first << first[0]
+	assert first.len == 3 && first[2] == 8
+}

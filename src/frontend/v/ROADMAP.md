@@ -144,6 +144,9 @@ values. Their element addresses can be passed through the C ABI.
 Dynamic global arrays can start empty and accept individual elements with
 `<<` in applications and tests. The array storage and any collections in the
 appended elements live until application exit.
+Mutable local arrays accept individual elements with `<<`. The current
+function owns their appended storage and transfers any returned arrays to
+the caller. Borrowed mutable array parameters can update existing elements.
 Scalar globals have writable storage. In applications, their parameterless
 function initializers run after constants and before module `init()` calls.
 Globals with option types can start at `none`, including a typed initializer

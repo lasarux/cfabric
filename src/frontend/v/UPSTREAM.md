@@ -339,3 +339,26 @@ prints `0` and `18446744073709551615`, consistent with treating the
 dividend as signed `-1`. A separate probe that passed the same operands
 to a function with two `u64` parameters produced the expected quotient
 on both backends.
+
+## `os.args_after` drops repeated cut words and skips `argv[0]`
+
+With reference V 0.5.3 (`3845720`) on macOS ARM64, build this program with
+`v -gc none -o /tmp/v-args-cut main.v` and run
+`/tmp/v-args-cut skip cut keep cut tail`.
+
+```v
+import os
+
+fn main() {
+	println(os.args_after('cut')[1..])
+	println(os.args_after(os.args[0])[1..])
+	println(os.args_before(os.args[0])[1..])
+}
+```
+
+The first line prints `['keep', 'tail']`, dropping the second `cut` from the
+documented suffix. The next two lines print `[]` and
+`['skip', 'cut', 'keep', 'cut', 'tail']`. Cutting at `argv[0]` should put
+all extra arguments after the cut and none before it. Both loops in
+`vlib/os/args.v` start searching at `argv[1]`. The existing `argv[0]` test in
+`vlib/os/os_args_cut_test.v` runs with no extra arguments.

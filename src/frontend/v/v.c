@@ -74,7 +74,7 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
-    uint32_t string_offset;
+    uint32_t string_offset, append_array_offset;
     bool mutable, element_ref, borrowed_array;
 } VLocal;
 
@@ -1235,11 +1235,16 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
     return index;
 }
 
+static VValue snapshot_array(VParser *p, VValue array);
+
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
     VValue value = local->element_ref || underlying(local->type) == VT_STRING
         ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
         : read_slot(p, local->type, index);
+    /* A later append can update the binding's header in place. */
+    if (local->mutable && !local->borrowed_array && array_type(value.type) && !array_of(value.type).length)
+        value = snapshot_array(p, value);
     if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
     value.writable = local->mutable;
     return value;
@@ -1843,6 +1848,12 @@ static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
     init_array_capacity(p, array, data, length, length);
 }
 
+static VValue snapshot_array(VParser *p, VValue array) {
+    VValue copy = stack_value(p, array.type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    init_array_capacity(p, copy, array_data(p, array), array_length(p, array), array_capacity(p, array));
+    return copy;
+}
+
 static VValue borrow_array_view(VParser *p, VType type, VValue array) {
     VValue view = new_record(p, type);
     uint16_t data = array_data(p, array);
@@ -1876,14 +1887,13 @@ static VValue global_value(VParser *p, const VGlobal *global) {
         VValue value = load_field(p, address, &(VField){.type = global->type});
         return record_type(value.type) ? snapshot_record(p, value) : value;
     }
-    VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
     uint32_t length = array_of(global->type).length;
-    if (length) {
-        init_array(p, value, address.wire, constant(p, VT_INT, length));
-    } else {
+    if (!length) {
         address.type = global->type;
-        init_array_capacity(p, value, array_data(p, address), array_length(p, address), array_capacity(p, address));
+        return snapshot_array(p, address);
     }
+    VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    init_array(p, value, address.wire, constant(p, VT_INT, length));
     return value;
 }
 
@@ -4190,14 +4200,16 @@ static bool assignment_path(VLexer *lex) {
     return true;
 }
 
-static const VGlobal *global_array_append_target(const VParser *p) {
-    if (kind(p) != V_NAME || peek(p) != V_SHL || find_local(p, token(p).text) >= 0) return NULL;
+static bool array_append_start(const VParser *p) {
+    if (kind(p) != V_NAME || peek(p) != V_SHL) return false;
+    int local = find_local(p, token(p).text);
+    if (local >= 0) return array_type(p->locals[local].type);
     const VGlobal *global = find_global(current_module(p), token(p).text);
-    return global && array_type(global->type) && !array_of(global->type).length ? global : NULL;
+    return global && array_type(global->type);
 }
 
 static bool assignment_start(const VParser *p) {
-    if (kind(p) == V_MUT || global_array_append_target(p)) return true;
+    if (kind(p) == V_MUT || array_append_start(p)) return true;
     VLexer after = p->lex;
     if (kind(p) == '*') {
         v_advance(&after);
@@ -4217,31 +4229,31 @@ static bool assignment_start(const VParser *p) {
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
-static void append_global_array(VParser *p, const VGlobal *global, int at) {
-    v_advance(&p->lex);
-    expect(p, V_SHL, "'<<' after global array");
-    if (g_cf.main_core_id < 0)
-        cf_die(at, "V: appending to a global array requires an application or test entry point");
-    VType element = array_of(global->type).element;
-    VValue item = coerce(p, element, typed_expression(p, 1, element), at, false);
-    VValue owner = application_allocations(p, at);
+static void append_array(VParser *p, VValue array, VValue source, VValue item, VValue owner) {
+    VType element = array_of(array.type).element;
     if (borrows_array(element)) item = transfer_array_value(p, item, owner);
-    VValue array = global_address(p, global);
-    array.type = global->type;
-    VValue length = array_length(p, array), capacity = array_capacity(p, array);
+    VValue length = array_length(p, source), capacity = array_capacity(p, source);
     VValue limit = constant(p, VT_INT, INT32_MAX);
-    guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "global array is too large");
+    guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "array is too large");
     VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
     uint32_t insert = label(p), grown = label(p);
-    branch(p, OP_BRNZ, compare(p, CC_LT, length, capacity).wire, insert);
+    VValue space = compare(p, CC_LT, length, capacity);
+    uint16_t reuse = space.wire;
+    if (array.wire != source.wire) {
+        /* An assigned array may still share its backing with another binding. */
+        VValue owned = compare(p, CC_EQ, array, source);
+        reuse = op(p, OP_AND, reuse, owned.wire);
+    }
+    branch(p, OP_BRNZ, reuse, insert);
     VValue growth = int_op(p, OP_ADD, int_op(p, OP_ADD, capacity, capacity), constant(p, VT_INT, 4));
     VValue saturate = compare(p, CC_GT, capacity, constant(p, VT_INT, (INT32_MAX - 4) / 2));
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, limit.wire, growth.wire, saturate.wire, 0);
+    growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, growth.wire, space.wire, 0);
     /* Earlier slices can still refer to the old data after the array grows. */
     VValue replacement = allocate_array(p, array.type, length, growth, owner);
     VValue dest = {.type = VT_POINTER, .wire = array_data(p, replacement)};
     branch(p, OP_BRZ, length.wire, grown);
-    VValue src = {.type = VT_POINTER, .wire = array_data(p, array)};
+    VValue src = {.type = VT_POINTER, .wire = array_data(p, source)};
     VValue stride = constant(p, VT_USIZE, element_stride(element));
     VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)};
     VValue args[] = {dest, src, bytes};
@@ -4251,6 +4263,34 @@ static void append_global_array(VParser *p, const VGlobal *global, int at) {
     mark(p, insert);
     store_field(p, element_address(p, array, length), &(VField){.type = element}, item);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+}
+
+static void append_array_statement(VParser *p) {
+    VToken name = expect(p, V_NAME, "an array name");
+    expect(p, V_SHL, "'<<' after array name");
+    int index = find_local(p, name.text);
+    VLocal *local = index < 0 ? NULL : &p->locals[index];
+    const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
+    VType type = local ? local->type : global->type;
+    if (array_of(type).length) cf_die(name.line, "V: cannot append to a fixed array");
+    if (local && !local->mutable) cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
+    if (local && (local->borrowed_array || local->element_ref))
+        cf_die(name.line, "V: cannot append to borrowed array storage");
+    VType element = array_of(type).element;
+    VValue item = coerce(p, element, typed_expression(p, 1, element), name.line, false);
+    if (local) {
+        if (!local->append_array_offset) local->append_array_offset = reserve_stack(p, V_ARRAY_HEADER, 8);
+        VValue array = stack_value(p, type, local->append_array_offset);
+        append_array(p, array, read_slot(p, type, index), item, p->array_scope);
+        p->array_scope_used = true;
+        write_slot(p, index, array);
+    } else {
+        if (g_cf.main_core_id < 0)
+            cf_die(name.line, "V: appending to a global array requires an application or test entry point");
+        VValue array = global_address(p, global);
+        array.type = type;
+        append_array(p, array, array, item, application_allocations(p, name.line));
+    }
 }
 
 static void assign_option_pointer(VParser *p, int at) {
@@ -4270,9 +4310,8 @@ static void assign_option_pointer(VParser *p, int at) {
 
 static void assignment(VParser *p, VAssignment context) {
     int at = line(p);
-    const VGlobal *append = global_array_append_target(p);
-    if (append) {
-        append_global_array(p, append, at);
+    if (array_append_start(p)) {
+        append_array_statement(p);
         return;
     }
     if (take(p, '*')) {
