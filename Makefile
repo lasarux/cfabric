@@ -115,7 +115,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
-        test-windows test-sqlite test-8086-emu test-8086-dosbox \
+        test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -323,6 +323,8 @@ test-8086-emu: $(TARGET)
 test-8086-dosbox: $(TARGET)
 	@python3 tests/test_8086_dosbox.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+test-8086: test-8086-emu test-8086-dosbox
 
 8086-example: $(TARGET)
 	@mkdir -p build/8086

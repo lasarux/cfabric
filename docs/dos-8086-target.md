@@ -113,6 +113,9 @@ make test-8086-emu
 # The same .COM images under DOSBox's real MS-DOS INT 21h.
 make test-8086-dosbox
 
+# Both of the above
+make test-8086
+
 # The example image
 make 8086-example
 ```
