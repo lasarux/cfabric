@@ -58,7 +58,10 @@ Assertions stop a failing run with exit status 1.
   `!` propagation. Scalar and scalar-only struct payloads use caller-owned
   storage, and `error(message)` supplies the message exposed by `err.msg()`.
 - Option types `?T` can be used in fields and function signatures, including
-  optional `IError` messages. Options support `none`, `or` fallbacks,
+  optional `IError` values. Tagged errors retain their concrete struct
+  type through propagation and dispatch `msg()` and `code()` on that
+  struct. Stateless errors and literal message errors use static storage.
+  Options support `none`, `or` fallbacks,
   comparisons with `none`, and `?` propagation to an option-returning function.
   Pointers to options, such as `&?rune`, can read or update the option in
   place. Writes through the pointer require `unsafe`.

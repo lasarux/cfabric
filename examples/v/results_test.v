@@ -18,3 +18,54 @@ fn test_result_values() ! {
 	assert fallback.version == 'metadata unavailable'
 	assert signed_magnitude > u64(9_223_372_036_854_775_807)
 }
+
+struct EndOfInput {
+	Error
+}
+
+struct ParseFailure {
+	line int
+}
+
+fn (failure ParseFailure) msg() string {
+	return 'invalid line'
+}
+
+fn (failure ParseFailure) code() int {
+	return failure.line
+}
+
+fn parse_line(line int) !string {
+	if line == 0 {
+		return EndOfInput{}
+	}
+	if line < 0 {
+		return error_with_code('invalid position', 22)
+	}
+	return ParseFailure{line: line}
+}
+
+fn forward_line(line int) !string {
+	return parse_line(line)!
+}
+
+fn test_typed_errors() {
+	_ = forward_line(0) or {
+		assert err is EndOfInput
+		assert err !is ParseFailure
+		assert err.msg() == '' && err.code() == 0
+		''
+	}
+	_ = forward_line(7) or {
+		assert err is ParseFailure
+		assert err.code() == 7 && err.msg() == 'invalid line'
+		details := err as ParseFailure
+		assert details.line == 7
+		''
+	}
+	_ = forward_line(-1) or {
+		assert err !is EndOfInput
+		assert err.code() == 22 && err.msg() == 'invalid position'
+		''
+	}
+}

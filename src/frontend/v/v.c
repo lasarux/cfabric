@@ -844,11 +844,18 @@ static int field_index(const VRecord *record, CfStr name);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at);
+static VValue pack_record_error(VParser *p, VValue value, int at);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
-    if (underlying(type) == VT_ERROR && value.type == VT_NONE) return constant(p, type, 0);
+    if (underlying(type) == VT_ERROR) {
+        if (value.type == VT_NONE) return constant(p, type, 0);
+        if (underlying(value.type) != VT_ERROR) value = pack_record_error(p, value, at);
+        if (!value.type) cf_die(at, "V: value does not implement IError");
+        value.type = type;
+        return value;
+    }
     if ((record_type(type) || channel_type(type)) && underlying(type) == underlying(value.type)) {
         value.type = type;
         return value;
@@ -3258,6 +3265,8 @@ static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const 
     return indirect ? result : returned;
 }
 
+#include "error_lowering.inc"
+
 static void warning_prefix(const VParser *p, int at) {
     const char *path = p->program->files[p->file].path;
     if (path) fprintf(stderr, "cfabric: %s:%d: warning: V: ", path, at);
@@ -3586,7 +3595,7 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     VType cast = local ? bound_type(p, name.text) : VT_VOID;
     if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
-                        cast == VT_POINTER || floating(cast);
+                        cast == VT_POINTER || cast == VT_ERROR || floating(cast);
     if (!builtin_cast && !cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
@@ -3760,12 +3769,17 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         expect(p, ')', "')' after arguments");
         return program_arguments(p);
     }
-    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("error"))) {
-        VValue message = expression(p, 1);
+    bool with_code = cf_str_eq(name.text, CF_STR_LIT("error_with_code"));
+    if (id < 0 && local && (with_code || cf_str_eq(name.text, CF_STR_LIT("error")))) {
+        VValue message = typed_expression(p, 1, VT_STRING);
         require_type(name.line, VT_STRING, message);
+        VValue code = constant(p, VT_INT, 0);
+        if (with_code) {
+            expect(p, ',', "',' before error code");
+            code = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), name.line, false);
+        }
         expect(p, ')', "')' after error message");
-        message.type = VT_ERROR;
-        return message;
+        return message_error(p, message, code, name.line);
     }
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
@@ -4179,8 +4193,14 @@ static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
 }
 
 static VValue interface_test(VParser *p, VValue value, VType target, VToken op) {
-    if (!interface_type(value.type)) cf_die(op.line, "V: '%.*s' requires an empty interface", CF_STR_FMT(op.text));
-    VValue tag = load_field(p, value, &sum_tag_field);
+    VValue tag;
+    if (underlying(value.type) == VT_ERROR) {
+        if (!record_type(interface_tag(target))) cf_die(op.line, "V: IError type tests require an error struct");
+        tag = error_tag(p, value);
+    } else {
+        if (!interface_type(value.type)) cf_die(op.line, "V: '%.*s' requires an interface", CF_STR_FMT(op.text));
+        tag = load_field(p, value, &sum_tag_field);
+    }
     return compare(p, op.kind == V_NOT_IS ? CC_NE : CC_EQ, tag, constant(p, VT_INT, interface_tag(target)));
 }
 
@@ -4190,6 +4210,7 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     guard_or_panic(p, matches.wire, "interface cast failed");
     VField field = {.type = record_type(target) ? typed_pointer_tag(target, 1, op.line) : target, .offset = 8};
     VValue cast = load_field(p, value, &field);
+    if (underlying(value.type) == VT_ERROR) cast = error_inline_data(p, value, cast);
     cast.type = target;
     return cast;
 }
@@ -4460,8 +4481,7 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
         if (result_type(p->result_type)) {
             return_result(p, error, at);
         } else if (g_cf.main_core_id >= 0 && p->core == &g_cf.cores[g_cf.main_core_id]) {
-            error.type = VT_STRING;
-            failure_exit(p, "V panic: ", error);
+            failure_exit(p, "V panic: ", error_value(p, error, true));
             emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
         } else {
             cf_die(at, "V: ! propagation requires a result-returning function");
@@ -4796,15 +4816,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             bool error_code = cf_str_eq(member.text, CF_STR_LIT("code"));
             if (underlying(value.type) == VT_ERROR && (message || error_code)) {
                 expect(p, ')', "')' after error method");
-                if (message) {
-                    VValue absent = constant(p, VT_ERROR, 0);
-                    VValue present = compare(p, CC_NE, value, absent);
-                    VValue empty = string_constant(p, "");
-                    value = (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
-                        value.wire, empty.wire, present.wire, 0)};
-                } else {
-                    value = constant(p, VT_INT, 0);
-                }
+                value = error_value(p, value, message);
                 continue;
             }
             if (method < 0 && (message || error_code) &&
@@ -6145,8 +6157,14 @@ static void return_result(VParser *p, VValue value, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
     if (p->noreturn) cf_die(at, "V: @[noreturn] functions cannot return");
     VType type = p->result_type;
+    VType payload_type = result_payload_type(type);
     VValue destination = read_slot(p, type, 0);
-    if (value.type == VT_ERROR) {
+    if (value.type != type && underlying(value.type) != VT_ERROR &&
+        underlying(value.type) != underlying(payload_type)) {
+        VValue error = pack_record_error(p, value, at);
+        if (error.type) value = error;
+    }
+    if (underlying(value.type) == VT_ERROR) {
         store_field(p, destination, &result_error_field, value);
     } else if (value.type == type) {
         VValue error = load_field(p, value, &result_error_field);
@@ -9111,8 +9129,7 @@ static void test_call(VParser *p, int id) {
     VValue error = load_field(p, result, &result_error_field);
     uint32_t done = label(p);
     branch(p, OP_BRZ, error.wire, done);
-    error.type = VT_STRING;
-    failure_exit(p, "V test failed: ", error);
+    failure_exit(p, "V test failed: ", error_value(p, error, true));
     emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
     mark(p, done);
 }
