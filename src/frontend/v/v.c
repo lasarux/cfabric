@@ -40,6 +40,16 @@ typedef uint16_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
+    CfStr names[V_MAX_PARAMS];
+    uint8_t count;
+} VTypeParams;
+
+typedef struct {
+    VTypeParams params;
+    VType types[V_MAX_PARAMS];
+} VTypeBindings;
+
+typedef struct {
     VType type;
     uint16_t wire;
     bool writable;
@@ -77,7 +87,7 @@ typedef struct {
     IPCore *core;
     VProgram *program;
     CfPkgConfig *packages;
-    uint16_t file;
+    uint16_t file, bindings;
     bool bridge_context;
     VLocal locals[MAX_LOCALS];
     int local;
@@ -161,10 +171,18 @@ typedef struct {
     VLexer body;
     VField fields[V_MAX_FIELDS];
     uint32_t size, alignment;
-    uint16_t module, file;
+    uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit;
+    bool public, has_array, params, noinit, laid_out, laying_out;
 } VRecord;
+
+typedef struct {
+    CfStr name;
+    VTypeParams type_params;
+    VLexer body;
+    uint16_t module, file;
+    bool public, params, noinit;
+} VGenericRecord;
 
 typedef struct {
     char name[2 * V_MAX_ARRAY_TYPES + CF_IDENT_SIZE];
@@ -223,6 +241,8 @@ static CF_VEC(VType) foreign_params;
 static unsigned foreign_count;
 static VRecord records[V_MAX_RECORDS];
 static uint8_t record_count;
+static CF_VEC(VGenericRecord) generic_records;
+static CF_VEC(VTypeBindings) type_bindings;
 static VArrayType arrays[V_MAX_ARRAY_TYPES];
 static unsigned array_count;
 static CF_VEC(VNamedType) named_types;
@@ -286,8 +306,35 @@ static bool borrows_array(VType type) {
 
 static VRecord *find_record(uint16_t module, CfStr name) {
     for (uint8_t i = 0; i < record_count; i++)
-        if (records[i].module == module && cf_str_eq(cf_str_cstr(records[i].name), name)) return &records[i];
+        if (!records[i].generic && records[i].module == module &&
+            cf_str_eq(cf_str_cstr(records[i].name), name)) return &records[i];
     return NULL;
+}
+
+static int find_generic_record(uint16_t module, CfStr name) {
+    for (size_t i = 0; i < generic_records.count; i++) {
+        const VGenericRecord *record = &generic_records.data[i];
+        if (record->module == module && cf_str_eq(record->name, name)) return (int)i;
+    }
+    return -1;
+}
+
+static VType bound_type(const VParser *p, CfStr name) {
+    if (!p->bindings) return VT_VOID;
+    const VTypeBindings *bindings = &type_bindings.data[p->bindings - 1];
+    for (uint8_t i = 0; i < bindings->params.count; i++)
+        if (cf_str_eq(name, bindings->params.names[i])) return bindings->types[i];
+    return VT_VOID;
+}
+
+static uint16_t save_type_bindings(const VTypeBindings *bindings, int at) {
+    if (type_bindings.count == UINT16_MAX) cf_die(at, "V: too many generic instances");
+    VTypeBindings *data = cf_vec_reserve(type_bindings.data, &type_bindings.capacity,
+                                          type_bindings.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate generic type arguments");
+    type_bindings.data = data;
+    data[type_bindings.count++] = *bindings;
+    return (uint16_t)type_bindings.count;
 }
 
 static VType record_tag(const VRecord *record) { return (VType)(VT_RECORD_BASE + (record - records)); }
@@ -1371,6 +1418,63 @@ static VRecord *unqualified_record(VParser *p, VToken name) {
     return module >= 0 ? accessible_record(p, (uint16_t)module, name) : NULL;
 }
 
+static int unqualified_generic_record(VParser *p, CfStr name) {
+    int id = find_generic_record(current_module(p), name);
+    if (id >= 0) return id;
+    int module = v_find_import(&p->program->files[p->file], name, true);
+    return module >= 0 ? find_generic_record((uint16_t)module, name) : -1;
+}
+
+static void parse_type_arguments(VParser *p, VTypeBindings *bindings, uint8_t first) {
+    enter(p);
+    expect(p, '[', "'[' before generic type arguments");
+    for (uint8_t i = first; i < bindings->params.count; i++) {
+        if (i != first) expect(p, ',', "',' between generic type arguments");
+        bindings->types[i] = parse_type(p);
+    }
+    take(p, ',');
+    expect(p, ']', "']' after generic type arguments");
+    p->depth--;
+}
+
+static void layout_record(VParser *p, VRecord *record);
+
+static VRecord *specialize_record(VParser *p, int id, VToken name) {
+    const VGenericRecord *generic = &generic_records.data[id];
+    if (!generic->public && generic->module != current_module(p))
+        cf_die(name.line, "V: struct '%.*s' is private", CF_STR_FMT(name.text));
+    if (kind(p) != '[') cf_die(name.line, "V: generic struct '%.*s' requires type arguments", CF_STR_FMT(name.text));
+    VTypeBindings bindings = {.params = generic->type_params};
+    parse_type_arguments(p, &bindings, 0);
+    for (uint8_t i = 0; i < record_count; i++) {
+        VRecord *record = &records[i];
+        if (record->generic == id + 1 &&
+            !memcmp(type_bindings.data[record->bindings - 1].types, bindings.types,
+                    bindings.params.count * sizeof(*bindings.types))) {
+            layout_record(p, record);
+            return record;
+        }
+    }
+    if (record_count == V_MAX_RECORDS) cf_die(name.line, "V: too many concrete structs");
+    VRecord *record = &records[record_count++];
+    *record = (VRecord){.module = generic->module, .file = generic->file,
+                        .public = generic->public, .params = generic->params, .noinit = generic->noinit,
+                        .alignment = 1, .body = generic->body, .generic = (uint16_t)(id + 1),
+                        .bindings = save_type_bindings(&bindings, name.line)};
+    cf_str_terminate(record->name, generic->name);
+    size_t length = generic->name.len;
+    for (uint8_t i = 0; i < bindings.params.count; i++) {
+        int n = snprintf(record->name + length, sizeof(record->name) - length,
+                         "%c%s", i ? ',' : '[', type_name(bindings.types[i]));
+        if (n < 0 || (size_t)n >= sizeof(record->name) - length - 1)
+            cf_die(name.line, "V: generic struct name is too long");
+        length += (size_t)n;
+    }
+    memcpy(record->name + length, "]", 2);
+    layout_record(p, record);
+    return record;
+}
+
 static VType accessible_alias(VParser *p, uint16_t module, VToken name) {
     VType type = find_alias(module, name.text);
     if (type && module != current_module(p) && !alias_of(type)->public)
@@ -1780,6 +1884,14 @@ static VValue operand(VParser *p) {
                 return record_init(p, record, '}', tok.line);
             }
         }
+        if (index < 0 && kind(p) == '[') {
+            int generic = unqualified_generic_record(p, tok.text);
+            if (generic >= 0) {
+                VRecord *record = specialize_record(p, generic, tok);
+                expect(p, '{', "'{' after generic struct type");
+                return record_init(p, record, '}', tok.line);
+            }
+        }
         if (index < 0 && kind(p) == '.') {
             VType named = unqualified_alias(p, tok);
             if (enum_type(named)) {
@@ -1801,6 +1913,14 @@ static VValue operand(VParser *p) {
                     VRecord *record = accessible_record(p, (uint16_t)module, member);
                     if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
                     return record_init(p, record, '}', member.line);
+                }
+                if (kind(p) == '[') {
+                    int generic = find_generic_record((uint16_t)module, member.text);
+                    if (generic >= 0) {
+                        VRecord *record = specialize_record(p, generic, member);
+                        expect(p, '{', "'{' after generic struct type");
+                        return record_init(p, record, '}', member.line);
+                    }
                 }
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
                 const VConstant *value = accessible_constant(p, module, member);
@@ -2876,6 +2996,8 @@ static VType parse_type(VParser *p) {
     }
     if (kind(p) == '&' || kind(p) == V_AND) return parse_pointer_type(p);
     VToken name = expect(p, V_NAME, "a type");
+    VType bound = bound_type(p, name.text);
+    if (bound) return bound;
     VType builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
     const VRecord *record;
@@ -2885,10 +3007,14 @@ static VType parse_type(VParser *p) {
         name = expect(p, V_NAME, "a type name after module qualifier");
         VType alias = accessible_alias(p, (uint16_t)imported, name);
         if (alias) return alias;
+        int generic = find_generic_record((uint16_t)imported, name.text);
+        if (generic >= 0) return record_tag(specialize_record(p, generic, name));
         record = accessible_record(p, (uint16_t)imported, name);
     } else {
         VType alias = unqualified_alias(p, name);
         if (alias) return alias;
+        int generic = unqualified_generic_record(p, name.text);
+        if (generic >= 0) return record_tag(specialize_record(p, generic, name));
         record = unqualified_record(p, name);
     }
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
@@ -3429,7 +3555,8 @@ static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
     uint16_t module = current_module(p);
     if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_RESULT_BASE - VT_ALIAS_BASE)
         cf_die(name.line, "V: type or name limit exceeded");
-    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text))
+    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
+        find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
     VNamedType *data = cf_vec_reserve(named_types.data, &named_types.capacity, named_types.count + 1, sizeof(*data));
     if (!data) cf_die(name.line, "V: cannot allocate named types");
@@ -3466,6 +3593,12 @@ static void skip_alias_target(VParser *p) {
     } else {
         expect(p, V_NAME, "an alias target type");
         if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
+        if (take(p, '[')) {
+            enter(p);
+            do { skip_alias_target(p); } while (take(p, ',') && kind(p) != ']');
+            expect(p, ']', "']' after generic type arguments");
+            p->depth--;
+        }
     }
 }
 
@@ -3523,10 +3656,11 @@ static void resolve_alias_type(VParser *p, VType type) {
     alias->resolving = true;
     enter(p);
     VLexer after = p->lex;
-    uint16_t file = p->file;
+    uint16_t file = p->file, bindings = p->bindings;
     const char *path = g_cf.diagnostic_file;
     p->lex = alias->target;
     p->file = alias->file;
+    p->bindings = 0;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     VType base = underlying(parse_type(p));
     if (record_type(base)) cf_die(alias->target.token.line, "V: supported aliases require a scalar or array type");
@@ -3535,21 +3669,48 @@ static void resolve_alias_type(VParser *p, VType type) {
     g_cf.diagnostic_file = path;
     p->lex = after;
     p->file = file;
+    p->bindings = bindings;
     p->depth--;
+}
+
+static VTypeParams type_parameter_names(VParser *p) {
+    VTypeParams params = {0};
+    do {
+        VToken name = expect(p, V_NAME, "a generic type parameter");
+        if (params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic type parameters");
+        for (uint8_t i = 0; i < params.count; i++)
+            if (cf_str_eq(name.text, params.names[i]))
+                cf_die(name.line, "V: duplicate generic type parameter '%.*s'", CF_STR_FMT(name.text));
+        params.names[params.count++] = name.text;
+    } while (take(p, ',') && kind(p) != ']');
+    expect(p, ']', "']' after generic type parameters");
+    return params;
 }
 
 static void register_record(VParser *p, bool public, bool params, bool noinit) {
     expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, "a struct name");
-    if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
-        cf_die(name.line, "V: struct or name limit exceeded");
+    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: struct name is too long");
     uint16_t module = current_module(p);
-    if (find_record(module, name.text) || find_alias(module, name.text))
+    if (find_record(module, name.text) || find_alias(module, name.text) ||
+        find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
-    VRecord *record = &records[record_count++];
-    *record = (VRecord){.module = module, .file = p->file, .public = public, .params = params, .noinit = noinit,
-                        .alignment = 1, .body = p->lex};
-    cf_str_terminate(record->name, name.text);
+    if (take(p, '[')) {
+        VTypeParams type_params = type_parameter_names(p);
+        if (generic_records.count == UINT16_MAX) cf_die(name.line, "V: too many generic structs");
+        VGenericRecord *data = cf_vec_reserve(generic_records.data, &generic_records.capacity,
+                                               generic_records.count + 1, sizeof(*data));
+        if (!data) cf_die(name.line, "V: cannot allocate generic structs");
+        generic_records.data = data;
+        data[generic_records.count++] = (VGenericRecord){.name = name.text, .type_params = type_params,
+            .body = p->lex, .module = module, .file = p->file, .public = public, .params = params, .noinit = noinit};
+    } else {
+        if (record_count == V_MAX_RECORDS) cf_die(name.line, "V: too many concrete structs");
+        VRecord *record = &records[record_count++];
+        *record = (VRecord){.module = module, .file = p->file, .public = public,
+                            .params = params, .noinit = noinit, .alignment = 1, .body = p->lex};
+        cf_str_terminate(record->name, name.text);
+    }
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
     skip_block(&p->lex);
 }
@@ -3575,7 +3736,14 @@ static void register_foreign_record(VParser *p) {
 }
 
 static void layout_record(VParser *p, VRecord *record) {
+    if (record->laid_out) return;
+    if (record->laying_out) cf_die(line(p), "V: recursive layout for '%s'", record->name);
+    record->laying_out = true;
+    VLexer after = p->lex;
+    uint16_t file = p->file, bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
     p->file = record->file;
+    p->bindings = record->bindings;
     p->lex = record->body;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     expect(p, '{', "'{' after struct name");
@@ -3614,6 +3782,12 @@ static void layout_record(VParser *p, VRecord *record) {
         if (alignment > record->alignment) record->alignment = alignment;
     }
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
+    record->laid_out = true;
+    record->laying_out = false;
+    p->lex = after;
+    p->file = file;
+    p->bindings = bindings;
+    g_cf.diagnostic_file = path;
 }
 
 typedef struct {
@@ -4750,6 +4924,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
                  .arguments_offset = UINT32_MAX};
     record_count = 0;
+    generic_records.count = 0;
+    type_bindings.count = 0;
     named_types.count = 0;
     enum_members.count = 0;
     enum_cases.count = 0;

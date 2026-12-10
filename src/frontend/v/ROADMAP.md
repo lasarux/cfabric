@@ -16,6 +16,8 @@ Build CFabric with `make` or select the standalone frontend with
 /tmp/cfabric-v-hello
 ./cfabric examples/v/control_flow.v
 ./cfabric examples/v/control_flow_test.v
+./cfabric examples/v/generics_test.v
+./cfabric examples/v/results_test.v
 make test-v
 ```
 
@@ -88,6 +90,8 @@ Explicit literals of a struct marked `@[noinit]` are allowed in its defining mod
 Mutable parameters and receivers borrow scalar-only structs from callers.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
+Generic struct declarations acquire a layout when used with concrete type
+arguments, such as `Pair[string, int]`.
 Options structs use `@[params]` and can receive named fields or defaults.
 Function values can reference named functions or noncapturing function
 literals.
@@ -196,9 +200,9 @@ helpers. Compilation accepts the signal macro and callback in
 initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
 `project_manifest` declaration in VTK's `lib/app_info.v`. A fixture covers
 its call-and-fallback form. Compilation also accepts the unsigned shift in
-`duration_parse_limit` in `vlib/time/duration_parse.v`. The current
-diagnostic concerns the generic `ConcurrentShard[K, V]` declaration in
-`vlib/sync/concurrent_map.v`.
+`duration_parse_limit` in `vlib/time/duration_parse.v` and the generic
+`ConcurrentShard[K, V]` declaration in `vlib/sync/concurrent_map.v`.
+The next diagnostic is `#insert` in `vlib/sync/stdatomic/1.declarations.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
