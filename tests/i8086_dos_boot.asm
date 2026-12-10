@@ -95,7 +95,8 @@ start:
     mov es, ax
     mov ss, ax
     mov sp, 0xFFFE
-    push word 0
+    xor ax, ax
+    push ax
     jmp 0x0100:0x0100
 
 disk_error:
