@@ -60,6 +60,8 @@ Assertions stop a failing run with exit status 1.
 - Option types `?T` can be used in fields and function signatures, including
   optional `IError` messages. Options support `none`, `or` fallbacks,
   comparisons with `none`, and `?` propagation to an option-returning function.
+- An `if value := call()` guard binds an option or result payload in the
+  successful branch. A direct `else` can access the error from a result.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 `string` values, plus read-only arrays. Strings use a C-compatible

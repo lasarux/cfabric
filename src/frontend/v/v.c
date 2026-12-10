@@ -3606,6 +3606,13 @@ static VValue variable_address(VParser *p, int at) {
 static void return_result(VParser *p, VValue value, int at);
 static void emit_return(VParser *p, VValue value);
 
+static void bind_error(VParser *p, VValue error) {
+    uint16_t slot = typed_slot(p, VT_ERROR);
+    p->locals[slot] = (VLocal){.name = CF_STR_INIT("err"), .previous = p->local, .type = VT_ERROR};
+    p->local = slot;
+    write_slot(p, slot, error);
+}
+
 static VValue checked_option(VParser *p, VValue value, int at, bool fallback) {
     const VField *payload = &record_of(value.type)->fields[0];
     VValue tag = load_field(p, value, &sum_tag_field);
@@ -3659,10 +3666,7 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
     jump(p, done);
     mark(p, failed);
     int locals = p->local;
-    uint16_t slot = typed_slot(p, VT_ERROR);
-    p->locals[slot] = (VLocal){.name = CF_STR_INIT("err"), .previous = locals, .type = VT_ERROR};
-    p->local = slot;
-    write_slot(p, slot, error);
+    bind_error(p, error);
     block(p, payload == VT_VOID ? NULL : &join);
     p->local = locals;
     mark(p, done);
@@ -4361,14 +4365,41 @@ static VValue condition(VParser *p) {
     return value;
 }
 
+static VValue branch_if_false(VParser *p, uint32_t otherwise) {
+    if (kind(p) != V_MUT && (kind(p) != V_NAME || peek(p) != V_DECLARE)) {
+        branch(p, OP_BRZ, condition(p).wire, otherwise);
+        return (VValue){0};
+    }
+
+    bool mutable = take(p, V_MUT);
+    VToken name = expect(p, V_NAME, "a guard binding name");
+    expect(p, V_DECLARE, "':=' after guard binding");
+    VValue value = expression(p, 1);
+    if (option_type(value.type)) {
+        VValue tag = load_field(p, value, &sum_tag_field);
+        branch(p, OP_BRZ, tag.wire, otherwise);
+        store_local(p, name, mutable, load_field(p, value, &record_of(value.type)->fields[0]));
+        return (VValue){0};
+    }
+    if (!result_type(value.type)) cf_die(name.line, "V: an if guard requires an option or result");
+    VValue error = load_field(p, value, &result_error_field);
+    branch(p, OP_BRNZ, error.wire, otherwise);
+    VValue payload = load_result_payload(p, value);
+    if (payload.type != VT_VOID || !cf_str_eq(name.text, CF_STR_LIT("_")))
+        store_local(p, name, mutable, payload);
+    return error;
+}
+
 static bool if_control(VParser *p, VJoin *join) {
     uint32_t end = label(p);
     bool terminates = true;
+    int locals = p->local;
+    VValue error;
     do {
         uint32_t otherwise = label(p);
-        VValue test = condition(p);
-        branch(p, OP_BRZ, test.wire, otherwise);
+        error = branch_if_false(p, otherwise);
         bool arm_terminates = block(p, join);
+        p->local = locals;
         terminates &= arm_terminates;
         if (!arm_terminates) jump(p, end);
         mark(p, otherwise);
@@ -4379,7 +4410,9 @@ static bool if_control(VParser *p, VJoin *join) {
             return terminates;
         }
     } while (take(p, V_IF));
+    if (error.type) bind_error(p, error);
     terminates &= block(p, join);
+    p->local = locals;
     mark(p, end);
     return terminates;
 }
