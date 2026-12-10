@@ -28,7 +28,7 @@ enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
-    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
     VT_ALIAS_BASE = 256, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
@@ -177,7 +177,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum;
+    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option;
 } VRecord;
 
 typedef struct {
@@ -284,7 +284,10 @@ char *const *v_source_cflags(size_t *count) {
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
-static bool sum_type(VType type) { return record_type(type) && record_of(type)->is_sum; }
+static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
+static bool sum_type(VType type) {
+    return record_type(type) && record_of(type)->is_sum && !record_of(type)->is_option;
+}
 static bool embeds_error(VType type) {
     if (!record_type(type)) return false;
     const VRecord *record = record_of(type);
@@ -543,6 +546,7 @@ static const char *type_name(VType type) {
     case VT_POINTER: return "voidptr";
     case VT_NIL: return "nil";
     case VT_ERROR: return "IError";
+    case VT_NONE: return "none";
     default: return "void";
     }
 }
@@ -587,7 +591,7 @@ static VType record_pointer_tag(VType record, unsigned depth, int at) {
 }
 
 static VType array_tag(VType element, uint32_t length, int at) {
-    if (element == VT_VOID || element == VT_NIL || record_type(element))
+    if (element == VT_VOID || element == VT_NIL || element == VT_NONE || record_type(element))
         cf_die(at, "V: unsupported array element type '%s'", type_name(element));
     for (unsigned i = 0; i < array_count; i++)
         if (arrays[i].element == element && arrays[i].length == length) return (VType)(VT_ARRAY_BASE + i);
@@ -608,9 +612,11 @@ static void require_type(int at, VType expected, VValue value) {
 static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
+static VValue pack_option(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (option_type(type)) return pack_option(p, type, value, at);
     if (sum_type(type)) return pack_sum(p, type, value, at);
     if (callback_type(type) &&
         (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
@@ -851,6 +857,16 @@ static VValue pack_sum(VParser *p, VType type, VValue payload, int at) {
     return sum_value(p, type, payload, variant);
 }
 
+static VValue pack_option(VParser *p, VType type, VValue payload, int at) {
+    const VField *field = &record_of(type)->fields[0];
+    bool present = payload.type != VT_NONE;
+    if (present) payload = coerce(p, field->type, payload, at, false);
+    VValue value = new_record(p, type);
+    store_field(p, value, &sum_tag_field, constant(p, VT_INT, present));
+    if (present) store_field(p, value, field, payload);
+    return value;
+}
+
 static const VField result_error_field = {.type = VT_ERROR};
 
 static VField result_payload_field(VType payload) {
@@ -917,6 +933,7 @@ static VValue local_value(VParser *p, int index) {
 static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
     if (result_type(value.type)) cf_die(name.line, "V: handle the result with or or !");
+    if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
     if (mutable && borrows_array(value.type))
         cf_die(name.line, "V: values containing borrowed arrays are read-only");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
@@ -1272,6 +1289,7 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
@@ -1548,6 +1566,7 @@ static void zero_union(VParser *p, const VRecord *record, VValue value) {
 }
 
 static VValue default_value(VParser *p, VType type) {
+    if (option_type(type)) return pack_option(p, type, (VValue){.type = VT_NONE}, line(p));
     if (record_type(type)) {
         const VRecord *record = record_of(type);
         if (record->is_sum)
@@ -2214,6 +2233,7 @@ static VValue operand(VParser *p) {
         return join_value(p, join);
     }
     if (take(p, V_NAME)) {
+        if (cf_str_eq(tok.text, CF_STR_LIT("none"))) return (VValue){.type = VT_NONE, .wire = WIRE_NONE};
         if (cf_str_eq(tok.text, CF_STR_LIT("nil"))) {
             if (!p->unsafe) cf_die(tok.line, "V: nil requires unsafe");
             return constant(p, VT_NIL, 0);
@@ -2420,6 +2440,33 @@ static VValue global_element_pointer(VParser *p, int at) {
 }
 
 static void return_result(VParser *p, VValue value, int at);
+static void emit_return(VParser *p, VValue value);
+
+static VValue checked_option(VParser *p, VValue value, int at, bool fallback) {
+    const VField *payload = &record_of(value.type)->fields[0];
+    VValue tag = load_field(p, value, &sum_tag_field);
+    uint32_t done = label(p);
+    if (!fallback) {
+        if (p->in_defer || p->noreturn || !option_type(p->result_type))
+            cf_die(at, "V: ? propagation requires a return from an option function");
+        branch(p, OP_BRNZ, tag.wire, done);
+        VValue none = pack_option(p, p->result_type, (VValue){.type = VT_NONE}, at);
+        copy_record(p, read_slot(p, p->result_type, 0), none);
+        emit_return(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
+        mark(p, done);
+        return load_field(p, value, payload);
+    }
+
+    uint32_t missing = label(p);
+    branch(p, OP_BRZ, tag.wire, missing);
+    VJoin join = {.slot = WIRE_NONE};
+    store_join_value(p, &join, load_field(p, value, payload), at);
+    jump(p, done);
+    mark(p, missing);
+    block(p, &join);
+    mark(p, done);
+    return join_value(p, join);
+}
 
 static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
     if (!result_type(result.type)) cf_die(at, "V: %s requires a result value", fallback ? "or" : "!");
@@ -2485,11 +2532,13 @@ static VValue prefix(VParser *p) {
     uint32_t first_operand = g_cf.node_count;
     VValue value = operand(p);
     while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' ||
-           kind(p) == V_OR_BLOCK || (kind(p) == '!' && result_type(value.type))) {
+           kind(p) == V_OR_BLOCK || (kind(p) == '?' && option_type(value.type)) ||
+           (kind(p) == '!' && result_type(value.type))) {
         int at = line(p);
         bool fallback = take(p, V_OR_BLOCK);
-        if (fallback || take(p, '!')) {
-            value = checked_result(p, value, at, fallback);
+        if (fallback || take(p, '!') || take(p, '?')) {
+            value = option_type(value.type) ? checked_option(p, value, at, fallback)
+                                            : checked_result(p, value, at, fallback);
             continue;
         }
         if (take(p, '(')) {
@@ -2576,6 +2625,14 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = coerce(p, array_of(rhs.type)->element, lhs, tok.line, false);
             lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
         } else if (prec == 3) {
+            if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
+                VValue option = lhs.type == VT_NONE ? rhs : lhs;
+                if (!option_type(option.type) || (tok.kind != V_EQ && tok.kind != V_NE))
+                    cf_die(tok.line, "V: none can only be compared for equality with an option");
+                VValue tag = load_field(p, option, &sum_tag_field);
+                lhs = compare(p, comparison(tok.kind), tag, constant(p, VT_INT, 0));
+                continue;
+            }
             if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
                 lhs = coerce(p, VT_USIZE, lhs, tok.line, false);
                 rhs = coerce(p, VT_USIZE, rhs, tok.line, false);
@@ -3413,7 +3470,7 @@ static bool statement(VParser *p) {
 static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
-        {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING},
+        {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING}, {CF_STR_INIT("IError"), VT_ERROR},
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
         {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
         {CF_STR_INIT("i64"), VT_I64}, {CF_STR_INIT("isize"), VT_I64},
@@ -3427,7 +3484,9 @@ static VType builtin_type(VToken name) {
     return VT_VOID;
 }
 
-static bool type_starts(int k) { return k == V_NAME || k == '[' || k == '&' || k == V_AND || k == V_FN; }
+static bool type_starts(int k) {
+    return k == V_NAME || k == '[' || k == '&' || k == V_AND || k == V_FN || k == '?';
+}
 
 static VType parse_return_type(VParser *p) {
     int at = line(p);
@@ -3488,6 +3547,13 @@ static VType parse_pointer_type(VParser *p) {
 }
 
 static VType parse_type(VParser *p) {
+    int at = line(p);
+    if (take(p, '?')) {
+        enter(p);
+        VType payload = parse_type(p);
+        p->depth--;
+        return option_tag(p, payload, at);
+    }
     if (take(p, V_FN)) {
         enter(p);
         VCallback signature = parse_callback_signature(p, NULL);
@@ -4240,6 +4306,12 @@ static void skip_alias_target(VParser *p) {
         take(p, V_INTEGER);
         expect(p, ']', "']' in array type");
     }
+    if (take(p, '?')) {
+        enter(p);
+        skip_alias_target(p);
+        p->depth--;
+        return;
+    }
     if (!take(p, '&')) take(p, V_AND);
     if (take(p, V_FN)) {
         enter(p);
@@ -4539,8 +4611,13 @@ static void layout_fields(VParser *p, VRecord *record) {
                            .mutable = mutable_fields || embedded, .embedded = embedded};
         if (take(p, '=')) {
             if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
-            if (nested) cf_die(field.line, "V: explicit defaults for struct-valued fields are unsupported");
-            if (array_type(type)) {
+            if (option_type(type)) {
+                VToken none = expect(p, V_NAME, "none as an option field default");
+                if (!cf_str_eq(none.text, CF_STR_LIT("none")))
+                    cf_die(none.line, "V: expected none as an option field default");
+            } else if (nested) {
+                cf_die(field.line, "V: explicit defaults for struct-valued fields are unsupported");
+            } else if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
                 expect(p, '{', "'{' after array type");
                 expect(p, '}', "'}' for an empty array default");
@@ -4575,6 +4652,31 @@ static void layout_record(VParser *p, VRecord *record) {
     p->file = file;
     p->bindings = bindings;
     g_cf.diagnostic_file = path;
+}
+
+static VType option_tag(VParser *p, VType payload, int at) {
+    for (uint8_t i = 0; i < record_count; i++)
+        if (records[i].is_option && records[i].fields[0].type == payload)
+            return record_tag(&records[i]);
+
+    uint32_t size;
+    if (record_type(payload)) {
+        VRecord *member = record_of(payload);
+        layout_record(p, member);
+        size = member->size;
+    } else {
+        size = cf_type_size(abi_type(payload));
+    }
+    if (record_count == V_MAX_RECORDS || size > INT32_MAX - 15u)
+        cf_die(at, "V: option type layout limit exceeded");
+    VRecord *option = &records[record_count++];
+    *option = (VRecord){.size = 8 + ((size + 7) & ~7u), .alignment = 8, .module = V_MAX_MODULES,
+                        .field_count = 1, .public = true, .has_array = borrows_array(payload),
+                        .laid_out = true, .is_sum = true, .is_option = true};
+    option->fields[0] = (VField){.type = payload, .offset = 8};
+    int n = snprintf(option->name, sizeof(option->name), "?%s", type_name(payload));
+    if (n < 0 || (size_t)n >= sizeof(option->name)) cf_die(at, "V: option type name is too long");
+    return record_tag(option);
 }
 
 typedef struct {
@@ -5530,8 +5632,9 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         }
         skip_constant_args(p);
         if (take(p, V_OR_BLOCK)) {
-            if (!result_type(type)) cf_die(name.line, "V: or requires a result value");
-            type = result_payload_type(type);
+            if (option_type(type)) type = record_of(type)->fields[0].type;
+            else if (result_type(type)) type = result_payload_type(type);
+            else cf_die(name.line, "V: or requires a result or option value");
             skip_constant_fallback(p);
         }
     } else if (kind(p) == '{') {

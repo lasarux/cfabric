@@ -18,6 +18,7 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/control_flow_test.v
 ./cfabric examples/v/fixed_arrays_test.v
 ./cfabric examples/v/interpolation_test.v
+./cfabric examples/v/options_test.v
 ./cfabric examples/v/record_pointers_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
@@ -56,6 +57,9 @@ Assertions stop a failing run with exit status 1.
 - Fallible functions return `!T` or `!`. Calls can use `or` fallbacks or
   `!` propagation. Scalar and scalar-only struct payloads use caller-owned
   storage, and `error(message)` supplies the message exposed by `err.msg()`.
+- Option types `?T` can be used in fields and function signatures, including
+  optional `IError` messages. Options support `none`, `or` fallbacks,
+  comparisons with `none`, and `?` propagation to an option-returning function.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 `string` values, plus read-only arrays. Strings use a C-compatible
