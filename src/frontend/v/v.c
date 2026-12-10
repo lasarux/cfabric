@@ -3923,8 +3923,7 @@ static VValue clamp_slice_bound(VParser *p, VValue bound, VValue length) {
 static VValue slice_collection(VParser *p, VValue array, VValue start, bool gated, int at) {
     VValue length = collection_length(p, array, at);
     bool to_end = kind(p) == ']';
-    VValue end = to_end ? length : expression(p, 1);
-    require_type(at, VT_INT, end);
+    VValue end = to_end ? length : coerce(p, VT_INT, expression(p, 1), at, false);
     expect(p, ']', "']' after slice bounds");
     if (gated) {
         start = clamp_slice_bound(p, start, length);
@@ -4004,8 +4003,7 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
     if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), gated, at);
-    VValue index = expression(p, 1);
-    require_type(at, VT_INT, index);
+    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
     if (take(p, V_RANGE)) return slice_collection(p, collection, index, gated, at);
     expect(p, ']', "']' after index");
     if (gated) index = relative_index(p, index, collection_length(p, collection, at));
@@ -4492,8 +4490,7 @@ static VValue variable_address(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
-    VValue index = expression(p, 1);
-    require_type(at, VT_INT, index);
+    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
     expect(p, ']', "']' after global array index");
     VValue array = global_value(p, global);
     VValue length = array_length(p, array);
@@ -5503,8 +5500,7 @@ static void assignment(VParser *p, VAssignment context) {
                     }
                     if (!array_type(base.type) || !base.writable)
                         cf_die(name.line, "V: indexed assignment requires a mutable array");
-                    VValue subscript = expression(p, 1);
-                    require_type(name.line, VT_INT, subscript);
+                    VValue subscript = coerce(p, VT_INT, expression(p, 1), name.line, false);
                     expect(p, ']', "']' after array index");
                     check_index_bounds(p, base, subscript, name.line);
                     VType element = array_of(base.type).element;

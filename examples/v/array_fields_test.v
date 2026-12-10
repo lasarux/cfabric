@@ -140,6 +140,21 @@ fn test_clamped_array_slices() {
     assert [4, 5, 6]!#[-2..][0] == 5
 }
 
+fn test_narrow_integer_indices() {
+    text := 'aé'
+    mut seen := [256]bool{}
+    for byte in text {
+        seen[byte] = true
+    }
+    assert seen[u8(0xc3)] && seen[u8(0xa9)] && !seen[u8(0xff)]
+    assert text[u8(1)..u8(3)] == 'é'
+    assert text#[i8(-1)] == u8(0xa9)
+
+    mut values := [1, 2, 3]
+    values[u16(1)] = 7
+    assert values[i16(1)] == 7
+}
+
 fn quotient(numerator f64, denominator f64) f64 {
     return numerator / denominator
 }
