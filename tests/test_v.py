@@ -63,6 +63,22 @@ fn main() {
     invalid_rune = run(CFABRIC, "--lang=v", "-e", "fn main() { assert `ab` == 0 }", check=False)
     assert invalid_rune.returncode and "expected a single rune" in invalid_rune.stderr, invalid_rune
 
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    values := [10, 20, 30]
+    mut total := 0
+    for i in 0 .. values.len {
+        total += values[i]
+    }
+    assert total == 60 && 'café'[3] == 195
+}
+""")
+    for index in ("-1", "3"):
+        invalid_index = run(
+            CFABRIC, "--lang=v", "-e", f"fn main() {{ println([10, 20, 30][{index}]) }}", check=False
+        )
+        assert invalid_index.returncode == 1 and "index out of range" in invalid_index.stderr, invalid_index
+
     flow = EXAMPLES / "control_flow.v"
     assertions = EXAMPLES / "control_flow_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):

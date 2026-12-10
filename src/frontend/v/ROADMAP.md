@@ -45,7 +45,8 @@ Assertions stop a failing run with exit status 1.
 
 The frontend supports functions with `int`, `bool`, `f32`, `f64`, and
 literal-backed `string` values, plus local read-only int arrays. Strings
-use a C-compatible representation within this subset. String `println`
+use a C-compatible representation within this subset. Indexing reads an
+array element or a string byte and checks its bounds. String `println`
 calls libc's `puts` through the C ABI.
 
 Pass an application directory to compile its V files together. Local

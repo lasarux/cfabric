@@ -68,7 +68,7 @@ typedef struct {
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
     uint8_t result_type;
-    bool in_defer, unsafe, tests, declaring_records;
+    bool in_defer, unsafe, tests, declaring_records, direct_array_access;
 } VParser;
 
 typedef struct {
@@ -82,7 +82,7 @@ typedef struct {
     VLexer body;
     uint16_t file;
     uint8_t result, receiver, param_count, params[V_MAX_PARAMS];
-    bool public;
+    bool public, direct_array_access;
 } VFunction;
 
 typedef struct {
@@ -575,6 +575,7 @@ static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
 static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static uint8_t builtin_type(VToken name);
+static void failure_exit(VParser *p, const char *prefix, VValue detail);
 
 static VValue load_element(VParser *p, VValue list, VValue index) {
     bool bytes = list.type == VT_STRING;
@@ -960,6 +961,27 @@ static VValue collection_length(VParser *p, VValue value, int at) {
     cf_die(at, "V: expected an int array or a string");
 }
 
+static VValue indexed_value(VParser *p, VValue collection, int at) {
+    if (collection.type != VT_ARRAY && collection.type != VT_STRING)
+        cf_die(at, "V: indexing requires an int array or a string");
+    VValue index = expression(p, 1);
+    require_type(at, VT_INT, index);
+    expect(p, ']', "']' after index");
+    if (collection.type != VT_ARRAY || !p->direct_array_access) {
+        VValue length = collection_length(p, collection, at);
+        VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
+        VValue in_range = compare(p, CC_LT, index, length);
+        uint32_t fail = label(p), ok = label(p);
+        branch(p, OP_BRZ, nonnegative.wire, fail);
+        branch(p, OP_BRNZ, in_range.wire, ok);
+        mark(p, fail);
+        failure_exit(p, "V panic: ", string_constant(p, "index out of range"));
+        emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        mark(p, ok);
+    }
+    return load_element(p, collection, index);
+}
+
 static VValue prefix(VParser *p) {
     VToken tok = token(p);
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
@@ -983,7 +1005,13 @@ static VValue prefix(VParser *p) {
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wire, WIRE_NONE)};
     }
     VValue value = operand(p);
-    while (take(p, '.')) {
+    while (kind(p) == '.' || kind(p) == '[') {
+        int at = line(p);
+        if (take(p, '[')) {
+            value = indexed_value(p, value, at);
+            continue;
+        }
+        v_advance(&p->lex);
         VToken member = expect(p, V_NAME, "a member name");
         if (take(p, '(')) {
             int method = find_method(p, value, member);
@@ -1883,7 +1911,7 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 static void register_function(VParser *p, bool public, VAttributes attrs) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
-    VFunction function = {.file = p->file, .public = public};
+    VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access};
     CfStr names[V_MAX_PARAMS + 1] = {0};
     uint8_t count = 0;
     uint16_t module = current_module(p);
@@ -2016,6 +2044,7 @@ static void lower_function(VParser *p, uint32_t id) {
     p->lex = function.body;
     p->file = function.file;
     p->result_type = function.result;
+    p->direct_array_access = function.direct_array_access;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
