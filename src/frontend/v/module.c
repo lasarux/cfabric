@@ -310,10 +310,11 @@ static void resolve_local_module(VProgram *program, const char *name, char path[
     }
 }
 
-int v_find_import(const VFile *file, CfStr name) {
+int v_find_import(const VFile *file, CfStr name, bool member) {
     if (cf_str_eq(name, CF_STR_LIT("_"))) return -1;
     for (size_t i = 0; i < file->import_count; i++)
-        if (cf_str_eq(name, file->imports[i].name)) return file->imports[i].module;
+        if (file->imports[i].member == member && cf_str_eq(name, file->imports[i].name))
+            return file->imports[i].module;
     return -1;
 }
 
@@ -346,6 +347,16 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
     return id;
 }
 
+static void add_import(VFile *file, VToken name, uint16_t module, bool member) {
+    if (v_find_import(file, name.text, member) >= 0)
+        cf_die(name.line, "V: duplicate import binding '%.*s'", CF_STR_FMT(name.text));
+    VImport *imports = cf_vec_reserve(file->imports, &file->import_capacity,
+                                     file->import_count + 1, sizeof(*imports));
+    if (!imports) cf_die(name.line, "V: cannot allocate imports");
+    file->imports = imports;
+    file->imports[file->import_count++] = (VImport){name.text, module, member};
+}
+
 static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
     while (take(lex, V_IMPORT)) {
         char name[CF_IDENT_SIZE] = "";
@@ -358,19 +369,23 @@ static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
             cf_str_terminate(name + used, part.text);
             used += part.text.len;
         } while (take(lex, '.'));
-        CfStr local = part.text;
+        VToken local = part;
         if (lex->token.kind == V_NAME && cf_str_eq(lex->token.text, CF_STR_LIT("as"))) {
             v_advance(lex);
-            local = expect(lex, V_NAME, "an import alias").text;
+            local = expect(lex, V_NAME, "an import alias");
         }
-        if (v_find_import(file, local) >= 0) cf_die(first.line, "V: duplicate import binding '%.*s'", CF_STR_FMT(local));
         uint16_t module = load_import(program, name, first.line);
         g_cf.diagnostic_file = file->path;
-        VImport *imports = cf_vec_reserve(file->imports, &file->import_capacity,
-                                         file->import_count + 1, sizeof(*imports));
-        if (!imports) cf_die(first.line, "V: cannot allocate imports");
-        file->imports = imports;
-        file->imports[file->import_count++] = (VImport){local, module};
+        add_import(file, local, module, false);
+        if (take(lex, '{')) {
+            do {
+                VToken symbol = expect(lex, V_NAME, "an imported member name");
+                if (cf_str_eq(symbol.text, CF_STR_LIT("_")))
+                    cf_die(symbol.line, "V: expected a named member in the import list");
+                add_import(file, symbol, module, true);
+            } while (take(lex, ',') && lex->token.kind != '}');
+            expect(lex, '}', "'}' after imported members");
+        }
     }
 }
 

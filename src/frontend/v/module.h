@@ -13,6 +13,7 @@
 typedef struct {
     CfStr name;
     uint16_t module;
+    bool member;
 } VImport;
 
 typedef struct {
@@ -41,7 +42,7 @@ typedef struct {
 void v_load_program(VProgram *program, const char *path, const char *source);
 void v_check_output(const VProgram *program, const char *path);
 void v_free_program(VProgram *program);
-int v_find_import(const VFile *file, CfStr name);
+int v_find_import(const VFile *file, CfStr name, bool member);
 const char *v_target_platform(void);
 
 #endif

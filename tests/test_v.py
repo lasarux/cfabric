@@ -140,14 +140,19 @@ def test_modules():
         files = {
             "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
             "app/main.v": (
-                "module main\nimport geom as g\nimport probe\nimport geom.scalar as _\nimport probe.util as _\n"
-                "fn main() { println(g.answer() + correction() + probe.offset()) }\n"
+                "module main\nimport geom as g { answer, Pair }\nimport probe\n"
+                "import geom.scalar as _\nimport probe.util as _\n"
+                "fn echo(pair Pair) int { return pair.value }\n"
+                "fn main() { println(echo(Pair{value: answer()}) + correction() + probe.offset()) }\n"
             ),
             "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
             "app/skip_d_optional.v": "module main\nfn broken() { missing() }\n",
             "app/skip_test.v": "module main\nfn test_skip() { assert false }\n",
             "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
-            "lib/geom/value.v": "module geom\nimport geom.scalar\npub fn answer() int { return scalar.value() }\n",
+            "lib/geom/value.v": (
+                "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
+                "pub fn answer() int { return scalar.value() }\n"
+            ),
             "lib/geom/scalar/value.v": "module scalar\npub fn value() int { return 43 }\n",
             "src/probe.v": "module probe\nimport probe.util\npub fn offset() int { return util.offset() }\n",
             "util/offset.v": "module util\npub fn offset() int { return 8 }\n",
@@ -177,7 +182,10 @@ def test_vroot():
         scratch = Path(tmp)
         main = scratch / "app/main.v"
         files = {
-            "app/main.v": "import os\nimport math\nfn main() { assert math.sqrtf(25) == 5; println(os.answer()) }\n",
+            "app/main.v": (
+                "import os\nimport math { sqrtf }\n"
+                "fn main() { assert sqrtf(25) == math.sqrtf(25); println(os.answer()) }\n"
+            ),
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
                 "pub fn unit() int { return 1 }\n"

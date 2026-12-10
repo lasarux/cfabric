@@ -690,6 +690,13 @@ static VRecord *accessible_record(VParser *p, uint16_t module, VToken name) {
     return record;
 }
 
+static VRecord *unqualified_record(VParser *p, VToken name) {
+    VRecord *record = find_record(current_module(p), name.text);
+    if (record) return record;
+    int module = v_find_import(&p->program->files[p->file], name.text, true);
+    return module >= 0 ? accessible_record(p, (uint16_t)module, name) : NULL;
+}
+
 static VValue print_value(VParser *p, VValue value, bool newline) {
     if (value.type == VT_BOOL) {
         VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
@@ -799,6 +806,14 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return print_value(p, value, name.text.len == 7);
     }
     int id = find_function(p, module, name.text, VT_VOID);
+    if (id < 0 && local) {
+        int imported = v_find_import(&p->program->files[p->file], name.text, true);
+        if (imported == V_MATH_MODULE) return math_call(p, name);
+        if (imported >= 0) {
+            id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+            local = imported == current_module(p);
+        }
+    }
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
     if (!local && !functions[id].public)
@@ -910,14 +925,14 @@ static VValue operand(VParser *p) {
         if (take(p, '(')) return parse_call(p, tok, current_module(p));
         int index = find_local(p, tok.text);
         if (index < 0 && kind(p) == '{') {
-            VRecord *record = find_record(current_module(p), tok.text);
+            VRecord *record = unqualified_record(p, tok);
             if (record) {
                 v_advance(&p->lex);
                 return record_literal(p, record);
             }
         }
         if (index < 0 && kind(p) == '.') {
-            int module = v_find_import(&p->program->files[p->file], tok.text);
+            int module = v_find_import(&p->program->files[p->file], tok.text, false);
             if (module >= 0) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
@@ -1678,14 +1693,15 @@ static uint8_t parse_type(VParser *p) {
     VToken name = expect(p, V_NAME, "a type");
     uint8_t builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
-    uint16_t module = current_module(p);
+    const VRecord *record;
     if (take(p, '.')) {
-        int imported = v_find_import(&p->program->files[p->file], name.text);
+        int imported = v_find_import(&p->program->files[p->file], name.text, false);
         if (imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
-        module = (uint16_t)imported;
         name = expect(p, V_NAME, "a type name after module qualifier");
+        record = accessible_record(p, (uint16_t)imported, name);
+    } else {
+        record = unqualified_record(p, name);
     }
-    const VRecord *record = accessible_record(p, module, name);
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
     return record_tag(record);
 }

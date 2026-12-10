@@ -50,8 +50,8 @@ calls libc's `puts` through the C ABI.
 
 Pass an application directory to compile its V files together. Local
 imports resolve from the nearest directory containing `v.mod`. Qualified
-calls respect module visibility, and `alias.v` can redirect an import
-through `@VMODROOT`, including for nested modules.
+calls and selective imports respect module visibility. `alias.v` can redirect
+an import through `@VMODROOT`, including for nested modules.
 The package named in `v.mod` can keep its own sources in `base_url`, as
 VTK does with `lib/`. Package-qualified submodules resolve from the checkout root.
 CFabric searches the installed V standard library after project modules.
