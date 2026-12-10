@@ -117,9 +117,12 @@ function initializers run after constants and before module `init()` calls.
 Globals with option types can start at `none`, including a typed initializer
 such as `?&Driver(none)`.
 Scalar-only structs support value returns into caller-owned storage.
-Named unions support scalar and pointer fields that share storage.
+Named unions support scalar, pointer, and non-borrowing struct fields that share storage.
 Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
+Packed structs use the declared alignment cap. Fixed array fields with scalar
+or struct elements store their elements inline. Arrays use native element
+sizes instead of reserving a full word for every scalar.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Scalar field defaults can reference typed `C` constants defined in a header.
 Construction reads the constant through the same bridge as a direct `C` reference.
@@ -316,7 +319,8 @@ setup strings in `lib/presenter.v` use two-digit `\xHH` byte escapes.
 That file's `active_driver` uses a global optional pointer.
 It accepts the `u16`-backed enum in `vlib/encoding/csv` and resolves the
 socket types and address families in `vlib/net/aasocket.c.v` from the host
-headers. Compilation reaches the fixed-array initializer in `vlib/net/address.c.v`.
+headers. It accepts the fixed-array initializers in `vlib/net/address.c.v` and
+the packed structures and union used by the Darwin socket address declarations.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
