@@ -151,6 +151,9 @@ of a dynamic array of the same element type, including itself. Appended
 collections transfer to the destination's allocation owner. Mutable locals
 use the current function's scope. Borrowed mutable parameters and receivers
 use the caller's scope for appends and whole dynamic array replacement.
+`prepend` inserts one element or a matching dynamic array before the existing
+elements. It uses the destination's allocation owner and detaches storage
+when shifting would overwrite a slice or an overlapping input.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte

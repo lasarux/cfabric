@@ -4438,6 +4438,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 }
 
 static VValue sort_array(VParser *p, VValue array, int at);
+static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
 static VValue ensure_array_capacity(VParser *p, VValue array, int at);
@@ -4645,6 +4646,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = push_array_items(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                cf_str_eq(member.text, CF_STR_LIT("prepend"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = prepend_array(p, value, member.line);
                     continue;
                 }
             }
@@ -5262,7 +5271,7 @@ static void replace_array_storage(VParser *p, VValue array, VValue length, VValu
     share_array_slice_marker(p, array, replacement);
 }
 
-static void reserve_array_append(VParser *p, VValue array, VValue length, VValue next, VValue owner, uint16_t owns_data) {
+static void reserve_array_growth(VParser *p, VValue array, VValue length, VValue next, VValue owner, uint16_t owns_data) {
     VValue capacity = array_capacity(p, array);
     uint32_t insert = label(p);
     VValue space = compare(p, CC_LE, next, capacity);
@@ -5283,7 +5292,43 @@ static void reserve_array_append(VParser *p, VValue array, VValue length, VValue
     if (owns_data != WIRE_NONE) store_field(p, array, &array_field_writer, array);
 }
 
-static void append_array_range(VParser *p, VValue array, VValue source, VValue count, VValue owner, uint16_t owns_data) {
+static void open_array_prefix(VParser *p, VValue array, VValue length, VValue next, VValue count,
+                              VValue owner, uint16_t owns_data, VValue source) {
+    VType element = array_of(array.type).element;
+    uint16_t reuse = typed_slot(p, VT_BOOL);
+    uint32_t unshared = label(p), reserve = label(p), done = label(p);
+    write_slot(p, reuse, constant(p, VT_BOOL, 0));
+    branch(p, OP_BRZ, owns_data, reserve);
+    branch_if_array_unshared(p, array, array_flags(p, array), unshared);
+    jump(p, reserve);
+    mark(p, unshared);
+    if (source.type != VT_VOID) {
+        /* Detach when moving the old elements would overwrite any input bytes. */
+        uint16_t data = array_data(p, array);
+        VValue shifted = {.type = VT_USIZE, .wire = offset_elements(p, data, count, element)};
+        VValue shifted_end = {.type = VT_USIZE, .wire = offset_elements(p, data, next, element)};
+        VValue source_end = {.type = VT_USIZE, .wire = offset_elements(p, source.wire, count, element)};
+        source.type = VT_USIZE;
+        uint16_t overlap = op(p, OP_AND, compare(p, CC_LT, source, shifted_end).wire,
+                              compare(p, CC_LT, shifted, source_end).wire);
+        branch(p, OP_BRNZ, overlap, reserve);
+    }
+    write_slot(p, reuse, constant(p, VT_BOOL, 1));
+    mark(p, reserve);
+    reserve_array_growth(p, array, length, next, owner, read_slot(p, VT_BOOL, reuse).wire);
+    branch(p, OP_BRZ, length.wire, done);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue args[] = {
+        element_address(p, array, count),
+        {.type = VT_POINTER, .wire = array_data(p, array)},
+        {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)},
+    };
+    native_call(p, "memmove", VT_POINTER, args, 3, 3);
+    mark(p, done);
+}
+
+static void extend_array_range(VParser *p, VValue array, VValue source, VValue count,
+                               VValue owner, uint16_t owns_data, bool prepend) {
     uint32_t done = label(p);
     branch(p, OP_BRZ, count.wire, done);
     VType element = array_of(array.type).element;
@@ -5291,10 +5336,17 @@ static void append_array_range(VParser *p, VValue array, VValue source, VValue c
     VValue room = int_op(p, OP_SUB, constant(p, VT_INT, INT32_MAX), length);
     guard_or_panic(p, compare(p, CC_LE, count, room).wire, "array is too large");
     VValue next = int_op(p, OP_ADD, length, count);
-    reserve_array_append(p, array, length, next, owner, owns_data);
+    VValue start = length, end = next;
+    if (prepend) {
+        open_array_prefix(p, array, length, next, count, owner, owns_data, source);
+        start = constant(p, VT_INT, 0);
+        end = count;
+    } else {
+        reserve_array_growth(p, array, length, next, owner, owns_data);
+    }
     VValue stride = constant(p, VT_USIZE, element_stride(element));
     VValue args[] = {
-        element_address(p, array, length),
+        element_address(p, array, start),
         source,
         {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)},
     };
@@ -5303,10 +5355,10 @@ static void append_array_range(VParser *p, VValue array, VValue source, VValue c
         /* Copy the range first so an overlapping source survives element transfers. */
         uint16_t counter = typed_slot(p, VT_INT);
         uint32_t loop = label(p), finish = label(p);
-        write_slot(p, counter, length);
+        write_slot(p, counter, start);
         mark(p, loop);
         VValue index = read_slot(p, VT_INT, counter);
-        branch(p, OP_BRNZ, compare(p, CC_GE, index, next).wire, finish);
+        branch(p, OP_BRNZ, compare(p, CC_GE, index, end).wire, finish);
         VValue address = element_address(p, array, index);
         VField field = {.type = element};
         VValue item = transfer_array_value(p, load_field(p, address, &field), owner);
@@ -5319,22 +5371,30 @@ static void append_array_range(VParser *p, VValue array, VValue source, VValue c
     mark(p, done);
 }
 
-static void append_array(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data, int at) {
+static void extend_array(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data,
+                         bool prepend, int at) {
     VType element = array_of(array.type).element;
     if (array_type(item.type) && !array_of(item.type).length &&
         underlying(array_of(item.type).element) == underlying(element)) {
         VValue data = {.type = VT_POINTER, .wire = array_data(p, item)};
-        append_array_range(p, array, data, array_length(p, item), owner, owns_data);
+        extend_array_range(p, array, data, array_length(p, item), owner, owns_data, prepend);
         return;
     }
     item = coerce(p, element, item, at, false);
     if (borrows_array(element)) item = transfer_array_value(p, item, owner);
+    else if (prepend && record_type(element)) item = snapshot_record(p, item);
     VValue length = array_length(p, array);
     VValue limit = constant(p, VT_INT, INT32_MAX);
     guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "array is too large");
-    VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
-    reserve_array_append(p, array, length, next, owner, owns_data);
-    store_field(p, element_address(p, array, length), &(VField){.type = element}, item);
+    VValue one = constant(p, VT_INT, 1), next = int_op(p, OP_ADD, length, one);
+    VValue index = length;
+    if (prepend) {
+        open_array_prefix(p, array, length, next, one, owner, owns_data, (VValue){.type = VT_VOID});
+        index = constant(p, VT_INT, 0);
+    } else {
+        reserve_array_growth(p, array, length, next, owner, owns_data);
+    }
+    store_field(p, element_address(p, array, index), &(VField){.type = element}, item);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
 }
 
@@ -5473,7 +5533,7 @@ static VValue push_array_items(VParser *p, VValue array, int at) {
     array.wire = array.array_binding - 1;
     VValue writer = load_field(p, array, &array_field_writer);
     VValue owns_data = compare(p, CC_EQ, writer, array);
-    append_array_range(p, array, args[0], args[1], array_binding_owner(p, array), owns_data.wire);
+    extend_array_range(p, array, args[0], args[1], array_binding_owner(p, array), owns_data.wire, false);
     mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
@@ -5564,10 +5624,18 @@ static VField mutable_field(VParser *p, VValue base, VToken member) {
     return field;
 }
 
-static void append_array_binding(VParser *p, VValue binding, VValue item, VValue owner, int at) {
+static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue owner, bool prepend, int at) {
     VValue writer = load_field(p, binding, &array_field_writer);
     VValue owned = compare(p, CC_EQ, writer, binding);
-    append_array(p, binding, item, owner, owned.wire, at);
+    extend_array(p, binding, item, owner, owned.wire, prepend, at);
+}
+
+static VValue prepend_array(VParser *p, VValue array, int at) {
+    array = array_method_binding(p, array, "prepend", at);
+    VValue item = typed_expression(p, 1, array_of(array.type).element);
+    expect(p, ')', "')' after prepend argument");
+    extend_array_binding(p, array, item, array_binding_owner(p, array), true, at);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static void append_array_field(VParser *p, VValue base, int at) {
@@ -5583,7 +5651,7 @@ static void append_array_field(VParser *p, VValue base, int at) {
     VType element = array_of(field.type).element;
     VValue item = typed_expression(p, 1, element);
     VValue binding = record_at(p, base, field.type, field.offset);
-    append_array_binding(p, binding, item, array_binding_owner(p, binding), at);
+    extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, at);
 }
 
 static void append_array_statement(VParser *p) {
@@ -5606,13 +5674,13 @@ static void append_array_statement(VParser *p) {
     if (local) {
         VValue array = read_slot(p, type, index);
         VValue owner = local->borrowed_array ? array_binding_owner(p, array) : p->array_scope;
-        append_array_binding(p, array, item, owner, name.line);
+        extend_array_binding(p, array, item, owner, false, name.line);
     } else {
         if (g_cf.main_core_id < 0)
             cf_die(name.line, "V: appending to a global array requires an application or test entry point");
         VValue array = global_address(p, global);
         array.type = type;
-        append_array(p, array, item, application_allocations(p, name.line), WIRE_NONE, name.line);
+        extend_array(p, array, item, application_allocations(p, name.line), WIRE_NONE, false, name.line);
     }
 }
 

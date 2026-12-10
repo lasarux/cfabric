@@ -667,6 +667,44 @@ fn test_local_array_append() {
 	assert first.len == 3 && first[2] == 8
 }
 
+fn prepend_label(mut labels []string, label string) {
+	labels.prepend(label)
+}
+
+fn test_array_prepend() {
+	mut labels := ['tail']
+	prepend_label(mut labels, 'head')
+	labels.prepend(['first', 'second'])
+	assert labels == ['first', 'second', 'head', 'tail']
+
+	mut values := []int{cap: 8}
+	values << [2, 3]
+	backing := values.data
+	values.prepend(1)
+	assert values == [1, 2, 3] && values.data == backing
+	values.prepend(values)
+	assert values == [1, 2, 3, 1, 2, 3]
+	view := unsafe { values[1..3] }
+	values.prepend(view)
+	assert values == [2, 3, 1, 2, 3, 1, 2, 3]
+	assert view == [2, 3]
+	empty := []int{}
+	values.prepend(empty)
+	assert values.len == 8
+}
+
+struct PrependItem {
+	value int
+}
+
+fn test_prepend_record_from_same_array() {
+	mut items := []PrependItem{cap: 6}
+	items << PrependItem{value: 1}
+	items << PrependItem{value: 2}
+	items.prepend(items[1])
+	assert items[0].value == 2 && items[1].value == 1 && items[2].value == 2
+}
+
 struct RowCollector {
 mut:
 	rows [][]string
@@ -687,6 +725,17 @@ fn append_row(mut rows [][]string) {
 fn append_rows(mut rows [][]string) {
 	additions := [['one'], ['two', 'three']]
 	rows << additions
+}
+
+fn prepend_rows(mut rows [][]string) {
+	rows.prepend(['row'])
+	rows.prepend([['head', 'start'], ['middle']])
+}
+
+fn test_prepend_nested_array_field() {
+	mut collector := RowCollector{rows: [['tail']]}
+	prepend_rows(mut collector.rows)
+	assert collector.rows == [['head', 'start'], ['middle'], ['row'], ['tail']]
 }
 
 fn test_append_through_mutable_parameter() {
