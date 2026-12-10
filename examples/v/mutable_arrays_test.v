@@ -359,6 +359,28 @@ fn test_tos_with_a_terminated_buffer() {
 	assert owned.len == 0
 }
 
+fn (mut bytes Bytes) finish_text() string {
+	bytes << u8(0)
+	raw := unsafe { memdup_noscan(bytes.data, bytes.len) }
+	text := unsafe { &u8(raw).vstring_with_len(bytes.len - 1) }
+	bytes.clear()
+	assert voidptr(text.str) == raw
+	return text
+}
+
+fn test_memdup_noscan() {
+	mut bytes := Bytes([u8(68), 69, 70])
+	text := bytes.finish_text()
+	bytes << u8(71)
+	assert text == 'DEF' && text.len == 3 && bytes[0] == 71
+	unsafe { text.free() }
+
+	raw := unsafe { memdup_noscan(nil, 0) }
+	empty := unsafe { tos(&u8(raw), 0) }
+	assert empty.len == 0 && voidptr(empty.str) == raw
+	unsafe { empty.free() }
+}
+
 fn test_utf32_buffer() {
 	mut bytes := []u8{}
 	append_encoded_rune(mut bytes, 0)

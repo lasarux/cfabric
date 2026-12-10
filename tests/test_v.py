@@ -914,6 +914,8 @@ def test_string_search():
         ("text := 'hello'\ntext.free()", "string.free requires unsafe"),
         ("_ = unsafe { tos(nil, 0) }", "nil V string buffer"),
         ("mut bytes := [u8(65)]!\n_ = unsafe { tos(&bytes[0], 2) }", "V string length exceeds buffer size"),
+        ("_ = unsafe { memdup_noscan(nil, 1) }", "nil memory copy source"),
+        ("bytes := [u8(65)]\n_ = unsafe { memdup_noscan(bytes.data, 2) }", "memory copy length exceeds buffer size"),
     )
     for action, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)

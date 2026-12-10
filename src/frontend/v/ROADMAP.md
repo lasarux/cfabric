@@ -432,7 +432,10 @@ used. Explicit array release, ownership moves, and general autofree still
 need lifetime tracking that preserves outstanding views.
 
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
-allocator. C clients can release these buffers with `free`. Indexing an
+allocator. `memdup_noscan` copies bytes into a buffer with the same ownership
+rules. Tracking survives conversion between `voidptr` and `&u8`, so a string
+can adopt the exact allocation. C clients can release unadopted buffers
+with `free`. Indexing an
 `&u8` for reads or writes requires `unsafe` and uses raw pointer offsets.
 `vstring_with_len` can adopt a known `malloc_noscan` buffer within the
 allocating function. It reuses that buffer when the requested length ends at

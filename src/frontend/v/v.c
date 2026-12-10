@@ -448,6 +448,9 @@ static VType single_pointer_target(VType type) {
 static bool byte_pointer(VType type) {
     return underlying(single_pointer_target(type)) == VT_BYTE;
 }
+static bool byte_buffer_pointer(VType type) {
+    return underlying(type) == VT_POINTER || byte_pointer(type);
+}
 static VType array_pointer_target(VType type) {
     VType target = single_pointer_target(type);
     return array_type(target) ? target : VT_VOID;
@@ -1354,7 +1357,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     } else if (record_type(value.type)) {
         value = snapshot_record(p, value);
     }
-    if (byte_pointer(value.type) && g_cf.main_core_id >= 0) {
+    if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0) {
         p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
         write_buffer_storage(p, p->locals[index].buffer_slot, value);
     }
@@ -2515,7 +2518,7 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
             join->offset = reserve_stack(p, record->size, record->alignment);
         } else {
             join->slot = typed_slot(p, value.type);
-            if (byte_pointer(value.type) && g_cf.main_core_id >= 0)
+            if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0)
                 join->buffer_slot = typed_slot(p, VT_POINTER) + 1;
             if (underlying(value.type) == VT_STRING) join->string_size_slot = typed_slot(p, VT_INT) + 1;
         }
@@ -3531,10 +3534,7 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     return builtin_cast || alias_type(cast) || record_type(cast) ? cast : VT_VOID;
 }
 
-static VValue allocate_raw_bytes(VParser *p, int at) {
-    if (!p->unsafe) cf_die(at, "V: malloc_noscan requires unsafe");
-    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after allocation size");
+static VValue allocate_raw_bytes(VParser *p, VValue size) {
     VValue zero = constant(p, VT_INT, 0);
     guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative allocation size");
     VValue nonempty = compare(p, CC_NE, size, zero);
@@ -3551,8 +3551,42 @@ static VValue allocate_raw_bytes(VParser *p, int at) {
         store_field(p, storage, &raw_buffer_adopted, constant(p, VT_BOOL, 0));
         memory.buffer_storage = storage.wire + 1;
     }
-    memory.type = typed_pointer_tag(VT_BYTE, 1, at);
     return memory;
+}
+
+static VValue parse_malloc_noscan(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: malloc_noscan requires unsafe");
+    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after allocation size");
+    VValue buffer = allocate_raw_bytes(p, size);
+    buffer.type = typed_pointer_tag(VT_BYTE, 1, at);
+    return buffer;
+}
+
+static VValue parse_memdup_noscan(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: memdup_noscan requires unsafe");
+    const VType params[] = {VT_POINTER, VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 2, (VParameterMask){0}, false, args);
+    VValue source = args[0], size = args[1], zero = constant(p, VT_INT, 0);
+    VValue no_copy = compare(p, CC_LE, size, zero);
+    VValue present = compare(p, CC_NE, source, constant(p, VT_POINTER, 0));
+    guard_or_panic(p, op(p, OP_OR, no_copy.wire, present.wire), "nil memory copy source");
+    if (source.buffer_capacity) {
+        VValue capacity = {.type = VT_INT, .wire = source.buffer_capacity - 1};
+        guard_or_panic(p, compare(p, CC_LE, size, capacity).wire, "memory copy length exceeds buffer size");
+    }
+    VValue buffer = allocate_raw_bytes(p, size);
+    uint32_t empty = label(p), done = label(p);
+    branch(p, OP_BRZ, size.wire, empty);
+    size.type = VT_USIZE;
+    VValue copy[] = {buffer, source, size};
+    native_call(p, "memcpy", VT_POINTER, copy, 3, 3);
+    jump(p, done);
+    mark(p, empty);
+    store_field(p, buffer, &(VField){.type = VT_BYTE}, zero);
+    mark(p, done);
+    return buffer;
 }
 
 static VType array_descriptor_type(VType type) {
@@ -3624,7 +3658,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("malloc_noscan")))
-        return allocate_raw_bytes(p, name.line);
+        return parse_malloc_noscan(p, name.line);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("memdup_noscan")))
+        return parse_memdup_noscan(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemmove")))
         return copy_raw_bytes(p, name, "memmove");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
