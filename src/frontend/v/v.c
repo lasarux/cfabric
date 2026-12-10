@@ -45,9 +45,9 @@ enum {
 enum {
     V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
-    V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_FLAGS = 16,
-    V_ARRAY_FIELD_OWNER = 24, V_ARRAY_FIELD_WRITER = 32, V_ARRAY_HEADER = 40,
-    V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
+    V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_FLAGS = 16, V_ARRAY_ELEMENT_SIZE = 20,
+    V_ARRAY_DESCRIPTOR_SIZE = 24,
+    V_ARRAY_FIELD_OWNER = V_ARRAY_DESCRIPTOR_SIZE, V_ARRAY_FIELD_WRITER = 32, V_ARRAY_HEADER = 40,
     V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_IS_SLICE = 1 << 6,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
     V_STRING_MEMBER = UINT16_MAX,
@@ -1091,6 +1091,7 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
 
 static const VField array_field_owner = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_OWNER};
 static const VField array_field_writer = {.type = VT_POINTER, .offset = V_ARRAY_FIELD_WRITER};
+static const VField array_element_size = {.type = VT_INT, .offset = V_ARRAY_ELEMENT_SIZE};
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
@@ -1967,6 +1968,8 @@ static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue 
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, capacity.wire, V_ARRAY_CAPACITY);
     store_array_flags(p, array, flags);
+    if (array_type(array.type))
+        store_field(p, array, &array_element_size, constant(p, VT_INT, element_stride(array_of(array.type).element)));
 }
 
 static void init_array_owner(VParser *p, VValue array, VValue owner) {
@@ -1998,7 +2001,7 @@ static VValue borrow_array_view(VParser *p, VType type, VValue array) {
     init_array_capacity(p, view, data, length, capacity, array_flags(p, array));
     init_array_owner(p, view, constant(p, VT_POINTER, 0));
     VValue size = constant(p, VT_INT, element_stride(array_of(array.type).element));
-    store_field(p, view, &(VField){.type = VT_INT, .offset = V_ARRAY_VIEW_ELEMENT_SIZE}, size);
+    store_field(p, view, &array_element_size, size);
     return view;
 }
 
@@ -3451,11 +3454,27 @@ static VValue allocate_raw_bytes(VParser *p, int at) {
     return memory;
 }
 
+static VType array_descriptor_type(VType type) {
+    VType target = underlying(single_pointer_target(type));
+    if (target == VT_ARRAY_VIEW || (array_type(target) && !array_of(target).length)) return target;
+    return VT_VOID;
+}
+
+static void copy_array_descriptor(VParser *p, VValue to, VType to_type, VValue from, VType from_type, VValue size, int at);
+
 static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
     if (!p->unsafe) cf_die(name.line, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
-    const VType params[] = {VT_POINTER, VT_POINTER, VT_INT};
-    VValue args[MAX_CALL_ARGS];
-    parse_args(p, params, 0, 3, (VParameterMask){0}, false, args);
+    VValue dest = expression(p, 1);
+    expect(p, ',', "',' before memory source");
+    VValue source = expression(p, 1);
+    expect(p, ',', "',' before byte count");
+    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), name.line, false);
+    expect(p, ')', "')' after byte count");
+    VType dest_type = array_descriptor_type(dest.type), source_type = array_descriptor_type(source.type);
+    if (!!dest_type != !!source_type)
+        cf_die(name.line, "V: array header copies require two array header pointers");
+    VValue args[] = {coerce(p, VT_POINTER, dest, name.line, false),
+                     coerce(p, VT_POINTER, source, name.line, false), size};
 
     uint32_t done = label(p);
     branch(p, OP_BRZ, args[2].wire, done);
@@ -3466,8 +3485,12 @@ static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
         branch(p, OP_BRNZ, compare(p, CC_LE, address, limit).wire, done);
     }
     guard_or_panic(p, compare(p, CC_GE, args[2], constant(p, VT_INT, 0)).wire, "negative byte count");
-    args[2].type = VT_USIZE;
-    native_call(p, symbol, VT_POINTER, args, 3, 3);
+    if (dest_type) {
+        copy_array_descriptor(p, args[0], dest_type, args[1], source_type, size, name.line);
+    } else {
+        args[2].type = VT_USIZE;
+        native_call(p, symbol, VT_POINTER, args, 3, 3);
+    }
     mark(p, done);
     return args[0];
 }
@@ -5562,6 +5585,43 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
 static void replace_array_binding(VParser *p, VValue binding, VValue value) {
     VValue owner = array_binding_owner(p, binding);
     store_array_binding(p, binding, transfer_array_value(p, value, owner), owner);
+}
+
+static void copy_array_descriptor(VParser *p, VValue to, VType to_type, VValue from, VType from_type, VValue size, int at) {
+    VValue descriptor_size = constant(p, VT_INT, V_ARRAY_DESCRIPTOR_SIZE);
+    guard_or_panic(p, compare(p, CC_EQ, size, descriptor_size).wire, "array header copy requires the full descriptor");
+    VValue from_owner = load_field(p, from, &array_field_owner);
+    if (to_type == VT_ARRAY_VIEW) {
+        copy_bytes(p, to, from, V_ARRAY_DESCRIPTOR_SIZE);
+        init_array_owner(p, to, from_owner);
+        return;
+    }
+    VType element = array_of(to_type).element;
+    if (from_type != VT_ARRAY_VIEW && underlying(array_of(from_type).element) != underlying(element))
+        cf_die(at, "V: array header copy requires matching element types");
+    uint32_t done = label(p), bind = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, to, from).wire, done);
+    to.type = from.type = to_type;
+    if (from_type == VT_ARRAY_VIEW) {
+        VValue stride = load_field(p, from, &array_element_size);
+        VValue expected = constant(p, VT_INT, element_stride(element));
+        guard_or_panic(p, compare(p, CC_EQ, stride, expected).wire, "array header element size does not match");
+        VValue length = array_length(p, from), capacity = array_capacity(p, from);
+        VValue nonnegative = compare(p, CC_GE, length, constant(p, VT_INT, 0));
+        VValue fits = compare(p, CC_LE, length, capacity);
+        guard_or_panic(p, op(p, OP_AND, nonnegative.wire, fits.wire), "invalid array header bounds");
+        VValue empty = compare(p, CC_EQ, capacity, constant(p, VT_INT, 0));
+        guard_or_panic(p, op(p, OP_OR, empty.wire, array_data(p, from)), "array header has no backing storage");
+    }
+    VValue owner = array_binding_owner(p, to);
+    uint16_t source = typed_slot(p, to_type);
+    write_slot(p, source, from);
+    /* A copied header can keep its data pointer only within the same lifetime. */
+    branch(p, OP_BRNZ, compare(p, CC_EQ, owner, from_owner).wire, bind);
+    write_slot(p, source, transfer_array_value(p, from, owner));
+    mark(p, bind);
+    store_array_binding(p, to, read_slot(p, to_type, source), owner);
+    mark(p, done);
 }
 
 static VValue push_array_items(VParser *p, VValue array, int at) {
@@ -8153,6 +8213,8 @@ static void skip_alias_target(VParser *p) {
 
 static uint32_t v_type_size(VParser *p, VType type, int at) {
     VType base = underlying(type);
+    if (base == VT_ARRAY_VIEW || (array_type(base) && !array_of(base).length))
+        return V_ARRAY_DESCRIPTOR_SIZE;
     if (record_type(base)) {
         VRecord *record = record_of(base);
         layout_record(p, record);
@@ -10207,14 +10269,14 @@ static void register_builtin_array(void) {
     VRecord *record = add_record(0);
     *record = (VRecord){.name = "array", .type = VT_ARRAY_VIEW, .module = V_BUILTIN_NAMESPACE,
                         .public = true, .laid_out = true, .has_array = true,
-                        .size = V_ARRAY_VIEW_SIZE, .alignment = 8};
+                        .size = V_ARRAY_HEADER, .alignment = 8};
     add_field(record, (VField){.name = CF_STR_LIT("data"), .type = VT_POINTER, .public = true}, 0);
     add_field(record, (VField){.name = CF_STR_LIT("len"), .type = VT_INT, .public = true,
                                .offset = V_ARRAY_LENGTH}, 0);
     add_field(record, (VField){.name = CF_STR_LIT("cap"), .type = VT_INT, .public = true,
                                .offset = V_ARRAY_CAPACITY}, 0);
     add_field(record, (VField){.name = CF_STR_LIT("element_size"), .type = VT_INT, .public = true,
-                               .offset = V_ARRAY_VIEW_ELEMENT_SIZE}, 0);
+                               .offset = V_ARRAY_ELEMENT_SIZE}, 0);
 }
 
 void v_compile_pipeline(const char *source, const char *path) {

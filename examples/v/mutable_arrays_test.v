@@ -93,6 +93,37 @@ fn (mut bytes Bytes) drain_bytes(mut other Bytes, capacity int) {
 	other = Bytes([]u8{cap: capacity})
 }
 
+fn (mut bytes Bytes) swap_bytes(mut other Bytes) {
+	mut scratch := array{}
+	assert sizeof(Bytes) == sizeof([]u8)
+	unsafe {
+		vmemcpy(&scratch, &bytes, int(sizeof(Bytes)))
+		assert scratch.element_size == 1
+		vmemmove(&bytes, &other, int(sizeof(Bytes)))
+		vmemcpy(&other, &scratch, int(sizeof(Bytes)))
+	}
+}
+
+fn swap_temporary(mut bytes Bytes) {
+	mut temporary := Bytes([u8(11), 12, 13])
+	bytes.swap_bytes(mut temporary)
+	assert temporary.len == 2 && temporary[0] == 4 && temporary[1] == 5
+}
+
+fn test_array_header_swaps() {
+	mut left := Bytes([u8(1), 2, 3])
+	mut right := Bytes([u8(4), 5])
+	left_data := left.data
+	right_data := right.data
+	left.swap_bytes(mut right)
+	assert left.len == 2 && left.data == right_data && left[1] == 5
+	assert right.len == 3 && right.data == left_data && right[2] == 3
+	swap_temporary(mut left)
+	assert left.len == 3 && left[0] == 11 && left[2] == 13
+	left.write_byte(u8(14))
+	assert left[3] == 14 && right[2] == 3
+}
+
 fn test_array_replacement_through_receiver() {
 	mut bytes := Bytes([u8(1), 2])
 	mut other := Bytes([u8(3), 4, 5])

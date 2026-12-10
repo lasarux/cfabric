@@ -404,13 +404,15 @@ carry an owning mutable header through a `mut` call. Copy the nested array
 into a mutable local, make the change there, and rebuild the enclosing array
 with the updated value.
 
-An `array{}` literal provides a zero-initialized untyped header. Bytewise
-swapping of typed array headers, as in `strings.Builder.swap`, still needs
-native lowering that keeps both buffers alive across different allocation
-scopes. Native code can exchange contents using typed assignments with
-`.clone()` while this is pending. The workaround copies the contents and
-preserves each destination's allocation owner. These are CFabric layout and
-lifetime gaps.
+An `array{}` literal provides a zero-initialized untyped header.
+`sizeof` measures the native array descriptor. `vmemcpy` and `vmemmove`
+recognize pointers to complete array descriptors, as in `strings.Builder.swap`.
+Within one allocation scope, the swap exchanges backing pointers. Across
+scopes, CFabric copies the backing into the destination's scope so it survives
+cleanup of the source. Code that needs to preserve pointer identity across
+scopes still needs a native ownership move. Keep descriptor pointers typed
+through the copy so CFabric can apply these rules. An untyped scratch header
+borrows its backing and is valid only while that backing is live.
 
 Explicit release and ownership moves still need a native design that preserves
 outstanding views. Compiler-tracked heap lifetimes and general autofree remain
