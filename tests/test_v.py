@@ -1032,6 +1032,7 @@ fn main() {
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),
         ("fn main() { _ = [1].filter(it + 1) }", "expected bool, got int"),
         ("fn main() { _ = voidptr(0).vbytes(0) }", "vbytes requires unsafe"),
+        ("fn main() { mut pointer := unsafe { &u8(nil) }\npointer = nil }", "nil requires unsafe"),
         ("fn main() { _ = unsafe { voidptr(nil).vbytes(-1) } }", "negative vbytes length"),
         ("fn main() { _ = unsafe { voidptr(nil).vbytes(1) } }", "nil vbytes buffer"),
         (

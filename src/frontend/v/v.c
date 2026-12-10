@@ -1785,7 +1785,25 @@ static uint8_t comparison(int k) {
 }
 
 static VValue expression(VParser *p, int min_prec);
+static VValue empty_array(VParser *p, VType type);
+static bool type_starts(int k);
+
 static VValue typed_expression(VParser *p, int min_prec, VType expected) {
+    if (array_type(expected) && !array_of(expected).length && kind(p) == '[' && peek(p) == ']') {
+        VLexer after = p->lex;
+        v_advance(&after);
+        int at = after.token.line;
+        v_advance(&after);
+        if (after.token.line != at || !type_starts(after.token.kind)) {
+            p->lex = after;
+            return empty_array(p, expected);
+        }
+    }
+    if (underlying(expected) == VT_POINTER && kind(p) == V_NAME &&
+        cf_str_eq(token(p).text, CF_STR_LIT("nil"))) {
+        v_advance(&p->lex);
+        return constant(p, VT_NIL, 0);
+    }
     VType before = p->expected_enum;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
     VValue value = expression(p, min_prec);

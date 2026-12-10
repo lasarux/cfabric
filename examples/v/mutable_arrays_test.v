@@ -555,6 +555,28 @@ fn test_vbytes_borrows_backing_storage() {
 	assert empty.len == 0 && empty.cap == 0
 }
 
+struct BufferHandle {
+mut:
+	bytes  []u8
+	handle voidptr
+}
+
+fn (mut b BufferHandle) reset() {
+	b.bytes = []
+	b.handle = nil
+}
+
+fn test_reset_array_and_opaque_pointer() {
+	mut bytes := [u8(1)]
+	mut buffer := BufferHandle{bytes: bytes, handle: bytes.data}
+	buffer.reset()
+	assert buffer.bytes.len == 0 && buffer.handle == 0
+	bytes = []
+	assert bytes.len == 0
+	bytes = []u8{len: 1, init: 2}
+	assert bytes[0] == 2
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)
