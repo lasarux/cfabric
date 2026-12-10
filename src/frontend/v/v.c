@@ -1777,19 +1777,39 @@ static void register_record(VParser *p, bool public) {
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
 }
 
-static CfStr export_attribute(VParser *p) {
-    if (!take(p, '@')) return (CfStr){0};
-    expect(p, '[', "'[' in attribute");
-    VToken attribute = expect(p, V_NAME, "an attribute name");
-    if (!cf_str_eq(attribute.text, CF_STR_LIT("export")))
-        cf_die(attribute.line, "V: unsupported attribute '%.*s'", CF_STR_FMT(attribute.text));
-    expect(p, ':', "':' in export attribute");
-    VToken string = expect(p, V_STRING, "a C symbol name");
-    CfStr name = cf_str(string.text.ptr + 1, string.text.len - 2);
-    if (!c_symbol(name) || cf_str_eq(name, CF_STR_LIT("main")))
-        cf_die(string.line, "V: invalid or reserved C export name '%.*s'", CF_STR_FMT(name));
-    expect(p, ']', "']' after export attribute");
-    return name;
+typedef struct {
+    CfStr export_name;
+    bool inline_hint, no_inline, direct_array_access;
+} VAttributes;
+
+static VAttributes declaration_attributes(VParser *p) {
+    VAttributes attrs = {0};
+    while (take(p, '@')) {
+        expect(p, '[', "'[' in attribute");
+        do {
+            VToken attribute = expect(p, V_NAME, "an attribute name");
+            if (cf_str_eq(attribute.text, CF_STR_LIT("inline"))) {
+                attrs.inline_hint = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("noinline"))) {
+                attrs.no_inline = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("direct_array_access"))) {
+                attrs.direct_array_access = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("export"))) {
+                if (attrs.export_name.len) cf_die(attribute.line, "V: duplicate export attribute");
+                expect(p, ':', "':' in export attribute");
+                VToken string = expect(p, V_STRING, "a C symbol name");
+                CfStr name = cf_str(string.text.ptr + 1, string.text.len - 2);
+                if (!c_symbol(name) || cf_str_eq(name, CF_STR_LIT("main")))
+                    cf_die(string.line, "V: invalid or reserved C export name '%.*s'", CF_STR_FMT(name));
+                attrs.export_name = name;
+            } else {
+                cf_die(attribute.line, "V: unsupported attribute '%.*s'", CF_STR_FMT(attribute.text));
+            }
+        } while (take(p, ';') && kind(p) != ']');
+        expect(p, ']', "']' after attribute");
+    }
+    if (attrs.inline_hint && attrs.no_inline) cf_die(line(p), "V: conflicting inlining attributes");
+    return attrs;
 }
 
 static void check_export(CfStr name, VToken function, const VFunction *signature, uint8_t count, uint8_t result) {
@@ -1805,7 +1825,8 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
             cf_die(function.line, "V: unsupported C export parameter type '%s'", type_name(signature->params[i]));
 }
 
-static void register_function(VParser *p, bool public, CfStr export_name) {
+static void register_function(VParser *p, bool public, VAttributes attrs) {
+    CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
     VFunction function = {.file = p->file, .public = public};
     CfStr names[V_MAX_PARAMS + 1] = {0};
@@ -1848,6 +1869,8 @@ static void register_function(VParser *p, bool public, CfStr export_name) {
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
+    core->inline_hint = attrs.inline_hint;
+    core->no_inline = attrs.no_inline;
     if (export_name.len) cf_str_terminate(core->name, export_name);
     else if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
@@ -1876,14 +1899,15 @@ static void register_declarations(VParser *p) {
             comptime_control(p, NULL, true);
             continue;
         }
-        CfStr export_name = export_attribute(p);
+        VAttributes attrs = declaration_attributes(p);
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
-        if (export_name.len && (foreign || kind(p) != V_FN))
-            cf_die(line(p), "V: export attribute requires a V function");
+        if ((foreign || kind(p) != V_FN) &&
+            (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access))
+            cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
-        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, export_name);
+        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");

@@ -184,7 +184,7 @@ def test_vroot():
             ),
             "vcheckout/vlib/strings/parts/platform_nix.c.v": (
                 "@[has_globals]\nmodule parts\nimport os\nfn C.abs(x int) int\n"
-                "pub fn number() int { return C.abs(-41) + os.unit() }\n"
+                "@[inline; direct_array_access]\npub fn number() int { return C.abs(-41) + os.unit() }\n"
             ),
             "vcheckout/vlib/strings/parts/platform_default.v": "module parts\npub fn number() int { return 41 }\n",
             "vcheckout/vlib/strings/parts/skip_windows.c.v": "module parts\nfn broken() { missing() }\n",
