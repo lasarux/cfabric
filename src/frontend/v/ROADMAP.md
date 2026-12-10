@@ -119,6 +119,8 @@ Fixed arrays support `[value, ...]!` literals
 and `[N]T` types in fields and parameters. Array literals also accept elements
 on separate lines without commas. Fixed array lengths can use
 compile-time integer expressions and are part of the type.
+The array type table grows on demand as code introduces new element types
+and fixed lengths.
 Constant fixed arrays support `[N]T{}` and `[N]T{init: value}` when `value`
 is a compile-time constant.
 Zero-initialized fixed global arrays provide stable storage for word-sized

@@ -35,17 +35,17 @@ enum {
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE,
-    VT_RECORD_BASE = 32, VT_ARRAY_BASE = VT_RECORD_BASE + 1024, VT_ALIAS_BASE = VT_ARRAY_BASE + 96,
+    VT_RECORD_BASE = 32, VT_ALIAS_BASE = VT_RECORD_BASE + 1024,
     VT_CHANNEL_BASE = 4096, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
+    VT_ARRAY_BASE = UINT16_MAX + 1,
 };
 enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
-    V_MAX_RECORDS = VT_ARRAY_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
-    V_MAX_ARRAY_TYPES = VT_ALIAS_BASE - VT_ARRAY_BASE,
+    V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_HEADER = 16,
     V_C_NAMESPACE = V_MAX_MODULES + 1,
 };
-typedef uint16_t VType;
+typedef uint32_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
@@ -211,9 +211,9 @@ typedef struct {
 } VGenericRecord;
 
 typedef struct {
-    char name[2 * V_MAX_ARRAY_TYPES + CF_IDENT_SIZE];
     VType element;
     uint32_t length;
+    char *name;
 } VArrayType;
 
 typedef struct {
@@ -278,8 +278,7 @@ static CF_VEC(VFieldDefault) field_defaults;
 static CF_VEC(bool) initialized_fields;
 static CF_VEC(VGenericRecord) generic_records;
 static CF_VEC(VTypeBindings) type_bindings;
-static VArrayType arrays[V_MAX_ARRAY_TYPES];
-static unsigned array_count;
+static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
 static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
@@ -322,7 +321,7 @@ static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->e
 static VType underlying(VType type) { return alias_type(type) ? alias_of(type)->base : type; }
 static bool record_type(VType type) {
     type = underlying(type);
-    return type >= VT_RECORD_BASE && type < VT_ARRAY_BASE;
+    return type >= VT_RECORD_BASE && type < VT_ALIAS_BASE;
 }
 static VRecord *record_of(VType type) {
     unsigned index = underlying(type) - VT_RECORD_BASE;
@@ -385,20 +384,23 @@ static bool embeds_error(VType type) {
 }
 
 static bool array_type(VType type) {
-    type = underlying(type);
-    return type >= VT_ARRAY_BASE && type < VT_ALIAS_BASE;
+    return underlying(type) >= VT_ARRAY_BASE;
 }
 static bool channel_type(VType type) {
     type = underlying(type);
     return type >= VT_CHANNEL_BASE && type < VT_RESULT_BASE;
 }
 static const VChannelType *channel_of(VType type) { return &channels.data[underlying(type) - VT_CHANNEL_BASE]; }
-static const VArrayType *array_of(VType type) { return &arrays[underlying(type) - VT_ARRAY_BASE]; }
+/* Layout can intern more array types while using an existing descriptor. */
+static VArrayType array_of(VType type) { return arrays.data[underlying(type) - VT_ARRAY_BASE]; }
 static bool pointer_type(VType type) {
     type = underlying(type);
     return type >= VT_POINTER_BASE && type < VT_CALLBACK_BASE;
 }
-static bool callback_type(VType type) { return underlying(type) >= VT_CALLBACK_BASE; }
+static bool callback_type(VType type) {
+    type = underlying(type);
+    return type >= VT_CALLBACK_BASE && type < VT_ARRAY_BASE;
+}
 static const VCallback *callback_of(VType type) { return &callbacks.data[underlying(type) - VT_CALLBACK_BASE]; }
 static bool result_type(VType type) { return type >= VT_RESULT_BASE && type < VT_POINTER_BASE; }
 static VType result_payload_type(VType type) { return results.data[type - VT_RESULT_BASE].payload; }
@@ -463,7 +465,7 @@ static VType callback_tag(VType result, const VType *params, uint8_t count, uint
             !memcmp(type->params, params, count * sizeof(*params)))
             return (VType)(VT_CALLBACK_BASE + i);
     }
-    if (callbacks.count > UINT16_MAX - VT_CALLBACK_BASE) cf_die(at, "V: too many callback types");
+    if (callbacks.count >= VT_ARRAY_BASE - VT_CALLBACK_BASE) cf_die(at, "V: too many callback types");
     VCallback *data = cf_vec_reserve(callbacks.data, &callbacks.capacity, callbacks.count + 1, sizeof(*data));
     if (!data) cf_die(at, "V: cannot allocate callback types");
     callbacks.data = data;
@@ -617,7 +619,7 @@ static void write_slot(VParser *p, uint16_t index, VValue value) {
 static const char *type_name(VType type) {
     if (alias_type(type)) return alias_of(type)->name;
     if (record_type(type)) return record_of(type)->name;
-    if (array_type(type)) return array_of(type)->name;
+    if (array_type(type)) return array_of(type).name;
     if (channel_type(type)) return channel_of(type)->name;
     if (callback_type(type)) return "function";
     if (result_type(type)) return results.data[type - VT_RESULT_BASE].name;
@@ -706,16 +708,21 @@ static VType record_pointer_tag(VType record, unsigned depth, int at) {
 static VType array_tag(VType element, uint32_t length, int at) {
     if (element == VT_VOID || element == VT_NIL || element == VT_NONE || result_type(element))
         cf_die(at, "V: unsupported array element type '%s'", type_name(element));
-    for (unsigned i = 0; i < array_count; i++)
-        if (arrays[i].element == element && arrays[i].length == length) return (VType)(VT_ARRAY_BASE + i);
-    if (array_count == V_MAX_ARRAY_TYPES) cf_die(at, "V: too many array types");
-    VArrayType *array = &arrays[array_count];
-    array->element = element;
-    array->length = length;
-    int n = length ? snprintf(array->name, sizeof(array->name), "[%u]%s", length, type_name(element))
-                   : snprintf(array->name, sizeof(array->name), "[]%s", type_name(element));
-    if (n < 0 || (size_t)n >= sizeof(array->name)) cf_die(at, "V: array type name is too long");
-    return (VType)(VT_ARRAY_BASE + array_count++);
+    for (size_t i = 0; i < arrays.count; i++)
+        if (arrays.data[i].element == element && arrays.data[i].length == length) return (VType)(VT_ARRAY_BASE + i);
+    if (arrays.count > UINT32_MAX - VT_ARRAY_BASE) cf_die(at, "V: too many array types");
+    VArrayType *data = cf_vec_reserve(arrays.data, &arrays.capacity, arrays.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate array types");
+    arrays.data = data;
+    const char *element_name = type_name(element);
+    char prefix[sizeof("[4294967295]")] = "[]";
+    if (length) snprintf(prefix, sizeof(prefix), "[%u]", length);
+    size_t size = strlen(prefix) + strlen(element_name) + 1;
+    char *name = malloc(size);
+    if (!name) cf_die(at, "V: cannot allocate array type name");
+    snprintf(name, size, "%s%s", prefix, element_name);
+    data[arrays.count] = (VArrayType){.element = element, .length = length, .name = name};
+    return (VType)(VT_ARRAY_BASE + arrays.count++);
 }
 
 static VType map_tag(VType key, VType value, int at) {
@@ -756,9 +763,9 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     }
     if (array_type(type) && array_type(value.type)) {
-        const VArrayType *expected = array_of(type), *actual = array_of(value.type);
-        if (expected->length == actual->length && record_type(expected->element) &&
-            underlying(expected->element) == underlying(actual->element)) {
+        VArrayType expected = array_of(type), actual = array_of(value.type);
+        if (expected.length == actual.length && record_type(expected.element) &&
+            underlying(expected.element) == underlying(actual.element)) {
             value.type = type;
             return value;
         }
@@ -943,7 +950,7 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
     if (field->inline_array) {
         VValue value = stack_value(p, field->type, reserve_stack(p, V_ARRAY_HEADER, 8));
         VValue data = record_at(p, base, VT_POINTER, field->offset);
-        init_array(p, value, data.wire, constant(p, VT_INT, array_of(field->type)->length));
+        init_array(p, value, data.wire, constant(p, VT_INT, array_of(field->type).length));
         value.writable = base.writable && field->mutable;
         return value;
     }
@@ -968,10 +975,10 @@ static void copy_bytes(VParser *p, VValue to, VValue from, uint32_t size) {
 
 static void store_field(VParser *p, VValue base, const VField *field, VValue value) {
     if (field->inline_array) {
-        const VArrayType *array = array_of(field->type);
+        VArrayType array = array_of(field->type);
         VValue to = record_at(p, base, VT_POINTER, field->offset);
         VValue from = {.type = VT_POINTER, .wire = array_data(p, value)};
-        copy_bytes(p, to, from, array->length * element_stride(array->element));
+        copy_bytes(p, to, from, array.length * element_stride(array.element));
         return;
     }
     if (record_type(field->type)) {
@@ -1645,7 +1652,7 @@ static VValue empty_array(VParser *p, VType type) {
 }
 
 static VValue array_length(VParser *p, VValue array) {
-    uint32_t length = array_of(array.type)->length;
+    uint32_t length = array_of(array.type).length;
     if (length) return constant(p, VT_INT, length);
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE, MEM_I32, array.wire,
                          WIRE_NONE, WIRE_NONE, V_ARRAY_LENGTH);
@@ -1685,7 +1692,7 @@ static VValue global_value(VParser *p, const VGlobal *global) {
         return record_type(value.type) ? snapshot_record(p, value) : value;
     }
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    init_array(p, value, address.wire, constant(p, VT_INT, array_of(global->type)->length));
+    init_array(p, value, address.wire, constant(p, VT_INT, array_of(global->type).length));
     return value;
 }
 
@@ -1694,7 +1701,7 @@ static uint32_t element_stride(VType element) {
 }
 
 static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
-    uint32_t stride = element_stride(array_of(type)->element);
+    uint32_t stride = element_stride(array_of(type).element);
     if (count > (INT32_MAX - V_ARRAY_HEADER) / stride)
         cf_die(line(p), "V: array literal is too large");
     uint32_t size = V_ARRAY_HEADER + count * stride;
@@ -1764,7 +1771,7 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     VValue array = reserve_array_literal(p, value.type, value.count);
     if (value.repeated) {
         VStaticValue initial = array_constants.data[value.first];
-        VValue element = initial.type ? lower_static_value(p, initial) : default_value(p, array_of(value.type)->element);
+        VValue element = initial.type ? lower_static_value(p, initial) : default_value(p, array_of(value.type).element);
         fill_array(p, array, element);
         return array;
     }
@@ -1776,7 +1783,7 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
 }
 
 static VValue element_address(VParser *p, VValue array, VValue index) {
-    VType element = array_of(array.type)->element;
+    VType element = array_of(array.type).element;
     return (VValue){.type = VT_POINTER, .writable = array.writable,
                     .wire = offset_elements(p, array_data(p, array), index, element)};
 }
@@ -1788,13 +1795,13 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
                                                     WIRE_NONE, WIRE_NONE, 0)};
     }
     VValue address = element_address(p, list, index);
-    return load_field(p, address, &(VField){.type = array_of(list.type)->element, .mutable = true});
+    return load_field(p, address, &(VField){.type = array_of(list.type).element, .mutable = true});
 }
 
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
 
 static VValue transfer_array(VParser *p, VValue source, VValue owner) {
-    VType element = array_of(source.type)->element;
+    VType element = array_of(source.type).element;
     VValue length = array_length(p, source);
     uint16_t result = typed_slot(p, source.type);
     uint32_t done = label(p);
@@ -1889,7 +1896,7 @@ static VValue array_literal(VParser *p, VType expected) {
     int at = line(p);
     expect(p, '[', "'['");
     size_t base = array_items.count;
-    VType element = expected ? array_of(expected)->element : VT_VOID;
+    VType element = expected ? array_of(expected).element : VT_VOID;
     do {
         if (!kind(p)) cf_die(at, "V: unterminated array literal");
         int element_line = line(p);
@@ -2141,8 +2148,8 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
 
 static void check_required_fields(VParser *p, VType type, size_t initialized, int at) {
     if (array_type(type)) {
-        const VArrayType *array = array_of(type);
-        if (array->length) check_required_fields(p, array->element, SIZE_MAX, at);
+        VArrayType array = array_of(type);
+        if (array.length) check_required_fields(p, array.element, SIZE_MAX, at);
         return;
     }
     if (!record_type(type) || option_type(type)) return;
@@ -2198,11 +2205,11 @@ static VValue default_value(VParser *p, VType type) {
         return value;
     }
     if (array_type(type)) {
-        const VArrayType *array = array_of(type);
-        if (!array->length) return empty_array(p, type);
+        VArrayType array = array_of(type);
+        if (!array.length) return empty_array(p, type);
         enter(p);
-        VValue value = reserve_array_literal(p, type, array->length);
-        fill_array(p, value, default_value(p, array->element));
+        VValue value = reserve_array_literal(p, type, array.length);
+        fill_array(p, value, default_value(p, array.element));
         p->depth--;
         return value;
     }
@@ -3139,7 +3146,7 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     uint16_t ordered = compare(p, CC_LE, start, end).wire;
     uint16_t in_range = compare(p, CC_LE, end, length).wire;
     guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
-    VType element = array_of(array.type)->element;
+    VType element = array_of(array.type).element;
     uint16_t data = offset_elements(p, array_data(p, array), start, element);
     VType type = array_tag(element, 0, at);
     VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
@@ -3159,12 +3166,12 @@ static void check_index_bounds(VParser *p, VValue collection, VValue index, int 
 static VValue map_index(VParser *p, VValue map, int at) {
     const VRecord *type = record_of(map.type);
     VValue keys = load_field(p, map, &type->fields[0]);
-    VType key_type = array_of(keys.type)->element;
+    VType key_type = array_of(keys.type).element;
     VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), at, false);
     expect(p, ']', "']' after map key");
     VValue index = array_index_of(p, key, keys);
     VValue values = load_field(p, map, &type->fields[1]);
-    VType payload = array_of(values.type)->element;
+    VType payload = array_of(values.type).element;
     VType option = kind(p) == V_OR_BLOCK ? option_tag(p, payload, at) : VT_VOID;
     uint32_t missing = label(p), done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_LT, index, constant(p, VT_INT, 0)).wire, missing);
@@ -3246,15 +3253,15 @@ static VValue variable_address(VParser *p, int at) {
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
     expect(p, ']', "']' after global array index");
-    const VArrayType *type = array_of(global->type);
-    VValue length = constant(p, VT_INT, type->length);
+    VArrayType type = array_of(global->type);
+    VValue length = constant(p, VT_INT, type.length);
     uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
     uint16_t upper = compare(p, CC_LT, index, length).wire;
     guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
     uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
-    const char *target = type->element == VT_USIZE ? "u64" : type_name(type->element);
+    const char *target = type.element == VT_USIZE ? "u64" : type_name(type.element);
     VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
-    return (VValue){.type = pointer, .wire = offset_elements(p, data, index, type->element)};
+    return (VValue){.type = pointer, .wire = offset_elements(p, data, index, type.element)};
 }
 
 static void return_result(VParser *p, VValue value, int at);
@@ -3390,7 +3397,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = parse_interface_method(p, value, member);
                 continue;
             }
-            if (array_type(value.type) && underlying(array_of(value.type)->element) == VT_BYTE &&
+            if (array_type(value.type) && underlying(array_of(value.type).element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
                 value = bytestr(p, value, member.line);
                 continue;
@@ -3521,10 +3528,10 @@ static VValue expression(VParser *p, int min_prec) {
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
             if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
-            if (!array_type(rhs.type) || array_type(array_of(rhs.type)->element) ||
-                record_type(array_of(rhs.type)->element))
+            if (!array_type(rhs.type) || array_type(array_of(rhs.type).element) ||
+                record_type(array_of(rhs.type).element))
                 cf_die(tok.line, "V: membership requires an array with scalar elements");
-            lhs = coerce(p, array_of(rhs.type)->element, lhs, tok.line, false);
+            lhs = coerce(p, array_of(rhs.type).element, lhs, tok.line, false);
             VValue index = array_index_of(p, lhs, rhs);
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
@@ -3700,7 +3707,7 @@ static void assignment(VParser *p, VAssignment context) {
                     require_type(name.line, VT_INT, subscript);
                     expect(p, ']', "']' after array index");
                     check_index_bounds(p, base, subscript, name.line);
-                    VType element = array_of(base.type)->element;
+                    VType element = array_of(base.type).element;
                     base = element_address(p, base, subscript);
                     storage = (VField){.type = element, .mutable = true};
                     continue;
@@ -3718,7 +3725,7 @@ static void assignment(VParser *p, VAssignment context) {
             p->lex = after;
         }
         VType target = field ? field->type : local->type;
-        VType stored = field && field->inline_array ? array_of(target)->element : target;
+        VType stored = field && field->inline_array ? array_of(target).element : target;
         if (borrows_array(stored)) cf_die(oper.line, "V: cannot replace borrowed array storage");
         value = coerce(p, target, value, oper.line, false);
         if (arithmetic) {
@@ -5160,7 +5167,7 @@ static VStaticValue parse_fixed_array_constant(VParser *p, CfStr name, int at) {
         return (VStaticValue){0};
     }
     VType type = parse_type(p);
-    const VArrayType *array = array_of(type);
+    VArrayType array = array_of(type);
     expect(p, '{', "'{' after fixed array type");
     VStaticValue initial = {0};
     if (!take(p, '}')) {
@@ -5168,7 +5175,7 @@ static VStaticValue parse_fixed_array_constant(VParser *p, CfStr name, int at) {
         VToken field = expect(p, V_NAME, "init in fixed array literal");
         if (!cf_str_eq(field.text, CF_STR_LIT("init"))) cf_die(field.line, "V: expected init in fixed array literal");
         expect(p, ':', "':' after init");
-        initial = coerce_static_element(parse_static_value(p, name), array->element, at);
+        initial = coerce_static_element(parse_static_value(p, name), array.element, at);
         take(p, ',');
         expect(p, '}', "'}' after fixed array initializer");
         p->depth--;
@@ -5176,7 +5183,7 @@ static VStaticValue parse_fixed_array_constant(VParser *p, CfStr name, int at) {
     size_t base = static_array_items.count;
     collect_static_items(&initial, 1, at);
     uint32_t first = finish_static_items(base, true, at);
-    return (VStaticValue){.type = type, .first = first, .count = array->length, .repeated = true};
+    return (VStaticValue){.type = type, .first = first, .count = array.length, .repeated = true};
 }
 
 static VStaticValue parse_static_array(VParser *p, CfStr name) {
@@ -5844,10 +5851,10 @@ static uint32_t v_type_size(VParser *p, VType type, int at) {
         layout_record(p, record);
         return record->size;
     }
-    if (array_type(base) && array_of(base)->length) {
-        const VArrayType *array = array_of(base);
+    if (array_type(base) && array_of(base).length) {
+        VArrayType array = array_of(base);
         enter(p);
-        uint64_t size = (uint64_t)array->length * v_type_size(p, array->element, at);
+        uint64_t size = (uint64_t)array.length * v_type_size(p, array.element, at);
         p->depth--;
         if (size > UINT32_MAX) cf_die(at, "V: sizeof exceeds u32");
         return (uint32_t)size;
@@ -6204,20 +6211,20 @@ static void layout_fields(VParser *p, VRecord *record) {
         CType abi = abi_type(type);
         uint32_t alignment = nested ? nested->alignment : cf_type_align(abi);
         uint32_t size = nested ? nested->size : cf_type_size(abi);
-        const VArrayType *array = array_type(type) ? array_of(type) : NULL;
-        bool inline_array = array && array->length && !array_type(array->element);
-        if (record->pack && array && array->length && !inline_array)
+        VArrayType array = array_type(type) ? array_of(type) : (VArrayType){0};
+        bool inline_array = array.length && !array_type(array.element);
+        if (record->pack && array.length && !inline_array)
             cf_die(field.line, "V: nested fixed array fields in packed structs are unsupported");
         if (inline_array) {
-            VType element = array->element;
+            VType element = array.element;
             VRecord *element_record = record_type(element) ? record_of(element) : NULL;
             if (element_record) layout_record(p, element_record);
-            uint64_t bytes = (uint64_t)array->length * element_stride(element);
+            uint64_t bytes = (uint64_t)array.length * element_stride(element);
             if (bytes > INT32_MAX) cf_die(field.line, "V: fixed array field layout is too large");
             size = (uint32_t)bytes;
             alignment = element_record ? element_record->alignment : cf_type_align(abi_type(element));
         }
-        bool borrowed = borrows_array(inline_array ? array->element : type);
+        bool borrowed = borrows_array(inline_array ? array.element : type);
         if (record->is_union && (borrowed || (!inline_array && !c_abi_scalar(underlying(type)) && !c_pointer(type) &&
             (!nested || nested->is_sum || nested->is_interface))))
             cf_die(field.line, "V: union fields require scalar, pointer, struct, or inline fixed-array storage without borrowed arrays");
@@ -7230,13 +7237,13 @@ static void prepare_globals(VParser *p) {
             continue;
         }
         if (array_type(global->type) && !global->initial.type && !global->initializer.kind) {
-            const VArrayType *array = array_of(global->type);
-            if (!array->length) cf_die(global->line, "V: global arrays require a fixed length");
-            if (record_type(array->element)) cf_die(global->line, "V: global arrays of records are unsupported");
-            uint32_t stride = element_stride(array->element);
-            if (array->length > DATA_ARENA_SIZE / stride)
+            VArrayType array = array_of(global->type);
+            if (!array.length) cf_die(global->line, "V: global arrays require a fixed length");
+            if (record_type(array.element)) cf_die(global->line, "V: global arrays of records are unsupported");
+            uint32_t stride = element_stride(array.element);
+            if (array.length > DATA_ARENA_SIZE / stride)
                 cf_die(global->line, "V: global array length out of range");
-            global->offset = reserve_global_storage(array->element, array->length * stride, global->line);
+            global->offset = reserve_global_storage(array.element, array.length * stride, global->line);
             continue;
         }
         if (option_type(global->type) && !global->initializer.kind &&
@@ -7771,7 +7778,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     pointer_types.count = 0;
     deferred_functions.count = 0;
     generic_functions.count = 0;
-    array_count = 0;
+    for (size_t i = 0; i < arrays.count; i++) free(arrays.data[i].name);
+    arrays.count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;
     foreign_params.count = 0;

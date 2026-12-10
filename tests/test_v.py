@@ -842,6 +842,35 @@ fn main() {
     run(CFABRIC, "--lang=v", "-e", source)
 
 
+def test_array_type_growth():
+    fields = "\n".join(f"    length_{n} [{n}]u8" for n in range(1, 385))
+    source = f"""
+struct Layout {{
+{fields}
+}}
+
+const first = [1]u8{{init: u8(7)}}
+const last = [384]u8{{init: u8(21)}}
+
+fn endpoints(values [384]u8) int {{
+    return int(values[0]) + int(values[383])
+}}
+
+fn main() {{
+    assert int(sizeof(Layout)) == 384 * 385 / 2
+    assert first[0] == 7 && endpoints(last) == 42
+    assert last[382..].len == 2 && last[382..][1] == 21
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "array_types.v"
+        path.write_text(source)
+        exe = Path(tmp) / "array-types"
+        run(CFABRIC, path)
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+
 def test_large_record_fields():
     fields = "\n".join(f"    field_{i} int = {i}" for i in range(300))
     positional = ", ".join(str(i + 1) for i in range(300))
@@ -1890,6 +1919,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_record_table_growth()
+    test_array_type_growth()
     test_large_record_fields()
     test_constant_initialization()
     test_program_arguments()
