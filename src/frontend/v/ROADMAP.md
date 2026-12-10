@@ -133,7 +133,8 @@ Construction reads the constant through the same bridge as a direct `C` referenc
 Struct pointer types work in globals, function signatures, and struct fields,
 including pointers to the containing type. Pointer field defaults can use
 `unsafe { nil }`.
-Mutable parameters and receivers borrow structs without array fields from callers.
+Mutable parameters and receivers borrow structs from callers. They can update
+individual fields while preserving borrowed array storage.
 Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
@@ -158,7 +159,8 @@ Scalar field defaults can refer to compile-time constants.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
 Function values can reference named functions or noncapturing function
-literals.
+literals. Native callback signatures preserve `mut` parameters and require
+matching `mut` arguments at the call site.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled

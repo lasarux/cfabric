@@ -748,6 +748,15 @@ def test_array_fields():
         check=False,
     )
     assert failed.returncode and "circular type alias" in failed.stderr, failed
+    failed = run(CFABRIC, "--lang=v", "-e", """
+struct Table {
+mut:
+    rows []int
+}
+fn replace_rows(mut table Table) { table.rows = [1] }
+fn main() {}
+""", check=False)
+    assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn accept(values [2]int) {}\nfn main() { accept([1, 2, 3]!) }",

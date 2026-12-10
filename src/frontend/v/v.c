@@ -138,7 +138,7 @@ typedef struct {
 typedef struct {
     VType result, params[V_MAX_PARAMS];
     uint16_t c_signature;
-    uint8_t count;
+    uint8_t count, mutable_params;
 } VCallback;
 
 typedef struct {
@@ -403,10 +403,11 @@ static VType find_alias(uint16_t module, CfStr name) {
     return VT_VOID;
 }
 
-static VType callback_tag(VType result, const VType *params, uint8_t count, int at) {
+static VType callback_tag(VType result, const VType *params, uint8_t count, uint8_t mutable_params, int at) {
     for (size_t i = 0; i < callbacks.count; i++) {
         const VCallback *type = &callbacks.data[i];
-        if (type->result == result && type->count == count && !memcmp(type->params, params, count * sizeof(*params)))
+        if (type->result == result && type->count == count && type->mutable_params == mutable_params &&
+            !memcmp(type->params, params, count * sizeof(*params)))
             return (VType)(VT_CALLBACK_BASE + i);
     }
     if (callbacks.count > UINT16_MAX - VT_CALLBACK_BASE) cf_die(at, "V: too many callback types");
@@ -414,7 +415,7 @@ static VType callback_tag(VType result, const VType *params, uint8_t count, int 
     if (!data) cf_die(at, "V: cannot allocate callback types");
     callbacks.data = data;
     VCallback *type = &data[callbacks.count];
-    *type = (VCallback){.result = result, .count = count};
+    *type = (VCallback){.result = result, .count = count, .mutable_params = mutable_params};
     memcpy(type->params, params, count * sizeof(*params));
     return (VType)(VT_CALLBACK_BASE + callbacks.count++);
 }
@@ -926,7 +927,8 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         const VCallback *signature = callback_of(method->type);
         const VFunction *function = id < 0 ? NULL : &functions[id];
         if (!function || function->result != signature->result || function->param_count != signature->count ||
-            function->mutable_params != (method->mutable ? 1u : 0u) || function->inactive || function->unsafe_call ||
+            function->mutable_params != (signature->mutable_params | (method->mutable ? 1u : 0u)) ||
+            function->inactive || function->unsafe_call ||
             memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
             cf_die(at, "V: '%s' does not implement %s.%.*s", type_name(payload.type), interface->name,
                    CF_STR_FMT(method->name));
@@ -1039,8 +1041,8 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
     if (result_type(value.type)) cf_die(name.line, "V: handle the result with or or !");
     if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
-    if (mutable && borrows_array(value.type))
-        cf_die(name.line, "V: values containing borrowed arrays are read-only");
+    if (mutable && (array_type(value.type) || map_type(value.type)))
+        cf_die(name.line, "V: borrowed arrays and maps are read-only");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
     uint16_t index = add_local(p, name, value.type, mutable);
     if (record_type(value.type)) value = snapshot_record(p, value);
@@ -1398,6 +1400,7 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static void check_mutable_parameter(VType type, int at);
 static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
 static VStaticValue parse_static_value(VParser *p, CfStr name);
@@ -2210,7 +2213,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     /* Parsing a nested function literal in an argument may grow the type table. */
     VCallback signature = *callback_of(callable.type);
     VValue args[V_MAX_PARAMS];
-    parse_args(p, signature.params, 0, signature.count, 0, args);
+    parse_args(p, signature.params, 0, signature.count, signature.mutable_params, args);
     uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
     guard_or_panic(p, valid, "cannot call a nil function");
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
@@ -2225,7 +2228,7 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
     VCallback signature = *callback_of(method->type);
     VValue args[V_MAX_PARAMS];
     args[0] = load_field(p, receiver, &(VField){.type = VT_POINTER, .offset = 8});
-    parse_args(p, signature.params, 1, signature.count, 0, args);
+    parse_args(p, signature.params, 1, signature.count, signature.mutable_params, args);
     VValue tag = load_field(p, receiver, &sum_tag_field);
     guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
     VValue callable = load_field(p, receiver, method);
@@ -2234,12 +2237,13 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
 
 static VValue function_reference(VParser *p, int id, VToken name) {
     const VFunction *function = &functions[id];
-    if (id == g_cf.main_core_id || function->unsafe_call || function->mutable_params)
+    if (id == g_cf.main_core_id || function->unsafe_call)
         cf_die(name.line, "V: cannot take this function as a callback");
     if (p->program->files[function->file].module != current_module(p) && !function->public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
     report_deprecation(p, function, name.line);
-    VType type = callback_tag(function->result, function->params, function->param_count, name.line);
+    VType type = callback_tag(function->result, function->params, function->param_count,
+                              function->mutable_params, name.line);
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
 }
 
@@ -3137,7 +3141,10 @@ static void assignment(VParser *p, VAssignment context) {
             }
             p->lex = after;
         }
-        value = coerce(p, field ? field->type : local->type, value, oper.line, false);
+        VType target = field ? field->type : local->type;
+        VType stored = field && field->inline_array ? array_of(target)->element : target;
+        if (borrows_array(stored)) cf_die(oper.line, "V: cannot replace borrowed array storage");
+        value = coerce(p, target, value, oper.line, false);
         if (arithmetic) {
             if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
                 require_type(oper.line, VT_INT, value);
@@ -3888,12 +3895,18 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
     if (kind(p) != ')') {
         do {
             if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many callback parameters");
+            bool mutable = take(p, V_MUT);
             if (names) {
                 names[signature.count] = expect(p, V_NAME, "a callback parameter name").text;
             } else if (kind(p) == V_NAME && type_starts(peek(p))) {
                 v_advance(&p->lex);
             }
-            signature.params[signature.count++] = parse_type(p);
+            VType type = parse_type(p);
+            if (mutable) {
+                check_mutable_parameter(type, line(p));
+                signature.mutable_params |= 1u << signature.count;
+            }
+            signature.params[signature.count++] = type;
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after callback parameters");
@@ -3950,7 +3963,7 @@ static VType parse_type(VParser *p) {
         enter(p);
         VCallback signature = parse_callback_signature(p, NULL);
         p->depth--;
-        return callback_tag(signature.result, signature.params, signature.count, line(p));
+        return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params, line(p));
     }
     if (take(p, '[')) {
         int at = line(p);
@@ -4015,6 +4028,7 @@ static bool c_callback_component(VType type) {
 static bool c_abi_type(VType type) {
     if (callback_type(type)) {
         const VCallback *signature = callback_of(type);
+        if (signature->mutable_params) return false;
         if (!c_callback_component(signature->result)) return false;
         for (uint8_t i = 0; i < signature->count; i++)
             if (!c_callback_component(signature->params[i])) return false;
@@ -5301,7 +5315,7 @@ static void layout_interface(VParser *p, VRecord *record) {
         if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
         memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
         sig.params[0] = VT_POINTER;
-        VType callback = callback_tag(sig.result, sig.params, sig.count + 1, name.line);
+        VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1, name.line);
         record->fields[record->field_count++] = (VField){.name = name.text, .offset = record->size,
                                                         .type = callback, .mutable = mutable};
         record->size += 8;
@@ -5579,8 +5593,7 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 }
 
 static void check_mutable_parameter(VType type, int at) {
-    if (!record_type(type) || borrows_array(type))
-        cf_die(at, "V: mutable parameters require a struct without borrowed arrays");
+    if (!record_type(type) || map_type(type)) cf_die(at, "V: mutable parameters require a struct");
 }
 
 static void queue_function(uint16_t id, int at) {
@@ -6273,6 +6286,7 @@ static VValue parse_function_literal(VParser *p, int at) {
     VFunction *function = &functions[id];
     *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
                             .result = signature.result, .param_count = signature.count,
+                            .mutable_params = signature.mutable_params,
                             .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
     skip_block(&p->lex);
