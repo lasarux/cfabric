@@ -256,6 +256,8 @@ String search returns byte offsets with `index` and `last_index` and also
 supports `contains`, `starts_with`, and `ends_with`. String suffix slices
 reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
+Clamped array and string slices use `#[start..end]`. Negative bounds count
+from the end, and reversed ranges produce an empty slice.
 `string.split` preserves empty fields and splits into UTF-8 runes when the
 delimiter is empty. The parts share a single backing buffer when copying
 is needed. `[]string.join` allocates a single result buffer and reuses the

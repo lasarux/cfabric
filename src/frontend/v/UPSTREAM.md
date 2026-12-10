@@ -381,3 +381,21 @@ fn main() {
 
 The V string keeps the NUL at byte 1 and the `b` after it. The length field
 counts both bytes while `strlen` stops at the first NUL.
+
+## `strings.find_between_pair_string` loops with an empty opening marker
+
+On macOS ARM64, a reference V 0.5.3 (`3845720`) executable built with
+`v -gc none` failed to return within 1.5 seconds for this input.
+
+```v
+import strings
+
+fn main() {
+	println(strings.find_between_pair_string('abc', '', '!'))
+}
+```
+
+The empty opening marker matches a zero-length slice. The match branch
+subtracts one from `i` and the loop increment restores that same position.
+The closing marker is never checked. A control run with nonempty markers
+returned `x[b]y` for `strings.find_between_pair_string('a[x[b]y]z', '[', ']')`.

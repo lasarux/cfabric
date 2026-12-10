@@ -3727,16 +3727,42 @@ static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VV
     return read_slot(p, VT_STRING, result);
 }
 
-static VValue slice_collection(VParser *p, VValue array, VValue start, int at) {
+static VValue relative_index(VParser *p, VValue index, VValue length) {
+    VValue negative = compare(p, CC_LT, index, constant(p, VT_INT, 0));
+    VValue from_end = int_op(p, OP_ADD, index, length);
+    index.wire = emit(p, OP_MUX, FLAG_PURE, 0, from_end.wire, index.wire, negative.wire, 0);
+    return index;
+}
+
+static VValue clamp_slice_bound(VParser *p, VValue bound, VValue length) {
+    bound = relative_index(p, bound, length);
+    VValue zero = constant(p, VT_INT, 0);
+    VValue negative = compare(p, CC_LT, bound, zero);
+    bound.wire = emit(p, OP_MUX, FLAG_PURE, 0, zero.wire, bound.wire, negative.wire, 0);
+    VValue too_far = compare(p, CC_GT, bound, length);
+    bound.wire = emit(p, OP_MUX, FLAG_PURE, 0, length.wire, bound.wire, too_far.wire, 0);
+    return bound;
+}
+
+static VValue slice_collection(VParser *p, VValue array, VValue start, bool gated, int at) {
     VValue length = collection_length(p, array, at);
     bool to_end = kind(p) == ']';
     VValue end = to_end ? length : expression(p, 1);
     require_type(at, VT_INT, end);
     expect(p, ']', "']' after slice bounds");
-    uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
-    uint16_t ordered = compare(p, CC_LE, start, end).wire;
-    uint16_t in_range = compare(p, CC_LE, end, length).wire;
-    guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
+    if (gated) {
+        start = clamp_slice_bound(p, start, length);
+        if (!to_end) {
+            end = clamp_slice_bound(p, end, length);
+            VValue reversed = compare(p, CC_LT, end, start);
+            end.wire = emit(p, OP_MUX, FLAG_PURE, 0, start.wire, end.wire, reversed.wire, 0);
+        }
+    } else {
+        uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
+        uint16_t ordered = compare(p, CC_LE, start, end).wire;
+        uint16_t in_range = compare(p, CC_LE, end, length).wire;
+        guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
+    }
     if (underlying(array.type) == VT_STRING) return slice_string(p, array, start, end, length, to_end, at);
     VType element = array_of(array.type).element;
     uint16_t data = offset_elements(p, array_data(p, array), start, element);
@@ -3782,20 +3808,21 @@ static VValue map_index(VParser *p, VValue map, int at) {
     return map_entry_value(p, map, key, kind(p) == V_OR_BLOCK, at);
 }
 
-static VValue indexed_value(VParser *p, VValue collection, int at) {
+static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
     VType target = array_pointer_target(collection.type);
     if (target) {
         if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
         collection.type = target;
     }
-    if (map_type(collection.type)) return map_index(p, collection, at);
+    if (!gated && map_type(collection.type)) return map_index(p, collection, at);
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
-    if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), gated, at);
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
-    if (take(p, V_RANGE)) return slice_collection(p, collection, index, at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, index, gated, at);
     expect(p, ']', "']' after index");
+    if (gated) index = relative_index(p, index, collection_length(p, collection, at));
     check_index_bounds(p, collection, index, at);
     VValue value = load_element(p, collection, index);
     if (underlying(value.type) == VT_STRING) value.string_binding = V_STRING_MEMBER;
@@ -4368,7 +4395,8 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 static VValue sort_array(VParser *p, VValue array, int at);
 
 static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
-    while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' || kind(p) == V_AS ||
+    while (kind(p) == '.' || kind(p) == '[' || (kind(p) == '#' && peek(p) == '[') ||
+           kind(p) == '(' || kind(p) == V_AS ||
            (!receiving && kind(p) == V_OR_BLOCK) || (kind(p) == '?' && option_type(value.type)) ||
            (kind(p) == '!' && result_type(value.type))) {
         int at = line(p);
@@ -4382,8 +4410,9 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value = parse_callback_args(p, value, at);
             continue;
         }
+        bool gated = take(p, '#');
         if (take(p, '[')) {
-            value = indexed_value(p, value, at);
+            value = indexed_value(p, value, gated, at);
             continue;
         }
         if (kind(p) == V_AS) {

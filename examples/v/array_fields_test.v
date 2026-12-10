@@ -128,3 +128,14 @@ fn test_array_length_and_capacity() {
     assert minimum.len == 3 && minimum.cap == 3
     assert ([]string{len: 1})[0] == ''
 }
+
+fn test_clamped_array_slices() {
+    values := [0, 1, 2, 3]
+    assert values#[-3..-1].len == 2 && values#[-3..-1][1] == 2
+    assert values#[..-1].len == 3 && values#[-20..][0] == 0
+    assert values#[2..30].len == 2 && values#[2..30][1] == 3
+    assert values#[3..1].len == 0 && values#[20..30].len == 0
+    assert values#[-20..-10].len == 0 && values#[-1] == 3
+    assert []int{}#[-1..].len == 0
+    assert [4, 5, 6]!#[-2..][0] == 5
+}

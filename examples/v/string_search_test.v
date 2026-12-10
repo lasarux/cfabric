@@ -36,6 +36,14 @@ fn test_string_slices() {
 	assert !missing && original == text && rest == ''
 }
 
+fn test_clamped_string_slices() {
+	text := 'αβγ'
+	assert text#[-4..-2] == 'β' && text#[-2..] == 'γ'
+	assert text#[..-2] == 'αβ' && text#[-20..30] == text
+	assert text#[4..2] == '' && text#[10..] == '' && ''#[-1..].len == 0
+	assert 'abc'#[-1] == `c`
+}
+
 fn split_fields(text string, sep string) []string {
 	return text.split(sep)
 }
