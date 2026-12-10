@@ -38,7 +38,7 @@ enum {
     VT_CHANNEL_BASE = 4096, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
-    V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_FIELDS = 32,
+    V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ARRAY_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_MAX_ARRAY_TYPES = VT_ALIAS_BASE - VT_ARRAY_BASE,
     V_ARRAY_LENGTH = 8, V_ARRAY_HEADER = 16,
@@ -180,9 +180,8 @@ typedef union {
 
 typedef struct {
     CfStr name;
-    uint32_t offset;
+    uint32_t offset, default_expression;
     VType type;
-    uint16_t default_expression;
     bool public, mutable, embedded, inline_array, required;
     bool has_default;
     VScalar initial;
@@ -191,11 +190,12 @@ typedef struct {
 typedef struct {
     char name[CF_IDENT_SIZE];
     VLexer body;
-    VField fields[V_MAX_FIELDS];
-    uint32_t size, alignment;
+    VField *fields;
+    size_t field_capacity;
+    uint32_t size, alignment, field_count;
     VType type;
     uint16_t module, file, generic, bindings;
-    uint8_t field_count, pack;
+    uint8_t pack;
     bool public, has_array, params, noinit, laid_out, laying_out;
     bool is_union, is_sum, is_option, is_interface, is_map, is_tuple, opaque_c;
 } VRecord;
@@ -269,6 +269,7 @@ static unsigned foreign_count;
 static VRecord *record_blocks[V_MAX_RECORDS / V_RECORD_BLOCK];
 static unsigned record_count;
 static CF_VEC(VLexer) field_defaults;
+static CF_VEC(bool) initialized_fields;
 static CF_VEC(VGenericRecord) generic_records;
 static CF_VEC(VTypeBindings) type_bindings;
 static VArrayType arrays[V_MAX_ARRAY_TYPES];
@@ -330,8 +331,36 @@ static VRecord *add_record(int at) {
     }
     VType type = VT_RECORD_BASE + record_count++;
     VRecord *record = record_of(type);
-    record->type = type;
+    *record = (VRecord){.type = type};
     return record;
+}
+
+static VField *add_field(VRecord *record, VField field, int at) {
+    if (record->field_count == INT_MAX) cf_die(at, "V: too many fields in '%s'", record->name);
+    VField *data = cf_vec_reserve(record->fields, &record->field_capacity,
+                                  (size_t)record->field_count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate fields for '%s'", record->name);
+    record->fields = data;
+    data[record->field_count] = field;
+    return &data[record->field_count++];
+}
+
+/* Nested literals may grow this buffer. Keep offsets into it while parsing. */
+static size_t begin_field_set(const VRecord *record, int at) {
+    size_t base = initialized_fields.count;
+    if (!record->field_count) return base;
+    size_t end = base + record->field_count;
+    bool *data = cf_vec_reserve(initialized_fields.data, &initialized_fields.capacity, end, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot track initialized fields");
+    initialized_fields.data = data;
+    initialized_fields.count = end;
+    memset(data + base, 0, (end - base) * sizeof(*data));
+    return base;
+}
+
+static void mark_field_initialized(const VRecord *record, size_t position, int at) {
+    if (initialized_fields.data[position]) cf_die(at, "V: duplicate field in '%s' literal", record->name);
+    initialized_fields.data[position] = true;
 }
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
 static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
@@ -344,7 +373,7 @@ static bool embeds_error(VType type) {
     if (!record_type(type)) return false;
     const VRecord *record = record_of(type);
     if (underlying(type) == VT_RECORD_BASE) return true;
-    for (uint8_t i = 0; i < record->field_count; i++)
+    for (uint32_t i = 0; i < record->field_count; i++)
         if (record->fields[i].embedded && embeds_error(record->fields[i].type)) return true;
     return false;
 }
@@ -692,12 +721,12 @@ static VType map_tag(VType key, VType value, int at) {
         if (map->is_map && map->fields[0].type == keys && map->fields[1].type == values) return type;
     }
     VRecord *map = add_record(at);
-    *map = (VRecord){.type = map->type, .size = 16, .alignment = 8, .module = V_MAX_MODULES, .field_count = 2,
+    *map = (VRecord){.type = map->type, .size = 16, .alignment = 8, .module = V_MAX_MODULES,
                      .public = true, .has_array = true, .laid_out = true, .is_map = true};
-    map->fields[0].type = keys;
-    map->fields[1] = (VField){.type = values, .offset = 8};
     int n = snprintf(map->name, sizeof(map->name), "map[%s]%s", type_name(key), type_name(value));
     if (n < 0 || (size_t)n >= sizeof(map->name)) cf_die(at, "V: map type name is too long");
+    add_field(map, (VField){.type = keys}, at);
+    add_field(map, (VField){.type = values, .offset = 8}, at);
     return map->type;
 }
 
@@ -950,7 +979,7 @@ static void copy_record(VParser *p, VValue to, VValue from) {
         copy_bytes(p, to, from, record->size);
         return;
     }
-    for (uint8_t i = 0; i < record->field_count; i++) {
+    for (uint32_t i = 0; i < record->field_count; i++) {
         const VField *field = &record->fields[i];
         store_field(p, to, field, load_field(p, from, field));
     }
@@ -981,7 +1010,7 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
     VType tag = interface_tag(payload.type);
     VValue value = interface_value(p, type, tag, payload);
     const VRecord *interface = record_of(type);
-    for (uint8_t i = 0; i < interface->field_count; i++) {
+    for (uint32_t i = 0; i < interface->field_count; i++) {
         const VField *method = &interface->fields[i];
         if (!record_type(tag) || tag == payload.type)
             cf_die(at, "V: interface '%s' requires a pointer to a struct with methods", interface->name);
@@ -1244,7 +1273,7 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 
 static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
-static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized);
+static void initialize_fields(VParser *p, const VRecord *record, VValue value, size_t initialized);
 static VValue default_value(VParser *p, VType type);
 
 static bool runtime_constant(const VConstant *value) {
@@ -1687,14 +1716,15 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     if (record_type(value.type)) {
         const VRecord *record = record_of(value.type);
         VValue result = new_record(p, value.type);
-        bool initialized[V_MAX_FIELDS] = {0};
-        for (uint8_t i = 0; i < record->field_count; i++) {
+        size_t initialized = begin_field_set(record, line(p));
+        for (uint32_t i = 0; i < record->field_count; i++) {
             VStaticValue field = array_constants.data[value.first + i];
             if (!field.type) continue;
-            initialized[i] = true;
+            initialized_fields.data[initialized + i] = true;
             store_field(p, result, &record->fields[i], lower_static_value(p, field));
         }
         initialize_fields(p, record, result, initialized);
+        initialized_fields.count = initialized;
         return result;
     }
     if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
@@ -1773,7 +1803,7 @@ static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
         const VRecord *record = record_of(value.type);
         result = new_record(p, value.type);
         if (record->is_sum) copy_record(p, result, value);
-        for (uint8_t i = 0; i < record->field_count; i++) {
+        for (uint32_t i = 0; i < record->field_count; i++) {
             const VField *field = &record->fields[i];
             uint32_t skip = 0;
             if (record->is_sum) {
@@ -1994,8 +2024,8 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
 
 static int field_index(const VRecord *record, CfStr name) {
     if (record->is_sum) return -1;
-    for (uint8_t i = 0; i < record->field_count; i++)
-        if (cf_str_eq(name, record->fields[i].name)) return i;
+    for (uint32_t i = 0; i < record->field_count; i++)
+        if (cf_str_eq(name, record->fields[i].name)) return (int)i;
     return -1;
 }
 
@@ -2008,7 +2038,7 @@ static const VRecord *select_field(const VRecord *record, VToken name, VField *f
     }
     if (record->is_sum) return NULL;
     const VRecord *owner = NULL;
-    for (uint8_t i = 0; i < record->field_count; i++) {
+    for (uint32_t i = 0; i < record->field_count; i++) {
         const VField *embedded = &record->fields[i];
         if (!embedded->embedded) continue;
         VField promoted;
@@ -2056,30 +2086,30 @@ static VValue initialize_field_default(VParser *p, const VRecord *owner, const V
     return value;
 }
 
-static void check_required_fields(VParser *p, VType type, const bool *initialized, int at) {
+static void check_required_fields(VParser *p, VType type, size_t initialized, int at) {
     if (array_type(type)) {
         const VArrayType *array = array_of(type);
-        if (array->length) check_required_fields(p, array->element, NULL, at);
+        if (array->length) check_required_fields(p, array->element, SIZE_MAX, at);
         return;
     }
     if (!record_type(type) || option_type(type)) return;
     const VRecord *record = record_of(type);
     if (record->is_union) return;
     enter(p);
-    uint8_t count = record->is_sum ? 1 : record->field_count;
-    for (uint8_t i = 0; i < count; i++) {
-        if (initialized && initialized[i]) continue;
+    uint32_t count = record->is_sum ? 1 : record->field_count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (initialized != SIZE_MAX && initialized_fields.data[initialized + i]) continue;
         const VField *field = &record->fields[i];
         if (field->required)
             cf_die(at, "V: field '%s.%.*s' must be initialized", record->name, CF_STR_FMT(field->name));
-        if (!field->default_expression) check_required_fields(p, field->type, NULL, at);
+        if (!field->default_expression) check_required_fields(p, field->type, SIZE_MAX, at);
     }
     p->depth--;
 }
 
-static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized) {
-    for (uint8_t i = 0; i < record->field_count; i++) {
-        if (initialized && initialized[i]) continue;
+static void initialize_fields(VParser *p, const VRecord *record, VValue value, size_t initialized) {
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        if (initialized != SIZE_MAX && initialized_fields.data[initialized + i]) continue;
         const VField *field = &record->fields[i];
         VValue initial;
         if (field->default_expression) initial = initialize_field_default(p, record, field);
@@ -2106,7 +2136,7 @@ static VValue default_value(VParser *p, VType type) {
         VValue value = new_record(p, type);
         enter(p);
         if (record->is_union || record->opaque_c) zero_record(p, record, value);
-        else initialize_fields(p, record, value, NULL);
+        else initialize_fields(p, record, value, SIZE_MAX);
         p->depth--;
         return value;
     }
@@ -2150,7 +2180,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     }
     bool named = spread || end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
-    bool initialized[V_MAX_FIELDS] = {0};
+    size_t initialized = begin_field_set(record, opening_line);
     while (kind(p) != end) {
         if (record->is_union && !named)
             cf_die(line(p), "V: a union literal requires a named field");
@@ -2164,8 +2194,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
             if (position == record->field_count) cf_die(at, "V: too many fields in '%s' literal", record->name);
             index = (int)position++;
         }
-        if (initialized[index]) cf_die(at, "V: duplicate field in '%s' literal", record->name);
-        initialized[index] = true;
+        mark_field_initialized(record, initialized + (size_t)index, at);
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, at);
         store_field(p, value, field, coerce(p, field->type, typed_expression(p, 1, field->type), at, false));
@@ -2175,13 +2204,13 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
             cf_die(line(p), "V: a union literal can initialize only one field");
     }
     if (end == '}') expect(p, '}', "'}' after struct fields");
-    if (record->is_union) return value;
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
-    if (!spread) {
+    if (!spread && !record->is_union) {
         check_required_fields(p, value.type, initialized, opening_line);
         initialize_fields(p, record, value, initialized);
     }
+    initialized_fields.count = initialized;
     return value;
 }
 
@@ -4405,7 +4434,7 @@ static VType parse_tuple_type(VParser *p, int at) {
         if (i == count) return type;
     }
     VRecord *record = add_record(at);
-    *record = (VRecord){.type = record->type, .alignment = 1, .field_count = count, .module = V_MAX_MODULES,
+    *record = (VRecord){.type = record->type, .alignment = 1, .module = V_MAX_MODULES,
                         .public = true, .laid_out = true, .is_tuple = true};
     size_t name_len = 0;
     for (uint8_t i = 0; i < count; i++) {
@@ -4417,7 +4446,7 @@ static VType parse_tuple_type(VParser *p, int at) {
         if (align > record->alignment) record->alignment = align;
         uint64_t offset = ((uint64_t)record->size + align - 1) & ~(uint64_t)(align - 1);
         if (offset + size + record->alignment - 1 > INT32_MAX) cf_die(at, "V: return tuple layout is too large");
-        record->fields[i] = (VField){.type = item, .offset = (uint32_t)offset};
+        add_field(record, (VField){.type = item, .offset = (uint32_t)offset}, at);
         record->size = (uint32_t)offset + size;
         record->has_array |= borrows_array(item);
         int n = snprintf(record->name + name_len, sizeof(record->name) - name_len,
@@ -4685,12 +4714,13 @@ static void collect_c_header_bridges(const VProgram *program) {
 }
 
 static void save_field_default(VField *field, VLexer expression) {
+    if (field_defaults.count == UINT32_MAX) cf_die(expression.token.line, "V: too many field initializers");
     VLexer *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
                                  field_defaults.count + 1, sizeof(*data));
     if (!data) cf_die(expression.token.line, "V: out of memory for struct field defaults");
     field_defaults.data = data;
     data[field_defaults.count++] = expression;
-    field->default_expression = (uint16_t)field_defaults.count;
+    field->default_expression = (uint32_t)field_defaults.count;
 }
 
 static bool c_constant_reference(VLexer lex);
@@ -4897,14 +4927,20 @@ static VStaticValue coerce_static_element(VStaticValue value, VType type, int at
     cf_die(at, "V: constant array elements must have one type");
 }
 
-static void collect_static_items(const VStaticValue *items, size_t count, int at) {
+static size_t reserve_static_items(size_t count, int at) {
     size_t base = static_array_items.count;
+    if (!count) return base;
     VStaticValue *data = cf_vec_reserve(static_array_items.data, &static_array_items.capacity,
                                        base + count, sizeof(*data));
     if (!data) cf_die(at, "V: cannot collect constant collection elements");
     static_array_items.data = data;
-    memcpy(data + base, items, count * sizeof(*data));
     static_array_items.count += count;
+    return base;
+}
+
+static void collect_static_items(const VStaticValue *items, size_t count, int at) {
+    size_t base = reserve_static_items(count, at);
+    if (count) memcpy(static_array_items.data + base, items, count * sizeof(*items));
 }
 
 static uint32_t finish_static_items(size_t base, bool save, int at) {
@@ -5087,10 +5123,12 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
     if (record->noinit && record->module != current_module(p))
         cf_die(at, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     expect(p, '{', "'{' in constant struct literal");
-    VStaticValue fields[V_MAX_FIELDS] = {0};
-    bool initialized[V_MAX_FIELDS] = {0};
+    size_t base = reserve_static_items(record->field_count, at);
+    if (record->field_count)
+        memset(static_array_items.data + base, 0, record->field_count * sizeof(*static_array_items.data));
+    size_t initialized = begin_field_set(record, at);
     bool named = kind(p) == V_NAME && peek(p) == ':';
-    uint8_t position = 0;
+    uint32_t position = 0;
     enter(p);
     while (!take(p, '}')) {
         int field_at = line(p), index;
@@ -5101,15 +5139,15 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
             if (index < 0) cf_die(name.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(name.text), record->name);
         } else {
             if (position == record->field_count) cf_die(field_at, "V: too many fields in '%s' literal", record->name);
-            index = position++;
+            index = (int)position++;
         }
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, field_at);
-        if (initialized[index]) cf_die(field_at, "V: duplicate field in '%s' literal", record->name);
-        initialized[index] = true;
+        mark_field_initialized(record, initialized + (size_t)index, field_at);
         VType expected = p->expected_enum;
         p->expected_enum = enum_type(field->type) ? field->type : VT_VOID;
-        fields[index] = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        VStaticValue value = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        static_array_items.data[base + (size_t)index] = value;
         p->expected_enum = expected;
         if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == field_at))
             cf_die(line(p), "V: expected ',' or '}' after field value");
@@ -5118,8 +5156,7 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
     if (position && position != record->field_count)
         cf_die(at, "V: positional '%s' literal requires all fields", record->name);
     check_required_fields(p, type, initialized, at);
-    size_t base = static_array_items.count;
-    if (record->field_count) collect_static_items(fields, record->field_count, at);
+    initialized_fields.count = initialized;
     uint32_t first = finish_static_items(base, true, at);
     return (VStaticValue){.type = type, .first = first, .count = record->field_count};
 }
@@ -5868,7 +5905,7 @@ static void layout_sum(VParser *p, VRecord *sum) {
     do {
         VToken variant = token(p);
         VType type = parse_type(p);
-        if (sum->field_count == V_MAX_FIELDS) cf_die(variant.line, "V: too many variants in '%s'", sum->name);
+        if (sum->field_count == V_MAX_SUM_VARIANTS) cf_die(variant.line, "V: too many variants in '%s'", sum->name);
         for (uint8_t i = 0; i < sum->field_count; i++) {
             const VField *other = &sum->fields[i];
             if (other->type != type) continue;
@@ -5887,7 +5924,7 @@ static void layout_sum(VParser *p, VRecord *sum) {
         }
         if (size > INT32_MAX - 15u) cf_die(variant.line, "V: sum type layout is too large");
         sum->has_array |= borrows_array(type);
-        sum->fields[sum->field_count++] = (VField){.name = variant.text, .offset = 8, .type = type};
+        add_field(sum, (VField){.name = variant.text, .offset = 8, .type = type}, variant.line);
         if (size + 8 > sum->size) sum->size = size + 8;
     } while (take(p, '|'));
 }
@@ -5905,15 +5942,16 @@ static void layout_interface(VParser *p, VRecord *record) {
         }
         VToken name = expect(p, V_NAME, "an interface method name");
         if (kind(p) != '(') cf_die(name.line, "V: interface fields and embedding are unsupported");
-        if (record->field_count == V_MAX_FIELDS || field_index(record, name.text) >= 0)
-            cf_die(name.line, "V: duplicate interface method or method limit exceeded");
+        if (field_index(record, name.text) >= 0)
+            cf_die(name.line, "V: duplicate interface method '%.*s'", CF_STR_FMT(name.text));
+        if (record->size > INT32_MAX - 8u) cf_die(name.line, "V: interface layout is too large");
         VCallback sig = parse_callback_signature(p, NULL);
         if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
         memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
         sig.params[0] = VT_POINTER;
         VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1, name.line);
-        record->fields[record->field_count++] = (VField){.name = name.text, .offset = record->size,
-                                                        .type = callback, .mutable = mutable};
+        add_field(record, (VField){.name = name.text, .offset = record->size,
+                                   .type = callback, .mutable = mutable}, name.line);
         record->size += 8;
         take(p, ';');
     }
@@ -5964,7 +6002,6 @@ static void layout_fields(VParser *p, VRecord *record) {
                                          : cf_str_cstr(nested->name);
         }
         named_fields |= !embedded;
-        if (record->field_count == V_MAX_FIELDS) cf_die(field.line, "V: too many fields in '%s'", record->name);
         if (field_index(record, field.text) >= 0)
             cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
         if (nested) layout_record(p, nested);
@@ -5994,10 +6031,10 @@ static void layout_fields(VParser *p, VRecord *record) {
         uint32_t record_alignment = alignment > record->alignment ? alignment : record->alignment;
         if (offset + size + record_alignment - 1 > INT32_MAX)
             cf_die(field.line, "V: struct layout is too large");
-        VField *member = &record->fields[record->field_count++];
-        *member = (VField){.name = field.text, .offset = (uint32_t)offset, .type = type, .public = public_fields,
+        VField *member = add_field(record, (VField){.name = field.text, .offset = (uint32_t)offset,
+                           .type = type, .public = public_fields,
                            .mutable = mutable_fields || embedded, .embedded = embedded && !record->is_union,
-                           .inline_array = inline_array};
+                           .inline_array = inline_array}, field.line);
         if (take(p, '=')) {
             if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
             if (option_type(type)) {
@@ -6072,11 +6109,11 @@ static VType option_tag(VParser *p, VType payload, int at) {
         cf_die(at, "V: option type layout limit exceeded");
     VRecord *option = add_record(at);
     *option = (VRecord){.type = option->type, .size = 8 + ((size + 7) & ~7u), .alignment = 8, .module = V_MAX_MODULES,
-                        .field_count = 1, .public = true, .has_array = borrows_array(payload),
+                        .public = true, .has_array = borrows_array(payload),
                         .laid_out = true, .is_sum = true, .is_option = true};
-    option->fields[0] = (VField){.type = payload, .offset = 8};
     int n = snprintf(option->name, sizeof(option->name), "?%s", type_name(payload));
     if (n < 0 || (size_t)n >= sizeof(option->name)) cf_die(at, "V: option type name is too long");
+    add_field(option, (VField){.type = payload, .offset = 8}, at);
     return record_tag(option);
 }
 
@@ -7502,10 +7539,12 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
                  .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX};
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
     field_defaults.count = 0;
+    initialized_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;
     named_types.count = 0;

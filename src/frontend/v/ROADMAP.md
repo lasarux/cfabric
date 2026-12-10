@@ -339,7 +339,8 @@ initializer and the `@[cinit]` mutex declaration in
 `vlib/encoding/utf8/utf8_tables.v` and VTK's `ControlContext` interface.
 It accepts the `@[markused]` function in `vlib/json2/attr_utils.v` and
 the interfaces with methods in `vlib/json2/custom.v`. The record registry grows
-in blocks and holds the types required by `vlib/json2/decode.v`. It parses
+in blocks and holds the types required by `vlib/json2/decode.v`. Record field
+storage grows as needed, including for VTK's `Ctl` declaration. It parses
 the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v` and
 the constant arrays of `RuneRange` in VTK's `lib/emoji_data.v`. The terminal
 setup strings in `lib/presenter.v` use two-digit `\xHH` byte escapes.

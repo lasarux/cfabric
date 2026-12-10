@@ -812,6 +812,40 @@ fn main() {
     run(CFABRIC, "--lang=v", "-e", source)
 
 
+def test_large_record_fields():
+    fields = "\n".join(f"    field_{i} int = {i}" for i in range(300))
+    positional = ", ".join(str(i + 1) for i in range(300))
+    source = f"""
+struct Wide {{
+mut:
+{fields}
+}}
+
+struct Wrapper {{
+    child Wide
+{fields}
+}}
+
+const table = [Wrapper{{child: Wide{{{positional}}}, field_299: 700}}]
+
+fn main() {{
+    original := Wrapper{{child: Wide{{field_299: 400}}, field_299: 500}}
+    mut child := original.child
+    child.field_299 = 600
+    assert child.field_299 == 600 && original.child.field_299 == 400
+    assert original.field_299 == 500 && original.child.field_255 == 255
+    assert table[0].field_299 == 700 && table[0].child.field_299 == 300
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "wide.v"
+        path.write_text(source)
+        exe = Path(tmp) / "wide"
+        run(CFABRIC, path)
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+
 def test_constant_initialization():
     source = """
 const saved = capture()
@@ -1820,6 +1854,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_record_table_growth()
+    test_large_record_fields()
     test_constant_initialization()
     test_program_arguments()
     test_instrumentation_attributes()
