@@ -2206,6 +2206,10 @@ fn alloc_bytes(size int) &u8 {
     unsafe {
         buffer := malloc_noscan(size)
         C.memset(buffer, 42, uint(size))
+        if size > 0 {
+            assert buffer[0] == 42
+            buffer[size - 1] = 7
+        }
         return buffer
     }
 }
@@ -2243,7 +2247,7 @@ int main(void) {
     assert(cf_v_size((size_t)1 << 40) == ((size_t)1 << 40));
     unsigned char *bytes = cf_v_alloc_bytes(8);
     assert(bytes);
-    assert(bytes[0] == 42 && bytes[7] == 42);
+    assert(bytes[0] == 42 && bytes[7] == 7);
     free(bytes);
     free(cf_v_alloc_bytes(0));
     return 0;
@@ -2286,6 +2290,10 @@ fn main() {
     ):
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ _ = {allocation} }}", check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+    for action in ("_ = buffer[0]", "buffer[0] = 1"):
+        source = f"fn main() {{ buffer := unsafe {{ malloc_noscan(1) }}\n{action} }}"
+        failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert failed.returncode and "indexing a byte pointer requires unsafe" in failed.stderr, failed
 
 
 def test_v3d(checkout):

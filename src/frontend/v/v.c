@@ -3842,7 +3842,21 @@ static VValue map_index(VParser *p, VValue map, int at) {
     return map_entry_value(p, map, key, kind(p) == V_OR_BLOCK, at);
 }
 
+static bool byte_pointer(VType type) {
+    return underlying(single_pointer_target(type)) == VT_BYTE;
+}
+
+static VValue byte_pointer_index(VParser *p, VValue pointer, int at) {
+    if (!p->unsafe) cf_die(at, "V: indexing a byte pointer requires unsafe");
+    VValue index = expression(p, 1);
+    if (!integer_width(underlying(index.type))) cf_die(at, "V: byte pointer index must be an integer");
+    expect(p, ']', "']' after byte pointer index");
+    return (VValue){.type = VT_POINTER, .wire = op(p, OP_ADD, pointer.wire, index.wire)};
+}
+
 static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
+    if (!gated && byte_pointer(collection.type))
+        return load_field(p, byte_pointer_index(p, collection, at), &(VField){.type = VT_BYTE});
     VType target = array_pointer_target(collection.type);
     if (target) {
         if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
@@ -5243,7 +5257,8 @@ static void assignment(VParser *p, VAssignment context) {
         const VLocal *local = index < 0 ? NULL : &p->locals[index];
         const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
         if (!local && !global) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        if (local && !local->mutable)
+        bool byte_write = local && paths[i].token.kind == '[' && byte_pointer(local->type);
+        if (local && !local->mutable && !byte_write)
             cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
         VField storage = {0};
         const VField *field = NULL;
@@ -5263,6 +5278,11 @@ static void assignment(VParser *p, VAssignment context) {
                 if (field) base = load_field(p, base, field);
                 field = &storage;
                 if (take(p, '[')) {
+                    if (byte_pointer(base.type)) {
+                        base = byte_pointer_index(p, base, name.line);
+                        storage = (VField){.type = VT_BYTE, .mutable = true};
+                        continue;
+                    }
                     if (!array_type(base.type) || !base.writable)
                         cf_die(name.line, "V: indexed assignment requires a mutable array");
                     VValue subscript = expression(p, 1);
