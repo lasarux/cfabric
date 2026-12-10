@@ -4454,8 +4454,8 @@ static VValue bytestr(VParser *p, VValue array, int at) {
 
 typedef enum {
     V_STRING_INDEX, V_STRING_LAST_INDEX, V_STRING_CONTAINS, V_STRING_PREFIX, V_STRING_SUFFIX,
-    V_STRING_INDEX_BYTE, V_STRING_LAST_INDEX_BYTE, V_STRING_INDEX_AFTER, V_STRING_INDEX_AFTER_INT,
-    V_STRING_NO_SEARCH
+    V_STRING_INDEX_BYTE, V_STRING_LAST_INDEX_BYTE, V_STRING_CONTAINS_BYTE,
+    V_STRING_INDEX_AFTER, V_STRING_INDEX_AFTER_INT, V_STRING_NO_SEARCH
 } VStringSearch;
 
 static VStringSearch string_search_method(CfStr name) {
@@ -4464,6 +4464,7 @@ static VStringSearch string_search_method(CfStr name) {
         [V_STRING_CONTAINS] = CF_STR_INIT("contains"), [V_STRING_PREFIX] = CF_STR_INIT("starts_with"),
         [V_STRING_SUFFIX] = CF_STR_INIT("ends_with"),
         [V_STRING_INDEX_BYTE] = CF_STR_INIT("index_u8"), [V_STRING_LAST_INDEX_BYTE] = CF_STR_INIT("last_index_u8"),
+        [V_STRING_CONTAINS_BYTE] = CF_STR_INIT("contains_u8"),
         [V_STRING_INDEX_AFTER] = CF_STR_INIT("index_after"), [V_STRING_INDEX_AFTER_INT] = CF_STR_INIT("index_after_"),
     };
     for (unsigned i = 0; i < V_STRING_NO_SEARCH; i++)
@@ -4495,20 +4496,41 @@ static VValue string_index_option(VParser *p, VValue index, VValue found, int at
     return result;
 }
 
-static VValue search_string_byte(VParser *p, VValue text, bool last, int at) {
+static VValue find_byte(VParser *p, VValue text, VValue needle, VValue length) {
+    text.type = VT_POINTER;
+    needle.type = VT_INT;
+    length.type = VT_USIZE;
+    VValue args[] = {text, needle, length};
+    return native_call(p, "memchr", VT_POINTER, args, 3, 3);
+}
+
+static VValue search_string_byte(VParser *p, VValue text, VStringSearch method, int at) {
     VValue needle = coerce(p, VT_BYTE, typed_expression(p, 1, VT_BYTE), at, false);
     expect(p, ')', "')' after search byte");
+    VValue length = collection_length(p, text, at);
+    if (method != V_STRING_LAST_INDEX_BYTE) {
+        VValue match = find_byte(p, text, needle, length);
+        VValue found = compare(p, CC_NE, match, constant(p, VT_POINTER, 0));
+        if (method == V_STRING_CONTAINS_BYTE) return found;
+        uint16_t offset = op(p, OP_SUB, match.wire, text.wire);
+        VValue missing = constant(p, VT_INT, -1);
+        offset = emit(p, OP_MUX, FLAG_PURE, 0, offset, missing.wire, found.wire, 0);
+        return normalize_register(p, (VValue){.type = VT_INT, .wire = offset});
+    }
+
+    VValue zero = constant(p, VT_INT, 0), one = constant(p, VT_INT, 1);
+    uint16_t position = typed_slot(p, VT_INT);
     uint16_t result = typed_slot(p, VT_INT);
-    uint32_t done = label(p);
+    uint32_t next = label(p), done = label(p);
+    write_slot(p, position, length);
     write_slot(p, result, constant(p, VT_INT, -1));
-    /* The C string terminator is outside the searchable V string bytes. */
-    branch(p, OP_BRZ, needle.wire, done);
-    text.type = VT_C_STRING;
-    needle.type = VT_INT;
-    VValue args[] = {text, needle};
-    VValue match = native_call(p, last ? "strrchr" : "strchr", VT_C_STRING, args, 2, 2);
-    branch(p, OP_BRZ, match.wire, done);
-    VValue index = normalize_register(p, (VValue){.type = VT_INT, .wire = op(p, OP_SUB, match.wire, text.wire)});
+    mark(p, next);
+    VValue index = read_slot(p, VT_INT, position);
+    branch(p, OP_BRNZ, compare(p, CC_LE, index, zero).wire, done);
+    index = int_op(p, OP_SUB, index, one);
+    write_slot(p, position, index);
+    VValue byte = load_element(p, text, index);
+    branch(p, OP_BRNZ, compare(p, CC_NE, byte, needle).wire, next);
     write_slot(p, result, index);
     mark(p, done);
     return read_slot(p, VT_INT, result);
@@ -4537,10 +4559,8 @@ static VValue search_string_after(VParser *p, VValue text, VValue needle, int at
     branch(p, OP_BRNZ, compare(p, CC_GT, index, last).wire, done);
     /* Only consider starts with enough bytes left for the entire needle. */
     VValue count = int_op(p, OP_ADD, int_op(p, OP_SUB, last, index), one);
-    count.type = VT_USIZE;
     VValue haystack = {.type = VT_POINTER, .wire = op(p, OP_ADD, text.wire, index.wire)};
-    VValue scan[] = {haystack, first, count};
-    VValue match = native_call(p, "memchr", VT_POINTER, scan, 3, 3);
+    VValue match = find_byte(p, haystack, first, count);
     branch(p, OP_BRZ, match.wire, done);
     VValue candidate = normalize_register(p, (VValue){.type = VT_INT, .wire = op(p, OP_SUB, match.wire, text.wire)});
     branch(p, OP_BRNZ, compare(p, CC_EQ, size, one).wire, found);
@@ -4559,8 +4579,8 @@ static VValue search_string_after(VParser *p, VValue text, VValue needle, int at
 }
 
 static VValue search_string(VParser *p, VValue text, VStringSearch method, int at) {
-    if (method == V_STRING_INDEX_BYTE || method == V_STRING_LAST_INDEX_BYTE)
-        return search_string_byte(p, text, method == V_STRING_LAST_INDEX_BYTE, at);
+    if (method == V_STRING_INDEX_BYTE || method == V_STRING_LAST_INDEX_BYTE || method == V_STRING_CONTAINS_BYTE)
+        return search_string_byte(p, text, method, at);
     VValue needle = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
     if (method == V_STRING_INDEX_AFTER || method == V_STRING_INDEX_AFTER_INT) {
         VValue index = search_string_after(p, text, needle, at);

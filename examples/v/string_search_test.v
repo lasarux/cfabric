@@ -55,6 +55,14 @@ fn test_string_byte_search() {
 	assert text.index_u8(`x`) == -1 && text.last_index_u8(`x`) == -1
 	assert text.index_u8(0) == -1 && text.last_index_u8(0) == -1
 	assert ''.index_u8(`a`) == -1 && ''.last_index_u8(0) == -1
+	assert text.contains_u8(`a`) && text.contains_u8(u8(0xa9))
+	assert !text.contains_u8(`x`) && !text.contains_u8(0) && !''.contains_u8(0)
+
+	mut bytes := [u8(97), 0, 98, 0, 97, 0]!
+	buffer := unsafe { tos(&bytes[0], 4) }
+	assert buffer.contains_u8(0) && buffer.contains_u8(`b`)
+	assert buffer.index_u8(0) == 1 && buffer.last_index_u8(0) == 3
+	assert buffer.index_u8(`b`) == 2 && buffer.last_index_u8(`a`) == 0
 }
 
 fn test_string_slices() {

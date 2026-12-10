@@ -284,7 +284,9 @@ such as `arguments()[1..]` keep that backing and allocate no heap storage.
 String search returns byte offsets with `index` and `last_index` and also
 supports `contains`, `starts_with`, and `ends_with`. `index_after` and
 `index_after_` search from a supplied byte offset and return an option
-or `-1` for no match, respectively. String suffix slices
+or `-1` for no match, respectively. `contains_u8`, `index_u8`, and
+`last_index_u8` search the bytes within the string length, including
+embedded NUL bytes. String suffix slices
 reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
 Clamped array and string slices use `#[start..end]`. Negative bounds count
