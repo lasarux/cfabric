@@ -89,6 +89,7 @@ typedef enum {
     CF_CHECKED_RESIZE_SLICE,
     CF_CHECKED_SPAWN_THREAD,
     CF_CHECKED_ALLOC_STRONG, /* Allocate an immutable cell initialized from length. */
+    CF_CHECKED_YIELD, /* Save a checked coroutine's frame and resume at target. */
 } CfCheckedTermKind;
 
 typedef struct {
@@ -121,6 +122,7 @@ typedef struct {
     const CfCheckedAggregate *aggregates;
     uint16_t aggregate_count;
     bool thread_entry; /* The worker receives a slice view and its length. */
+    bool task_entry; /* Export hosted start, resume, and cancel functions. */
     uint16_t thread_worker_core; /* Verified worker used by this function's SPAWN_THREAD terminators. */
 } CfCheckedFunction;
 

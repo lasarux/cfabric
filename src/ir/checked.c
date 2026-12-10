@@ -253,6 +253,11 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                              fn->places[0].type != CF_CHECKED_ATOMIC_SLICE_I64) ||
                             fn->places[1].type != CF_CHECKED_I64 || fn->drop_count))
         return reject(error, no_span, "thread worker requires a slice view and its signed length", no_place);
+    if (fn->task_entry &&
+        (fn->thread_entry || fn->result != CF_CHECKED_I64 || !fn->drop_count ||
+         fn->param_count != 1 || fn->places[0].type != CF_CHECKED_I64))
+        return reject(error, no_span, "checked coroutine requires one i64 input, an owned slice, and an i64 result",
+                      no_place);
     if (cleanup) {
         if (!fn->drop_order || fn->drop_count > fn->place_count)
             return reject(error, no_span, "invalid cleanup order", no_place);
@@ -280,6 +285,9 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
     for (uint16_t p = 0; p < fn->place_count; p++) {
         const CfCheckedPlace *place = &fn->places[p];
         if (scalar_type(place->type)) continue;
+        if (fn->task_entry && place->type != CF_CHECKED_OWNED_SLICE_I64 &&
+            place->type != CF_CHECKED_SHARED_SLICE_I64 && place->type != CF_CHECKED_EXCLUSIVE_SLICE_I64)
+            return reject(error, no_span, "checked coroutine requires scalars and owned or borrowed slices", place->name);
         if (thread_type(place->type)) {
             if (!cleanup || p < fn->param_count)
                 return reject(error, no_span, "thread handle requires a local in a checked owner function", place->name);
@@ -444,6 +452,10 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         case CF_CHECKED_GOTO:
             if (term->target >= fn->block_count)
                 return reject(error, term->span, "invalid jump target", no_place);
+            break;
+        case CF_CHECKED_YIELD:
+            if (!fn->task_entry || term->target >= fn->block_count)
+                return reject(error, term->span, "invalid checked coroutine suspension edge", no_place);
             break;
         case CF_CHECKED_BRANCH:
             if (term->value >= fn->place_count || fn->places[term->value].type != CF_CHECKED_BOOL)
@@ -874,6 +886,11 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
     const CfCheckedTerm *term = &block->term;
     if (term->kind == CF_CHECKED_GOTO) return true;
     uint64_t active = liveness ? needed_loans(state, liveness->at_term[b]) : state ? state->active : 0;
+    if (term->kind == CF_CHECKED_YIELD) {
+        if (active) return reject_loan(error, term->span, "borrow is live across coroutine suspension",
+                                       (CfStr){0}, borrows, active);
+        return true;
+    }
     if (term->kind == CF_CHECKED_SPAWN_THREAD) {
         uint16_t owner = term->length, handle = term->value;
         if (!is_initialized(facts, owner))
@@ -1337,6 +1354,79 @@ static bool entry_is_targeted(const CfCheckedFunction *fn) {
     return false;
 }
 
+static unsigned task_slot_offset(uint16_t slot) {
+    return 8u * (slot + 1);
+}
+
+static uint16_t task_constant(int64_t value) {
+    return cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(value));
+}
+
+static uint16_t task_parameter(uint16_t slot) {
+    return cf_ir_append(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, slot);
+}
+
+static bool task_export_names(const CfCheckedFunction *fn, char (*names)[CF_IDENT_SIZE], CfCheckedError *error) {
+    const char *suffixes[] = {"_resume", "_start", "_cancel"};
+    for (unsigned i = 0; i < 3; i++) {
+        if (strlen(fn->name) + strlen(suffixes[i]) >= CF_IDENT_SIZE)
+            return reject(error, (CfCheckedSpan){0}, "checked coroutine name is too long", (CfStr){0});
+        strcpy(names[i], fn->name);
+        strcat(names[i], suffixes[i]);
+        for (unsigned c = 0; c < g_cf.core_count; c++)
+            if (!strcmp(names[i], g_cf.cores[c].name))
+                return reject(error, (CfCheckedSpan){0}, "checked coroutine export name already exists", (CfStr){0});
+    }
+    return true;
+}
+
+static IPCore *task_export(const char *name, CType argument, CType result) {
+    IPCore *core = &g_cf.cores[g_cf.core_count++];
+    cf_reset_core(core);
+    strcpy(core->name, name);
+    core->is_defined = core->has_checked_memory = true;
+    core->num_params = 1;
+    core->ret_type = result;
+    core->param_offset = cf_reserve_param_types(1);
+    g_cf.param_types[core->param_offset] = argument;
+    cf_add_core_slot(core, (FlopSlot){0});
+    cf_flop_count(core, false);
+    core->start_node = g_cf.node_count;
+    return core;
+}
+
+static void lower_task_exports(const CfCheckedFunction *fn, const CleanupFacts *cleanup,
+                               const CfCheckedDropHook *hook, uint16_t persisted,
+                               const char *start, const char *cancel) {
+    const CType pointer = {.base = TY_VOID, .ptr_depth = 1};
+    IPCore *core = task_export(start, (CType){.base = TY_I64}, pointer);
+    uint16_t frame = hook->allocate(core, task_slot_offset(persisted), hook->context);
+    uint32_t done = cf_new_label(0);
+    cf_ir_append(OP_BRZ, 0, 0, frame, WIRE_NONE, WIRE_NONE, done);
+    uint16_t zero = task_constant(0);
+    store_record_word(frame, 0, zero);
+    store_record_word(frame, task_slot_offset(0), task_parameter(0));
+    for (uint16_t slot = 1; slot < persisted; slot++)
+        store_record_word(frame, task_slot_offset(slot), zero);
+    cf_ir_append(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, done);
+    cf_ir_append(OP_RET, 0, 0, frame, WIRE_NONE, WIRE_NONE, 0);
+    core->end_node = g_cf.node_count;
+
+    core = task_export(cancel, pointer, (CType){.base = TY_VOID});
+    frame = task_parameter(0);
+    for (uint16_t i = 0; i < fn->drop_count; i++) {
+        uint16_t owner = fn->drop_order[i];
+        uint32_t next = cf_new_label(0);
+        uint16_t live = load_record_word(frame, task_slot_offset(cleanup->flags[owner]));
+        cf_ir_append(OP_BRZ, 0, 0, live, WIRE_NONE, WIRE_NONE, next);
+        lower_drop(fn, hook, core, owner, load_record_word(frame, task_slot_offset(owner)));
+        cf_ir_append(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, next);
+    }
+    hook->emit(core, WIRE_NONE, frame, hook->context);
+    cf_ir_append(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
 static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
                            CleanupFacts *cleanup, const CfCheckedDropHook *hook,
                            CfCheckedError *error) {
@@ -1350,7 +1440,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     bool hosted_arm64 = g_cf.target_arch == ARCH_ARM64 && g_cf.target_os != CF_OS_WINDOWS &&
                         !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
     bool has_slices = fn->thread_entry || (cleanup && cleanup->has_slices);
-    bool needs_trap = false;
+    bool needs_trap = fn->task_entry;
     if (cleanup && (cleanup->has_heap || cleanup->has_slices || cleanup->has_strong)) {
         if (!hosted_arm64)
             return reject(error, (CfCheckedSpan){0}, "checked heap owners require hosted ARM64 lowering", (CfStr){0});
@@ -1441,7 +1531,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         memset(cleanup->flags, 0xff, sizeof(cleanup->flags));
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t owner = fn->drop_order[i];
-            if (is_initialized(cleanup->conditional, owner)) cleanup->flags[owner] = slots++;
+            if (fn->task_entry || is_initialized(cleanup->conditional, owner)) cleanup->flags[owner] = slots++;
         }
         if (slots != first_flag) {
             nodes += 2u * (slots - first_flag);
@@ -1474,6 +1564,21 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             }
         }
     }
+    uint16_t persisted = slots;
+    char task_names[3][CF_IDENT_SIZE];
+    if (fn->task_entry) {
+        if (!hosted_arm64 || !cleanup || !hook || !hook->allocate || !hook->max_alloc_nodes)
+            return reject(error, (CfCheckedSpan){0}, "checked coroutines require hosted ARM64 frame hooks", (CfStr){0});
+        if (!task_export_names(fn, task_names, error)) return false;
+        slots += 2;
+        labels += 1u + fn->drop_count;
+        nodes += 32u + persisted * 3u + fn->block_count * (12u + hook->max_nodes) +
+                 fn->drop_count * (5u + hook->max_nodes) + hook->max_alloc_nodes;
+        for (uint16_t b = 0; b < fn->block_count; b++)
+            if (fn->blocks[b].term.kind == CF_CHECKED_YIELD) nodes += 2u * persisted + 8u;
+        if (g_cf.core_count > MAX_CORES - 3)
+            return reject(error, (CfCheckedSpan){0}, "checked coroutine exceeds function capacity", (CfStr){0});
+    }
     if (g_cf.core_count >= MAX_CORES || slots > MAX_LOCALS ||
         labels > cf_label_limit() - g_cf.label_count || nodes > MAX_NODES - g_cf.node_count ||
         ((g_cf.cli_flags & CLI_VERILOG) && rtl_blocks > MAX_VERILOG_BLOCKS))
@@ -1481,7 +1586,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
 
     IPCore *core = &g_cf.cores[g_cf.core_count++];
     cf_reset_core(core);
-    strcpy(core->name, fn->name);
+    strcpy(core->name, fn->task_entry ? task_names[0] : fn->name);
     core->is_defined = true;
     core->checked_borrow_result = borrowed_result(fn);
     if (fn->thread_entry) core->checked_thread_worker = worker_mode(fn->places[0].type);
@@ -1490,11 +1595,14 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     core->no_inline = core->has_checked_memory;
     core->local_mem_bytes = (frame + 15u) & ~15u;
     CType pointer = {.base = TY_VOID, .ptr_depth = 1};
-    core->ret_type = fn->thread_entry ? pointer : abi_type(fn->result);
-    core->num_params = fn->thread_entry ? 1 : (uint8_t)fn->param_count;
+    core->ret_type = fn->task_entry ? (CType){.base = TY_BOOL} :
+                     fn->thread_entry ? pointer : abi_type(fn->result);
+    core->num_params = fn->task_entry ? 2 : fn->thread_entry ? 1 : (uint8_t)fn->param_count;
     core->param_offset = cf_reserve_param_types(core->num_params);
     for (uint16_t p = 0; p < core->num_params; p++)
-        g_cf.param_types[core->param_offset + p] = fn->thread_entry ? pointer : abi_type(fn->places[p].type);
+        g_cf.param_types[core->param_offset + p] = fn->task_entry ?
+            (p ? (CType){.base = TY_I64, .ptr_depth = 1} : pointer) :
+            fn->thread_entry ? pointer : abi_type(fn->places[p].type);
     for (uint16_t p = 0; p < slots; p++) {
         cf_add_core_slot(core, (FlopSlot){0});
         cf_flop_count(core, false);
@@ -1505,7 +1613,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     g_cf.label_count += fn->block_count + needs_trap;
     core->start_node = g_cf.node_count;
     uint16_t values[MAX_LOCALS];
-    bool label_entry = slots == fn->place_count || entry_is_targeted(fn);
+    bool label_entry = fn->task_entry || slots == fn->place_count || entry_is_targeted(fn);
     if (fn->thread_entry) {
         uint16_t record = cf_ir_append(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
         uint16_t address = load_record_word(record, THREAD_SLICE_ADDRESS);
@@ -1514,7 +1622,24 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         write_length(values, 1, length);
         write_length(values, lengths[0], length);
     }
-    if (cleanup) {
+    if (fn->task_entry) {
+        uint16_t frame = task_parameter(0);
+        uint16_t output = task_parameter(1);
+        write_length(values, persisted, frame);
+        write_length(values, persisted + 1, output);
+        for (uint16_t slot = 0; slot < persisted; slot++)
+            write_length(values, slot, load_record_word(frame, task_slot_offset(slot)));
+        uint16_t state = load_record_word(frame, 0);
+        cf_ir_append(OP_BRZ, 0, 0, state, WIRE_NONE, WIRE_NONE, label_base);
+        for (uint16_t b = 0; b < fn->block_count; b++) {
+            const CfCheckedTerm *term = &fn->blocks[b].term;
+            if (term->kind == CF_CHECKED_YIELD)
+                cf_ir_append(OP_BR_CMP, 0, CC_EQ, state, task_constant(term->target + 1),
+                             WIRE_NONE, label_base + term->target);
+        }
+        cf_ir_append(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, failure);
+    }
+    if (cleanup && !fn->task_entry) {
         /* Initialize once on entry, keeping the writes outside back edges.
          * An untargeted entry can share its RTL state with these writes. */
         for (uint16_t i = 0; i < fn->drop_count; i++) {
@@ -1631,11 +1756,24 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 cf_ir_append(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, label_base + term->otherwise);
             break;
         }
+        case CF_CHECKED_YIELD: {
+            uint16_t frame = task_parameter(persisted);
+            for (uint16_t slot = 0; slot < persisted; slot++)
+                store_record_word(frame, task_slot_offset(slot), slice_length(values, slot));
+            store_record_word(frame, 0, task_constant(term->target + 1));
+            cf_ir_append(OP_RET, 0, 0, task_constant(0), WIRE_NONE, WIRE_NONE, 0);
+            break;
+        }
         case CF_CHECKED_RETURN: {
             uint16_t result = fn->thread_entry ?
                 cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(0)) :
                 lower_read(fn, values, offsets, term->value);
             if (cleanup) lower_drops(fn, scratch, cleanup, hook, core, b, values);
+            if (fn->task_entry) {
+                store_record_word(task_parameter(persisted + 1), 0, result);
+                hook->emit(core, WIRE_NONE, task_parameter(persisted), hook->context);
+                result = task_constant(1);
+            }
             cf_ir_append(OP_RET, 0, 0, result, WIRE_NONE, WIRE_NONE, 0);
             break;
         }
@@ -1658,6 +1796,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         cf_ir_append(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, failure);
     }
     core->end_node = g_cf.node_count;
+    if (fn->task_entry) lower_task_exports(fn, cleanup, hook, persisted, task_names[1], task_names[2]);
     return true;
 }
 

@@ -1350,7 +1350,27 @@ before a suspension that can run other tasks.
 | --- | --- | --- |
 | Vala | Checked `async` admits scalar signatures and local owned integer arrays. An idle pair schedules on the task's acquired main context, and a checked async call awaits its GIO completion. Live unowned views across suspension or propagated error paths are rejected. | Extend owned captures, check cancellation acknowledgements and callback teardown, and qualify thread-affine values. |
 | TForth | Hosted generated C supports a single `task-word` taking and returning an owned slice. At `task-yield`, both stacks may contain only scalars and owners. The caller resumes or cancels an exclusive handle. | Qualify direct lowering, additional frame value types, and loans whose lifetime includes suspension. Current fixtures cover states before first resume, after two yields, and on cancellation. |
-| C | Define an opt-in checked start and resume interface with an opaque typed frame. Lower explicit suspension to a state machine. Reject addresses into caller-local storage and nonlocal jumps that bypass frame cleanup. | Preserve an owned slice across suspension, complete or cancel once, and reject a captured address of a caller local and a nonlocal exit that skips frame cleanup. |
+| C | A hosted ARM64 `__checked_coroutine` lowers `__checked_yield()` to an opaque frame and uses the checked IR's move, loan, and cleanup rules. | Broaden the signature and state types. Add checked callers that track frame-handle consumption through the source verifier. |
+
+The first checked C declaration is
+`__checked_coroutine long long name(long long input)` with a local
+`__checked_slice`. The generated C ABI exports three functions.
+
+```c
+void *name_start(long long input);
+_Bool name_resume(void *frame, long long *result);
+void name_cancel(void *frame);
+```
+
+A null result from start signals frame allocation failure. A false result
+from resume leaves the frame pending and keeps the caller's result slot
+untouched. A true result writes the scalar, drops any remaining slices, and
+consumes the frame. Cancel consumes a pending frame and releases its
+initialized owners. The C caller supplies a valid writable result slot and
+uses a single live frame without copying its ownership or resuming it
+concurrently. The compiler rejects local borrows that would be used after
+a yield. Native tests cover cancellation before resume and in two
+suspension states, including one where an owner has been released.
 
 Represent TForth's logical stacks as checked values. Synchronous words
 still use ordinary native calls. Each suspended task stores its live state
@@ -1420,8 +1440,9 @@ separate from runtime or RTL simulation evidence.
    additional Vala captures.
 4. Implement the first serialized, owned coroutine frame under
    [SAF-026](#saf-026). Vala verifies resume and error cleanup through GIO. TForth verifies
-   explicit resume and cancellation through generated C. Add cancellation
-   acknowledgement for GIO and the checked C start/resume adapter.
+   explicit resume and cancellation through generated C. Checked C exports hosted start, resume, and cancel functions. Add
+   cancellation acknowledgement for GIO and checked C callers that consume
+   frame handles directly.
 5. Extend captured loans to reborrows, disjoint slices, and richer origins.
    Qualify guarded shared mutation under [SAF-013](#saf-013) and
    [SAF-014](#saf-014). Require per-target evidence before admitting task

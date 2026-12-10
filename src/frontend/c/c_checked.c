@@ -431,6 +431,14 @@ static void parse_statement(CheckedC *c) {
         parse_if(c, span(token));
     } else if (take(TOK_KW_WHILE)) {
         parse_while(c, span(token));
+    } else if (take_word(CF_STR_LIT("__checked_yield"))) {
+        if (!c->fn.task_entry) cf_die((int)token->line, "__checked_yield requires a checked coroutine");
+        expect_tok(TOK_LPAREN, "'(' after __checked_yield");
+        expect_tok(TOK_RPAREN, "')' after __checked_yield");
+        expect_tok(TOK_SEMI, "';' after __checked_yield");
+        uint16_t before = c->block;
+        c->block = new_block(c);
+        c->blocks[before].term = (CfCheckedTerm){.span = span(token), .kind = CF_CHECKED_YIELD, .target = c->block};
     } else if (take(TOK_KW_RETURN)) {
         CfCheckedOp value = c->fn.thread_entry ? (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_CONST} :
                                                parse_value(c, c->fn.result, true);
@@ -657,7 +665,7 @@ static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedErro
     }
     if (slices && slice_libc_name(c->fn.name))
         cf_die(0, "cannot redefine '%s' in a checked C slice unit", c->fn.name);
-    if (strong && strong_libc_name(c->fn.name))
+    if ((strong || c->fn.task_entry) && strong_libc_name(c->fn.name))
         cf_die(0, "cannot redefine '%s' in a checked C strong handle unit", c->fn.name);
     c->fn.drop_order = c->owners;
     for (uint16_t i = 0, j = c->fn.drop_count - 1; i < j; i++, j--) {
@@ -671,7 +679,7 @@ static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedErro
         cf_die(0, strong ? "--checked C strong handles require hosted ARM64 lowering" :
                            "--checked C heap slices require hosted ARM64 lowering");
     if (slices) prepare_slice_runtime(c);
-    if (strong) prepare_strong_runtime(c);
+    if (strong || c->fn.task_entry) prepare_strong_runtime(c);
     if (c->fn.thread_worker_core != WIRE_NONE) prepare_thread_runtime(c);
     const CfCheckedDropHook hook = {
         .emit = release_heap, .max_nodes = 2, .allocate = allocate_heap, .max_alloc_nodes = 3,
@@ -684,6 +692,7 @@ static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedErro
 
 static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
     bool worker = take_word(CF_STR_LIT("__checked_worker"));
+    bool task = !worker && take_word(CF_STR_LIT("__checked_coroutine"));
     CfCheckedType result = CF_CHECKED_I64;
     if (worker) expect_tok(TOK_KW_VOID, "'void' after __checked_worker");
     else result = parse_scalar_type();
@@ -705,7 +714,7 @@ static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
 
     c->fn = (CfCheckedFunction){
         .name = name, .places = c->places, .blocks = c->blocks, .ops = c->ops, .result = result,
-        .infer_loan_ends = true, .thread_entry = worker, .thread_worker_core = WIRE_NONE,
+        .infer_loan_ends = true, .thread_entry = worker, .task_entry = task, .thread_worker_core = WIRE_NONE,
     };
     c->binding_count = c->scope_base = c->depth = 0;
     c->block = new_block(c);

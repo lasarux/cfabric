@@ -863,6 +863,71 @@ def measure_source(before, after):
                       f"{code[0]} code bytes")
 
 
+def test_source_coroutines(compiler):
+    task = """\
+__checked_coroutine long long counter(long long length) {
+    __checked_slice owner;
+    __checked_slice second;
+    if (__checked_alloc_slice(owner, length)) {
+        __checked_mut_view seed = &owner;
+        seed[0] = 17;
+        if (__checked_alloc_slice(second, length)) {
+            __checked_yield();
+            __checked_release_slice(second);
+            __checked_mut_view write = &owner;
+            write[0] = 42;
+            __checked_yield();
+            __checked_view result = &owner;
+            return result[0];
+        }
+    }
+    return -1;
+}
+"""
+    caller = """\
+void *counter_start(long long);
+_Bool counter_resume(void *, long long *);
+void counter_cancel(void *);
+int main(void) {
+    long long value = -8;
+    void *first = counter_start(1);
+    if (!first) return 1;
+    counter_cancel(first);
+    for (int steps = 1; steps <= 2; steps++) {
+        void *pending = counter_start(1);
+        if (!pending) return 2;
+        for (int i = 0; i < steps; i++) {
+            if (counter_resume(pending, &value) || value != -8) return 3;
+        }
+        counter_cancel(pending);
+    }
+    void *done = counter_start(1);
+    if (!done || counter_resume(done, &value) || counter_resume(done, &value)) return 4;
+    if (!counter_resume(done, &value) || value != 42) return 5;
+    void *no_buffer = counter_start(-1);
+    return !no_buffer || !counter_resume(no_buffer, &value) || value != -1;
+}
+"""
+    for mode in ("-O0", "-O2"):
+        for source, error in (
+            (task.replace("return result[0];", "return seed[0];"), "borrow is live across coroutine suspension"),
+            (task.replace("__checked_coroutine ", ""), "__checked_yield requires a checked coroutine"),
+            (task.replace("long long length)", "_Bool length)").replace(", length)", ", 1)"),
+             "checked coroutine requires one i64 input"),
+        ):
+            result = run(compiler, "--arch=arm64", "--checked", mode, "--emit-only", "-e", source, check=False)
+            assert result.returncode == 1 and error in result.stderr, result
+        if hosted_arm64():
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source, obj, harness, binary = (root / name for name in ("task.c", "task.o", "main.c", "task"))
+                source.write_text(task)
+                harness.write_text(caller)
+                run(compiler, "--checked", mode, "-c", "-o", obj, source)
+                run(os.environ.get("CC", "cc"), harness, obj, "-o", binary)
+                run(binary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
@@ -903,6 +968,7 @@ def main():
             test_source_slices(args.compiler.resolve())
             test_source_strong_handles(args.compiler.resolve())
             test_source_threads(args.compiler.resolve())
+            test_source_coroutines(args.compiler.resolve())
 
 
 if __name__ == "__main__":
