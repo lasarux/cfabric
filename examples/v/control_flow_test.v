@@ -1,0 +1,129 @@
+fn test_if_and_match() {
+	x := 4
+	label := if x < 0 {
+		'negative'
+	} else if x == 0 {
+		'zero'
+	} else {
+		match x {
+			1, 2 { 'small' }
+			3...5 { 'middle' }
+			else { 'large' }
+		}
+	}
+	assert label == 'middle'
+
+	mut change := false
+	_ = false && match true {
+		true {
+			change = true
+			true
+		}
+		false { false }
+	}
+	assert !change
+	assert classify(12) == 'number'
+	assert classify(-12) == 'negative'
+}
+
+fn classify(value int) string {
+	label := if value < 0 {
+		return 'negative'
+	} else {
+		'number'
+	}
+	return label
+}
+
+fn test_loops() {
+	mut sum := 0
+	mut steps := 0
+	outer: for a, b := 0, 4; a < 4; a++, b-- {
+		for {
+			steps++
+			if a == 3 {
+				break outer
+			}
+			sum += a + b
+			continue outer
+		}
+	}
+	assert steps == 4
+	assert sum == 12
+
+	mut count := 0
+	for count < 10 {
+		count++
+		if count % 2 == 0 {
+			continue
+		}
+		sum++
+	}
+	assert sum == 17
+
+	for i in -1 .. 2 {
+		sum += i
+	}
+	for index, value in [2, -3, 5] {
+		sum += index * value
+	}
+	for value in 'AB' {
+		sum += int(value)
+	}
+	assert sum == 155
+	assert 5 in [2, -3, 5]
+	assert 9 !in [2, -3, 5]
+}
+
+fn test_simultaneous_assignment_and_goto() {
+	mut a := 0
+	mut b := 1
+	for i := 0; i < 6; i++ {
+		a, b = b, a + b
+	}
+	assert a == 8
+	assert b == 13
+
+	again:
+	a++
+	if a < 11 {
+		unsafe {
+			goto again
+		}
+	}
+	unsafe {
+		goto done
+	}
+	assert false
+	return
+	done:
+	assert a == 11
+}
+
+fn test_defer() {
+	mut trace := 0
+	defer { assert trace == 2211 }
+	for i in 0 .. 2 {
+		defer { assert i < 2 }
+		defer(fn) {
+			assert i == 2
+			trace = trace * 10 + 1
+		}
+		defer(fn) {
+			trace = trace * 10 + 2
+		}
+		continue
+	}
+	assert trace == 0
+	assert returned_before_cleanup() == 5
+}
+
+fn returned_before_cleanup() int {
+	mut value := 5
+	defer { assert value == 12 }
+	for {
+		defer { value += 2 }
+		defer(fn) { value += 5 }
+		return value
+	}
+}

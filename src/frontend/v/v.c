@@ -1,125 +1,1186 @@
 #include "frontend/frontend.h"
 #include "cfabric_ir.h"
+#include "lexer.h"
 
-#include <ctype.h>
+#include <limits.h>
+#include <stdlib.h>
+
+/* Strings in this subset are immutable, NUL-terminated literals. Arrays are
+ * local int literals with a statically known length. Neither uses the V ABI. */
+enum { VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8, VT_ARRAY = 255 };
+enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128 };
 
 typedef struct {
-    const char *next;
-    int line;
+    uint8_t type;
+    uint16_t wire;
+    uint32_t length;
+} VValue;
+
+typedef struct {
+    CfStr name;
+    int previous;
+    uint8_t type;
+    bool mutable;
+    uint32_t length;
+} VLocal;
+
+typedef struct VLoop {
+    struct VLoop *outer;
+    CfStr name;
+    uint32_t step, end;
+    unsigned defer_base;
+    bool has_break;
+} VLoop;
+
+typedef struct {
+    VLexer body;
+    int locals;
+    bool unsafe;
+} VDefer;
+
+typedef struct {
+    VToken name;
+    uint32_t label;
+    bool defined;
+} VLabel;
+
+typedef struct {
+    VLexer lex;
+    IPCore *core;
+    VLocal locals[MAX_LOCALS];
+    int local;
+    VLoop *loop;
+    VDefer defers[V_MAX_DEPTH];
+    VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
+    VLabel labels[MAX_LOCALS];
+    unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth;
+    uint32_t return_label, return_targets[V_MAX_DEPTH];
+    unsigned return_count;
+    uint16_t function_defer_base, return_slot, resume_slot;
+    bool in_defer, unsafe;
 } VParser;
 
-static void v_skip_trivia(VParser *p) {
-    for (;;) {
-        const char *s = p->next;
-        if (isspace((unsigned char)*s)) {
-            p->line += *s == '\n' || (*s == '\r' && s[1] != '\n');
-            p->next++;
-        } else if (s[0] == '/' && s[1] == '/') {
-            do { s++; } while (*s && *s != '\n' && *s != '\r');
-            p->next = s;
-        } else if (s[0] == '/' && s[1] == '*') {
-            int start_line = p->line;
-            size_t depth = 1;
-            s += 2;
-            while (depth) {
-                if (!*s) cf_die(start_line, "V: unterminated block comment");
-                if (s[0] == '/' && s[1] == '*') {
-                    depth++;
-                    s += 2;
-                } else if (s[0] == '*' && s[1] == '/') {
-                    depth--;
-                    s += 2;
-                } else {
-                    p->line += *s == '\n' || (*s == '\r' && s[1] != '\n');
-                    s++;
-                }
-            }
-            p->next = s;
+typedef struct {
+    uint16_t slot;
+    uint8_t type;
+} VJoin;
+
+static VLexer bodies[MAX_CORES];
+
+static VToken token(const VParser *p) { return p->lex.token; }
+static int kind(const VParser *p) { return p->lex.token.kind; }
+static int line(const VParser *p) { return p->lex.token.line; }
+
+static bool take(VParser *p, int k) {
+    if (kind(p) != k) return false;
+    v_advance(&p->lex);
+    return true;
+}
+
+static VToken expect(VParser *p, int k, const char *what) {
+    VToken found = token(p);
+    if (!take(p, k)) cf_die(found.line, "V: expected %s", what);
+    return found;
+}
+
+static int peek(const VParser *p) {
+    VLexer next = p->lex;
+    v_advance(&next);
+    return next.token.kind;
+}
+
+static void skip_block(VLexer *lex) {
+    int start = lex->token.line;
+    unsigned depth = 1;
+    do {
+        v_advance(lex);
+        switch (lex->token.kind) {
+        case '{': depth++; break;
+        case '}': depth--; break;
+        case 0: cf_die(start, "V: unterminated block");
+        }
+    } while (depth);
+    v_advance(lex);
+}
+
+static void enter(VParser *p) {
+    if (++p->depth > V_MAX_DEPTH) cf_die(line(p), "V: nesting limit exceeded");
+}
+
+static uint16_t emit(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
+                     uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
+    if (g_cf.node_count >= MAX_NODES) cf_die(line(p), "V: netlist node limit exceeded");
+    return cf_ir_append(op, flags, aux, a, b, c, imm);
+}
+
+static uint8_t flags(uint8_t type) { return type == VT_BOOL ? FLAG_BOOL : 0; }
+
+static uint16_t op(VParser *p, uint8_t code, uint16_t a, uint16_t b) {
+    return emit(p, code, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+}
+
+static VValue constant(VParser *p, uint8_t type, int64_t n) {
+    return (VValue){.type = type, .wire = emit(p, OP_CONST, FLAG_PURE | flags(type) | (n >= 0 ? FLAG_NONNEG : 0),
+                                             0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(n))};
+}
+
+static uint32_t label(VParser *p) { return cf_new_label(line(p)); }
+
+static void branch(VParser *p, uint8_t code, uint16_t cond, uint32_t dest) {
+    emit(p, code, 0, 0, cond, WIRE_NONE, WIRE_NONE, (int32_t)dest);
+}
+
+static void jump(VParser *p, uint32_t dest) { branch(p, OP_JMP, WIRE_NONE, dest); }
+static void mark(VParser *p, uint32_t dest) { branch(p, OP_LABEL, WIRE_NONE, dest); }
+
+static uint16_t slot(VParser *p) {
+    if (p->core->num_locals >= MAX_LOCALS) cf_die(line(p), "V: too many local slots");
+    cf_flop_count(p->core, 0);
+    return cf_add_core_slot(p->core, (FlopSlot){0});
+}
+
+static VValue read_slot(VParser *p, uint8_t type, uint16_t index) {
+    return (VValue){.type = type, .wire = emit(p, OP_FFLOP_RD, FLAG_PURE | flags(type), 0,
+                                             WIRE_NONE, WIRE_NONE, WIRE_NONE, index)};
+}
+
+static void write_slot(VParser *p, uint16_t index, VValue value) {
+    emit(p, OP_FFLOP_WR, flags(value.type), 0, value.wire, WIRE_NONE, WIRE_NONE, index);
+}
+
+static const char *type_name(uint8_t type) {
+    switch (type) {
+    case VT_INT: return "int";
+    case VT_BOOL: return "bool";
+    case VT_STRING: return "string";
+    case VT_ARRAY: return "[]int";
+    default: return "void";
+    }
+}
+
+static void require_type(int at, uint8_t expected, VValue value) {
+    if (value.type != expected) cf_die(at, "V: expected %s, got %s", type_name(expected), type_name(value.type));
+}
+
+static CType abi_type(uint8_t type) {
+    return (CType){.base = type, .ptr_depth = type == VT_STRING};
+}
+
+static int find_local(const VParser *p, CfStr name) {
+    for (int i = p->local; i >= 0; i = p->locals[i].previous)
+        if (cf_str_eq(name, p->locals[i].name)) return i;
+    return -1;
+}
+
+static uint16_t add_local(VParser *p, VToken name, uint8_t type, bool mutable, uint32_t length) {
+    if (find_local(p, name.text) >= 0)
+        cf_die(name.line, "V: redefinition of '%.*s'", CF_STR_FMT(name.text));
+    uint16_t index = slot(p);
+    if (!cf_str_eq(name.text, CF_STR_LIT("_"))) {
+        p->locals[index] = (VLocal){name.text, p->local, type, mutable, length};
+        p->local = index;
+    }
+    return index;
+}
+
+static VValue local_value(VParser *p, int index) {
+    VValue value = read_slot(p, p->locals[index].type, index);
+    value.length = p->locals[index].length;
+    return value;
+}
+
+static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
+    if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
+    if (value.type == VT_ARRAY && mutable) cf_die(name.line, "V: mutable arrays are unsupported");
+    if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
+    uint16_t index = add_local(p, name, value.type, mutable, value.length);
+    write_slot(p, index, value);
+}
+
+static VValue literal(VParser *p, uint32_t offset) {
+    return (VValue){.type = VT_STRING, .wire = emit(p, OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE,
+                                                   WIRE_NONE, WIRE_NONE, (int32_t)offset)};
+}
+
+static VValue string_constant(VParser *p, const char *s) {
+    return literal(p, cf_store_literal(s, strlen(s) + 1));
+}
+
+static int find_function(CfStr name) {
+    for (uint32_t i = 0; i < g_cf.core_count; i++)
+        if (cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name))) return (int)i;
+    return -1;
+}
+
+static VValue call(VParser *p, uint8_t code, int id, uint8_t result,
+                   const VValue *args, uint8_t count, uint8_t fixed) {
+    for (uint8_t i = 0; i < count; i++) {
+        uint16_t arg = emit(p, OP_ARG, flags(args[i].type), i, args[i].wire, WIRE_NONE, WIRE_NONE,
+                            (int32_t)cf_type_size(abi_type(args[i].type)));
+        g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
+    }
+    uint16_t wire = emit(p, code, flags(result), count, WIRE_NONE, WIRE_NONE, WIRE_NONE, id);
+    g_cf.nodes[wire].next = count - fixed;
+    p->core->has_calls = true;
+    if (result == VT_INT) wire = op(p, OP_SXTW, wire, WIRE_NONE);
+    return (VValue){.type = result, .wire = wire};
+}
+
+static VValue native_call(VParser *p, const char *name, uint8_t result,
+                          const VValue *args, uint8_t count, uint8_t fixed) {
+    uint32_t id = 0;
+    while (id < g_cf.extern_count && strcmp(g_cf.externs[id].name, name)) id++;
+    if (id == g_cf.extern_count) {
+        if (id >= MAX_EXTERNS) cf_die(line(p), "V: too many external functions");
+        uint32_t param = cf_reserve_param_types(fixed);
+        for (uint8_t i = 0; i < fixed; i++) g_cf.param_types[param + i] = abi_type(args[i].type);
+        g_cf.externs[id] = (ExternFn){.ret_type = abi_type(result), .num_params = fixed,
+                                      .param_offset = param, .is_variadic = count != fixed};
+        strcpy(g_cf.externs[id].name, name);
+        g_cf.extern_count++;
+    }
+    return call(p, OP_EXTERN_CALL, (int)id, result, args, count, fixed);
+}
+
+static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
+    if (a.type == VT_STRING) {
+        VValue args[] = {a, b};
+        a = native_call(p, "strcmp", VT_INT, args, 2, 2);
+        b = constant(p, VT_INT, 0);
+    }
+    return (VValue){.type = VT_BOOL, .wire = emit(p, OP_CMP, FLAG_PURE | FLAG_BOOL, cc, a.wire,
+                                                 b.wire, WIRE_NONE, 0)};
+}
+
+static VValue int_op(VParser *p, uint8_t code, VValue a, VValue b) {
+    uint16_t input = code == OP_LSR ? op(p, OP_UXTW, a.wire, WIRE_NONE) : a.wire;
+    uint16_t result = op(p, code, input, b.wire);
+    return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, result, WIRE_NONE)};
+}
+
+static uint8_t arith_op(int k) {
+    switch (k) {
+    case '+': case V_ADD_ASSIGN: case V_INC: return OP_ADD;
+    case '-': case V_SUB_ASSIGN: case V_DEC: return OP_SUB;
+    case '*': case V_MUL_ASSIGN: return OP_MUL;
+    case '/': case V_DIV_ASSIGN: return OP_SDIV;
+    case '%': case V_MOD_ASSIGN: return OP_SMOD;
+    case '&': case V_AND_ASSIGN: return OP_AND;
+    case '|': case V_OR_ASSIGN: return OP_OR;
+    case '^': case V_XOR_ASSIGN: return OP_XOR;
+    case V_SHL: case V_SHL_ASSIGN: return OP_SHL;
+    case V_SHR: case V_SHR_ASSIGN: return OP_ASR;
+    case V_USHR: case V_USHR_ASSIGN: return OP_LSR;
+    default: return 0;
+    }
+}
+
+static int precedence(int k) {
+    switch (k) {
+    case V_OR: return 1;
+    case V_AND: return 2;
+    case V_EQ: case V_NE: case '<': case '>': case V_LE: case V_GE:
+    case V_IN: case V_NOT_IN: return 3;
+    case '+': case '-': case '|': case '^': return 4;
+    case '*': case '/': case '%': case V_SHL: case V_SHR: case V_USHR: case '&': return 5;
+    default: return 0;
+    }
+}
+
+static uint8_t comparison(int k) {
+    switch (k) {
+    case V_EQ: return CC_EQ;
+    case V_NE: return CC_NE;
+    case '<': return CC_LT;
+    case '>': return CC_GT;
+    case V_LE: return CC_LE;
+    default: return CC_GE;
+    }
+}
+
+static VValue expression(VParser *p, int min_prec);
+static bool block(VParser *p, VJoin *join);
+static bool if_control(VParser *p, VJoin *join);
+static bool match_control(VParser *p, VJoin *join);
+static bool statement(VParser *p);
+
+static VValue load_element(VParser *p, VValue list, VValue index) {
+    bool bytes = list.type == VT_STRING;
+    if (!bytes) index = int_op(p, OP_MUL, index, constant(p, VT_INT, 4));
+    uint16_t address = op(p, OP_ADD, list.wire, index.wire);
+    return (VValue){.type = VT_INT, .wire = emit(p, OP_MEM_LD, FLAG_PURE, bytes ? MEM_U8 : MEM_I32,
+                                                address, WIRE_NONE, WIRE_NONE, 0)};
+}
+
+static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
+    uint16_t found = slot(p), index = slot(p);
+    uint32_t head = label(p), hit = label(p), end = label(p);
+    write_slot(p, found, constant(p, VT_BOOL, negated));
+    write_slot(p, index, constant(p, VT_INT, 0));
+    mark(p, head);
+    VValue i = read_slot(p, VT_INT, index);
+    VValue available = compare(p, CC_LT, i, constant(p, VT_INT, list.length));
+    branch(p, OP_BRZ, available.wire, end);
+    VValue equal = compare(p, CC_EQ, value, load_element(p, list, i));
+    branch(p, OP_BRNZ, equal.wire, hit);
+    write_slot(p, index, int_op(p, OP_ADD, i, constant(p, VT_INT, 1)));
+    jump(p, head);
+    mark(p, hit);
+    write_slot(p, found, constant(p, VT_BOOL, !negated));
+    mark(p, end);
+    return read_slot(p, VT_BOOL, found);
+}
+
+static VValue array_literal(VParser *p) {
+    uint32_t offset = p->core->local_mem_bytes;
+    uint16_t address = emit(p, OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset);
+    uint32_t count = 0;
+    do {
+        /* Reserve each element before lowering it, so any temporary arrays in
+         * element expressions cannot overlap this literal. */
+        uint32_t bytes = p->core->local_mem_bytes;
+        if (bytes != offset + count * 4)
+            cf_die(line(p), "V: nested array temporaries in an array literal are unsupported");
+        p->core->local_mem_bytes = bytes + 4;
+        int at = line(p);
+        VValue item = expression(p, 1);
+        require_type(at, VT_INT, item);
+        emit(p, OP_MEM_ST, 0, MEM_I32, address, WIRE_NONE, item.wire, (int32_t)(count++ * 4));
+    } while (take(p, ',') && kind(p) != ']');
+    expect(p, ']', "']'");
+    return (VValue){VT_ARRAY, address, count};
+}
+
+static VValue join_value(VParser *p, VJoin join) {
+    if (join.slot == WIRE_NONE) cf_die(line(p), "V: expression has no value-producing branch");
+    return read_slot(p, join.type, join.slot);
+}
+
+static VValue print_value(VParser *p, VValue value, bool newline) {
+    if (value.type == VT_BOOL) {
+        VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
+        value = (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0, yes.wire, no.wire, value.wire, 0)};
+    }
+    if (value.type == VT_STRING && newline) {
+        native_call(p, "puts", VT_INT, &value, 1, 1);
+    } else {
+        if (value.type != VT_STRING && value.type != VT_INT)
+            cf_die(line(p), "V: print expects a string, int or bool");
+        const char *format = value.type == VT_STRING ? "%s" : newline ? "%d\n" : "%d";
+        VValue args[] = {string_constant(p, format), value};
+        native_call(p, "printf", VT_INT, args, 2, 1);
+    }
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
+static VValue parse_call(VParser *p, VToken name) {
+    if (cf_str_eq(name.text, CF_STR_LIT("int"))) {
+        VValue value = expression(p, 1);
+        require_type(name.line, VT_INT, value);
+        expect(p, ')', "')' after int operand");
+        return value;
+    }
+    if (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print"))) {
+        VValue value = expression(p, 1);
+        expect(p, ')', "')' after print argument");
+        return print_value(p, value, name.text.len == 7);
+    }
+    int id = find_function(name.text);
+    if (id < 0 || id == g_cf.main_core_id)
+        cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
+    const IPCore *callee = &g_cf.cores[id];
+    VValue args[V_MAX_PARAMS];
+    for (uint8_t i = 0; i < callee->num_params; i++) {
+        if (i) expect(p, ',', "',' between arguments");
+        int at = line(p);
+        args[i] = expression(p, 1);
+        require_type(at, g_cf.param_types[callee->param_offset + i].base, args[i]);
+    }
+    expect(p, ')', "')' after function arguments");
+    return call(p, OP_CORE_CALL, id, callee->ret_type.base, args, callee->num_params, callee->num_params);
+}
+
+static int64_t integer_literal(VToken tok, bool negative) {
+    const char *s = tok.text.ptr, *end = s + tok.text.len;
+    unsigned base = 10;
+    if (end - s >= 2 && s[0] == '0') {
+        if (s[1] == 'x' || s[1] == 'X') base = 16;
+        if (s[1] == 'o' || s[1] == 'O') base = 8;
+        if (s[1] == 'b' || s[1] == 'B') base = 2;
+        if (base != 10) s += 2;
+    }
+    uint32_t value = 0, limit = (uint32_t)INT32_MAX + negative;
+    bool digit = false;
+    for (; s < end; s++) {
+        if (*s == '_' && digit && s + 1 < end && s[1] != '_') continue;
+        unsigned n = *s >= '0' && *s <= '9' ? (unsigned)(*s - '0') :
+                     *s >= 'a' && *s <= 'f' ? (unsigned)(*s - 'a' + 10) :
+                     *s >= 'A' && *s <= 'F' ? (unsigned)(*s - 'A' + 10) : 16;
+        if (n >= base) cf_die(tok.line, "V: invalid integer literal");
+        if (value > (limit - n) / base) cf_die(tok.line, "V: integer literal does not fit int");
+        value = value * base + n;
+        digit = true;
+    }
+    if (!digit) cf_die(tok.line, "V: invalid integer literal");
+    return negative ? -(int64_t)value : value;
+}
+
+static VValue operand(VParser *p) {
+    VToken tok = token(p);
+    if (take(p, '(')) {
+        VValue value = expression(p, 1);
+        expect(p, ')', "')'");
+        return value;
+    }
+    if (take(p, '[')) return array_literal(p);
+    if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
+    if (take(p, V_STRING)) return literal(p, v_store_string(tok));
+    if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
+    if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_UNSAFE)) {
+        VJoin join = {.slot = WIRE_NONE};
+        bool old_unsafe = p->unsafe;
+        if (tok.kind == V_IF) if_control(p, &join);
+        else if (tok.kind == V_MATCH) match_control(p, &join);
+        else {
+            p->unsafe = true;
+            block(p, &join);
+            p->unsafe = old_unsafe;
+        }
+        return join_value(p, join);
+    }
+    if (take(p, V_NAME)) {
+        if (take(p, '(')) return parse_call(p, tok);
+        int index = find_local(p, tok.text);
+        if (index < 0) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
+        return local_value(p, index);
+    }
+    cf_die(tok.line, "V: expected expression");
+}
+
+static VValue collection_length(VParser *p, VValue value, int at) {
+    if (value.type == VT_ARRAY) return constant(p, VT_INT, value.length);
+    if (value.type == VT_STRING) {
+        VValue size = native_call(p, "strlen", TY_U64, &value, 1, 1);
+        return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, size.wire, WIRE_NONE)};
+    }
+    cf_die(at, "V: expected an int array or a string");
+}
+
+static VValue prefix(VParser *p) {
+    VToken tok = token(p);
+    if (take(p, '!') || take(p, '-') || take(p, '~')) {
+        if (tok.kind == '-' && kind(p) == V_INTEGER) {
+            VToken number = expect(p, V_INTEGER, "an integer");
+            return constant(p, VT_INT, integer_literal(number, true));
+        }
+        VValue arg = expression(p, 6);
+        if (tok.kind == '!') {
+            require_type(tok.line, VT_BOOL, arg);
+            return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
+                                                         arg.wire, WIRE_NONE, WIRE_NONE, 0)};
+        }
+        require_type(tok.line, VT_INT, arg);
+        uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
+        return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wire, WIRE_NONE)};
+    }
+    VValue value = operand(p);
+    if (take(p, '.')) {
+        VToken member = expect(p, V_NAME, "a member name");
+        if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
+        return collection_length(p, value, member.line);
+    }
+    return value;
+}
+
+static VValue expression(VParser *p, int min_prec) {
+    enter(p);
+    VValue lhs = prefix(p);
+    for (int prec; (prec = precedence(kind(p))) >= min_prec;) {
+        VToken tok = token(p);
+        v_advance(&p->lex);
+        if (tok.kind == V_AND || tok.kind == V_OR) {
+            require_type(tok.line, VT_BOOL, lhs);
+            uint16_t result = slot(p);
+            uint32_t end = label(p);
+            write_slot(p, result, lhs);
+            branch(p, tok.kind == V_AND ? OP_BRZ : OP_BRNZ, lhs.wire, end);
+            VValue rhs = expression(p, prec + 1);
+            require_type(tok.line, VT_BOOL, rhs);
+            write_slot(p, result, rhs);
+            mark(p, end);
+            lhs = read_slot(p, VT_BOOL, result);
+            continue;
+        }
+        VValue rhs = expression(p, prec + 1);
+        if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
+            require_type(tok.line, VT_INT, lhs);
+            require_type(tok.line, VT_ARRAY, rhs);
+            lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
+        } else if (prec == 3) {
+            require_type(tok.line, lhs.type, rhs);
+            if (lhs.type == VT_VOID || lhs.type == VT_ARRAY ||
+                (lhs.type == VT_BOOL && tok.kind != V_EQ && tok.kind != V_NE))
+                cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
+            lhs = compare(p, comparison(tok.kind), lhs, rhs);
         } else {
+            require_type(tok.line, VT_INT, lhs);
+            require_type(tok.line, VT_INT, rhs);
+            lhs = int_op(p, arith_op(tok.kind), lhs, rhs);
+        }
+    }
+    p->depth--;
+    return lhs;
+}
+
+static bool assignment_start(const VParser *p) {
+    if (kind(p) == V_MUT) return true;
+    if (kind(p) != V_NAME) return false;
+    int next = peek(p);
+    return next == ',' || next == V_DECLARE || next == '=' || next == V_INC || next == V_DEC ||
+           (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
+}
+
+static void assignment(VParser *p, bool loop_initializer) {
+    VToken names[V_MAX_PARAMS];
+    bool mutable[V_MAX_PARAMS];
+    unsigned count = 0;
+    do {
+        if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many assignment targets");
+        mutable[count] = take(p, V_MUT);
+        names[count++] = expect(p, V_NAME, "a variable name");
+    } while (take(p, ','));
+    VToken oper = token(p);
+    uint8_t arithmetic = arith_op(oper.kind);
+    if (oper.kind != '=' && oper.kind != V_DECLARE &&
+        !(count == 1 && (oper.kind == V_INC || oper.kind == V_DEC ||
+                        (oper.kind >= V_ADD_ASSIGN && oper.kind <= V_USHR_ASSIGN))))
+        cf_die(oper.line, "V: expected an assignment or update");
+    v_advance(&p->lex);
+    VValue values[V_MAX_PARAMS];
+    for (unsigned i = 0; i < count; i++) {
+        if (i) expect(p, ',', "',' between assignment values");
+        values[i] = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        VToken name = names[i];
+        VValue value = values[i];
+        if (oper.kind == V_DECLARE) {
+            store_local(p, name, mutable[i] || loop_initializer, value);
+            continue;
+        }
+        if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
+        if (oper.kind == '=' && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
+        int index = find_local(p, name.text);
+        if (index < 0) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
+        const VLocal *local = &p->locals[index];
+        if (!local->mutable) cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
+        require_type(oper.line, local->type, value);
+        if (arithmetic) {
+            require_type(oper.line, VT_INT, value);
+            value = int_op(p, arithmetic, local_value(p, index), value);
+        }
+        write_slot(p, index, value);
+    }
+}
+
+static void replay_defer(VParser *p, VDefer defer) {
+    VLexer after = p->lex;
+    VLoop *loop = p->loop;
+    int locals = p->local;
+    bool unsafe = p->unsafe, in_defer = p->in_defer;
+    p->lex = defer.body;
+    p->local = defer.locals;
+    p->unsafe = defer.unsafe;
+    p->in_defer = true;
+    p->loop = NULL;
+    block(p, NULL);
+    p->lex = after;
+    p->local = locals;
+    p->unsafe = unsafe;
+    p->in_defer = in_defer;
+    p->loop = loop;
+}
+
+static void emit_defers(VParser *p, unsigned first) {
+    for (unsigned i = p->defer_count; i > first; i--) replay_defer(p, p->defers[i - 1]);
+}
+
+static void record_defer(VParser *p) {
+    if (p->in_defer) cf_die(line(p), "V: defer blocks cannot be nested");
+    bool function_scope = take(p, '(');
+    if (function_scope) {
+        expect(p, V_FN, "'fn' in defer(fn)");
+        expect(p, ')', "')' in defer(fn)");
+    }
+    if (kind(p) != '{') cf_die(line(p), "V: expected a defer block");
+    VDefer defer = {p->lex, p->local, p->unsafe};
+    skip_block(&p->lex);
+    if (!function_scope) {
+        if (p->block_depth == 1 && !p->in_defer) {
+            if (p->root_defer_count == V_MAX_DEPTH) cf_die(line(p), "V: too many function-body defer blocks");
+            p->root_defers[p->root_defer_count++] = defer;
             return;
         }
+        if (p->defer_count == V_MAX_DEPTH) cf_die(line(p), "V: too many pending defer blocks");
+        p->defers[p->defer_count++] = defer;
+        return;
     }
+    if (p->function_defer_count == V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
+    unsigned id = p->function_defer_count++;
+    p->function_defers[id] = defer;
+    uint16_t counter = p->function_defer_base + (uint16_t)id;
+    VValue count = read_slot(p, VT_INT, counter);
+    write_slot(p, counter, int_op(p, OP_ADD, count, constant(p, VT_INT, 1)));
 }
 
-static bool v_take_word(VParser *p, const char *word) {
-    v_skip_trivia(p);
-    size_t length = strlen(word);
-    if (strncmp(p->next, word, length) != 0) return false;
-    unsigned char next = (unsigned char)p->next[length];
-    if (isalnum(next) || next == '_') return false;
-    p->next += length;
-    return true;
-}
-
-static void v_expect_word(VParser *p, const char *word) {
-    if (!v_take_word(p, word)) cf_die(p->line, "V: expected '%s'", word);
-}
-
-static bool v_take(VParser *p, char token) {
-    v_skip_trivia(p);
-    if (*p->next != token) return false;
-    p->next++;
-    return true;
-}
-
-static void v_expect(VParser *p, char token) {
-    if (!v_take(p, token)) cf_die(p->line, "V: expected '%c'", token);
-}
-
-static uint32_t v_string_literal(VParser *p) {
-    v_skip_trivia(p);
-    char quote = *p->next;
-    if (quote != '\'' && quote != '"')
-        cf_die(p->line, "V: println expects a string literal");
-    const char *start = ++p->next;
-    const char *end = start;
-    while (*end != quote) {
-        if (*end == '\\' && end[1]) end++;
-        if (!*end || *end == '\n' || *end == '\r')
-            cf_die(p->line, "V: expected a single-line string literal");
-        end++;
+static void emit_return(VParser *p, VValue value) {
+    uint16_t saved = p->return_slot;
+    if (value.type != VT_VOID && (p->defer_count || p->root_defer_count || saved != WIRE_NONE)) {
+        if (saved == WIRE_NONE) saved = slot(p);
+        write_slot(p, saved, value);
     }
-    p->next = end + 1;
+    if (p->function_defer_base != WIRE_NONE) {
+        if (p->return_count == V_MAX_DEPTH) cf_die(line(p), "V: too many return paths with defer(fn)");
+        uint32_t resume = label(p);
+        unsigned id = p->return_count++;
+        p->return_targets[id] = resume;
+        write_slot(p, p->resume_slot, constant(p, VT_INT, id));
+        jump(p, p->return_label);
+        mark(p, resume);
+    }
+    emit_defers(p, 0);
+    for (unsigned i = p->root_defer_count; i; i--) replay_defer(p, p->root_defers[i - 1]);
+    if (saved != WIRE_NONE) value = read_slot(p, value.type, saved);
+    emit(p, OP_RET, flags(value.type), 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
+}
 
-    /* Reserve space for the literal and its terminating NUL. */
-    uint32_t offset = cf_reserve_literal((size_t)(end - start) + 1);
-    char *out = g_cf.str_pool + offset;
-    for (const char *s = start; s < end; s++) {
-        char ch = *s;
-        if (ch == '$' && (isalpha((unsigned char)s[1]) || s[1] == '_' || s[1] == '{'))
-            cf_die(p->line, "V: string interpolation is unsupported");
-        if (ch == '\\') {
-            switch (ch = *++s) {
-            case 'n': ch = '\n'; break;
-            case 'r': ch = '\r'; break;
-            case 't': ch = '\t'; break;
-            case '\\': case '\'': case '"': case '$': break;
-            default: cf_die(p->line, "V: unsupported string escape \\%c", ch);
-            }
+static void return_statement(VParser *p, int at) {
+    if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
+    bool entry = p->core == &g_cf.cores[g_cf.main_core_id];
+    VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
+    if (entry) value = constant(p, VT_INT, 0);
+    else if (p->core->ret_type.base != VT_VOID) value = expression(p, 1);
+    require_type(at, p->core->ret_type.base, value);
+    emit_return(p, value);
+}
+
+/* Find the end of a control expression when deciding whether it is the tail
+ * value of an enclosing block. Inside parenthesized tests, braces belong to
+ * the nested expression and cannot start this construct's body. */
+static bool control_is_tail(VLexer lex) {
+    int control = lex.token.kind;
+    do {
+        v_advance(&lex);
+        unsigned parens = 0;
+        while (lex.token.kind && (lex.token.kind != '{' || parens)) {
+            if (lex.token.kind == '(') parens++;
+            if (lex.token.kind == ')' && parens) parens--;
+            v_advance(&lex);
         }
-        *out++ = ch;
-    }
-    *out = '\0';
-    g_cf.str_used = (uint32_t)(out - g_cf.str_pool) + 1;
-    return offset;
+        if (!lex.token.kind) return false;
+        skip_block(&lex);
+        if (control != V_IF || lex.token.kind != V_ELSE) break;
+        v_advance(&lex);
+        if (lex.token.kind != '{') continue;
+        skip_block(&lex);
+        break;
+    } while (lex.token.kind == V_IF);
+    if (lex.token.kind == ';') v_advance(&lex);
+    return lex.token.kind == '}';
 }
 
-static void v_emit_println(uint32_t offset, int line) {
-    /* Leave room for the implicit return after the final statement. */
-    if (g_cf.node_count > MAX_NODES - 5u) cf_die(line, "V: netlist node limit exceeded");
-    CType pointer = {.base = TY_I8, .ptr_depth = 1};
-    if (!g_cf.extern_count) {
-        uint32_t param = cf_reserve_param_types(1);
-        g_cf.param_types[param] = pointer;
-        g_cf.externs[g_cf.extern_count++] = (ExternFn){
-            .name = "puts", .ret_type = {.base = TY_I32}, .num_params = 1, .param_offset = param,
-        };
+static bool takes_value(VParser *p) {
+    switch (kind(p)) {
+    case V_IF: case V_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
+    case V_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
+    case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
+    case V_NAME: return peek(p) != ':' && !assignment_start(p);
+    default: return true;
     }
-    uint16_t address = cf_ir_append(OP_STR_ADDR, FLAG_PURE, 0,
-                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
-    uint16_t arg = cf_ir_append(OP_ARG, 0, 0, address, WIRE_NONE, WIRE_NONE, (int32_t)cf_type_size(pointer));
-    g_cf.nodes[arg].next = UINT16_MAX;
-    cf_ir_append(OP_EXTERN_CALL, 0, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+}
+
+static bool block(VParser *p, VJoin *join) {
+    enter(p);
+    p->block_depth++;
+    expect(p, '{', "'{'");
+    int locals = p->local;
+    unsigned defer_base = p->defer_count;
+    bool terminates = false, yielded = false;
+    while (kind(p) && kind(p) != '}') {
+        if (kind(p) == V_NAME && peek(p) == ':') terminates = false;
+        if (join && takes_value(p)) {
+            int at = line(p);
+            bool call_statement = kind(p) == V_NAME && peek(p) == '(';
+            VValue value = expression(p, 1);
+            take(p, ';');
+            if (kind(p) != '}' && value.type != VT_VOID && !call_statement)
+                cf_die(at, "V: branch value must be the final expression");
+            if (kind(p) == '}' && value.type != VT_VOID) {
+                if (value.type == VT_ARRAY) cf_die(at, "V: array-valued branches are unsupported");
+                if (join->slot == WIRE_NONE) {
+                    join->slot = slot(p);
+                    join->type = value.type;
+                }
+                require_type(at, join->type, value);
+                write_slot(p, join->slot, value);
+                yielded = true;
+            }
+        } else {
+            terminates |= statement(p);
+            take(p, ';');
+        }
+    }
+    expect(p, '}', "'}'");
+    if (!terminates) {
+        if (join && !yielded) cf_die(line(p), "V: branch needs a value");
+        emit_defers(p, defer_base);
+    }
+    p->defer_count = defer_base;
+    p->local = locals;
+    p->block_depth--;
+    p->depth--;
+    return terminates;
+}
+
+static VValue condition(VParser *p) {
+    int at = line(p);
+    VValue value = expression(p, 1);
+    require_type(at, VT_BOOL, value);
+    return value;
+}
+
+static bool if_control(VParser *p, VJoin *join) {
+    uint32_t end = label(p);
+    bool terminates = true;
+    do {
+        uint32_t otherwise = label(p);
+        VValue test = condition(p);
+        branch(p, OP_BRZ, test.wire, otherwise);
+        bool arm_terminates = block(p, join);
+        terminates &= arm_terminates;
+        if (!arm_terminates) jump(p, end);
+        mark(p, otherwise);
+        if (!take(p, V_ELSE)) {
+            if (join) cf_die(line(p), "V: an if expression requires else");
+            terminates = false;
+            mark(p, end);
+            return terminates;
+        }
+    } while (take(p, V_IF));
+    terminates &= block(p, join);
+    mark(p, end);
+    return terminates;
+}
+
+static bool match_control(VParser *p, VJoin *join) {
+    int at = line(p);
+    VValue subject = expression(p, 1);
+    if (subject.type == VT_VOID || subject.type == VT_ARRAY)
+        cf_die(at, "V: match requires an int, bool or string subject");
+    expect(p, '{', "'{' in match");
+    uint32_t end = label(p);
+    unsigned bool_cases = 0;
+    bool terminates = true;
+    while (kind(p) && kind(p) != '}' && kind(p) != V_ELSE) {
+        uint32_t body = label(p), next = label(p);
+        do {
+            VToken start = token(p);
+            VValue item = expression(p, 1);
+            require_type(start.line, subject.type, item);
+            if (take(p, V_INCLUSIVE)) {
+                require_type(start.line, VT_INT, subject);
+                VValue low = compare(p, CC_GE, subject, item);
+                VValue upper = expression(p, 1);
+                require_type(start.line, VT_INT, upper);
+                VValue high = compare(p, CC_LE, subject, upper);
+                uint16_t both = op(p, OP_AND, low.wire, high.wire);
+                branch(p, OP_BRNZ, both, body);
+            } else {
+                if (item.type == VT_BOOL && g_cf.nodes[item.wire].op == OP_CONST) {
+                    /* Literal booleans alone make an exhaustive match. */
+                    bool_cases |= g_cf.consts[g_cf.nodes[item.wire].imm] ? 1u : 2u;
+                }
+                VValue matches = compare(p, CC_EQ, subject, item);
+                branch(p, OP_BRNZ, matches.wire, body);
+            }
+        } while (take(p, ',') && kind(p) != '{');
+        jump(p, next);
+        mark(p, body);
+        bool arm_terminates = block(p, join);
+        terminates &= arm_terminates;
+        if (!arm_terminates) jump(p, end);
+        mark(p, next);
+    }
+    if (take(p, V_ELSE)) terminates &= block(p, join);
+    else if (bool_cases != 3) cf_die(line(p), "V: match requires an exhaustive set of cases or else");
+    expect(p, '}', "'}' after match cases");
+    mark(p, end);
+    return terminates;
+}
+
+static bool c_for_header(VLexer lex) {
+    unsigned parens = 0, brackets = 0;
+    while (lex.token.kind) {
+        switch (lex.token.kind) {
+        case '(': parens++; break;
+        case ')': if (parens) parens--; break;
+        case '[': brackets++; break;
+        case ']': if (brackets) brackets--; break;
+        case ';': if (!parens && !brackets) return true; break;
+        case '{': if (!parens && !brackets) return false; break;
+        }
+        v_advance(&lex);
+    }
+    return false;
+}
+
+static bool iterable_header(VLexer lex) {
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    if (lex.token.kind == ',') {
+        v_advance(&lex);
+        if (lex.token.kind != V_NAME) return false;
+        v_advance(&lex);
+    }
+    return lex.token.kind == V_IN;
+}
+
+static void emit_iteration(VParser *p, VLoop *loop) {
+    VToken item = expect(p, V_NAME, "an iteration variable");
+    VToken index = {0};
+    if (take(p, ',')) {
+        index = item;
+        item = expect(p, V_NAME, "an iteration value");
+    }
+    expect(p, V_IN, "'in'");
+    int at = line(p);
+    VValue source = expression(p, 1);
+    VValue first, last;
+    bool range = take(p, V_RANGE);
+    if (range) {
+        if (index.kind) cf_die(index.line, "V: range loop cannot declare an index variable");
+        first = source;
+        last = expression(p, 1);
+        require_type(at, VT_INT, first);
+        require_type(at, VT_INT, last);
+    } else {
+        first = constant(p, VT_INT, 0);
+        last = collection_length(p, source, at);
+    }
+    VToken counter_name = range ? item : index;
+    uint16_t counter = counter_name.kind && !cf_str_eq(counter_name.text, CF_STR_LIT("_")) ?
+                       add_local(p, counter_name, VT_INT, false, 0) : slot(p);
+    write_slot(p, counter, first);
+    uint32_t head = label(p);
+    mark(p, head);
+    VValue current = read_slot(p, VT_INT, counter);
+    VValue test = compare(p, CC_LT, current, last);
+    branch(p, OP_BRZ, test.wire, loop->end);
+    if (!range) store_local(p, item, false, load_element(p, source, current));
+    block(p, NULL);
+    mark(p, loop->step);
+    current = read_slot(p, VT_INT, counter);
+    write_slot(p, counter, int_op(p, OP_ADD, current, constant(p, VT_INT, 1)));
+    jump(p, head);
+}
+
+static bool emit_for(VParser *p, CfStr name) {
+    int locals = p->local;
+    VLoop loop = {.outer = p->loop, .name = name, .step = label(p), .end = label(p),
+                  .defer_base = p->defer_count};
+    for (VLoop *outer = loop.outer; name.len && outer; outer = outer->outer)
+        if (cf_str_eq(name, outer->name)) cf_die(line(p), "V: duplicate loop label");
+    p->loop = &loop;
+    bool infinite = false;
+    if (c_for_header(p->lex)) {
+        if (kind(p) != ';') assignment(p, true);
+        expect(p, ';', "';' after for initializer");
+        uint32_t head = label(p), body = label(p);
+        mark(p, head);
+        infinite = kind(p) == ';';
+        if (!infinite) {
+            VValue test = condition(p);
+            branch(p, OP_BRZ, test.wire, loop.end);
+        }
+        expect(p, ';', "';' after for condition");
+        jump(p, body);
+        mark(p, loop.step);
+        if (kind(p) != '{') do {
+            if (!assignment_start(p) || kind(p) == V_MUT || peek(p) == V_DECLARE)
+                cf_die(line(p), "V: expected an assignment or update in the for post clause");
+            assignment(p, false);
+        } while (take(p, ','));
+        jump(p, head);
+        mark(p, body);
+        if (!block(p, NULL)) jump(p, loop.step);
+    } else if (iterable_header(p->lex)) {
+        emit_iteration(p, &loop);
+    } else {
+        mark(p, loop.step);
+        infinite = kind(p) == '{';
+        if (!infinite) {
+            VValue test = condition(p);
+            branch(p, OP_BRZ, test.wire, loop.end);
+        }
+        if (!block(p, NULL)) jump(p, loop.step);
+    }
+    mark(p, loop.end);
+    p->loop = loop.outer;
+    p->local = locals;
+    return infinite && !loop.has_break;
+}
+
+static void loop_jump(VParser *p, VToken keyword) {
+    VLoop *loop = p->loop;
+    if (kind(p) == V_NAME && line(p) == keyword.line) {
+        VToken name = expect(p, V_NAME, "a loop label");
+        while (loop && !cf_str_eq(loop->name, name.text)) loop = loop->outer;
+        if (!loop) cf_die(name.line, "V: unknown loop label '%.*s'", CF_STR_FMT(name.text));
+    }
+    if (!loop) cf_die(keyword.line, "V: break and continue require an enclosing for loop");
+    bool is_break = keyword.kind == V_BREAK;
+    if (is_break) loop->has_break = true;
+    emit_defers(p, loop->defer_base);
+    jump(p, is_break ? loop->end : loop->step);
+}
+
+static VLabel *goto_label(VParser *p, VToken name) {
+    for (unsigned i = 0; i < p->label_count; i++)
+        if (cf_str_eq(p->labels[i].name.text, name.text)) return &p->labels[i];
+    if (p->label_count == MAX_LOCALS) cf_die(name.line, "V: too many named labels");
+    VLabel *entry = &p->labels[p->label_count++];
+    *entry = (VLabel){.name = name, .label = label(p)};
+    return entry;
+}
+
+static void assert_statement(VParser *p, int at) {
+    VValue test = condition(p);
+    VToken message = {0};
+    if (take(p, ',')) message = expect(p, V_STRING, "a literal assertion message");
+    uint32_t ok = label(p);
+    branch(p, OP_BRNZ, test.wire, ok);
+    char text[64];
+    snprintf(text, sizeof(text), "V: assertion failed at line %d", at);
+    VValue detail = message.kind ? literal(p, v_store_string(message)) : string_constant(p, text);
+    native_call(p, "puts", VT_INT, &detail, 1, 1);
+    VValue failed = constant(p, VT_INT, 1);
+    native_call(p, "exit", VT_VOID, &failed, 1, 1);
+    mark(p, ok);
+}
+
+static bool statement(VParser *p) {
+    VToken tok = token(p);
+    if (take(p, ';')) return false;
+    if (tok.kind == '{') return block(p, NULL);
+    if (take(p, V_IF)) return if_control(p, NULL);
+    if (take(p, V_MATCH)) return match_control(p, NULL);
+    if (take(p, V_FOR)) return emit_for(p, (CfStr){0});
+    if (take(p, V_BREAK) || take(p, V_CONTINUE)) {
+        loop_jump(p, tok);
+        return true;
+    }
+    if (take(p, V_RETURN)) {
+        return_statement(p, tok.line);
+        return true;
+    }
+    if (take(p, V_DEFER)) {
+        record_defer(p);
+        return false;
+    }
+    if (take(p, V_UNSAFE)) {
+        bool previous = p->unsafe;
+        p->unsafe = true;
+        bool terminates = block(p, NULL);
+        p->unsafe = previous;
+        return terminates;
+    }
+    if (take(p, V_GOTO)) {
+        if (!p->unsafe || p->in_defer) cf_die(tok.line, "V: goto requires unsafe outside defer");
+        VLabel *target = goto_label(p, expect(p, V_NAME, "a goto label"));
+        jump(p, target->label);
+        return true;
+    }
+    if (take(p, V_ASSERT)) {
+        assert_statement(p, tok.line);
+        return false;
+    }
+    if (tok.kind == V_NAME && peek(p) == ':') {
+        if (p->in_defer) cf_die(tok.line, "V: labels in defer are unsupported");
+        v_advance(&p->lex);
+        v_advance(&p->lex);
+        VLabel *entry = goto_label(p, tok);
+        if (entry->defined) cf_die(tok.line, "V: duplicate label '%.*s'", CF_STR_FMT(tok.text));
+        entry->defined = true;
+        mark(p, entry->label);
+        if (take(p, V_FOR)) return emit_for(p, tok.text);
+        return false;
+    }
+    if (assignment_start(p)) assignment(p, false);
+    else if (tok.kind == V_NAME && peek(p) == '(') (void)expression(p, 1);
+    else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
+    return false;
+}
+
+static uint8_t scalar_type(VParser *p) {
+    VToken name = expect(p, V_NAME, "a scalar type");
+    if (cf_str_eq(name.text, CF_STR_LIT("int"))) return VT_INT;
+    if (cf_str_eq(name.text, CF_STR_LIT("bool"))) return VT_BOOL;
+    if (cf_str_eq(name.text, CF_STR_LIT("string"))) return VT_STRING;
+    cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
+}
+
+static void register_function(VParser *p) {
+    take(p, V_PUB);
+    expect(p, V_FN, "a function declaration");
+    VToken name = expect(p, V_NAME, "a function name");
+    if (name.text.len >= CF_IDENT_SIZE || g_cf.core_count == MAX_CORES)
+        cf_die(name.line, "V: function or name limit exceeded");
+    if (find_function(name.text) >= 0) cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
+    CfStr names[V_MAX_PARAMS];
+    CType types[V_MAX_PARAMS];
+    uint8_t count = 0;
+    expect(p, '(', "'(' in function signature");
+    if (kind(p) != ')') {
+        do {
+            uint8_t first = count;
+            do {
+                if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many parameters");
+                names[count++] = expect(p, V_NAME, "a parameter name").text;
+            } while (take(p, ','));
+            CType type = abi_type(scalar_type(p));
+            for (uint8_t i = first; i < count; i++) types[i] = type;
+        } while (take(p, ',') && kind(p) != ')');
+    }
+    expect(p, ')', "')' in function signature");
+    uint8_t result = kind(p) == '{' ? VT_VOID : scalar_type(p);
+    bool is_main = cf_str_eq(name.text, CF_STR_LIT("main"));
+    if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
+    uint32_t id = g_cf.core_count++;
+    IPCore *core = &g_cf.cores[id];
+    cf_reset_core(core);
+    cf_str_terminate(core->name, name.text);
+    core->is_static = !is_main;
+    core->ret_type = abi_type(is_main ? VT_INT : result);
+    core->num_params = count;
+    core->param_offset = cf_reserve_param_types(count);
+    if (count) memcpy(g_cf.param_types + core->param_offset, types, count * sizeof(*types));
+    core->body_param_offset = cf_save_body_params(names, count);
+    if (is_main) g_cf.main_core_id = (int32_t)id;
+    if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
+    bodies[id] = p->lex;
+    skip_block(&p->lex);
+}
+
+static unsigned count_function_defers(VLexer lex) {
+    unsigned depth = 0, count = 0;
+    do {
+        if (lex.token.kind == '{') depth++;
+        if (lex.token.kind == '}') depth--;
+        bool defer = lex.token.kind == V_DEFER;
+        v_advance(&lex);
+        if (defer && lex.token.kind == '(') count++;
+    } while (depth);
+    return count;
+}
+
+static void lower_function_defer_exit(VParser *p) {
+    mark(p, p->return_label);
+    /* V drains each defer(fn) site in reverse source order, once per
+     * registration, using the bindings' values when the function exits. */
+    for (unsigned i = p->function_defer_count; i; i--) {
+        uint16_t counter = p->function_defer_base + (uint16_t)(i - 1);
+        uint32_t again = label(p), done = label(p);
+        mark(p, again);
+        VValue remaining = read_slot(p, VT_INT, counter);
+        branch(p, OP_BRZ, remaining.wire, done);
+        write_slot(p, counter, int_op(p, OP_SUB, remaining, constant(p, VT_INT, 1)));
+        replay_defer(p, p->function_defers[i - 1]);
+        jump(p, again);
+        mark(p, done);
+    }
+    /* Each return resumes with the lexical cleanup for its own scope. */
+    VValue resume = read_slot(p, VT_INT, p->resume_slot);
+    for (unsigned i = 0; i + 1 < p->return_count; i++) {
+        VValue matches = compare(p, CC_EQ, resume, constant(p, VT_INT, i));
+        branch(p, OP_BRNZ, matches.wire, p->return_targets[i]);
+    }
+    if (p->return_count) jump(p, p->return_targets[p->return_count - 1]);
+}
+
+static void lower_function(VParser *p, uint32_t id) {
+    p->core = &g_cf.cores[id];
+    p->core->start_node = g_cf.node_count;
+    p->lex = bodies[id];
+    p->local = -1;
+    p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
+    p->function_defer_base = p->return_slot = WIRE_NONE;
+    for (uint8_t i = 0; i < p->core->num_params; i++) {
+        CfStr name = g_cf.body_params[p->core->body_param_offset + i].name;
+        uint8_t type = g_cf.param_types[p->core->param_offset + i].base;
+        add_local(p, (VToken){name, V_NAME, line(p)}, type, false, 0);
+        if (type == VT_INT) {
+            VValue arg = read_slot(p, type, i);
+            arg.wire = op(p, OP_SXTW, arg.wire, WIRE_NONE);
+            write_slot(p, i, arg);
+        }
+    }
+    unsigned function_defers = count_function_defers(p->lex);
+    if (function_defers) {
+        if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
+        p->return_label = label(p);
+        p->resume_slot = slot(p);
+        if (p->core->ret_type.base != VT_VOID) p->return_slot = slot(p);
+        p->function_defer_base = p->core->num_locals;
+        VValue zero = constant(p, VT_INT, 0);
+        for (unsigned i = 0; i < function_defers; i++) write_slot(p, slot(p), zero);
+    }
+    if (!block(p, NULL)) {
+        if (p->core->ret_type.base != VT_VOID && (int32_t)id != g_cf.main_core_id)
+            cf_die(bodies[id].token.line, "V: function '%s' can reach the end without returning a value", p->core->name);
+        return_statement(p, line(p));
+    }
+    if (p->function_defer_base != WIRE_NONE) lower_function_defer_exit(p);
+    for (unsigned i = 0; i < p->label_count; i++) {
+        VLabel entry = p->labels[i];
+        if (!entry.defined) cf_die(entry.name.line, "V: unknown goto label '%.*s'", CF_STR_FMT(entry.name.text));
+    }
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
+static bool is_test_file(const char *path) {
+    static const char suffix[] = "_test.v";
+    size_t len = path ? strlen(path) : 0;
+    return len >= sizeof(suffix) - 1 && strcmp(path + len - (sizeof(suffix) - 1), suffix) == 0;
+}
+
+static void test_call(VParser *p, int id) {
+    IPCore *core = &g_cf.cores[id];
+    if (core->num_params || core->ret_type.base != VT_VOID)
+        cf_die(bodies[id].token.line, "V: test function '%s' must have no parameters or return type", core->name);
+    call(p, OP_CORE_CALL, id, VT_VOID, NULL, 0, 0);
+}
+
+static void lower_test_entry(VParser *p, uint32_t id) {
+    p->core = &g_cf.cores[id];
+    cf_reset_core(p->core);
+    strcpy(p->core->name, "main");
+    p->core->ret_type = abi_type(VT_INT);
+    p->core->start_node = g_cf.node_count;
+    int begin = find_function(CF_STR_LIT("testsuite_begin")), end = find_function(CF_STR_LIT("testsuite_end"));
+    if (begin >= 0) test_call(p, begin);
+    unsigned tests = 0;
+    for (uint32_t i = 0; i < id; i++) {
+        if (strncmp(g_cf.cores[i].name, "test_", 5)) continue;
+        test_call(p, (int)i);
+        tests++;
+    }
+    if (!tests) cf_die(1, "V: test file has no test_ functions");
+    if (end >= 0) test_call(p, end);
+    VValue status = constant(p, VT_INT, 0);
+    emit(p, OP_RET, 0, 0, status.wire, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
 }
 
 void v_compile_pipeline(const char *source, const char *path) {
@@ -131,40 +1192,22 @@ void v_compile_pipeline(const char *source, const char *path) {
         (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
         cf_die(0, "V: the frontend requires a hosted ARM64 or x86-64 target");
 
-    VParser p = {.next = source, .line = 1};
-    if (v_take_word(&p, "module")) v_expect_word(&p, "main");
-    v_expect_word(&p, "fn");
-    v_expect_word(&p, "main");
-    v_expect(&p, '(');
-    v_expect(&p, ')');
-    v_expect(&p, '{');
+    VParser p = {.lex = {.next = source, .token.line = 1}};
+    v_advance(&p.lex);
+    if (take(&p, V_MODULE)) expect(&p, V_NAME, "a module name");
+    while (kind(&p)) register_function(&p);
     int64_t parsed = cf_now_ns();
-
-    IPCore *main = &g_cf.cores[0];
-    cf_reset_core(main);
-    strcpy(main->name, "main");
-    main->ret_type = (CType){.base = TY_I32};
-    main->is_defined = true;
-    g_cf.main_core_id = 0;
-    g_cf.core_count = 1;
-
-    while (!v_take(&p, '}')) {
-        v_expect_word(&p, "println");
-        int line = p.line;
-        v_expect(&p, '(');
-        uint32_t literal = v_string_literal(&p);
-        v_expect(&p, ')');
-        v_emit_println(literal, line);
-        v_take(&p, ';');
+    uint32_t definitions = g_cf.core_count;
+    bool tests = is_test_file(path);
+    if (tests) {
+        if (g_cf.main_core_id >= 0) cf_die(1, "V: a test file cannot declare main");
+        if (definitions == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
+        g_cf.main_core_id = (int32_t)g_cf.core_count++;
+    } else if (g_cf.main_core_id < 0) {
+        cf_die(1, "V: expected fn main()");
     }
-    v_skip_trivia(&p);
-    if (*p.next) cf_die(p.line, "V: expected end of source after main");
-
-    main->has_calls = g_cf.extern_count != 0;
-    uint16_t status = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
-                                   WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(0));
-    cf_ir_append(OP_RET, 0, 0, status, WIRE_NONE, WIRE_NONE, 0);
-    main->end_node = g_cf.node_count;
+    for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
+    if (tests) lower_test_entry(&p, definitions);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
 }

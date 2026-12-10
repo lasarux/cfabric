@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native V frontend through the CLI and the hosted linker."""
 
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -8,11 +9,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CFABRIC = ROOT / "cfabric"
-HELLO = ROOT / "examples/v/hello.v"
+EXAMPLES = ROOT / "examples/v"
+HELLO = EXAMPLES / "hello.v"
 
 
-def run(*args, check=True):
-    result = subprocess.run(args, capture_output=True, text=True)
+def run(*args, check=True, env=None):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=30, env=env)
     if check and result.returncode:
         raise AssertionError(f"{args} exited {result.returncode}:\n{result.stderr}")
     return result
@@ -32,6 +34,12 @@ fn main() {
 '''
     assert run(CFABRIC, "--lang=vlang", "-e", source).stdout == "café\nnext\na tab:\t$5\n\n"
 
+    flow = EXAMPLES / "control_flow.v"
+    assertions = EXAMPLES / "control_flow_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
+        assert run(CFABRIC, assertions, env=env).stdout == ""
+
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         obj = directory / "hello.o"
@@ -50,13 +58,21 @@ fn main() {
         run(CFABRIC, "-o", exe, HELLO, hook_obj)
         assert run(exe).stdout == "C: " + expected
 
+        run(CFABRIC, "-o", exe, assertions)
+        assert run(exe).stdout == ""
+
         invalid = directory / "invalid.v"
-        invalid.write_text("fn main() {\n    println(42)\n}\n")
+        invalid.write_text("fn main() {\n    break\n}\n")
         failed = run(CFABRIC, invalid, check=False)
         assert failed.returncode != 0
-        assert f"{invalid}:2: V: println expects a string literal" in failed.stderr
+        assert f"{invalid}:2: V: break and continue require an enclosing for loop" in failed.stderr
 
-    print("PASS: native V JIT, objects, executables, C linking and diagnostics")
+        invalid.write_text("fn main() {\n    assert 1 == 2, 'assertion sentinel'\n}\n")
+        failed = run(CFABRIC, invalid, check=False)
+        assert failed.returncode == 1
+        assert failed.stdout == "assertion sentinel\n"
+
+    print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
 
 
 if __name__ == "__main__":

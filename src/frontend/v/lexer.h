@@ -1,0 +1,29 @@
+#ifndef CF_V_LEXER_H
+#define CF_V_LEXER_H
+
+#include "cf_str.h"
+
+enum {
+    V_NAME = 256, V_INTEGER, V_STRING,
+    V_MODULE, V_PUB, V_FN, V_MUT, V_IF, V_ELSE, V_MATCH, V_FOR, V_IN, V_NOT_IN,
+    V_RETURN, V_BREAK, V_CONTINUE, V_DEFER, V_UNSAFE, V_GOTO, V_ASSERT, V_TRUE, V_FALSE,
+    V_DECLARE, V_EQ, V_NE, V_LE, V_GE, V_AND, V_OR, V_RANGE, V_INCLUSIVE,
+    V_INC, V_DEC, V_SHL, V_SHR, V_USHR, V_ADD_ASSIGN, V_SUB_ASSIGN, V_MUL_ASSIGN,
+    V_DIV_ASSIGN, V_MOD_ASSIGN, V_AND_ASSIGN, V_OR_ASSIGN, V_XOR_ASSIGN,
+    V_SHL_ASSIGN, V_SHR_ASSIGN, V_USHR_ASSIGN,
+};
+
+typedef struct {
+    CfStr text;
+    int kind, line;
+} VToken;
+
+typedef struct {
+    const char *next;
+    VToken token;
+} VLexer;
+
+void v_advance(VLexer *lex);
+uint32_t v_store_string(VToken token);
+
+#endif
