@@ -60,6 +60,8 @@ Assertions stop a failing run with exit status 1.
 - Option types `?T` can be used in fields and function signatures, including
   optional `IError` messages. Options support `none`, `or` fallbacks,
   comparisons with `none`, and `?` propagation to an option-returning function.
+  Pointers to options, such as `&?rune`, can read or update the option in
+  place. Writes through the pointer require `unsafe`.
 - An `if value := call()` guard binds an option or result payload in the
   successful branch. A direct `else` can access the error from a result.
 

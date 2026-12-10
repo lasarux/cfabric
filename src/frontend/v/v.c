@@ -3990,8 +3990,10 @@ static VValue prefix(VParser *p) {
     if (take(p, '&')) return variable_address(p, tok.line);
     if (take(p, '*')) {
         VValue address = prefix(p);
-        if (!string_reference(address.type)) cf_die(tok.line, "V: dereferencing currently requires a string reference");
-        return load_field(p, address, &(VField){.type = single_pointer_target(address.type)});
+        VType target = single_pointer_target(address.type);
+        if (option_type(target)) return record_at(p, address, target, 0);
+        if (underlying(target) == VT_STRING) return load_field(p, address, &(VField){.type = target});
+        cf_die(tok.line, "V: dereferencing currently requires a string or option reference");
     }
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
@@ -4136,13 +4138,13 @@ static VValue expression(VParser *p, int min_prec) {
     return lhs;
 }
 
-static bool skip_bracket_group(VLexer *lex) {
+static bool skip_group(VLexer *lex, int open, int close) {
     unsigned depth = 1;
     v_advance(lex);
     while (depth) {
         if (!lex->token.kind) return false;
-        if (lex->token.kind == '[') depth++;
-        if (lex->token.kind == ']') depth--;
+        if (lex->token.kind == open) depth++;
+        if (lex->token.kind == close) depth--;
         v_advance(lex);
     }
     return true;
@@ -4154,15 +4156,25 @@ static bool assignment_path(VLexer *lex) {
             v_advance(lex);
             if (lex->token.kind != V_NAME) return false;
             v_advance(lex);
-        } else if (!skip_bracket_group(lex)) return false;
+        } else if (!skip_group(lex, '[', ']')) return false;
     }
     return true;
 }
 
 static bool assignment_start(const VParser *p) {
     if (kind(p) == V_MUT) return true;
-    if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
+    if (kind(p) == '*') {
+        v_advance(&after);
+        if (after.token.kind == V_NAME) v_advance(&after);
+        else if (after.token.kind != '(') return false;
+        while (assignment_path(&after)) {
+            if (after.token.kind != '(') return after.token.kind == '=';
+            if (!skip_group(&after, '(', ')')) break;
+        }
+        return false;
+    }
+    if (kind(p) != V_NAME) return false;
     v_advance(&after);
     if (!assignment_path(&after)) return false;
     int next = after.token.kind;
@@ -4170,7 +4182,27 @@ static bool assignment_start(const VParser *p) {
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
+static void assign_option_pointer(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: assignment through a pointer requires unsafe");
+    VValue address = prefix(p);
+    VType type = single_pointer_target(address.type);
+    if (!option_type(type)) cf_die(at, "V: assignment through a pointer currently requires an option reference");
+    expect(p, '=', "'=' after dereferenced option");
+    VValue value = typed_expression(p, 1, record_of(type)->fields[0].type);
+    if (value.type == VT_NONE) {
+        store_field(p, address, &sum_tag_field, constant(p, VT_INT, 0));
+    } else {
+        if (borrows_array(type)) cf_die(at, "V: cannot replace borrowed array storage");
+        copy_record(p, record_at(p, address, type, 0), coerce(p, type, value, at, false));
+    }
+}
+
 static void assignment(VParser *p, VAssignment context) {
+    int at = line(p);
+    if (take(p, '*')) {
+        assign_option_pointer(p, at);
+        return;
+    }
     VToken names[V_MAX_TUPLE_ITEMS];
     VLexer paths[V_MAX_TUPLE_ITEMS] = {0};
     bool mutable[V_MAX_TUPLE_ITEMS];
@@ -4478,6 +4510,7 @@ static bool takes_value(VParser *p) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
+    case '*': return !assignment_start(p);
     case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p);
     default: return true;
     }
@@ -5142,7 +5175,7 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interfa
 static VType parse_pointer_type(VParser *p) {
     unsigned depth = take(p, V_AND) ? 2 : 1;
     if (depth == 1) expect(p, '&', "'&' in pointer type");
-    if (kind(p) == '[') {
+    if (kind(p) == '[' || kind(p) == '?') {
         int at = line(p);
         return typed_pointer_tag(parse_type(p), depth, at);
     }
@@ -6898,7 +6931,7 @@ static void register_array_field_default(VParser *p, VField *field, int at) {
     bool dynamic_constructor = kind(p) == '[' && peek(p) == ']';
     if (kind(p) == '[' && !dynamic_constructor && !fixed_array_initializer(start)) {
         save_field_default(field, start);
-        if (!skip_bracket_group(&p->lex)) cf_die(at, "V: unterminated array default");
+        if (!skip_group(&p->lex, '[', ']')) cf_die(at, "V: unterminated array default");
         take(p, '!');
         return;
     }

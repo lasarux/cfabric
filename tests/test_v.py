@@ -138,7 +138,8 @@ fn main() {
         for fixture in ("channels_test.v", "constant_aliases_test.v", "constant_maps_test.v",
                         "enums_test.v", "generics_test.v", "if_guards_test.v", "interfaces_test.v",
                         "multiple_returns_test.v", "nested_records_test.v",
-                        "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
+                        "options_test.v", "option_pointers_test.v", "owned_arrays_test.v", "packed_records_test.v",
+                        "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
                         "static_methods_test.v", "string_escapes_test.v", "string_references_test.v",
                         "sum_types_test.v", "unions_test.v"):
@@ -997,6 +998,26 @@ def test_variadic_functions():
     for source, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+
+
+def test_option_pointers():
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "option-pointers"
+        run(CFABRIC, "-o", exe, EXAMPLES / "option_pointers_test.v")
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn reset(field &?rune) { *field = none }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "assignment through a pointer requires unsafe" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn reset(field &?rune) {}\nfn absent() ?&rune { return none }\nfn main() { reset(absent()) }",
+        check=False,
+    )
+    assert failed.returncode and "expected &?rune, got ?&rune" in failed.stderr, failed
 
 
 def test_wide_calls():
@@ -2227,6 +2248,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_option_pointers()
     test_wide_calls()
     test_generic_constraints()
     test_comparison_methods()

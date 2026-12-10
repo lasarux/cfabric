@@ -1,5 +1,40 @@
 # Reference V compatibility notes
 
+## Addressing an option field differs between named and reflected fields
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with
+`v -gc none run main.v`.
+
+```v
+struct Token {
+mut:
+	letter ?rune
+}
+
+fn set(field &?rune) {
+	unsafe { *field = `é` }
+}
+
+fn set_reflected[T](mut token T) {
+	$for field in T.fields {
+		$if field.typ is ?rune {
+			set(&token.$(field.name))
+		}
+	}
+}
+
+fn main() {
+	mut token := Token{}
+	set_reflected(mut token)
+	println(token.letter or { `X` })
+}
+```
+
+It prints `é`. Replacing the reflective call with
+`set(unsafe { &token.letter })` rejects the named field address and reports
+`?&rune` where `&?rune` is required. CFabric's unsafe field address points
+to the whole option.
+
 ## Comparison methods can return a value whose type differs from the expression
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with
