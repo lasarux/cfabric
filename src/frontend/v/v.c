@@ -3633,6 +3633,7 @@ static VType constant_cast_type(VToken token) {
 }
 
 static VStaticValue parse_static_value(VParser *p, CfStr name);
+static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
 static void resolve_constant(VParser *p, VConstant *value);
 
 static VStaticValue parse_static_condition(VParser *p, CfStr name) {
@@ -3656,6 +3657,22 @@ static VStaticValue parse_static_condition(VParser *p, CfStr name) {
     p->depth--;
     if (!chosen) cf_die(line(p), "V: no selected branch for constant '%.*s'", CF_STR_FMT(name));
     return value;
+}
+
+static VStaticValue coerce_static_element(VStaticValue value, VType type, int at) {
+    if (!type || !value.type || value.type == type) return value;
+    if (value.type == VT_INT) {
+        int64_t number = value.value.integer;
+        if (narrow_integer(type)) {
+            if (!fits_narrow_integer(type, number, false))
+                cf_die(at, "V: constant array element overflows %s", type_name(type));
+            return cast_static_value(value, type, at);
+        }
+        if (type == VT_I64 || ((type == VT_RUNE || type == VT_USIZE) && number >= 0) || floating(type))
+            return cast_static_value(value, type, at);
+    }
+    if (type == VT_F32 && value.type == VT_F64) return cast_static_value(value, type, at);
+    cf_die(at, "V: constant array elements must have one type");
 }
 
 static VStaticValue parse_static_array(VParser *p, CfStr name) {
@@ -3683,10 +3700,11 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     uint32_t i = 0;
     bool pending = false;
     do {
+        int element_line = line(p);
         VStaticValue value = parse_static_value(p, name);
-        if (!element) element = value.type;
-        if (i >= count || (value.type && value.type != element))
-            cf_die(at, "V: constant array elements must have one type");
+        if (!i) element = value.type;
+        if (i >= count) cf_die(at, "V: invalid constant array literal");
+        value = coerce_static_element(value, element, element_line);
         if (save) array_constants.data[first + i] = value;
         pending |= !value.type;
         i++;

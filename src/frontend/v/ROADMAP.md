@@ -132,6 +132,8 @@ Struct declarations also accept `@[markused]` and participate in layout
 alongside the other declared types.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
+A constant array can use an explicit type on its first element and infer
+that type for the remaining numeric literals.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
 They can refer to other compile-time constants, including forward references
 and constants imported from another module.
@@ -251,8 +253,9 @@ in `vlib/time/time.v`, and accepts `@[markused]` on the `Time` struct.
 It evaluates `sizeof(int)` in the `int_size` initializer in
 `vlib/strconv/atoi.v` and accepts the sum-type declarations in
 `vlib/strconv/format_thousands.v`. It also accepts floating-point literal
-casts to `u64` in `vlib/strconv/tables.v`. The next diagnostic is a constant
-array element type mismatch in `vlib/math/bits/bits.v`.
+casts to `u64` in `vlib/strconv/tables.v` and infers `u8` for the elements
+of the constant tables in `vlib/math/bits/bits.v`. The next diagnostic is
+multiline string interpolation in `vlib/time/parse.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

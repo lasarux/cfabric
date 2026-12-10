@@ -715,6 +715,10 @@ def test_array_fields():
         check=False,
     )
     assert failed.returncode and "expected [2]int, got [3]int" in failed.stderr, failed
+    for outside in ("256", "-1"):
+        failed = run(CFABRIC, "--lang=v", "-e",
+                     f"const table = [u8(0), {outside}]!\nfn main() {{}}", check=False)
+        assert failed.returncode and "constant array element overflows u8" in failed.stderr, failed
     for bounds in ("-1..1", "2..1", "1..4"):
         failed = run(
             CFABRIC, "--lang=v", "-e", f"fn main() {{ println([1, 2, 3][{bounds}].len) }}", check=False

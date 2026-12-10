@@ -1,6 +1,7 @@
 const long_days = ['Monday', 'Tuesday', 'Wednesday']!
 const month_days = [31, 28, 31]!
 const grid_bytes = sizeof([3][2]i16)
+const nibble_widths = [u8(0), 1, 2, 2, 3, 3, 3, 3]!
 
 @[markused]
 struct Week {
@@ -21,6 +22,7 @@ fn test_fixed_array_literals() {
 	assert total(month_days) == 90
 	assert total([1, 2, 3]!) == 6
 	assert grid_bytes == 12 && grid_bytes == sizeof([6]i16)
+	assert nibble_widths[7] == u8(3)
 }
 
 fn test_fixed_array_fields() {
