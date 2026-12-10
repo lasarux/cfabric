@@ -117,7 +117,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file;
     uint8_t field_count;
-    bool public, has_array;
+    bool public, has_array, params;
 } VRecord;
 
 typedef struct {
@@ -832,12 +832,12 @@ static VValue field_default(VParser *p, const VField *field) {
     return constant(p, type, field->initial.integer);
 }
 
-static VValue record_literal(VParser *p, const VRecord *record) {
+static VValue record_init(VParser *p, const VRecord *record, int end) {
     VValue value = new_record(p, record_tag(record));
-    bool named = kind(p) == V_NAME && peek(p) == ':';
+    bool named = end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
     bool initialized[V_MAX_FIELDS] = {0};
-    while (kind(p) != '}') {
+    while (kind(p) != end) {
         int at = line(p), index;
         if (named) {
             VToken name = expect(p, V_NAME, "a field name");
@@ -853,10 +853,10 @@ static VValue record_literal(VParser *p, const VRecord *record) {
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, at);
         store_field(p, value, field, coerce(p, field->type, expression(p, 1), at, false));
-        if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == at))
-            cf_die(line(p), "V: expected ',' or '}' after field value");
+        if (!take(p, ',') && kind(p) != end && (end == ')' || !named || line(p) == at))
+            cf_die(line(p), "V: expected ',' or '%c' after field value", end);
     }
-    expect(p, '}', "'}' after struct fields");
+    if (end == '}') expect(p, '}', "'}' after struct fields");
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
     for (uint8_t i = 0; i < record->field_count; i++) {
@@ -993,9 +993,16 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     uint8_t first = receiver ? 1 : 0;
     if (receiver) args[0] = *receiver;
     for (uint8_t i = first; i < function->param_count; i++) {
-        if (i > first) expect(p, ',', "',' between arguments");
+        VType type = function->params[i];
+        const VRecord *options = i + 1 == function->param_count && record_type(type) &&
+            record_of(type)->params ? record_of(type) : NULL;
+        if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
-        args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
+        if (options && (kind(p) == ')' || (kind(p) == V_NAME && peek(p) == ':'))) {
+            args[i] = record_init(p, options, ')');
+            break;
+        }
+        args[i] = coerce(p, type, expression(p, 1), at, false);
     }
     expect(p, ')', "')' after function arguments");
     return invoke_function(p, id, args, at);
@@ -1141,7 +1148,7 @@ static VValue operand(VParser *p) {
             VRecord *record = unqualified_record(p, tok);
             if (record) {
                 v_advance(&p->lex);
-                return record_literal(p, record);
+                return record_init(p, record, '}');
             }
         }
         if (index < 0 && kind(p) == '.') {
@@ -1152,7 +1159,7 @@ static VValue operand(VParser *p) {
                 if (take(p, '{')) {
                     VRecord *record = accessible_record(p, (uint16_t)module, member);
                     if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
-                    return record_literal(p, record);
+                    return record_init(p, record, '}');
                 }
                 expect(p, '(', "'(' after module function");
                 return parse_call(p, member, (uint16_t)module);
@@ -2124,7 +2131,7 @@ static void resolve_alias_type(VParser *p, VType type) {
     p->depth--;
 }
 
-static void register_record(VParser *p, bool public) {
+static void register_record(VParser *p, bool public, bool params) {
     expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, "a struct name");
     if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
@@ -2133,7 +2140,8 @@ static void register_record(VParser *p, bool public) {
     if (find_record(module, name.text) || find_alias(module, name.text))
         cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
     VRecord *record = &records[record_count++];
-    *record = (VRecord){.module = module, .file = p->file, .public = public, .alignment = 1, .body = p->lex};
+    *record = (VRecord){.module = module, .file = p->file, .public = public, .params = params,
+                        .alignment = 1, .body = p->lex};
     cf_str_terminate(record->name, name.text);
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
     skip_block(&p->lex);
@@ -2181,7 +2189,7 @@ static void layout_record(VParser *p, VRecord *record) {
 
 typedef struct {
     CfStr export_name;
-    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree;
+    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params;
 } VAttributes;
 
 static VAttributes declaration_attributes(VParser *p) {
@@ -2203,6 +2211,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.direct_array_access = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("manualfree"))) {
                 attrs.manualfree = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
+                attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("export"))) {
                 if (attrs.export_name.len) cf_die(attribute.line, "V: duplicate export attribute");
                 expect(p, ':', "':' in export attribute");
@@ -2317,13 +2327,15 @@ static void register_declarations(VParser *p) {
         VAttributes attrs = declaration_attributes(p);
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
+        if (attrs.params && kind(p) != V_STRUCT)
+            cf_die(line(p), "V: params attribute requires a struct");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
-        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
+        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);

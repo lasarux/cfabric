@@ -334,11 +334,16 @@ struct Point {
     y f32
 }
 
+@[params]
 struct Settings {
     count int = 8
     ratio f32 = -0.5
     enabled bool = true
     label string = 'default'
+}
+
+fn configured(base int, settings Settings) int {
+    return base + settings.count
 }
 
 fn (a Point) + (b Point) Point {
@@ -356,6 +361,9 @@ fn moved(a Point, dx f32) Point {
 }
 
 fn main() {
+    assert configured(3) == 11
+    assert configured(3, count: 4, enabled: false) == 7
+    assert configured(3, Settings{count: 9}) == 12
     defaults := Settings{}
     override := Settings{ count: 2, label: 'custom' }
     assert defaults.count == 8 && defaults.ratio == -0.5
