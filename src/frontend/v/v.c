@@ -3997,6 +3997,28 @@ static VValue copy_string_part(VParser *p, VValue target, VValue text, VValue si
     return (VValue){.type = VT_STRING, .wire = op(p, OP_ADD, target.wire, size.wire)};
 }
 
+static VValue copy_string(VParser *p, VValue text, VValue length, int at) {
+    length.type = VT_USIZE;
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, length, constant(p, VT_USIZE, 1)), at);
+    VValue terminator = copy_string_part(p, buffer, text, length);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
+    return buffer;
+}
+
+static VValue clone_string(VParser *p, VValue text, int at) {
+    expect(p, ')', "')' after clone");
+    VValue length = collection_length(p, text, at);
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    branch(p, OP_BRZ, length.wire, done);
+    write_slot(p, result, copy_string(p, text, length, at));
+    mark(p, done);
+    VValue value = read_slot(p, VT_STRING, result);
+    if (text.string_size) value.string_size = length.wire + 1;
+    return value;
+}
+
 static bool take_string_clone(VParser *p) {
     VLexer after = p->lex;
     if (after.token.kind != '.') return false;
@@ -4050,12 +4072,11 @@ static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
     }
     mark(p, copy);
     branch(p, OP_BRZ, nonempty.wire, done);
-    VValue buffer = allocate_string(p, int_op(p, OP_ADD, length, constant(p, VT_USIZE, 1)), at);
-    VValue terminator = copy_string_part(p, buffer, pointer, length);
-    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, zero.wire, 0);
-    write_slot(p, result, buffer);
+    write_slot(p, result, copy_string(p, pointer, length, at));
     mark(p, done);
-    return read_slot(p, VT_STRING, result);
+    VValue value = read_slot(p, VT_STRING, result);
+    value.string_size = length.wire + 1;
+    return value;
 }
 
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
@@ -4068,11 +4089,7 @@ static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VV
     branch(p, OP_BRNZ, compare(p, CC_EQ, start, end).wire, done);
     branch(p, OP_BRNZ, compare(p, CC_EQ, end, length).wire, tail);
     VValue size = int_op(p, OP_SUB, end, start);
-    size.type = VT_USIZE;
-    VValue buffer = allocate_string(p, int_op(p, OP_ADD, size, constant(p, VT_USIZE, 1)), at);
-    VValue terminator = copy_string_part(p, buffer, suffix, size);
-    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
-    write_slot(p, result, buffer);
+    write_slot(p, result, copy_string(p, suffix, size, at));
     jump(p, done);
     mark(p, tail);
     write_slot(p, result, suffix);
@@ -4963,6 +4980,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 continue;
             }
             if (method < 0 && underlying(value.type) == VT_STRING) {
+                if (cf_str_eq(member.text, CF_STR_LIT("clone"))) {
+                    method = find_method(p, value, member, false);
+                    if (method < 0) {
+                        value = clone_string(p, value, member.line);
+                        continue;
+                    }
+                }
                 VStringSearch search = string_search_method(member.text);
                 if (search != V_STRING_NO_SEARCH) {
                     value = search_string(p, value, search, member.line);

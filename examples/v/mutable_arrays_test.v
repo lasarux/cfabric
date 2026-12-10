@@ -285,6 +285,24 @@ fn append_encoded_rune(mut bytes []u8, code u32) {
 	unsafe { bytes.push_many(encoded.str, encoded.len) }
 }
 
+fn clone_stack_string() string {
+	mut bytes := [5]u8{}
+	borrowed := unsafe { utf32_to_str_no_malloc(u32(`é`), mut &bytes[0]) }
+	return borrowed.clone()
+}
+
+fn test_string_clone() {
+	assert clone_stack_string() == 'é'
+	assert ''.clone().len == 0
+
+	mut bytes := [5]u8{}
+	borrowed := unsafe { utf32_to_str_no_malloc(0, mut &bytes[0]) }
+	saved := borrowed.clone()
+	bytes[0] = u8(65)
+	assert borrowed[0] == 65 && saved[0] == 0 && saved.len == 1
+	assert unsafe { saved.str[1] } == 0
+}
+
 fn test_utf32_buffer() {
 	mut bytes := []u8{}
 	append_encoded_rune(mut bytes, 0)
