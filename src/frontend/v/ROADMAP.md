@@ -71,6 +71,8 @@ structs. Array slices borrow the original elements. The current
 representation borrows elements from the creating
 frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
+Mutable parameters and receivers borrow scalar-only structs from callers.
+Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Options structs use `@[params]` and can receive named fields or defaults.
 Function values can reference named functions or noncapturing function
@@ -146,8 +148,8 @@ From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
 `#flag` for the process-capture C helper in
-`vlib/os/execute_capture_nix_flag_notd_freestanding.c.v`. The app entry
-point also needs mutable calls.
+`vlib/os/execute_capture_nix_flag_notd_freestanding.c.v`. The app needs
+mutable structs with owned array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

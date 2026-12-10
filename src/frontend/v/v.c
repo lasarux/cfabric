@@ -37,6 +37,7 @@ typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 typedef struct {
     VType type;
     uint16_t wire;
+    bool writable;
 } VValue;
 
 typedef struct {
@@ -103,7 +104,7 @@ typedef struct {
     VLexer body;
     uint16_t file;
     VType result, receiver, params[V_MAX_PARAMS];
-    uint8_t param_count;
+    uint8_t param_count, mutable_params;
     bool public, direct_array_access, unsafe_call;
     VDeprecation deprecated;
 } VFunction;
@@ -134,7 +135,7 @@ typedef struct {
     CfStr name;
     uint32_t offset;
     VType type;
-    bool public;
+    bool public, mutable;
     bool has_default;
     VScalar initial;
 } VField;
@@ -587,7 +588,9 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
 }
 
 static VValue local_value(VParser *p, int index) {
-    return read_slot(p, p->locals[index].type, index);
+    VValue value = read_slot(p, p->locals[index].type, index);
+    value.writable = p->locals[index].mutable;
+    return value;
 }
 
 static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
@@ -1245,10 +1248,12 @@ static int find_method(VParser *p, VValue receiver, VToken name) {
     return id;
 }
 
-static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VValue args[V_MAX_PARAMS]) {
+static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, uint8_t mutable_params,
+                       VValue args[V_MAX_PARAMS]) {
     for (uint8_t i = first; i < count; i++) {
         VType type = params[i];
-        const VRecord *options = i + 1 == count && record_type(type) &&
+        bool mutable = (mutable_params & (1u << i)) != 0;
+        const VRecord *options = !mutable && i + 1 == count && record_type(type) &&
             record_of(type)->params ? record_of(type) : NULL;
         if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
@@ -1256,7 +1261,12 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
             args[i] = record_init(p, options, ')');
             break;
         }
+        bool marked_mutable = take(p, V_MUT);
+        if (marked_mutable != mutable)
+            cf_die(at, mutable ? "V: mutable parameter requires a mut argument" :
+                                 "V: mut argument requires a mutable parameter");
         args[i] = coerce(p, type, typed_expression(p, 1, type), at, false);
+        if (mutable && !args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
     }
     expect(p, ')', "')' after function arguments");
 }
@@ -1265,8 +1275,12 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     const VFunction *function = &functions[id];
     int at = line(p);
     VValue args[V_MAX_PARAMS];
-    if (receiver) args[0] = *receiver;
-    parse_args(p, function->params, receiver ? 1 : 0, function->param_count, args);
+    if (receiver) {
+        if ((function->mutable_params & 1u) && !receiver->writable)
+            cf_die(at, "V: method requires a mutable receiver");
+        args[0] = *receiver;
+    }
+    parse_args(p, function->params, receiver ? 1 : 0, function->param_count, function->mutable_params, args);
     return invoke_function(p, id, args, at);
 }
 
@@ -1275,7 +1289,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     /* Parsing a nested function literal in an argument may grow the type table. */
     VCallback signature = *callback_of(callable.type);
     VValue args[V_MAX_PARAMS];
-    parse_args(p, signature.params, 0, signature.count, args);
+    parse_args(p, signature.params, 0, signature.count, 0, args);
     uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
     guard_or_panic(p, valid, "cannot call a nil function");
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
@@ -1283,7 +1297,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
 
 static VValue function_reference(VParser *p, int id, VToken name) {
     const VFunction *function = &functions[id];
-    if (id == g_cf.main_core_id || function->unsafe_call)
+    if (id == g_cf.main_core_id || function->unsafe_call || function->mutable_params)
         cf_die(name.line, "V: cannot take this function as a callback");
     if (p->program->files[function->file].module != current_module(p) && !function->public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
@@ -1660,19 +1674,29 @@ static VValue expression(VParser *p, int min_prec) {
 static bool assignment_start(const VParser *p) {
     if (kind(p) == V_MUT) return true;
     if (kind(p) != V_NAME) return false;
-    int next = peek(p);
+    VLexer after = p->lex;
+    v_advance(&after);
+    if (after.token.kind == '.') {
+        v_advance(&after);
+        if (after.token.kind != V_NAME) return false;
+        v_advance(&after);
+    }
+    int next = after.token.kind;
     return next == ',' || next == V_DECLARE || next == '=' || next == V_INC || next == V_DEC ||
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
 static void assignment(VParser *p, VAssignment context) {
     VToken names[V_MAX_PARAMS];
+    VToken fields[V_MAX_PARAMS] = {0};
     bool mutable[V_MAX_PARAMS];
     unsigned count = 0;
     do {
         if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many assignment targets");
         mutable[count] = take(p, V_MUT);
-        names[count++] = expect(p, V_NAME, "a variable name");
+        names[count] = expect(p, V_NAME, "a variable name");
+        if (take(p, '.')) fields[count] = expect(p, V_NAME, "an assigned field name");
+        count++;
     } while (take(p, ','));
     VToken oper = token(p);
     if (oper.kind == V_DECLARE && context == V_FOR_POST)
@@ -1693,21 +1717,37 @@ static void assignment(VParser *p, VAssignment context) {
         VToken name = names[i];
         VValue value = values[i];
         if (oper.kind == V_DECLARE) {
+            if (fields[i].kind) cf_die(name.line, "V: a declaration cannot target a field");
             store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
-        if (oper.kind == '=' && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
+        if (oper.kind == '=' && !fields[i].kind && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
         int index = find_local(p, name.text);
         if (index < 0) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
         const VLocal *local = &p->locals[index];
         if (!local->mutable) cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
-        value = coerce(p, local->type, value, oper.line, false);
+        const VField *field = NULL;
+        VValue base = {0};
+        if (fields[i].kind) {
+            VToken member = fields[i];
+            if (!record_type(local->type)) cf_die(member.line, "V: field assignment requires a struct");
+            const VRecord *record = record_of(local->type);
+            int field_id = field_index(record, member.text);
+            if (field_id < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+            field = &record->fields[field_id];
+            check_field_access(p, record, field, member.line);
+            if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+            base = local_value(p, index);
+        }
+        value = coerce(p, field ? field->type : local->type, value, oper.line, false);
         if (arithmetic) {
             if (!floating(value.type) && value.type != VT_BYTE) require_type(oper.line, VT_INT, value);
-            value = numeric_op(p, arithmetic, local_value(p, index), value, oper.line);
+            VValue before = field ? load_field(p, base, field) : local_value(p, index);
+            value = numeric_op(p, arithmetic, before, value, oper.line);
         }
-        if (record_type(value.type)) copy_record(p, local_value(p, index), value);
+        if (field) store_field(p, base, field, value);
+        else if (record_type(value.type)) copy_record(p, local_value(p, index), value);
         else write_slot(p, index, value);
     }
 }
@@ -2882,10 +2922,11 @@ static void layout_record(VParser *p, VRecord *record) {
     g_cf.diagnostic_file = p->program->files[p->file].path;
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
+    bool mutable_fields = false;
     while (!take(p, '}')) {
         if (kind(p) == V_PUB || kind(p) == V_MUT) {
             public_fields = take(p, V_PUB);
-            take(p, V_MUT);
+            mutable_fields = take(p, V_MUT);
             expect(p, ':', "':' after field visibility");
             continue;
         }
@@ -2900,7 +2941,8 @@ static void layout_record(VParser *p, VRecord *record) {
         uint32_t alignment = cf_type_align(abi);
         uint32_t offset = (record->size + alignment - 1) & ~(alignment - 1);
         VField *member = &record->fields[record->field_count++];
-        *member = (VField){.name = field.text, .offset = offset, .type = type, .public = public_fields};
+        *member = (VField){.name = field.text, .offset = offset, .type = type, .public = public_fields,
+                           .mutable = mutable_fields};
         if (take(p, '=')) {
             if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
@@ -2997,6 +3039,11 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
             cf_die(function.line, "V: unsupported C export parameter type '%s'", type_name(signature->params[i]));
 }
 
+static void check_mutable_parameter(VType type, int at) {
+    if (!record_type(type) || borrows_array(type))
+        cf_die(at, "V: mutable parameters require a struct with scalar fields");
+}
+
 static void register_function(VParser *p, bool public, VAttributes attrs) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
@@ -3006,6 +3053,7 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     uint8_t count = 0;
     uint16_t module = current_module(p);
     if (take(p, '(')) {
+        bool mutable = take(p, V_MUT);
         names[1] = expect(p, V_NAME, "a method receiver name").text;
         function.receiver = parse_type(p);
         if (record_type(function.receiver)) {
@@ -3013,6 +3061,10 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
                 cf_die(line(p), "V: method receiver must be a local type");
         } else if (!alias_type(function.receiver) || alias_of(function.receiver)->module != module) {
             cf_die(line(p), "V: method receiver must be a local type");
+        }
+        if (mutable) {
+            check_mutable_parameter(function.receiver, line(p));
+            function.mutable_params |= 1u;
         }
         function.params[count++] = function.receiver;
         expect(p, ')', "')' after method receiver");
@@ -3028,12 +3080,17 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     if (kind(p) != ')') {
         do {
             uint8_t first = count;
+            bool mutable = take(p, V_MUT);
             do {
                 if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many parameters");
                 names[++count] = expect(p, V_NAME, "a parameter name").text;
             } while (take(p, ','));
             VType type = parse_type(p);
-            for (uint8_t i = first; i < count; i++) function.params[i] = type;
+            if (mutable) check_mutable_parameter(type, line(p));
+            for (uint8_t i = first; i < count; i++) {
+                function.params[i] = type;
+                if (mutable) function.mutable_params |= 1u << i;
+            }
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' in function signature");
@@ -3360,11 +3417,12 @@ static void lower_function(VParser *p, uint32_t id) {
         uint16_t index = i + hidden;
         CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
         VType type = function.params[i];
-        add_local(p, (VToken){name, V_NAME, line(p)}, type, false);
+        bool mutable = (function.mutable_params & (1u << i)) != 0;
+        add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
         VType base = underlying(type);
         if (base == VT_INT || base == VT_BOOL || base == VT_BYTE || base == VT_RUNE) {
             write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
-        } else if (record_type(type)) {
+        } else if (record_type(type) && !mutable) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }

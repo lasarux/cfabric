@@ -365,6 +365,19 @@ struct Letter {
     mark rune = `★`
 }
 
+struct Counter {
+mut:
+    value int
+}
+
+fn (mut c Counter) increment() {
+    c.value++
+}
+
+fn set_counter(mut c Counter, value int) {
+    c.value = value
+}
+
 fn configured(base int, settings Settings) int {
     return base + settings.count
 }
@@ -384,6 +397,12 @@ fn moved(a Point, dx f32) Point {
 }
 
 fn main() {
+    mut counter := Counter{}
+    counter.increment()
+    assert counter.value == 1
+    before := counter
+    set_counter(mut counter, 42)
+    assert counter.value == 42 && before.value == 1
     assert int(Letter{}.mark) == 9733
     assert configured(3) == 11
     assert configured(3, count: 4, enabled: false) == 7
