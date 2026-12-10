@@ -58,6 +58,8 @@ CFabric searches the installed V standard library after project modules.
 It uses `VLIBROOT` if set, then `VROOT/vlib` if `VROOT` is set. By default
 it locates the checkout with `v env VROOT` when an import needs it.
 Run `cfabric --help-v` for V frontend options.
+Hosted module loading accepts `.c.v` sources and selects platform-specific
+files before falling back to the corresponding `_default` sources.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs with scalar fields support literals, field reads, value parameters

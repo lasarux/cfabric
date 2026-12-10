@@ -60,22 +60,38 @@ const char *v_target_platform(void) {
 #endif
 }
 
-static bool module_file(const char *name) {
-    if (*name == '.' || !suffix(name, ".v") || suffix(name, "_test.v") ||
-        suffix(name, ".c.v") || suffix(name, ".js.v") || strstr(name, "_d_") ||
-        !strcmp(name, "alias.v")) return false;
+static CfStr source_stem(const char *name) {
+    return cf_str(name, strlen(name) - (suffix(name, ".c.v") ? 4 : 2));
+}
+
+static const char *platform_suffix(CfStr stem) {
     static const char *const platforms[] = {
-        "linux", "macos", "darwin", "windows", "android", "ios", "freebsd", "openbsd", "netbsd",
+        "android_outside_termux", "linux", "macos", "darwin", "windows", "android", "termux",
+        "ios", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "qnx", "haiku",
+        "serenity", "vinix", "wasm32_emscripten", "nix", "bsd",
     };
     for (size_t i = 0; i < sizeof(platforms) / sizeof(*platforms); i++) {
-        char end[32];
-        snprintf(end, sizeof(end), "_%s.v", platforms[i]);
-        if (suffix(name, end)) {
-            const char *required = !strcmp(platforms[i], "darwin") ? "macos" : platforms[i];
-            return !strcmp(required, v_target_platform());
-        }
+        size_t length = strlen(platforms[i]);
+        if (stem.len > length && stem.ptr[stem.len - length - 1] == '_' &&
+            !memcmp(stem.ptr + stem.len - length, platforms[i], length)) return platforms[i];
     }
-    return true;
+    return NULL;
+}
+
+static bool module_file(const char *name) {
+    if (*name == '.' || !suffix(name, ".v") || strstr(name, "_test.") || strstr(name, "_d_") ||
+        suffix(name, ".js.v") || suffix(name, ".wasm.v") || suffix(name, ".native.v") ||
+        !strcmp(name, "alias.v")) return false;
+    const char *required = platform_suffix(source_stem(name));
+    if (!required || strstr(name, "_notd_")) return true;
+    const char *target = v_target_platform();
+    if (!strcmp(required, "nix")) return strcmp(target, "windows") != 0;
+    if (!strcmp(required, "bsd"))
+        return !strcmp(target, "macos") || !strcmp(target, "freebsd") || !strcmp(target, "openbsd") ||
+            !strcmp(target, "netbsd");
+    if (!strcmp(required, "darwin")) required = "macos";
+    if (!strcmp(required, "android_outside_termux")) required = "android";
+    return !strcmp(required, target);
 }
 
 static char *duplicate(const char *s) {
@@ -370,6 +386,15 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     g_cf.diagnostic_file = file->path;
     VLexer lex = {.next = file->source, .token.line = 1};
     v_advance(&lex);
+    if (lex.token.kind == '@') {
+        VLexer header = lex;
+        if (take(&header, '@') && take(&header, '[') && header.token.kind == V_NAME &&
+            cf_str_eq(header.token.text, CF_STR_LIT("has_globals"))) {
+            v_advance(&header);
+            expect(&header, ']', "']' after has_globals");
+            if (header.token.kind == V_MODULE) lex = header;
+        }
+    }
     CfStr name = CF_STR_LIT("main");
     if (take(&lex, V_MODULE)) name = expect(&lex, V_NAME, "a module name").text;
     VModule *module = &program->modules[module_id];
@@ -381,7 +406,27 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
 }
 
 static int compare_paths(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
+    const char *left = *(char *const *)a, *right = *(char *const *)b;
+    int backend_order = (int)suffix(left, ".c.v") - (int)suffix(right, ".c.v");
+    return backend_order ? backend_order : strcmp(left, right);
+}
+
+static bool overridden_default(const char *path, char **paths, size_t count) {
+    if (strstr(strrchr(path, '/') + 1, "_notd_")) return false;
+    CfStr stem = source_stem(path);
+    static const char marker[] = "_default";
+    if (stem.len < sizeof(marker) || memcmp(stem.ptr + stem.len - (sizeof(marker) - 1),
+                                          marker, sizeof(marker) - 1)) return false;
+    CfStr base = cf_str(stem.ptr, stem.len - (sizeof(marker) - 1));
+    for (size_t i = 0; i < count; i++) {
+        if (strstr(strrchr(paths[i], '/') + 1, "_notd_")) continue;
+        CfStr other = source_stem(paths[i]);
+        if (other.len <= base.len + 1 || other.ptr[base.len] != '_' ||
+            memcmp(other.ptr, base.ptr, base.len)) continue;
+        const char *platform = platform_suffix(other);
+        if (platform && other.len == base.len + 1 + strlen(platform)) return true;
+    }
+    return false;
 }
 
 static void load_directory(VProgram *program, uint16_t id) {
@@ -404,9 +449,10 @@ static void load_directory(VProgram *program, uint16_t id) {
     if (!files.count) cf_die(0, "V: no source files in module directory '%s'", path);
     qsort(files.data, files.count, sizeof(*files.data), compare_paths);
     for (size_t i = 0; i < files.count; i++) {
-        load_file(program, id, files.data[i], NULL);
-        free(files.data[i]);
+        if (!overridden_default(files.data[i], files.data, files.count))
+            load_file(program, id, files.data[i], NULL);
     }
+    for (size_t i = 0; i < files.count; i++) free(files.data[i]);
     free(files.data);
 }
 

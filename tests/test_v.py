@@ -171,7 +171,13 @@ def test_vroot():
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
             ),
-            "vcheckout/vlib/strings/parts/parts.v": "module parts\npub fn number() int { return 42 }\n",
+            "vcheckout/vlib/strings/parts/platform_nix.c.v": (
+                "@[has_globals]\nmodule parts\nfn C.abs(x int) int\n"
+                "pub fn number() int { return C.abs(-42) }\n"
+            ),
+            "vcheckout/vlib/strings/parts/platform_default.v": "module parts\npub fn number() int { return 41 }\n",
+            "vcheckout/vlib/strings/parts/skip_windows.c.v": "module parts\nfn broken() { missing() }\n",
+            "vcheckout/vlib/strings/parts/skip_test.c.v": "module parts\nfn broken() { missing() }\n",
             "vcheckout/vlib/math/math.v": "module math\nthis is outside the native math subset\n",
         }
         for name, source in files.items():
