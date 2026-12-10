@@ -650,14 +650,67 @@ static void emit_core_code(IPCore *core) {
             break;
         }
         case OP_CLZ: {
+            /* bsr gives the index of the highest set bit; the IR contract is
+             * the 64-bit leading-zero count (64 if 0), so on a 32-bit word
+             * the answer is 63 - bsr, or 64 when the value is zero. */
             uint32_t rd = dst_int_reg(n, X_EAX);
             uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
             uint32_t t = pick_scratch(rd, rs, 8);
             eb(0x0F); eb(0xBD); modrm_rr((uint8_t)t, (uint8_t)rs); /* bsr t, rs */
-            uint32_t at = short_jcc(0x5);                          /* jnz done */
-            mov_ri((uint8_t)t, 32);
+            uint32_t at = short_jcc(0x5);                          /* jnz found */
+            mov_ri((uint8_t)t, 0xFFFFFFFFu);                       /* 63 - (-1) = 64 */
+            patch_short(at);
+            mov_ri((uint8_t)rd, 63);
+            alu_rr(5, (uint8_t)rd, (uint8_t)t);                    /* sub rd, t */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_CTZ: {
+            /* bsf gives the index of the lowest set bit; the IR contract is
+             * the 64-bit trailing-zero count (64 if 0). */
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            uint32_t rs = load_int_op(n->in0, pick_scratch(rd, 8, 8));
+            uint32_t t = pick_scratch(rd, rs, 8);
+            eb(0x0F); eb(0xBC); modrm_rr((uint8_t)t, (uint8_t)rs); /* bsf t, rs */
+            uint32_t at = short_jcc(0x5);                          /* jnz found */
+            mov_ri((uint8_t)t, 64);
             patch_short(at);
             if (rd != t) mov_rr((uint8_t)rd, (uint8_t)t);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_POPCNT: {
+            /* Baseline IA-32 has no popcnt instruction: SWAR, needing only
+             * the destination register plus one emitter scratch. */
+            uint32_t rd = dst_int_reg(n, X_EAX);
+            uint32_t x = load_int_op(n->in0, pick_scratch(rd, 8, 8));
+            if (rd != x) mov_rr((uint8_t)rd, (uint8_t)x);
+            uint32_t t = pick_scratch(rd, 8, 8);
+            /* x -= (x >> 1) & 0x55555555 */
+            mov_rr((uint8_t)t, (uint8_t)rd);
+            eb(0xC1); modrm_rr(5, (uint8_t)t); eb(1);          /* shr t, 1 */
+            alu_ri(4, (uint8_t)t, (int32_t)0x55555555u);       /* and t, 0x55555555 */
+            alu_rr(5, (uint8_t)rd, (uint8_t)t);                /* sub rd, t */
+            /* x = (x & 0x33333333) + ((x >> 2) & 0x33333333) */
+            mov_rr((uint8_t)t, (uint8_t)rd);
+            eb(0xC1); modrm_rr(5, (uint8_t)t); eb(2);          /* shr t, 2 */
+            alu_ri(4, (uint8_t)t, (int32_t)0x33333333u);
+            alu_ri(4, (uint8_t)rd, (int32_t)0x33333333u);
+            alu_rr(0, (uint8_t)rd, (uint8_t)t);                /* add rd, t */
+            /* x = (x + (x >> 4)) & 0x0F0F0F0F */
+            mov_rr((uint8_t)t, (uint8_t)rd);
+            eb(0xC1); modrm_rr(5, (uint8_t)t); eb(4);
+            alu_rr(0, (uint8_t)rd, (uint8_t)t);
+            alu_ri(4, (uint8_t)rd, (int32_t)0x0F0F0F0Fu);
+            /* x += x >> 8 */
+            mov_rr((uint8_t)t, (uint8_t)rd);
+            eb(0xC1); modrm_rr(5, (uint8_t)t); eb(8);
+            alu_rr(0, (uint8_t)rd, (uint8_t)t);
+            /* x += x >> 16 */
+            mov_rr((uint8_t)t, (uint8_t)rd);
+            eb(0xC1); modrm_rr(5, (uint8_t)t); eb(16);
+            alu_rr(0, (uint8_t)rd, (uint8_t)t);
+            alu_ri(4, (uint8_t)rd, 63);                        /* x &= 63 */
             store_int_dst(n, rd);
             break;
         }

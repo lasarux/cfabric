@@ -3395,26 +3395,66 @@ static CF_NOINLINE ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_
     }
     if (cf_str_eq(name, CF_STR_LIT("__builtin_popcount")) || cf_str_eq(name, CF_STR_LIT("__builtin_popcountl")) ||
         cf_str_eq(name, CF_STR_LIT("__builtin_popcountll"))) {
-        bool is32 = (name.len == sizeof("__builtin_popcount") - 1);
+        /* The parameter is unsigned int (suffix 0), unsigned long (1) or
+         * unsigned long long (2); `long` is 32-bit on ILP32 and LLP64. */
+        unsigned suffix = name.len - (sizeof("__builtin_popcount") - 1);
+        bool is32 = suffix == 0 || (suffix == 1 && cf_long_size() == 4);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
         if (is32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
-        ExprVal r = { emit_node(OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0),
-                      make_type(TY_I32) };
-        return r;
+        uint16_t count;
+        if (!is32 && ty_is_wide_int(make_type(TY_U64))) {
+            /* ILP32 IA-32: the 64-bit operand is a handle; the 64-bit count
+             * is the sum of the two machine-word counts. */
+            uint16_t plo = emit_node(OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0, wide_ld(w, 0), WIRE_NONE, WIRE_NONE, 0);
+            uint16_t phi = emit_node(OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0, wide_ld(w, 4), WIRE_NONE, WIRE_NONE, 0);
+            count = emit_node(OP_ADD, FLAG_PURE | FLAG_NONNEG, 0, plo, phi, WIRE_NONE, 0);
+        } else {
+            count = emit_node(OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        }
+        return (ExprVal){count, make_type(TY_I32)};
     }
     bool leading = cf_str_eq(name, CF_STR_LIT("__builtin_clz")) || cf_str_eq(name, CF_STR_LIT("__builtin_clzl")) ||
                    cf_str_eq(name, CF_STR_LIT("__builtin_clzll"));
     if (leading || cf_str_eq(name, CF_STR_LIT("__builtin_ctz")) || cf_str_eq(name, CF_STR_LIT("__builtin_ctzl")) ||
         cf_str_eq(name, CF_STR_LIT("__builtin_ctzll"))) {
-        bool is32 = (name.len == sizeof("__builtin_ctz") - 1);
+        /* The parameter is unsigned int (suffix 0), unsigned long (1) or
+         * unsigned long long (2); `long` is 32-bit on ILP32 and LLP64. */
+        unsigned suffix = name.len - (sizeof("__builtin_ctz") - 1);
+        bool is32 = suffix == 0 || (suffix == 1 && cf_long_size() == 4);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
         if (is32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
-        uint16_t count = emit_node(leading ? OP_CLZ : OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0,
-                                   w, WIRE_NONE, WIRE_NONE, 0);
+        uint16_t count;
+        if (!is32 && ty_is_wide_int(make_type(TY_U64))) {
+            /* ILP32 IA-32: the 64-bit operand is a handle; combine the
+             * machine-word counts of the two halves.  The op contract is a
+             * 64-bit count, so per half the backend yields clz32+32 (64 if
+             * 0) and ctz32 (64 if 0). */
+            uint16_t lo = wide_ld(w, 0), hi = wide_ld(w, 4);
+            if (leading) {
+                /* clz64 = hi ? clz32(hi) : 32 + clz32(lo) */
+                uint16_t chi = emit_node(OP_CLZ, FLAG_PURE | FLAG_NONNEG, 0, hi, WIRE_NONE, WIRE_NONE, 0);
+                chi = emit_node(OP_SUB_IMM, FLAG_PURE | FLAG_NONNEG, 0, chi, WIRE_NONE, WIRE_NONE, 32);
+                uint16_t clo = emit_node(OP_CLZ, FLAG_PURE | FLAG_NONNEG, 0, lo, WIRE_NONE, WIRE_NONE, 0);
+                uint16_t nz = emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE, hi, WIRE_NONE, WIRE_NONE, 0);
+                count = emit_node(OP_MUX, FLAG_PURE | FLAG_NONNEG, 0, chi, clo, nz, 0);
+            } else {
+                /* ctz64 = lo ? ctz32(lo) : 32 + ctz32(hi) */
+                uint16_t tlo = emit_node(OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0, lo, WIRE_NONE, WIRE_NONE, 0);
+                uint16_t thi = emit_node(OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0, hi, WIRE_NONE, WIRE_NONE, 0);
+                uint16_t ahi = emit_node(OP_ADD_IMM, FLAG_PURE | FLAG_NONNEG, 0, thi, WIRE_NONE, WIRE_NONE, 32);
+                uint16_t nzhi = emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE, hi, WIRE_NONE, WIRE_NONE, 0);
+                uint16_t alt = emit_node(OP_MUX, FLAG_PURE | FLAG_NONNEG, 0, ahi, emit_const_int(64), nzhi, 0);
+                uint16_t nzlo = emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE, lo, WIRE_NONE, WIRE_NONE, 0);
+                count = emit_node(OP_MUX, FLAG_PURE | FLAG_NONNEG, 0, tlo, alt, nzlo, 0);
+            }
+        } else {
+            count = emit_node(leading ? OP_CLZ : OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0,
+                              w, WIRE_NONE, WIRE_NONE, 0);
+        }
         if (leading && is32)
             count = emit_node(OP_SUB_IMM, FLAG_PURE | FLAG_NONNEG, 0, count, WIRE_NONE, WIRE_NONE, 32);
         return (ExprVal){count, make_type(TY_I32)};
