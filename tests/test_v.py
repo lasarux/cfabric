@@ -803,6 +803,11 @@ const comma_free_units = [
 ]!
 const negative_hour = i64(-seconds_per_hour)
 const selected = $if native { seconds_per_hour } $else { 0 }
+const reciprocal_2_23rd = 1.0 / f64(u32(1) << 23)
+const reciprocal_2_52nd = 1.0 / f64(u64(1) << 52)
+const half = 1.0 / 2.0
+const rounded = f32(16777216) + half * 2.0
+const widened = f32(16777216) + f64(1.0)
 
 fn prepare() int {
     print('prepare ')
@@ -832,6 +837,10 @@ fn main() {
     ]!
     assert local_units[0][1] == 2 && local_units[1][0] == 3
     assert negative_hour == i64(-3600) && selected == 3600
+    assert reciprocal_2_23rd * f64(u32(1) << 23) == 1.0
+    assert reciprocal_2_52nd * f64(u64(1) << 52) == 1.0
+    assert f64(u64(1) << 63) == 9223372036854775808.0
+    assert rounded == f32(16777216) && widened == f64(16777217)
     println(saved)
 }
 """
@@ -856,6 +865,8 @@ fn main() {
         check=False,
     )
     assert failed.returncode == 1 and "circular reference in constant 'start'" in failed.stderr, failed
+    failed = run(CFABRIC, "--lang=v", "-e", "const invalid = 1.0 / 0.0\nfn main() {}", check=False)
+    assert failed.returncode == 1 and "division by zero in constant expression" in failed.stderr, failed
 
 
 def test_program_arguments():

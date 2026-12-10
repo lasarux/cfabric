@@ -215,6 +215,7 @@ typedef struct {
 
 typedef struct {
     VType type;
+    bool untyped_float;
     VScalar value;
     uint32_t first, count;
 } VStaticValue;
@@ -230,7 +231,7 @@ typedef struct {
     uint32_t value_offset, state_offset;
     uint32_t array_first, array_count;
     size_t aliased_constant;
-    bool public, process_arguments, resolving, markused;
+    bool public, process_arguments, resolving, markused, untyped_float;
 } VConstant;
 
 typedef struct {
@@ -720,8 +721,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
             return normalize_register(p, (VValue){.type = type, .wire = value.wire});
     }
     uint8_t code;
-    if ((type == VT_F32 || type == VT_F64) &&
-        (value.type == VT_INT || narrow_integer(value.type) || value.type == VT_I64)) code = OP_ITOF;
+    if ((type == VT_F32 || type == VT_F64) && integer_width(value.type))
+        code = unsigned_integer(value.type) ? OP_UTOF : OP_ITOF;
     else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
     else if (type == VT_F32 && value.type == VT_F64 &&
              (explicit || g_cf.nodes[value.wire].op == OP_CONST)) code = OP_F64_TO_F32;
@@ -4453,6 +4454,27 @@ static VStaticValue signed_static_value(VStaticValue value, VToken token, bool n
     return value;
 }
 
+static VStaticValue fold_float(VStaticValue left, VStaticValue right, VToken op) {
+    bool f32 = left.type == VT_F32 || right.type == VT_F32;
+    bool f64 = (left.type == VT_F64 && !left.untyped_float) || (right.type == VT_F64 && !right.untyped_float);
+    VType type = f32 && !f64 ? VT_F32 : VT_F64;
+    double a = cast_static_value(left, type, op.line).value.real;
+    double b = cast_static_value(right, type, op.line).value.real;
+    double result;
+    switch (op.kind) {
+    case '+': result = a + b; break;
+    case '-': result = a - b; break;
+    case '*': result = a * b; break;
+    case '/':
+        if (b == 0) cf_die(op.line, "V: division by zero in constant expression");
+        result = a / b;
+        break;
+    default: cf_die(op.line, "V: unsupported floating-point constant operator");
+    }
+    return (VStaticValue){.type = type, .untyped_float = !f32 && !f64,
+                          .value.real = type == VT_F32 ? (float)result : result};
+}
+
 static VStaticValue static_constant_reference(VParser *p, VToken name) {
     CfStr qualifier = {0};
     if (take(p, '.')) {
@@ -4465,7 +4487,7 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (!value->type || runtime_constant(value) || value->process_arguments)
         cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
-    return (VStaticValue){.type = value->type, .value = value->value,
+    return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float, .value = value->value,
                           .first = value->array_first, .count = value->array_count};
 }
 
@@ -4487,6 +4509,7 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
     } else if (take(p, V_FLOAT)) {
         entry.type = VT_F64;
+        entry.untyped_float = true;
         double value = float_literal(literal_token);
         entry.value.real = negative ? -value : value;
     } else if (!negative && !positive && take(p, V_STRING)) {
@@ -4568,6 +4591,7 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
         if (!value.type || !right.type) value = (VStaticValue){0};
         else if (op.kind == '+' && value.type == VT_STRING && right.type == VT_STRING)
             value = concat_static_strings(p, value, right);
+        else if (floating(value.type) || floating(right.type)) value = fold_float(value, right, op);
         else value = fold_integer(value, right, op);
     }
     return value;
@@ -4594,6 +4618,7 @@ static void skip_constant_fallback(VParser *p) {
 
 static void set_static_constant(VConstant *entry, VStaticValue value) {
     entry->type = value.type;
+    entry->untyped_float = value.untyped_float;
     entry->value = value.value;
     entry->array_first = value.first;
     entry->array_count = value.count;
