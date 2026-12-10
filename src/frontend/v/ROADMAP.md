@@ -62,8 +62,8 @@ Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
-Structs with scalar fields support literals, field reads, value parameters
-and returns, methods, and overloaded binary `+` and `-`. The internal
+Structs with scalar fields support literals, scalar literal defaults, field
+reads, value parameters and returns, methods, and overloaded binary `+` and `-`. The internal
 calling convention copies struct values into the callee's frame and
 returns them into caller-owned storage.
 

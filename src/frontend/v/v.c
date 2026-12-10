@@ -96,6 +96,12 @@ typedef struct {
     uint32_t offset;
     uint8_t type;
     bool public;
+    bool has_default;
+    union {
+        int64_t integer;
+        double real;
+        uint32_t string;
+    } initial;
 } VField;
 
 typedef struct {
@@ -634,6 +640,14 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
+static VValue field_default(VParser *p, const VField *field) {
+    uint8_t type = field->type;
+    if (!field->has_default) return type == VT_STRING ? string_constant(p, "") : constant(p, type, 0);
+    if (type == VT_STRING) return literal(p, field->initial.string);
+    if (floating(type)) return float_constant(p, type, field->initial.real);
+    return constant(p, type, field->initial.integer);
+}
+
 static VValue record_literal(VParser *p, const VRecord *record) {
     VValue value = new_record(p, record_tag(record));
     bool named = kind(p) == V_NAME && peek(p) == ':';
@@ -664,8 +678,7 @@ static VValue record_literal(VParser *p, const VRecord *record) {
     for (uint8_t i = 0; i < record->field_count; i++) {
         if (initialized[i]) continue;
         const VField *field = &record->fields[i];
-        VValue zero = field->type == VT_STRING ? string_constant(p, "") : constant(p, field->type, 0);
-        store_field(p, value, field, zero);
+        store_field(p, value, field, field_default(p, field));
     }
     return value;
 }
@@ -1741,6 +1754,30 @@ static void register_foreign(VParser *p) {
     foreign_functions[foreign_count++] = signature;
 }
 
+static void register_field_default(VParser *p, VField *field) {
+    bool negative = take(p, '-');
+    bool positive = !negative && take(p, '+');
+    VToken value = token(p);
+    uint8_t type = field->type;
+    if ((type == VT_INT || type == VT_USIZE || floating(type)) && take(p, V_INTEGER)) {
+        int64_t integer = integer_literal(value, negative);
+        if (type == VT_USIZE && integer < 0) cf_die(value.line, "V: negative usize default");
+        if (floating(type)) field->initial.real = (double)integer;
+        else field->initial.integer = integer;
+    } else if (floating(type) && take(p, V_FLOAT)) {
+        double real = float_literal(value);
+        field->initial.real = negative ? -real : real;
+    } else if (!negative && !positive && type == VT_BOOL &&
+               (take(p, V_TRUE) || take(p, V_FALSE))) {
+        field->initial.integer = value.kind == V_TRUE;
+    } else if (!negative && !positive && type == VT_STRING && take(p, V_STRING)) {
+        field->initial.string = v_store_string(value);
+    } else {
+        cf_die(value.line, "V: expected a %s literal as a struct field default", type_name(type));
+    }
+    field->has_default = true;
+}
+
 static void register_record(VParser *p, bool public) {
     expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, "a struct name");
@@ -1770,7 +1807,9 @@ static void register_record(VParser *p, bool public) {
         CType abi = abi_type(type);
         uint32_t alignment = cf_type_align(abi);
         uint32_t offset = (record->size + alignment - 1) & ~(alignment - 1);
-        record->fields[record->field_count++] = (VField){field.text, offset, type, public_fields};
+        VField *member = &record->fields[record->field_count++];
+        *member = (VField){.name = field.text, .offset = offset, .type = type, .public = public_fields};
+        if (take(p, '=')) register_field_default(p, member);
         record->size = offset + cf_type_size(abi);
         if (alignment > record->alignment) record->alignment = alignment;
     }

@@ -293,6 +293,13 @@ struct Point {
     y f32
 }
 
+struct Settings {
+    count int = 8
+    ratio f32 = -0.5
+    enabled bool = true
+    label string = 'default'
+}
+
 fn (a Point) + (b Point) Point {
     return Point{a.x + b.x, a.y + b.y}
 }
@@ -308,6 +315,11 @@ fn moved(a Point, dx f32) Point {
 }
 
 fn main() {
+    defaults := Settings{}
+    override := Settings{ count: 2, label: 'custom' }
+    assert defaults.count == 8 && defaults.ratio == -0.5
+    assert defaults.enabled && defaults.label == 'default'
+    assert override.count == 2 && override.enabled && override.label == 'custom'
     original := Point{3.0, 4.0}
     assert moved(original, 1).x == 4
     assert original.length_squared() == 25
