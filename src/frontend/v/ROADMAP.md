@@ -86,8 +86,9 @@ once before the module initialization functions.
 
 `fn C.name(...)` declares a fixed-signature C function. Call it as
 `C.name(...)` and pass C objects, archives, or shared libraries to the
-normal native linker. The accepted C ABI types are `int` or `i32`,
-`bool`, `f32`, `f64`, `uint` (also `usize`), `&char`, and `voidptr`.
+normal native linker. The accepted C ABI types include `int` or `i32`,
+`bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), and pointers
+such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 `c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
 handles can be paired with their release functions using `defer`.
 
@@ -143,8 +144,9 @@ generic presenter functions.
 
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
-desktop's dependencies. On macOS ARM64, compilation reaches a typed C
-pointer in `vlib/os/clearenv.c.v`. The app entry point also needs mutable calls.
+desktop's dependencies. On macOS ARM64, compilation reaches the
+platform-selected error constants in `vlib/os/const_error.c.v`. The app entry
+point also needs mutable calls.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

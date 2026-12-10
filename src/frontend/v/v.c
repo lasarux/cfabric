@@ -16,7 +16,7 @@ enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
-    VT_ALIAS_BASE = 256, VT_CALLBACK_BASE = 32768,
+    VT_ALIAS_BASE = 256, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32,
@@ -106,6 +106,10 @@ typedef struct {
 } VCallback;
 
 typedef struct {
+    char name[CF_IDENT_SIZE + 4];
+} VPointerType;
+
+typedef struct {
     CfStr name;
     uint16_t id;
     VType result, params[V_MAX_PARAMS];
@@ -187,6 +191,7 @@ static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
 static CF_VEC(VCallback) callbacks;
+static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) callbacks_to_lower;
 static uint32_t empty_array_offset;
 static const char *output_path;
@@ -196,7 +201,7 @@ void v_set_output_path(const char *path) { output_path = path; }
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
-static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_CALLBACK_BASE; }
+static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_POINTER_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
 static VType underlying(VType type) {
@@ -207,6 +212,10 @@ static bool array_type(VType type) {
     return type >= VT_ARRAY_BASE && type < VT_ALIAS_BASE;
 }
 static const VArrayType *array_of(VType type) { return &arrays[underlying(type) - VT_ARRAY_BASE]; }
+static bool pointer_type(VType type) {
+    type = underlying(type);
+    return type >= VT_POINTER_BASE && type < VT_CALLBACK_BASE;
+}
 static bool callback_type(VType type) { return underlying(type) >= VT_CALLBACK_BASE; }
 static const VCallback *callback_of(VType type) { return &callbacks.data[underlying(type) - VT_CALLBACK_BASE]; }
 static bool borrows_array(VType type) {
@@ -296,7 +305,10 @@ static bool floating(VType type) {
     type = underlying(type);
     return type == VT_F32 || type == VT_F64;
 }
-static bool c_pointer(VType type) { return type == VT_POINTER || type == VT_C_STRING || type == VT_NIL; }
+static bool c_pointer(VType type) {
+    type = underlying(type);
+    return type == VT_POINTER || type == VT_C_STRING || type == VT_NIL || pointer_type(type);
+}
 
 static uint8_t flags(VType type) {
     type = underlying(type);
@@ -359,6 +371,7 @@ static const char *type_name(VType type) {
     if (record_type(type)) return record_of(type)->name;
     if (array_type(type)) return array_of(type)->name;
     if (callback_type(type)) return "function";
+    if (pointer_type(type)) return pointer_types.data[type - VT_POINTER_BASE].name;
     switch (type) {
     case VT_INT: return "int";
     case VT_BOOL: return "bool";
@@ -373,6 +386,22 @@ static const char *type_name(VType type) {
     case VT_NIL: return "nil";
     default: return "void";
     }
+}
+
+static VType pointer_tag(VToken target, unsigned depth, bool opaque) {
+    char name[sizeof(pointer_types.data[0].name)];
+    int n = snprintf(name, sizeof(name), "%s%s%.*s", depth == 2 ? "&&" : "&", opaque ? "C." : "",
+                     CF_STR_FMT(target.text));
+    if (n < 0 || (size_t)n >= sizeof(name)) cf_die(target.line, "V: pointer type name is too long");
+    for (size_t i = 0; i < pointer_types.count; i++)
+        if (!strcmp(pointer_types.data[i].name, name)) return (VType)(VT_POINTER_BASE + i);
+    if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(target.line, "V: too many pointer types");
+    VPointerType *data = cf_vec_reserve(pointer_types.data, &pointer_types.capacity, pointer_types.count + 1,
+                                       sizeof(*data));
+    if (!data) cf_die(target.line, "V: cannot allocate pointer types");
+    pointer_types.data = data;
+    strcpy(data[pointer_types.count].name, name);
+    return (VType)(VT_POINTER_BASE + pointer_types.count++);
 }
 
 static VType array_tag(VType element, int at) {
@@ -439,7 +468,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     } else if (type == VT_INT && value.type == VT_USIZE && explicit) {
         return (VValue){.type = type, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
-    } else if ((type == VT_POINTER && value.type == VT_C_STRING) ||
+    } else if ((type == VT_POINTER && c_pointer(value.type)) ||
                (c_pointer(type) && value.type == VT_NIL)) {
         value.type = type;
         return value;
@@ -458,7 +487,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
 
 static CType abi_type(VType type) {
     type = underlying(type);
-    if (record_type(type) || array_type(type) || callback_type(type) || type == VT_POINTER || type == VT_NIL)
+    if (record_type(type) || array_type(type) || callback_type(type) || pointer_type(type) ||
+        type == VT_POINTER || type == VT_NIL)
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
@@ -2240,7 +2270,7 @@ static VType builtin_type(VToken name) {
     return VT_VOID;
 }
 
-static bool type_starts(int k) { return k == V_NAME || k == '[' || k == '&' || k == V_FN; }
+static bool type_starts(int k) { return k == V_NAME || k == '[' || k == '&' || k == V_AND || k == V_FN; }
 
 static VCallback parse_callback_signature(VParser *p, CfStr *names) {
     VCallback signature = {0};
@@ -2262,6 +2292,25 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
     return signature;
 }
 
+static VType parse_pointer_type(VParser *p) {
+    unsigned depth = take(p, V_AND) ? 2 : 1;
+    if (depth == 1) expect(p, '&', "'&' in pointer type");
+    VToken target = expect(p, V_NAME, "a pointer target type");
+    if (cf_str_eq(target.text, CF_STR_LIT("C")) && take(p, '.'))
+        return pointer_tag(expect(p, V_NAME, "a C struct name"), depth, true);
+    if (cf_str_eq(target.text, CF_STR_LIT("char")))
+        return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false);
+    static const CfStr integers[] = {
+        CF_STR_INIT("i8"), CF_STR_INIT("i16"), CF_STR_INIT("i64"), CF_STR_INIT("isize"),
+        CF_STR_INIT("u16"), CF_STR_INIT("u64"),
+    };
+    VType builtin = builtin_type(target);
+    if (builtin && builtin != VT_STRING) return pointer_tag(target, depth, false);
+    for (size_t i = 0; i < sizeof(integers) / sizeof(*integers); i++)
+        if (cf_str_eq(integers[i], target.text)) return pointer_tag(target, depth, false);
+    cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
+}
+
 static VType parse_type(VParser *p) {
     if (take(p, V_FN)) {
         enter(p);
@@ -2281,11 +2330,7 @@ static VType parse_type(VParser *p) {
         while (depth--) element = array_tag(element, at);
         return element;
     }
-    if (take(p, '&')) {
-        VToken name = expect(p, V_NAME, "'char' after '&'");
-        if (!cf_str_eq(name.text, CF_STR_LIT("char"))) cf_die(name.line, "V: only &char pointer types are supported");
-        return VT_C_STRING;
-    }
+    if (kind(p) == '&' || kind(p) == V_AND) return parse_pointer_type(p);
     VToken name = expect(p, V_NAME, "a type");
     VType builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
@@ -2308,7 +2353,7 @@ static VType parse_type(VParser *p) {
 
 static bool c_abi_type(VType type) {
     return type == VT_VOID || type == VT_INT || type == VT_BOOL || type == VT_USIZE || type == VT_BYTE ||
-           floating(type) || type == VT_POINTER || type == VT_C_STRING;
+           type == VT_RUNE || floating(type) || (type != VT_NIL && c_pointer(type));
 }
 
 static bool c_symbol(CfStr name) {
@@ -2330,14 +2375,12 @@ static bool foreign_declaration(VLexer lex) {
 static VType foreign_type(VParser *p) {
     int at = line(p);
     VType type;
-    if (take(p, '&')) {
-        VToken name = expect(p, V_NAME, "'char' after '&'");
-        type = cf_str_eq(name.text, CF_STR_LIT("char")) ? VT_C_STRING : VT_VOID;
-    } else {
+    if (kind(p) == '&' || kind(p) == V_AND) type = parse_pointer_type(p);
+    else {
         type = builtin_type(expect(p, V_NAME, "a C ABI type"));
     }
     if (type == VT_VOID || !c_abi_type(type))
-        cf_die(at, "V: expected a supported C ABI type (int, bool, f32, f64, uint, &char or voidptr)");
+        cf_die(at, "V: unsupported C ABI type");
     return type;
 }
 
@@ -2352,12 +2395,14 @@ static void register_foreign(VParser *p) {
     if (kind(p) != ')') {
         do {
             if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C parameters");
-            if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&')) v_advance(&p->lex);
+            if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&' || peek(p) == V_AND))
+                v_advance(&p->lex);
             signature.params[signature.count++] = foreign_type(p);
         } while (take(p, ',') && kind(p) != ')');
     }
     VToken close = expect(p, ')', "')' after C parameters");
-    if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&')) signature.result = foreign_type(p);
+    if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&' || kind(p) == V_AND))
+        signature.result = foreign_type(p);
     if (p->declaring_records) return;
     signature.id = declare_external(p, signature.name, signature.result, signature.params, signature.count, false);
     const VForeign *previous = find_foreign(signature.name);
@@ -2625,8 +2670,8 @@ static void skip_alias_target(VParser *p) {
         }
         if (depth) cf_die(line(p), "V: unterminated callback type");
         p->depth--;
-    } else if (take(p, '&')) {
-        expect(p, V_NAME, "a pointer type");
+    } else if (kind(p) == '&' || kind(p) == V_AND) {
+        parse_pointer_type(p);
     } else {
         expect(p, V_NAME, "an alias target type");
         if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
@@ -3320,6 +3365,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     constants.count = 0;
     array_constants.count = 0;
     callbacks.count = 0;
+    pointer_types.count = 0;
     callbacks_to_lower.count = 0;
     array_count = 0;
     empty_array_offset = UINT32_MAX;

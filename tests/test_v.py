@@ -527,6 +527,34 @@ fn main() {
     env.pop("CFABRIC_V_MISSING_ENV_FOR_TEST", None)
     run(CFABRIC, "--lang=v", "-e", source, env=env)
     with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        provider = root / "typed.c"
+        provider.write_text(
+            "static unsigned short word = 42;\n"
+            "unsigned short *borrow_word(void) { return &word; }\n"
+            "int read_word(unsigned short *value) { return *value; }\n"
+        )
+        main = root / "typed.v"
+        main.write_text("""
+fn C.borrow_word() &u16
+fn C.read_word(value &u16) int
+
+fn main() {
+    assert C.read_word(C.borrow_word()) == 42
+}
+""")
+        obj, exe = root / "typed.o", root / "typed"
+        run("cc", "-c", "-o", obj, provider)
+        run(CFABRIC, "-o", exe, main, obj)
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn C.read_word(&u16) int\nfn main() { assert C.read_word(c'x') == 0 }",
+        check=False,
+    )
+    assert failed.returncode and "expected &u16, got &char" in failed.stderr, failed
+    with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "imports.v"
         path.write_text(source)
         exe = Path(tmp) / "imports"
