@@ -18,6 +18,7 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/control_flow_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
+./cfabric examples/v/unions_test.v
 ./cfabric examples/v/compile_time.v
 ./cfabric -D trace examples/v/compile_time.v
 make test-v
@@ -89,6 +90,9 @@ values. Their element addresses can be passed through the C ABI.
 Scalar globals have writable storage. In applications, their parameterless
 function initializers run after constants and before module `init()` calls.
 Scalar-only structs support value returns into caller-owned storage.
+Named unions support scalar and pointer fields that share storage.
+Union literals start with zeroed storage and can initialize one named
+field. Passing and returning unions preserves their stored bits.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Mutable parameters and receivers borrow scalar-only structs from callers.
 Fields declared in a `mut` section can be updated through those borrows.
@@ -211,8 +215,9 @@ its call-and-fallback form. Compilation also accepts the unsigned shift in
 `duration_parse_limit` in `vlib/time/duration_parse.v` and the generic
 `ConcurrentShard[K, V]` declaration in `vlib/sync/concurrent_map.v`.
 Compilation accepts `#insert`, `C.ptrdiff_t` bindings, and typed C constant
-declarations in `vlib/sync/stdatomic/1.declarations.c.v`. The next diagnostic
-is the `union DataConversion` declaration in `vlib/sync/tls.v`.
+declarations in `vlib/sync/stdatomic/1.declarations.c.v` and the
+`union DataConversion` declaration in `vlib/sync/tls.v`. The next diagnostic
+is the `u32(4294967295)` initializer in `vlib/sync/channels.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

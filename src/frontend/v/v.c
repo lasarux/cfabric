@@ -28,7 +28,7 @@ enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
-    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
     VT_ALIAS_BASE = 256, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
@@ -173,7 +173,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit, laid_out, laying_out;
+    bool public, has_array, params, noinit, laid_out, laying_out, is_union;
 } VRecord;
 
 typedef struct {
@@ -415,12 +415,12 @@ static bool floating(VType type) {
     return type == VT_F32 || type == VT_F64;
 }
 static bool narrow_integer(VType type) {
-    return type == VT_BYTE || type == VT_I16 || type == VT_U16;
+    return type == VT_I8 || type == VT_BYTE || type == VT_I16 || type == VT_U16;
 }
 
 static unsigned integer_width(VType type) {
     switch (type) {
-    case VT_BYTE: return 8;
+    case VT_I8: case VT_BYTE: return 8;
     case VT_I16: case VT_U16: return 16;
     case VT_INT: case VT_RUNE: return 32;
     case VT_I64: case VT_USIZE: return 64;
@@ -433,13 +433,14 @@ static bool unsigned_integer(VType type) {
 }
 
 static bool fits_narrow_integer(VType type, int64_t value, bool explicit) {
+    if (type == VT_I8) return value >= INT8_MIN && value <= INT8_MAX;
     if (type == VT_I16) return value >= INT16_MIN && value <= INT16_MAX;
     int64_t max = type == VT_U16 ? UINT16_MAX : UINT8_MAX;
     return value >= (explicit ? -max - 1 : 0) && value <= max;
 }
 
 static int64_t narrow_integer_value(VType type, int64_t value) {
-    if (type == VT_I16) return value;
+    if (type == VT_I8 || type == VT_I16) return value;
     return type == VT_U16 ? (uint16_t)value : (uint8_t)value;
 }
 
@@ -518,6 +519,7 @@ static const char *type_name(VType type) {
     case VT_F32: return "f32";
     case VT_F64: return "f64";
     case VT_USIZE: return "usize";
+    case VT_I8: return "i8";
     case VT_BYTE: return "u8";
     case VT_I16: return "i16";
     case VT_U16: return "u16";
@@ -674,6 +676,7 @@ static CType abi_type(VType type) {
         type == VT_POINTER || type == VT_NIL || type == VT_ERROR)
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
+    if (type == VT_I8) return (CType){.base = TY_I8};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
 }
 
@@ -695,6 +698,7 @@ static CType foreign_abi_type(VType type, int at) {
 static VValue normalize_register(VParser *p, VValue value) {
     VType type = underlying(value.type);
     if (type == VT_INT) value.wire = op(p, OP_SXTW, value.wire, WIRE_NONE);
+    if (type == VT_I8) value.wire = op(p, OP_SXTB, value.wire, WIRE_NONE);
     if (type == VT_I16) value.wire = op(p, OP_SXTH, value.wire, WIRE_NONE);
     if (type == VT_U16) value.wire = op(p, OP_UXTH, value.wire, WIRE_NONE);
     if (type == VT_RUNE) value.wire = op(p, OP_UXTW, value.wire, WIRE_NONE);
@@ -728,6 +732,7 @@ static uint8_t field_memory(VType type) {
     case VT_F32: return MEM_F32;
     case VT_F64: return MEM_F64;
     case VT_INT: return MEM_I32;
+    case VT_I8: return MEM_I8;
     case VT_I16: return MEM_I16;
     case VT_U16: return MEM_U16;
     case VT_RUNE: return MEM_U32;
@@ -747,8 +752,23 @@ static void store_field(VParser *p, VValue base, const VField *field, VValue val
          WIRE_NONE, value.wire, (int32_t)field->offset);
 }
 
+static uint8_t union_memory(const VRecord *record) {
+    switch (record->size) {
+    case 1: return MEM_U8;
+    case 2: return MEM_U16;
+    case 4: return MEM_U32;
+    default: return MEM_I64;
+    }
+}
+
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
+    if (record->is_union) {
+        uint8_t memory = union_memory(record);
+        uint16_t bits = emit(p, OP_MEM_LD, FLAG_PURE, memory, from.wire, WIRE_NONE, WIRE_NONE, 0);
+        emit(p, OP_MEM_ST, 0, memory, to.wire, WIRE_NONE, bits, 0);
+        return;
+    }
     for (uint8_t i = 0; i < record->field_count; i++) {
         const VField *field = &record->fields[i];
         store_field(p, to, field, load_field(p, from, field));
@@ -1372,10 +1392,16 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
+    if (record->is_union) {
+        VValue zero = constant(p, VT_INT, 0);
+        emit(p, OP_MEM_ST, 0, union_memory(record), value.wire, WIRE_NONE, zero.wire, 0);
+    }
     bool named = end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
     bool initialized[V_MAX_FIELDS] = {0};
     while (kind(p) != end) {
+        if (record->is_union && !named)
+            cf_die(line(p), "V: a union literal requires a named field");
         int at = line(p), index;
         if (named) {
             VToken name = expect(p, V_NAME, "a field name");
@@ -1393,8 +1419,11 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
         store_field(p, value, field, coerce(p, field->type, typed_expression(p, 1, field->type), at, false));
         if (!take(p, ',') && kind(p) != end && (end == ')' || !named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
+        if (record->is_union && kind(p) != end)
+            cf_die(line(p), "V: a union literal can initialize only one field");
     }
     if (end == '}') expect(p, '}', "'}' after struct fields");
+    if (record->is_union) return value;
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
     for (uint8_t i = 0; i < record->field_count; i++) {
@@ -2163,6 +2192,10 @@ static VValue prefix(VParser *p) {
             if (index < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
             const VField *field = &record->fields[index];
             check_field_access(p, record, field, member.line);
+            if (record->is_union && !p->unsafe) {
+                warning_prefix(p, member.line);
+                fputs("reading a union field requires unsafe\n", stderr);
+            }
             value = load_field(p, value, field);
         } else {
             if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
@@ -2962,7 +2995,8 @@ static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING},
-        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
+        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
+        {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
         {CF_STR_INIT("i64"), VT_I64},
         {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
         {CF_STR_INIT("f32"), VT_F32},
@@ -3763,14 +3797,16 @@ static VTypeParams type_parameter_names(VParser *p) {
 }
 
 static void register_record(VParser *p, bool public, bool params, bool noinit) {
-    expect(p, V_STRUCT, "'struct'");
-    VToken name = expect(p, V_NAME, "a struct name");
-    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: struct name is too long");
+    bool is_union = take(p, V_UNION);
+    if (!is_union) expect(p, V_STRUCT, "'struct'");
+    VToken name = expect(p, V_NAME, is_union ? "a union name" : "a struct name");
+    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: record name is too long");
     uint16_t module = current_module(p);
     if (find_record(module, name.text) || find_alias(module, name.text) ||
         find_generic_record(module, name.text) >= 0)
         cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
     if (take(p, '[')) {
+        if (is_union) cf_die(name.line, "V: generic unions are unsupported");
         VTypeParams type_params = type_parameter_names(p);
         if (generic_records.count == UINT16_MAX) cf_die(name.line, "V: too many generic structs");
         VGenericRecord *data = cf_vec_reserve(generic_records.data, &generic_records.capacity,
@@ -3783,7 +3819,8 @@ static void register_record(VParser *p, bool public, bool params, bool noinit) {
         if (record_count == V_MAX_RECORDS) cf_die(name.line, "V: too many concrete structs");
         VRecord *record = &records[record_count++];
         *record = (VRecord){.module = module, .file = p->file, .public = public,
-                            .params = params, .noinit = noinit, .alignment = 1, .body = p->lex};
+                            .params = params, .noinit = noinit, .alignment = 1, .body = p->lex,
+                            .is_union = is_union};
         cf_str_terminate(record->name, name.text);
     }
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
@@ -3837,14 +3874,17 @@ static void layout_record(VParser *p, VRecord *record) {
             cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
         VType type = parse_type(p);
         if (record_type(type)) cf_die(field.line, "V: embedded struct fields are unsupported");
+        if (record->is_union && !c_abi_scalar(underlying(type)) && !c_pointer(type))
+            cf_die(field.line, "V: union fields require a scalar or pointer type");
         record->has_array |= array_type(type);
         CType abi = abi_type(type);
         uint32_t alignment = cf_type_align(abi);
-        uint32_t offset = (record->size + alignment - 1) & ~(alignment - 1);
+        uint32_t offset = record->is_union ? 0 : (record->size + alignment - 1) & ~(alignment - 1);
         VField *member = &record->fields[record->field_count++];
         *member = (VField){.name = field.text, .offset = offset, .type = type, .public = public_fields,
                            .mutable = mutable_fields};
         if (take(p, '=')) {
+            if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
             if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
                 expect(p, '{', "'{' after array type");
@@ -3853,7 +3893,8 @@ static void layout_record(VParser *p, VRecord *record) {
                 register_field_default(p, member);
             }
         }
-        record->size = offset + cf_type_size(abi);
+        uint32_t size = offset + cf_type_size(abi);
+        if (size > record->size) record->size = size;
         if (alignment > record->alignment) record->alignment = alignment;
     }
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
@@ -4592,11 +4633,12 @@ static void register_declarations(VParser *p) {
                 register_global(p);
             }
         }
-        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params, attrs.noinit);
+        else if ((kind(p) == V_STRUCT || kind(p) == V_UNION) && p->declaring_records)
+            register_record(p, public, attrs.params, attrs.noinit);
         else if (kind(p) == V_FN && !p->declaring_records) {
             if (!register_generic_function(p, public, attrs)) register_function(p, public, attrs, 0);
         }
-        else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
+        else if (kind(p) == V_STRUCT || kind(p) == V_UNION || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
             skip_block(&p->lex);
