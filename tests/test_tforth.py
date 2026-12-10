@@ -1369,6 +1369,57 @@ def test_borrowed_slice_result():
         expected=1, error="extern declarations cannot return a borrowed slice")
 
 
+def test_owned_slice_threads():
+    worker = "thread-worker : fill ( owned-slice -- owned-slice ) 0 42 slice! ;\n"
+    body = "1 slice-new spawn-thread fill if >r r> join-thread else 0 17 slice! then 0 slice@ swap drop"
+    for source, error in (
+        (worker + ": main ( -- i64 ) 1 slice-new spawn-thread fill if dup then 0 ;",
+         "cannot copy a thread handle"),
+        (worker + ": main ( -- i64 ) 1 slice-new spawn-thread fill if drop then 0 ;",
+         "a thread handle must be joined"),
+        (worker + ": main ( -- i64 ) 1 slice-new spawn-thread fill if >r 0 exit then 2drop 0 ;",
+         "return stack must be empty"),
+        (worker + ": main ( -- i64 ) 1 slice-new borrow >r spawn-thread fill if join-thread then r> 2drop 0 ;",
+         "with a live borrow"),
+        (worker.replace("0 42 slice!", "base @ drop"),
+         "cannot access shared mutable state"),
+        (worker.replace("0 42 slice!", "helper") + ": helper ( owned-slice -- owned-slice ) ;",
+         "can call only verified thread workers"),
+    ):
+        args = ("--arch=arm64", "--lang=tforth", "--emit-only", "-e", source)
+        run(*args, expected=1, error=error)
+    if platform.machine() not in ("arm64", "aarch64"):
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        path, obj, caller, binary = (root / name for name in ("worker.tforth", "worker.o", "main.c", "threads"))
+        path.write_text(worker + f": run_worker ( -- i64 ) {body} ;")
+        caller.write_text("""
+            #include <dlfcn.h>
+            #include <errno.h>
+            #include <pthread.h>
+            static int fail;
+            int pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*entry)(void *), void *data) {
+                if (fail) return EAGAIN;
+                int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) =
+                    dlsym(RTLD_NEXT, "pthread_create");
+                return create(id, attr, entry, data);
+            }
+            long long run_worker(void);
+            int main(void) {
+                if (run_worker() != 42) return 1;
+                fail = 1;
+                return run_worker() != 17;
+            }
+        """)
+        for no_opt in (False, True):
+            run("--lang=tforth", "-e", worker + f": main ( -- i64 ) {body} ;", expected=42, no_opt=no_opt)
+            run("-c", "-o", obj, path, no_opt=no_opt)
+            libs = ["-ldl"] if sys.platform == "linux" else []
+            run(caller, obj, "-pthread", *libs, "-o", binary, program=os.environ.get("CC", "cc"))
+            run(program=binary)
+
+
 def test_native_slice_safety_parity():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1438,5 +1489,6 @@ if __name__ == "__main__":
     test_direct_slice_writes()
     test_shared_slice_last_use()
     test_borrowed_slice_result()
+    test_owned_slice_threads()
     test_native_slice_safety_parity()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

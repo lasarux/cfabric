@@ -114,6 +114,35 @@ The returned view borrows the same allocation in the caller, so dropping
 the owner or writing before a later use of the view is a compile-time
 error. The result uses a private ABI within the TForth compilation.
 
+## Transfer a slice to a thread
+
+```forth
+thread-worker : fill ( owned-slice -- owned-slice )
+  0 42 slice!
+;
+
+: main ( -- i64 )
+  1 slice-new
+  spawn-thread fill if
+    join-thread
+  else
+    0 17 slice!
+  then
+  0 slice@ swap drop
+;
+```
+
+On success, `IF` receives a noncopyable thread handle. `join-thread`
+consumes it and returns the worker's owned slice. On failure, `ELSE`
+receives the original owner. Discard its views before spawning. The handle
+can move between both stacks and every normal exit must account for it.
+Workers can call other declared workers and use checked scalar and slice
+operations. Access to shared mutable cells and raw native calls is outside
+the worker subset.
+
+This surface is available on hosted ARM64 through generated C and the
+POSIX thread runtime. See the [thread safety RFC](../rfc/safetyplan.md#saf-014).
+
 ## What the checks cover
 
 | Check | When it happens |

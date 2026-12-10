@@ -469,9 +469,10 @@ before it can expose mutable state across threads.
 
 ### Threads and coroutines
 
-- [ ] Start with a hosted, statically named worker and a unique join handle.
-  Transfer an owned slice on successful spawn, preserve it on failure, and
-  recover it on join. Verify both stacks and every normal exit.
+- [x] Support hosted ARM64 workers and unique join handles through generated C.
+  Transfer an owned slice on successful spawn and preserve it on failure.
+  Verify both stacks and every normal exit.
+- [ ] Qualify direct lowering and admit scoped shared worker loans.
   [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
 - [ ] Add serialized, stackless suspension for a typed word. Spill the live
   values and cleanup obligations of both stacks into a checked frame. Start
