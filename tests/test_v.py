@@ -752,10 +752,12 @@ def test_interpolation():
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
+    buffers = EXAMPLES / "mutable_arrays_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
         run(CFABRIC, fixed, env=env)
         run(CFABRIC, EXAMPLES / "callbacks_test.v", env=env)
+        run(CFABRIC, buffers, env=env)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "array-fields"
         run(CFABRIC, "-o", exe, source)
@@ -763,6 +765,8 @@ def test_array_fields():
         run(CFABRIC, "-o", exe, fixed)
         run(exe)
         run(CFABRIC, "-o", exe, EXAMPLES / "callbacks_test.v")
+        run(exe)
+        run(CFABRIC, "-o", exe, buffers)
         run(exe)
 
     run(
@@ -784,6 +788,16 @@ fn replace_rows(mut table Table) { table.rows = [1] }
 fn main() {}
 """, check=False)
     assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn change(mut values []int) { values[0] = 2 }\nfn main() { values := [1]\nchange(mut values[..]) }",
+        check=False,
+    )
+    assert failed.returncode and "mut argument must be a mutable variable" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e", "fn main() { mut values := [1]\nvalues[1] = 2 }", check=False,
+    )
+    assert failed.returncode and "index out of range" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn accept(values [2]int) {}\nfn main() { accept([1, 2, 3]!) }",

@@ -111,9 +111,11 @@ borrow the original elements. Local array literals
 use the creating frame for storage. Returning an array or an array-bearing
 value copies the active data into storage owned by the caller. The caller
 releases that storage at function exit after its defers. This also applies
-to options, results, and calls through V function values. Arrays remain
-read-only, and returning recursively nested array types still needs support.
-Read-only fixed arrays support `[value, ...]!` literals
+to options, results, and calls through V function values. Mutable arrays
+support indexed writes. A `mut` array parameter or slice borrows the caller's
+elements, so writes are visible to the caller. Returning recursively nested
+array types still needs support.
+Fixed arrays support `[value, ...]!` literals
 and `[N]T` types in fields and parameters. Array literals also accept elements
 on separate lines without commas. Fixed array lengths can use
 compile-time integer expressions and are part of the type.

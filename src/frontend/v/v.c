@@ -943,6 +943,7 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
         VValue value = stack_value(p, field->type, reserve_stack(p, V_ARRAY_HEADER, 8));
         VValue data = record_at(p, base, VT_POINTER, field->offset);
         init_array(p, value, data.wire, constant(p, VT_INT, array_of(field->type)->length));
+        value.writable = base.writable && field->mutable;
         return value;
     }
     if (record_type(field->type)) {
@@ -952,7 +953,8 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
     }
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(field->type), field_memory(field->type),
                          base.wire, WIRE_NONE, WIRE_NONE, (int32_t)field->offset);
-    return (VValue){.type = field->type, .wire = wire};
+    return (VValue){.type = field->type, .wire = wire,
+                    .writable = array_type(field->type) && base.writable && field->mutable};
 }
 
 static void copy_record(VParser *p, VValue to, VValue from);
@@ -1138,8 +1140,8 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
     if (result_type(value.type)) cf_die(name.line, "V: handle the result with or or !");
     if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
-    if (mutable && (array_type(value.type) || map_type(value.type)))
-        cf_die(name.line, "V: borrowed arrays and maps are read-only");
+    if (mutable && map_type(value.type))
+        cf_die(name.line, "V: borrowed maps are read-only");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
     uint16_t index = add_local(p, name, value.type, mutable);
     if (record_type(value.type)) value = snapshot_record(p, value);
@@ -1751,15 +1753,20 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     return array;
 }
 
+static VValue element_address(VParser *p, VValue array, VValue index) {
+    VType element = array_of(array.type)->element;
+    return (VValue){.type = VT_POINTER, .writable = array.writable,
+                    .wire = offset_elements(p, array_data(p, array), index, element)};
+}
+
 static VValue load_element(VParser *p, VValue list, VValue index) {
     if (underlying(list.type) == VT_STRING) {
         uint16_t address = op(p, OP_ADD, list.wire, index.wire);
         return (VValue){.type = VT_BYTE, .wire = emit(p, OP_MEM_LD, FLAG_PURE, MEM_U8, address,
                                                     WIRE_NONE, WIRE_NONE, 0)};
     }
-    VType element = array_of(list.type)->element;
-    VValue address = {.type = VT_POINTER, .wire = offset_elements(p, array_data(p, list), index, element)};
-    return load_field(p, address, &(VField){.type = element});
+    VValue address = element_address(p, list, index);
+    return load_field(p, address, &(VField){.type = array_of(list.type)->element, .mutable = true});
 }
 
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
@@ -3108,7 +3115,16 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     VType type = array_tag(element, 0, at);
     VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, result, data, int_op(p, OP_SUB, end, start));
+    result.writable = array.writable;
     return result;
+}
+
+static void check_index_bounds(VParser *p, VValue collection, VValue index, int at) {
+    if (array_type(collection.type) && p->direct_array_access) return;
+    VValue length = collection_length(p, collection, at);
+    VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
+    VValue in_range = compare(p, CC_LT, index, length);
+    guard_or_panic(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
 }
 
 static VValue map_index(VParser *p, VValue map, int at) {
@@ -3143,12 +3159,7 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
     require_type(at, VT_INT, index);
     if (take(p, V_RANGE)) return slice_array(p, collection, index, at);
     expect(p, ']', "']' after index");
-    if (!array_type(collection.type) || !p->direct_array_access) {
-        VValue length = collection_length(p, collection, at);
-        VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
-        VValue in_range = compare(p, CC_LT, index, length);
-        guard_or_panic(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
-    }
+    check_index_bounds(p, collection, index, at);
     return load_element(p, collection, index);
 }
 
@@ -3550,16 +3561,32 @@ static VValue expression(VParser *p, int min_prec) {
     return lhs;
 }
 
+static bool assignment_path(VLexer *lex) {
+    while (lex->token.kind == '.' || lex->token.kind == '[') {
+        if (lex->token.kind == '.') {
+            v_advance(lex);
+            if (lex->token.kind != V_NAME) return false;
+            v_advance(lex);
+        } else {
+            unsigned depth = 1;
+            v_advance(lex);
+            while (depth) {
+                if (!lex->token.kind) return false;
+                if (lex->token.kind == '[') depth++;
+                if (lex->token.kind == ']') depth--;
+                v_advance(lex);
+            }
+        }
+    }
+    return true;
+}
+
 static bool assignment_start(const VParser *p) {
     if (kind(p) == V_MUT) return true;
     if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
     v_advance(&after);
-    while (after.token.kind == '.') {
-        v_advance(&after);
-        if (after.token.kind != V_NAME) return false;
-        v_advance(&after);
-    }
+    if (!assignment_path(&after)) return false;
     int next = after.token.kind;
     return next == ',' || next == V_DECLARE || next == '=' || next == V_INC || next == V_DEC ||
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
@@ -3567,15 +3594,15 @@ static bool assignment_start(const VParser *p) {
 
 static void assignment(VParser *p, VAssignment context) {
     VToken names[V_MAX_PARAMS];
-    VLexer fields[V_MAX_PARAMS] = {0};
+    VLexer paths[V_MAX_PARAMS] = {0};
     bool mutable[V_MAX_PARAMS];
     unsigned count = 0;
     do {
         if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many assignment targets");
         mutable[count] = take(p, V_MUT);
         names[count] = expect(p, V_NAME, "a variable name");
-        fields[count] = p->lex;
-        while (take(p, '.')) expect(p, V_NAME, "an assigned field name");
+        paths[count] = p->lex;
+        if (!assignment_path(&p->lex)) cf_die(names[count].line, "V: invalid assignment target");
         count++;
     } while (take(p, ','));
     VToken oper = token(p);
@@ -3603,14 +3630,14 @@ static void assignment(VParser *p, VAssignment context) {
     for (unsigned i = 0; i < count; i++) {
         VToken name = names[i];
         VValue value = values[i];
-        bool has_fields = fields[i].token.kind == '.';
+        bool has_path = paths[i].token.kind == '.' || paths[i].token.kind == '[';
         if (oper.kind == V_DECLARE) {
-            if (has_fields) cf_die(name.line, "V: a declaration cannot target a field");
+            if (has_path) cf_die(name.line, "V: a declaration cannot target a field or array element");
             store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
-        if (oper.kind == '=' && !has_fields && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
+        if (oper.kind == '=' && !has_path && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
         int index = find_local(p, name.text);
         const VLocal *local = index < 0 ? NULL : &p->locals[index];
         const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
@@ -3622,24 +3649,37 @@ static void assignment(VParser *p, VAssignment context) {
         VValue base = {0};
         if (global) {
             if (global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
-            if (array_type(global->type) || has_fields)
+            if (array_type(global->type) || has_path)
                 cf_die(name.line, "V: global assignment requires a whole non-array value");
             storage.type = global->type;
             field = &storage;
             base = global_address(p, global);
-        } else if (has_fields) {
+        } else if (has_path) {
             base = local_value(p, index);
             VLexer after = p->lex;
-            p->lex = fields[i];
-            while (take(p, '.')) {
+            p->lex = paths[i];
+            while (kind(p) == '.' || kind(p) == '[') {
                 if (field) base = load_field(p, base, field);
+                field = &storage;
+                if (take(p, '[')) {
+                    if (!array_type(base.type) || !base.writable)
+                        cf_die(name.line, "V: indexed assignment requires a mutable array");
+                    VValue subscript = expression(p, 1);
+                    require_type(name.line, VT_INT, subscript);
+                    expect(p, ']', "']' after array index");
+                    check_index_bounds(p, base, subscript, name.line);
+                    VType element = array_of(base.type)->element;
+                    base = element_address(p, base, subscript);
+                    storage = (VField){.type = element, .mutable = true};
+                    continue;
+                }
+                expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
                 if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
                 const VRecord *record = record_of(base.type);
                 const VRecord *owner = select_field(record, member, &storage);
                 if (!owner)
                     cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-                field = &storage;
                 check_field_access(p, owner, field, member.line);
                 if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
             }
@@ -6350,7 +6390,8 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 }
 
 static void check_mutable_parameter(VType type, int at) {
-    if (!record_type(type) || map_type(type)) cf_die(at, "V: mutable parameters require a struct");
+    if (!array_type(type) && (!record_type(type) || map_type(type)))
+        cf_die(at, "V: mutable parameters require a struct or an array");
 }
 
 static void queue_function(uint16_t id, int at) {
