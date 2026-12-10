@@ -1,5 +1,6 @@
 static VValue copy_string_part(VParser *p, VValue target, VValue text, VValue size) {
     target.type = text.type = VT_POINTER;
+    size.type = VT_USIZE;
     VValue args[] = {target, text, size};
     native_call(p, "memcpy", VT_POINTER, args, 3, 3);
     return (VValue){.type = VT_STRING, .wire = op(p, OP_ADD, target.wire, size.wire)};
@@ -253,15 +254,9 @@ static VValue search_string_byte(VParser *p, VValue text, VStringSearch method, 
     return read_slot(p, VT_INT, result);
 }
 
-static VValue search_string_after(VParser *p, VValue text, VValue needle, int at) {
-    expect(p, ',', "',' before search start");
-    VValue start = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after search start");
-
-    VValue zero = constant(p, VT_INT, 0), one = constant(p, VT_INT, 1);
-    uint16_t negative = compare(p, CC_LT, start, zero).wire;
-    start.wire = emit(p, OP_MUX, FLAG_PURE, 0, zero.wire, start.wire, negative, 0);
-    VValue length = collection_length(p, text, at), size = collection_length(p, needle, at);
+static VValue find_string_after(VParser *p, VValue text, VValue length,
+                                VValue needle, VValue size, VValue start) {
+    VValue one = constant(p, VT_INT, 1);
     uint16_t result = typed_slot(p, VT_INT), position = typed_slot(p, VT_INT);
     uint32_t done = label(p), empty_needle = label(p), next = label(p), found = label(p);
     write_slot(p, result, constant(p, VT_INT, -1));
@@ -293,6 +288,86 @@ static VValue search_string_after(VParser *p, VValue text, VValue needle, int at
     write_slot(p, result, start);
     mark(p, done);
     return read_slot(p, VT_INT, result);
+}
+
+static VValue search_string_after(VParser *p, VValue text, VValue needle, int at) {
+    expect(p, ',', "',' before search start");
+    VValue start = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after search start");
+    VValue zero = constant(p, VT_INT, 0);
+    uint16_t negative = compare(p, CC_LT, start, zero).wire;
+    start.wire = emit(p, OP_MUX, FLAG_PURE, 0, zero.wire, start.wire, negative, 0);
+    VValue length = collection_length(p, text, at), size = collection_length(p, needle, at);
+    return find_string_after(p, text, length, needle, size, start);
+}
+
+static VValue replace_string(VParser *p, VValue text, int at) {
+    VValue needle = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ',', "',' before replacement string");
+    VValue replacement = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ')', "')' after replacement string");
+
+    VValue length = collection_length(p, text, at), size = collection_length(p, needle, at);
+    VValue replacement_size = collection_length(p, replacement, at);
+    VValue zero = constant(p, VT_INT, 0), one = constant(p, VT_USIZE, 1);
+    uint16_t result = typed_slot(p, VT_STRING), result_size = typed_slot(p, VT_INT);
+    uint16_t cursor = typed_slot(p, VT_INT), matches = typed_slot(p, VT_USIZE);
+    uint16_t output = typed_slot(p, VT_STRING);
+    uint32_t pass = label(p), next = label(p), advance = label(p), finish = label(p);
+    uint32_t unchanged = label(p), tail = label(p), done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    write_slot(p, result_size, length);
+    branch(p, OP_BRZ, length.wire, done);
+    branch(p, OP_BRZ, size.wire, unchanged);
+    write_slot(p, output, constant(p, VT_STRING, 0));
+
+    mark(p, pass);
+    write_slot(p, cursor, zero);
+    write_slot(p, matches, constant(p, VT_USIZE, 0));
+    mark(p, next);
+    VValue start = read_slot(p, VT_INT, cursor);
+    VValue index = find_string_after(p, text, length, needle, size, start);
+    branch(p, OP_BRNZ, compare(p, CC_LT, index, zero).wire, finish);
+    VValue out = read_slot(p, VT_STRING, output);
+    branch(p, OP_BRZ, out.wire, advance);
+    VValue part = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    VValue end = copy_string_part(p, out, part, int_op(p, OP_SUB, index, start));
+    write_slot(p, output, copy_string_part(p, end, replacement, replacement_size));
+    mark(p, advance);
+    VValue count = read_slot(p, VT_USIZE, matches);
+    write_slot(p, matches, int_op(p, OP_ADD, count, one));
+    write_slot(p, cursor, int_op(p, OP_ADD, index, size));
+    jump(p, next);
+
+    /* Count matches first so replacement needs only one exact-sized allocation. */
+    mark(p, finish);
+    out = read_slot(p, VT_STRING, output);
+    branch(p, OP_BRNZ, out.wire, tail);
+    count = read_slot(p, VT_USIZE, matches);
+    branch(p, OP_BRZ, count.wire, unchanged);
+    VValue remaining = {.type = VT_USIZE, .wire = length.wire};
+    remaining = int_op(p, OP_SUB, remaining, int_op(p, OP_MUL, count, size));
+    VValue total = int_op(p, OP_ADD, remaining, int_op(p, OP_MUL, count, replacement_size));
+    VValue limit = constant(p, VT_USIZE, INT32_MAX);
+    guard_or_panic(p, compare(p, CC_LE, total, limit).wire, "replaced string is too long");
+    write_slot(p, result_size, (VValue){.type = VT_INT, .wire = total.wire});
+    branch(p, OP_BRZ, total.wire, done);
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, total, one), at);
+    write_slot(p, result, buffer);
+    write_slot(p, output, buffer);
+    jump(p, pass);
+
+    mark(p, tail);
+    part.wire = op(p, OP_ADD, text.wire, start.wire);
+    end = copy_string_part(p, out, part, int_op(p, OP_SUB, length, start));
+    emit(p, OP_MEM_ST, 0, MEM_U8, end.wire, WIRE_NONE, zero.wire, 0);
+    jump(p, done);
+    mark(p, unchanged);
+    write_slot(p, result, copy_string(p, text, length, at));
+    mark(p, done);
+    VValue value = read_slot(p, VT_STRING, result);
+    value.string_size = read_slot(p, VT_INT, result_size).wire + 1;
+    return value;
 }
 
 static VValue search_string(VParser *p, VValue text, VStringSearch method, int at) {

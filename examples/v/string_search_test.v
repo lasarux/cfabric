@@ -65,6 +65,33 @@ fn test_string_byte_search() {
 	assert buffer.index_u8(`b`) == 2 && buffer.last_index_u8(`a`) == 0
 }
 
+fn test_string_replace() {
+	assert 'aaaaa'.replace('aa', 'b') == 'bba'
+	assert 'aa'.replace('a', 'aa') == 'aaaa'
+	assert ':α::β:'.replace(':', '—') == '—α——β—'
+	assert 'x'.replace('x', '') == ''
+	assert 'ababc'.replace('ab', '') == 'c'
+	assert 'text'.replace('', 'X') == 'text'
+	assert ''.replace('x', 'y') == ''
+	assert 'text'.replace('text extra', '') == 'text'
+	assert 'this'.replace('no', 'yes') == 'this'
+
+	mut data := [u8(97), 0, 98, 97, 0, 98, 0]!
+	mut pattern := [u8(97), 0, 0]!
+	mut insert := [u8(0), 99, 0]!
+	text := unsafe { tos(&data[0], 6) }
+	needle := unsafe { tos(&pattern[0], 2) }
+	replacement := unsafe { tos(&insert[0], 2) }
+	result := text.replace(needle, replacement)
+	assert result.len == 6
+	assert result[0] == 0 && result[1] == 99 && result[2] == 98
+	assert result[3] == 0 && result[4] == 99 && result[5] == 98
+	assert unsafe { result.str[result.len] } == 0
+	copy := text.replace('z', '!')
+	data[0] = 120
+	assert copy.len == 6 && copy[0] == 97 && copy[1] == 0
+}
+
 fn test_string_slices() {
 	text := 'α::β::γ'
 	assert text[..2] == 'α' && text[4..6] == 'β' && text[8..] == 'γ'

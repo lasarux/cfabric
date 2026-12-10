@@ -4625,6 +4625,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     value = split_string(p, value, member.line);
                     continue;
                 }
+                if (cf_str_eq(member.text, CF_STR_LIT("replace"))) {
+                    value = replace_string(p, value, member.line);
+                    continue;
+                }
                 if (cf_str_eq(member.text, CF_STR_LIT("runes"))) {
                     value = string_runes(p, value, member.line);
                     continue;
