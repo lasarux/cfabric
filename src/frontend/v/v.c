@@ -5485,6 +5485,29 @@ static VType constant_cast_type(VToken token) {
         floating(type) ? type : VT_VOID;
 }
 
+static VType constant_alias_cast(VParser *p, VLexer *lex) {
+    VLexer after = *lex;
+    VToken name = after.token;
+    if (name.kind != V_NAME) return VT_VOID;
+    v_advance(&after);
+    int module = -1;
+    if (after.token.kind == '.') {
+        module = v_find_import(&p->program->files[p->file], name.text, false);
+        if (module < 0) return VT_VOID;
+        v_advance(&after);
+        name = after.token;
+        if (name.kind != V_NAME) return VT_VOID;
+        v_advance(&after);
+    }
+    if (after.token.kind != '(') return VT_VOID;
+    *lex = after;
+    if (p->scanning_static) return VT_VOID;
+    VType alias = module < 0 ? unqualified_alias(p, name) : accessible_alias(p, (uint16_t)module, name);
+    VType base = underlying(alias);
+    if (!alias || enum_type(alias) || (!integer_width(base) && !floating(base))) return VT_VOID;
+    return alias;
+}
+
 static void resolve_constant(VParser *p, VConstant *value);
 
 static VStaticValue parse_static_condition(VParser *p, CfStr name) {
@@ -5765,6 +5788,7 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
 }
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
+    value.type = underlying(value.type);
     bool integer = integer_width(value.type) != 0;
     if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
     if (floating(type)) {
@@ -5918,6 +5942,8 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
+    VLexer operand = p->lex;
+    VType alias_cast = negative || positive ? VT_VOID : constant_alias_cast(p, &operand);
     VLexer body;
     VStaticValue entry = {0};
     if (take(p, V_CT_DEFINE)) {
@@ -5977,18 +6003,25 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         expect(p, '(', "'(' after sizeof");
         entry = parse_sizeof(p, literal_token.line);
         if (negative) entry = signed_static_value(entry, literal_token, true);
-    } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
-        VType type = constant_cast_type(literal_token);
-        if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
+    } else if (literal_token.kind == V_NAME && operand.token.kind == '(') {
+        VType type = alias_cast ? underlying(alias_cast) : constant_cast_type(literal_token);
+        p->lex = operand;
         v_advance(&p->lex);
-        expect(p, '(', "'(' before constant cast operand");
+        if (!type && p->scanning_static) {
+            skip_constant_args(p);
+            return (VStaticValue){0};
+        }
+        if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
         enter(p);
         int64_t literal;
         VStaticValue value = take_wide_integer_literal(p, type, &literal)
             ? (VStaticValue){.type = type, .value.integer = literal} : parse_static_value(p, name);
         p->depth--;
         expect(p, ')', "')' after constant cast operand");
-        return value.type ? cast_static_value(value, type, literal_token.line) : value;
+        if (!value.type) return value;
+        value = cast_static_value(value, type, literal_token.line);
+        if (alias_cast) value.type = alias_cast;
+        return value;
     } else if (take(p, V_NAME)) {
         entry = static_constant_reference(p, literal_token);
         if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
@@ -6019,6 +6052,8 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
         enter(p);
         VStaticValue right = parse_static_expression(p, name, prec + 1);
         p->depth--;
+        if (!enum_type(value.type)) value.type = underlying(value.type);
+        if (!enum_type(right.type)) right.type = underlying(right.type);
         if (!value.type || !right.type) value = (VStaticValue){0};
         else if (op.kind == '+' && value.type == VT_STRING && right.type == VT_STRING)
             value = concat_static_strings(p, value, right);
@@ -6145,6 +6180,19 @@ static void register_constant(VParser *p, bool public, bool markused) {
 }
 
 static void resolve_constant(VParser *p, VConstant *value) {
+    if (value->expression.token.kind) {
+        uint16_t file = p->file;
+        const char *path = g_cf.diagnostic_file;
+        p->file = value->file;
+        g_cf.diagnostic_file = p->program->files[p->file].path;
+        VLexer cast = value->expression;
+        if (constant_alias_cast(p, &cast)) {
+            value->static_initializer = value->expression;
+            value->expression.token.kind = 0;
+        }
+        p->file = file;
+        g_cf.diagnostic_file = path;
+    }
     bool pending = value->static_initializer.token.kind != 0;
     if (!pending && (!value->reference.kind || value->aliased_constant)) return;
     if (value->resolving)

@@ -135,7 +135,8 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("channels_test.v", "constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v",
+        for fixture in ("channels_test.v", "constant_aliases_test.v", "constant_maps_test.v",
+                        "enums_test.v", "generics_test.v", "interfaces_test.v",
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
@@ -228,6 +229,7 @@ def test_modules():
                 "const public_id = g.answer_id\n"
                 "const combined = g.answer_id + answer_id * 2\n"
                 "const origin = g.Pair.make(0)\n"
+                "const elapsed = g.Duration(250)\n"
                 "struct Bag {\n"
                 "    entries Digits = g.make_digits(42)\n"
                 "    empty Digits\n"
@@ -244,6 +246,7 @@ def test_modules():
                 "    assert origin.value == 0 && Pair.make(3).value == 3\n"
                 "    assert g.Pair.make(4).value == 4\n"
                 "    assert bounded[int](3) == 3\n"
+                "    assert i64(elapsed) == i64(250)\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
@@ -258,6 +261,7 @@ def test_modules():
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
                 "pub fn Pair.make(value int) Pair { return Pair{value: value} }\n"
                 "pub type Number = int | f64\n"
+                "pub type Duration = i64\n"
                 "pub fn numeric[T Number](value T) T { return value }\n"
                 "pub type Digits = Bytes\ntype Bytes = []u8\n"
                 "pub fn make_digits(initial u8) Digits { return Digits([initial, 17]) }\n"
