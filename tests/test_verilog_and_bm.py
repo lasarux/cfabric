@@ -315,6 +315,33 @@ def test_bare_metal_x86():
             return ok;
         }
         """, 1),
+        ("""
+        /* constant-divisor strength reduction at the 32-bit word width:
+         * the magic multiply must be computed for 32 bits on ILP32, not
+         * borrowed from the 64-bit path. */
+        int kmain(void) {
+            int bits = 0, ok;
+            ok = 1;
+            for (int v = -1000; v <= 1000; v++) {
+                int q = v / 100, r = v % 100;
+                int q2 = 0, rr = v;
+                while (rr >= 100) { rr -= 100; q2++; }
+                while (rr <= -100) { rr += 100; q2--; }
+                if (q != q2 || r != rr) ok = 0;
+            }
+            bits |= ok;
+            ok = 1;
+            for (int v = -1000; v <= 1000; v++) {
+                int q = v / 7, r = v % 7;
+                int q2 = 0, rr = v;
+                while (rr >= 7) { rr -= 7; q2++; }
+                while (rr <= -7) { rr += 7; q2--; }
+                if (q != q2 || r != rr) ok = 0;
+            }
+            bits |= ok << 1;
+            return bits;
+        }
+        """, 3),
     )
     qemu = shutil.which("qemu-system-i386")
     with tempfile.TemporaryDirectory() as td:
