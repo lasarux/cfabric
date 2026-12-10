@@ -1298,15 +1298,22 @@ $if windows {
     #insert "@DIR/missing.h"
 } $else {
     #include <stdint.h>
+    #include <sys/socket.h>
     #include "@DIR/poll helper.h"
     #insert "@DIR/pointer delta.h"
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
     fn C.header_wide(C.ptrdiff_t) C.ptrdiff_t
+    fn C.header_socket() int
     @[markused]
     fn C.header_ticks() u64
     pub const C.HEADER_DELTA i16
     pub const C.HEADER_OFFSET C.ptrdiff_t
+}
+
+enum SocketKind {
+    datagram = C.SOCK_DGRAM
+    stream = C.SOCK_STREAM
 }
 
 @[export: 'poll_probe']
@@ -1341,6 +1348,7 @@ enum { HEADER_DELTA = 7 };
 static inline int16_t header_delta(int16_t input) { return input - HEADER_DELTA; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
 static inline uint64_t header_ticks(void) { static uint64_t ticks; return ++ticks; }
+static inline int32_t header_socket(void) { return SOCK_DGRAM; }
 """)
         (root / "pointer delta.h").write_text(
             "#include <stddef.h>\n"
@@ -1376,6 +1384,7 @@ fn main() {
     assert poll_probe(C.HEADER_DELTA) == 0
     assert wide_probe(C.HEADER_OFFSET) == 0
     assert macro_probe(41) == 42
+    assert int(SocketKind.datagram) == C.header_socket()
     assert default_probe() == i64(4_294_967_303)
     assert HeaderOptions{offset: i16(2)}.offset == 2
     println(poll_probe(i16(9)))

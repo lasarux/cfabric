@@ -312,8 +312,9 @@ the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v` and
 the constant arrays of `RuneRange` in VTK's `lib/emoji_data.v`. The terminal
 setup strings in `lib/presenter.v` use two-digit `\xHH` byte escapes.
 That file's `active_driver` uses a global optional pointer.
-It accepts the `u16`-backed enum in `vlib/encoding/csv` and reaches the
-socket type constants in `vlib/net/aasocket.c.v`.
+It accepts the `u16`-backed enum in `vlib/encoding/csv` and resolves the
+socket types and address families in `vlib/net/aasocket.c.v` from the host
+headers. Compilation reaches the fixed-array initializer in `vlib/net/address.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
