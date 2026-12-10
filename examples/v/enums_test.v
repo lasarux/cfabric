@@ -15,6 +15,8 @@ enum ScanState as u16 {
     newline
 }
 
+const scan_states = [ScanState.cell, .newline]!
+
 enum WideState as i64 {
     first = -2147483649
     second
@@ -56,6 +58,9 @@ fn test_c_enum_values() {
 fn test_enum_backing_type() {
     assert sizeof(ScanState) == 2 && u16(ScanState.newline) == 65535
     assert sizeof(WideState) == 8 && i64(WideState.second) == i64(-2147483648)
+    assert scan_states[1] == .newline && ScanState.cell in scan_states
+    local := [ScanState.newline, .cell]
+    assert local[1] == .cell
     state := ScanState.newline
     count := match state {
         .cell { 1 }

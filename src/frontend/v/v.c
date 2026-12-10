@@ -1730,7 +1730,7 @@ static VValue array_literal(VParser *p) {
     do {
         if (!kind(p)) cf_die(at, "V: unterminated array literal");
         int element_line = line(p);
-        VValue value = expression(p, 1);
+        VValue value = typed_expression(p, 1, element);
         if (array_items.count == base) element = value.type;
         value = coerce(p, element, value, element_line, false);
         /* Later elements can call a function that changes a mutable record. */
@@ -4508,7 +4508,10 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     do {
         if (!kind(p)) cf_die(at, "V: unterminated constant array literal");
         int element_line = line(p);
+        VType expected = p->expected_enum;
+        p->expected_enum = enum_type(element) ? element : VT_VOID;
         VStaticValue value = parse_static_value(p, name);
+        p->expected_enum = expected;
         if (!count) element = value.type;
         if (count == UINT32_MAX) cf_die(at, "V: too many constant array elements");
         value = coerce_static_element(value, element, element_line);
@@ -4699,6 +4702,19 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     if (take(p, '.')) {
         qualifier = name.text;
         name = expect(p, V_NAME, "a qualified constant name");
+        if (take(p, '.')) {
+            VToken member = expect(p, V_NAME, "an enum member");
+            if (p->scanning_static) return (VStaticValue){0};
+            int module = v_find_import(&p->program->files[p->file], qualifier, false);
+            VType type = module < 0 ? VT_VOID : accessible_alias(p, (uint16_t)module, name);
+            if (!enum_type(type)) cf_die(name.line, "V: expected a qualified enum type");
+            return (VStaticValue){.type = type, .value.integer = find_enum_member(type, member)};
+        }
+        if (!p->scanning_static) {
+            VType type = unqualified_alias(p, (VToken){.text = qualifier, .line = name.line});
+            if (enum_type(type))
+                return (VStaticValue){.type = type, .value.integer = find_enum_member(type, name)};
+        }
     }
     if (p->scanning_static) return (VStaticValue){0};
     VConstant *value = constant_reference(p, qualifier, name);
@@ -4746,6 +4762,12 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     } else if (!negative && !positive && take(p, V_RUNE)) {
         entry.type = VT_RUNE;
         entry.value.integer = v_rune_value(literal_token);
+    } else if (!negative && !positive && take(p, '.')) {
+        VToken member = expect(p, V_NAME, "an enum member");
+        if (p->scanning_static) return (VStaticValue){0};
+        if (!p->expected_enum) cf_die(member.line, "V: shorthand enum member needs a known enum type");
+        entry.type = p->expected_enum;
+        entry.value.integer = find_enum_member(entry.type, member);
     } else if (!negative && !positive && (take(p, V_TRUE) || take(p, V_FALSE))) {
         entry.type = VT_BOOL;
         entry.value.integer = literal_token.kind == V_TRUE;

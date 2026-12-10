@@ -180,6 +180,7 @@ Constant maps accept integer and string keys, including entries without commas.
 They support indexing, lookup fallback with `or`, `in`, `!in`, and `.len`.
 The current representation uses read-only key and value arrays with linear lookup.
 Constant arrays can contain struct literals with compile-time field values.
+Arrays of enums can use shorthand members after the first typed element.
 A constant array can use an explicit type on its first element and infer
 that type for the remaining numeric literals.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
@@ -327,6 +328,7 @@ It accepts the `u16`-backed enum in `vlib/encoding/csv` and resolves the
 socket types and address families in `vlib/net/aasocket.c.v` from the host
 headers. It accepts the fixed-array initializers in `vlib/net/address.c.v` and
 the packed structures and union used by the Darwin socket address declarations.
+It also parses the socket-option enum tables in `vlib/net/socket_options.c.v`.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and reaches the tuple return
 type in `vlib/strings/cut.v`.
