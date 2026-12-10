@@ -1175,7 +1175,9 @@ fn C.read_word(value &u16) int
 struct C.Box {}
 fn C.borrow_box() &C.Box
 fn C.read_box(value &C.Box) int
-fn C.wide_delta(i64) i64
+type C.WideWord = i64
+type C.WideDelta = C.WideWord
+fn C.wide_delta(C.WideDelta) C.WideWord
 
 #include "@DIR/typed.h"
 fn C.sum11(int, int, int, int, int, int, int, int, int, int, int) int
@@ -1188,7 +1190,7 @@ const big_negative = i64(-9_000_000_000)
 fn main() {
     assert C.read_word(C.borrow_word()) == 42
     assert C.read_box(C.borrow_box()) == 42
-    wide := C.wide_delta(big_negative)
+    wide := C.wide_delta(C.WideWord(big_negative))
     assert wide == i64(-8_999_999_975)
     assert wide < -1 && wide - 25 == big_negative
     assert -wide == i64(8_999_999_975)

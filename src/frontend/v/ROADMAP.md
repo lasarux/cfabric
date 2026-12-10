@@ -157,6 +157,8 @@ normal native linker. The accepted C ABI types include `int` or `i32`,
 `bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), `C.ptrdiff_t`, and pointers
 such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 Variadic C calls apply the default C argument promotions.
+Declarations such as `type C.time_t = i64` supply the scalar representation
+of a C typedef. That representation is used in native signatures and casts.
 CFabric accepts `@[trusted]` on C declarations, which can be called outside
 `unsafe` blocks. `@[ignore_overflow]` uses the native wrapping arithmetic
 already provided for integer operations.
@@ -259,8 +261,10 @@ It evaluates `sizeof(int)` in the `int_size` initializer in
 `vlib/strconv/format_thousands.v`. It also accepts floating-point literal
 casts to `u64` in `vlib/strconv/tables.v` and infers `u8` for the elements
 of the constant tables in `vlib/math/bits/bits.v`. The lexer scans multiline
-interpolation in `vlib/time/parse.c.v`. The next diagnostic is the C type
-alias `type C.time_t = i64` in `vlib/time/time.c.v`.
+interpolation in `vlib/time/parse.c.v`, and the frontend accepts the C type
+alias `type C.time_t = i64` in `vlib/time/time.c.v`. The next diagnostic is
+the C call `C.mach_absolute_time()` in a constant initializer in
+`vlib/time/time_darwin.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

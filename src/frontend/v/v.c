@@ -35,6 +35,7 @@ enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32,
     V_MAX_ARRAY_TYPES = VT_ALIAS_BASE - VT_ARRAY_BASE,
     V_ARRAY_LENGTH = 8, V_ARRAY_HEADER = 16, V_ARRAY_STRIDE = 8,
+    V_C_NAMESPACE = V_MAX_MODULES + 1,
 };
 typedef uint16_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
@@ -1702,6 +1703,15 @@ static VType unqualified_alias(VParser *p, VToken name) {
     return module >= 0 ? accessible_alias(p, (uint16_t)module, name) : VT_VOID;
 }
 
+static VType c_alias_type(VParser *p, VToken name) {
+    VType alias = find_alias(V_C_NAMESPACE, name.text);
+    if (alias) {
+        resolve_alias_type(p, alias);
+        return underlying(alias);
+    }
+    return cf_str_eq(name.text, CF_STR_LIT("ptrdiff_t")) ? VT_I64 : VT_VOID;
+}
+
 static VValue bool_string(VParser *p, VValue value) {
     VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
     return (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
@@ -1900,6 +1910,17 @@ static VValue function_reference(VParser *p, int id, VToken name) {
 
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 
+static VValue parse_cast(VParser *p, VToken name, VType type) {
+    int64_t literal;
+    if (take_wide_integer_literal(p, underlying(type), &literal)) {
+        expect(p, ')', "')' after cast operand");
+        return constant(p, type, literal);
+    }
+    VValue value = expression(p, 1);
+    expect(p, ')', "')' after cast operand");
+    return coerce(p, type, value, name.line, true);
+}
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
@@ -1917,17 +1938,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
         if (record && record->is_sum) cast = record_tag(record);
     }
-    if (builtin_cast || alias_type(cast) || sum_type(cast)) {
-        int64_t literal;
-        VType base = underlying(cast);
-        if (take_wide_integer_literal(p, base, &literal)) {
-            expect(p, ')', "')' after cast operand");
-            return constant(p, cast, literal);
-        }
-        VValue value = expression(p, 1);
-        expect(p, ')', "')' after cast operand");
-        return coerce(p, cast, value, name.line, true);
-    }
+    if (builtin_cast || alias_type(cast) || sum_type(cast)) return parse_cast(p, name, cast);
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after print argument");
@@ -2191,7 +2202,10 @@ static VValue operand(VParser *p) {
         }
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
             VToken symbol = expect(p, V_NAME, "a C symbol name");
-            if (take(p, '(')) return foreign_call(p, symbol);
+            if (take(p, '(')) {
+                VType alias = c_alias_type(p, symbol);
+                return alias ? parse_cast(p, symbol, alias) : foreign_call(p, symbol);
+            }
             const VForeign *declaration = find_foreign(symbol.text);
             if (declaration && declaration->constant)
                 return call(p, OP_EXTERN_CALL, declaration->id, declaration->result, NULL, 0, 0);
@@ -3477,7 +3491,8 @@ static VType parse_type(VParser *p) {
     if (take(p, '.')) {
         if (cf_str_eq(name.text, CF_STR_LIT("C"))) {
             VToken type = expect(p, V_NAME, "a C type name");
-            if (cf_str_eq(type.text, CF_STR_LIT("ptrdiff_t"))) return VT_I64;
+            VType alias = c_alias_type(p, type);
+            if (alias) return alias;
             cf_die(type.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(type.text));
         }
         int imported = v_find_import(&p->program->files[p->file], name.text, false);
@@ -4133,12 +4148,11 @@ static void resolve_constant(VParser *p, VConstant *value) {
     p->depth--;
 }
 
-static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
-    uint16_t module = current_module(p);
+static VNamedType *register_named_type(VParser *p, VToken name, bool public, uint16_t module) {
     if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_RESULT_BASE - VT_ALIAS_BASE)
         cf_die(name.line, "V: type or name limit exceeded");
-    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
-        find_generic_record(module, name.text) >= 0)
+    if (find_alias(module, name.text) || (module != V_C_NAMESPACE &&
+        (builtin_type(name) || find_record(module, name.text) || find_generic_record(module, name.text) >= 0)))
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
     VNamedType *data = cf_vec_reserve(named_types.data, &named_types.capacity, named_types.count + 1, sizeof(*data));
     if (!data) cf_die(name.line, "V: cannot allocate named types");
@@ -4225,9 +4239,26 @@ static VStaticValue parse_sizeof(VParser *p, int at) {
 
 static void register_alias(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "a type name");
+    bool foreign = cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.');
+    if (foreign) name = expect(p, V_NAME, "a C type name");
     expect(p, '=', "'=' in type declaration");
     VLexer target = p->lex;
     skip_alias_target(p);
+    if (foreign) {
+        if (kind(p) == '|') cf_die(name.line, "V: C type aliases require a scalar or pointer");
+        if (p->declaring_records) {
+            if (!find_alias(V_C_NAMESPACE, name.text))
+                register_named_type(p, name, public, V_C_NAMESPACE)->target = target;
+        } else {
+            VLexer after = p->lex;
+            p->lex = target;
+            VType type = underlying(parse_type(p));
+            if (type != c_alias_type(p, name))
+                cf_die(name.line, "V: conflicting declarations of C type '%.*s'", CF_STR_FMT(name.text));
+            p->lex = after;
+        }
+        return;
+    }
     if (take(p, '|')) {
         do {
             skip_alias_target(p);
@@ -4240,7 +4271,7 @@ static void register_alias(VParser *p, bool public) {
             register_concrete_record(p, name, target, public)->is_sum = true;
         }
     } else if (p->declaring_records) {
-        register_named_type(p, name, public)->target = target;
+        register_named_type(p, name, public, current_module(p))->target = target;
     }
 }
 
@@ -4251,7 +4282,7 @@ static void register_enum(VParser *p, bool public) {
         skip_block(&p->lex);
         return;
     }
-    VNamedType *type = register_named_type(p, name, public);
+    VNamedType *type = register_named_type(p, name, public, current_module(p));
     type->base = VT_INT;
     type->enum_first = enum_members.count;
     v_advance(&p->lex);
@@ -4296,6 +4327,8 @@ static void resolve_alias_type(VParser *p, VType type) {
     p->bindings = 0;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     VType base = underlying(parse_type(p));
+    if (alias->module == V_C_NAMESPACE && !(c_abi_scalar(base) || c_pointer(base)))
+        cf_die(alias->target.token.line, "V: C type aliases require a scalar or pointer");
     if (record_type(base)) cf_die(alias->target.token.line, "V: supported aliases require a scalar or array type");
     alias->base = base;
     alias->resolving = false;
