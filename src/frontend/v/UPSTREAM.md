@@ -1,5 +1,24 @@
 # Reference V compatibility notes
 
+## The reference checker rejects a high-bit `u64` enum value as negative
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 rejects this initializer with
+`v -gc none run main.v`.
+
+```v
+enum Marker as u64 {
+	high = u64(1) << 63
+}
+
+fn main() {
+	assert u64(Marker.high) == u64(1) << 63
+}
+```
+
+The diagnostic prints the initializer as `-9223372036854775808` and cites
+the unsigned range as the reason. CFabric preserves the `u64` value and the
+assertion passes.
+
 ## Asserting that an optional empty interface is `none` can emit invalid C
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 fails to compile this application.

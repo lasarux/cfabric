@@ -10,6 +10,16 @@ enum BufferMode {
     none = C._IONBF
 }
 
+enum ScanState as u16 {
+    cell = 65534
+    newline
+}
+
+enum WideState as i64 {
+    first = -2147483649
+    second
+}
+
 @[params]
 struct Settings {
     mode Mode
@@ -41,4 +51,15 @@ fn test_c_enum_values() {
     assert int(BufferMode.full) == C._IOFBF
     assert int(BufferMode.line) == C._IOLBF
     assert int(BufferMode.none) == C._IONBF
+}
+
+fn test_enum_backing_type() {
+    assert sizeof(ScanState) == 2 && u16(ScanState.newline) == 65535
+    assert sizeof(WideState) == 8 && i64(WideState.second) == i64(-2147483648)
+    state := ScanState.newline
+    count := match state {
+        .cell { 1 }
+        .newline { 2 }
+    }
+    assert count == 2
 }

@@ -210,7 +210,7 @@ typedef struct {
 
 typedef struct {
     CfStr name;
-    int32_t value;
+    int64_t value;
 } VEnumMember;
 
 typedef struct {
@@ -1368,7 +1368,7 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     return value;
 }
 
-static int32_t find_enum_member(VType type, VToken name) {
+static int64_t find_enum_member(VType type, VToken name) {
     const VNamedType *named = alias_of(type);
     for (size_t i = named->enum_first; i < named->enum_first + named->enum_count; i++)
         if (cf_str_eq(name.text, enum_members.data[i].name)) return enum_members.data[i].value;
@@ -4890,38 +4890,68 @@ static void register_alias(VParser *p, bool public) {
     }
 }
 
+static VStaticValue enum_initializer(VParser *p, CfStr name) {
+    VLexer after = p->lex;
+    bool negative = after.token.kind == '-';
+    if (negative || after.token.kind == '+') v_advance(&after);
+    if (after.token.kind == V_INTEGER) {
+        VToken number = after.token;
+        v_advance(&after);
+        if (!arith_op(after.token.kind)) {
+            VType literal_type = negative ? VT_I64 : VT_USIZE;
+            p->lex = after;
+            return (VStaticValue){.type = literal_type,
+                                  .value.integer = signed_integer_literal(number, negative, literal_type)};
+        }
+    }
+    return parse_static_value(p, name);
+}
+
 static void register_enum(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "an enum name");
+    VType base = VT_INT;
+    if (take(p, V_AS)) {
+        VToken backing = expect(p, V_NAME, "an enum backing type");
+        base = builtin_type(backing);
+        if (!integer_width(base)) cf_die(backing.line, "V: an enum backing type must be an integer type");
+    }
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after enum name");
     if (!p->declaring_records) {
         skip_block(&p->lex);
         return;
     }
     VNamedType *type = register_named_type(p, name, public, current_module(p));
-    type->base = VT_INT;
+    type->base = base;
     type->enum_first = enum_members.count;
     v_advance(&p->lex);
-    int64_t next = 0;
+    unsigned width = integer_width(base);
+    bool uns = unsigned_integer(base);
+    uint64_t max = (uns ? UINT64_MAX : INT64_MAX) >> (64 - width);
+    int64_t min = uns ? 0 : -(int64_t)max - 1;
+    uint64_t next = 0;
+    bool overflow = false;
     while (!take(p, '}')) {
         VToken member = expect(p, V_NAME, "an enum member");
         if (take(p, '=')) {
-            VStaticValue initial = parse_static_value(p, member.text);
+            VStaticValue initial = enum_initializer(p, member.text);
             if (!integer_width(initial.type)) cf_die(member.line, "V: an enum value must be an integer");
-            next = initial.value.integer;
-            if (next < INT32_MIN || (initial.type == VT_USIZE && next < 0))
-                cf_die(member.line, "V: enum value overflows int");
+            next = (uint64_t)initial.value.integer;
+            bool nonnegative = unsigned_integer(initial.type) || initial.value.integer >= 0;
+            overflow = nonnegative ? next > max : initial.value.integer < min;
         }
-        if (next > INT32_MAX) cf_die(member.line, "V: enum value overflows int");
+        if (overflow) cf_die(member.line, "V: enum value overflows %s", type_name(base));
+        int64_t value = integer_bits(base, next).value.integer;
         for (size_t i = type->enum_first; i < enum_members.count; i++) {
             if (cf_str_eq(member.text, enum_members.data[i].name))
                 cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
-            if (next == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
+            if (value == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
         }
         VEnumMember *data = cf_vec_reserve(enum_members.data, &enum_members.capacity, enum_members.count + 1,
                                            sizeof(*data));
         if (!data) cf_die(member.line, "V: cannot allocate enum members");
         enum_members.data = data;
-        data[enum_members.count++] = (VEnumMember){member.text, (int32_t)next++};
+        data[enum_members.count++] = (VEnumMember){member.text, value};
+        overflow = next++ == max;
         take(p, ',');
     }
     type->enum_count = enum_members.count - type->enum_first;
