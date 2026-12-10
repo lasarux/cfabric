@@ -100,7 +100,8 @@ Structs support scalar fields, nested structs stored by value, and read-only
 array fields, including nested arrays
 such as `[][]string` and arrays of structs such as v3d's `[]Keyframe`. Array
 elements that are structs use their native layout and can be indexed, sliced,
-and iterated over. A struct-valued field can use a typed struct literal
+and iterated over. Struct update literals can copy a base with `...base`
+and override named fields. A struct-valued field can use a typed struct literal
 as its default. The literal is evaluated in the declaring module whenever
 construction omits the field. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals
@@ -332,6 +333,8 @@ socket types and address families in `vlib/net/aasocket.c.v` from the host
 headers. It accepts the fixed-array initializers in `vlib/net/address.c.v` and
 the packed structures and union used by the Darwin socket address declarations.
 It also parses the socket-option enum tables in `vlib/net/socket_options.c.v`.
+It accepts the mbedTLS `$d` defaults and VTK's `title_prefix` initializer,
+which concatenates a field from an app metadata constant with a suffix.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.

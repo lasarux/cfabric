@@ -10,6 +10,13 @@ mut:
 	item Item
 }
 
+const base_box = Box{index: 7, item: Item{label: 'base', count: 8}}
+const inherited_box = Box{
+	...base_box
+	index: 9
+}
+const inherited_label = base_box.item.label + ' suffix'
+
 const default_x = f32(1)
 
 struct Axis {
@@ -80,4 +87,13 @@ fn test_record_field_defaults() {
 	assert second.scale.x == 4 && second.scale.y == 2 && second.scale.z == 3
 	assert first.box.item.count == 3 && second.box.item.count == 2
 	assert second.box.item.label == 'item' && second.box.index == u8(0)
+}
+
+fn test_record_update() {
+	assert inherited_box.index == 9 && inherited_box.item.count == 8
+	assert inherited_box.item.label == 'base' && inherited_label == 'base suffix'
+	parent := make_box()
+	updated := Box{...parent, index: 4}
+	assert updated.index == 4 && updated.item.count == 40
+	assert parent.index == 3
 }

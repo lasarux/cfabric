@@ -1454,6 +1454,22 @@ static VValue allocate_string(VParser *p, VValue capacity, int at) {
     return result;
 }
 
+static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at) {
+    left.type = right.type = VT_STRING;
+    VValue first = native_call(p, "strlen", VT_USIZE, &left, 1, 1);
+    VValue second = native_call(p, "strlen", VT_USIZE, &right, 1, 1);
+    second = int_op(p, OP_ADD, second, constant(p, VT_USIZE, 1));
+    VValue value = allocate_string(p, int_op(p, OP_ADD, first, second), at);
+    left.type = right.type = VT_POINTER;
+    VValue target = {.type = VT_POINTER, .wire = value.wire};
+    VValue left_args[] = {target, left, first};
+    native_call(p, "memcpy", VT_POINTER, left_args, 3, 3);
+    target.wire = op(p, OP_ADD, target.wire, first.wire);
+    VValue right_args[] = {target, right, second};
+    native_call(p, "memcpy", VT_POINTER, right_args, 3, 3);
+    return value;
+}
+
 static void release_allocations(VParser *p, VValue head) {
     uint16_t current = typed_slot(p, VT_POINTER);
     write_slot(p, current, load_field(p, head, &allocation_link));
@@ -1899,7 +1915,17 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
     if (record->is_union) zero_union(p, record, value);
-    bool named = end == ')' || (kind(p) == V_NAME && peek(p) == ':');
+    bool spread = end == '}' && take(p, V_INCLUSIVE);
+    if (spread) {
+        if (record->is_union) cf_die(opening_line, "V: a union literal cannot copy a base value");
+        int at = line(p);
+        VValue base = expression(p, 1);
+        require_type(at, value.type, base);
+        copy_record(p, value, base);
+        if (!take(p, ',') && kind(p) != end && line(p) == at)
+            cf_die(line(p), "V: expected ',' or '}' after struct base value");
+    }
+    bool named = spread || end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
     bool initialized[V_MAX_FIELDS] = {0};
     while (kind(p) != end) {
@@ -1929,7 +1955,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (record->is_union) return value;
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
-    initialize_fields(p, record, value, initialized);
+    if (!spread) initialize_fields(p, record, value, initialized);
     return value;
 }
 
@@ -3021,6 +3047,8 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = coerce(p, array_of(rhs.type)->element, lhs, tok.line, false);
             VValue index = array_index_of(p, lhs, rhs);
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
+        } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
+            lhs = concatenate_strings(p, lhs, rhs, tok.line);
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
@@ -4702,7 +4730,10 @@ static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer 
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, field_at);
         if (fields[index].type) cf_die(field_at, "V: duplicate field in '%s' literal", record->name);
+        VType expected = p->expected_enum;
+        p->expected_enum = enum_type(field->type) ? field->type : VT_VOID;
         fields[index] = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        p->expected_enum = expected;
         if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == field_at))
             cf_die(line(p), "V: expected ',' or '}' after field value");
     }
@@ -5053,8 +5084,14 @@ static void register_constant(VParser *p, bool public, bool markused) {
             entry.reference = member.kind ? member : target;
             if (member.kind) entry.qualifier = target.text;
         }
-        if (entry.expression.token.kind)
+        if (entry.expression.token.kind) {
             while (take(p, '.')) expect(p, V_NAME, "a field name in the constant initializer");
+            if (take(p, '+')) {
+                p->scanning_static = true;
+                parse_static_value(p, name.text);
+                p->scanning_static = false;
+            }
+        }
     }
     if (!entry.initializer.kind && !entry.reference.kind && !entry.expression.token.kind) {
         size_t first_array = array_constants.count;
@@ -6691,6 +6728,8 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         check_field_access(p, owner, &field, member.line);
         type = field.type;
     }
+    if (kind(p) == '+' && type != VT_STRING)
+        cf_die(line(p), "V: runtime constant concatenation requires a string");
     value->type = type;
     value->resolving = false;
     p->file = file;
