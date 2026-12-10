@@ -171,6 +171,8 @@ and declare additional ones, as shown in `examples/v/generics_test.v`.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.
+Built-in integer limits such as `max_i64` work in both compile-time and
+runtime expressions.
 Scalar, array, and struct-valued field defaults can call a function, and
 struct-valued defaults can refer to a named constant.
 Array fields can use literals whose elements take the declared field's

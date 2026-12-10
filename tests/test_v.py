@@ -422,6 +422,13 @@ const maximum = u64(18_446_744_073_709_551_615)
 const sign = i64(-1) >> 63
 const select_state_scanning = u32(4_294_967_295)
 const int_bits = int(sizeof(int)) * 8
+const upper_score = max_i64
+const unsigned_limit = max_u64 - 1
+
+struct TileNeighbor {
+    score i64 = max_i64
+    byte_limit u8 = max_u8
+}
 
 @[ignore_overflow; noinline]
 fn wrap_add(left u64, right u64) u64 {
@@ -441,6 +448,10 @@ fn main() {
     assert select_state_scanning == u32(0xffff_ffff)
     assert select_state_scanning == u32(-1)
     assert i64(select_state_scanning) == i64(4_294_967_295)
+    assert TileNeighbor{}.score == i64(9_223_372_036_854_775_807)
+    assert TileNeighbor{}.byte_limit == 255 && upper_score == max_i64
+    assert unsigned_limit == maximum - 1 && min_i64 == -max_i64 - 1
+    assert max_u32 == select_state_scanning && min_int == -max_int - 1
     assert int_bits == 32 && sizeof(u64) == u32(8) && sizeof(voidptr) == u32(8)
     println(duration_parse_limit)
 }

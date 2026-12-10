@@ -43,7 +43,7 @@ enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
-    V_C_NAMESPACE = V_MAX_MODULES + 1,
+    V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
 };
 typedef uint32_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
@@ -1250,6 +1250,31 @@ static VStaticValue c_integer_constant(VToken name) {
     cf_die(name.line, "V: unknown C integer constant '%.*s' for this target", CF_STR_FMT(name.text));
 }
 
+static void save_constant(VConstant value, int at) {
+    VConstant *data = cf_vec_reserve(constants.data, &constants.capacity, constants.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate constants");
+    constants.data = data;
+    data[constants.count++] = value;
+}
+
+static void register_builtin_constants(void) {
+#define V_LIMIT(label, value_type, bits) { .name = CF_STR_INIT(#label), .type = value_type, \
+                                         .value.integer = bits, .module = V_BUILTIN_NAMESPACE, .public = true }
+    static const VConstant limits[] = {
+        V_LIMIT(min_i8, VT_I8, INT8_MIN), V_LIMIT(max_i8, VT_I8, INT8_MAX),
+        V_LIMIT(min_i16, VT_I16, INT16_MIN), V_LIMIT(max_i16, VT_I16, INT16_MAX),
+        V_LIMIT(min_i32, VT_INT, INT32_MIN), V_LIMIT(max_i32, VT_INT, INT32_MAX),
+        V_LIMIT(min_i64, VT_I64, INT64_MIN), V_LIMIT(max_i64, VT_I64, INT64_MAX),
+        V_LIMIT(min_int, VT_INT, INT32_MIN), V_LIMIT(max_int, VT_INT, INT32_MAX),
+        V_LIMIT(min_u8, VT_BYTE, 0), V_LIMIT(max_u8, VT_BYTE, UINT8_MAX),
+        V_LIMIT(min_u16, VT_U16, 0), V_LIMIT(max_u16, VT_U16, UINT16_MAX),
+        V_LIMIT(min_u32, VT_RUNE, 0), V_LIMIT(max_u32, VT_RUNE, UINT32_MAX),
+        V_LIMIT(min_u64, VT_USIZE, 0), V_LIMIT(max_u64, VT_USIZE, -1),
+    };
+#undef V_LIMIT
+    for (size_t i = 0; i < sizeof(limits) / sizeof(*limits); i++) save_constant(limits[i], 0);
+}
+
 static const VConstant *find_constant(uint16_t module, CfStr name) {
     for (size_t i = 0; i < constants.count; i++) {
         const VConstant *value = &constants.data[i];
@@ -1266,15 +1291,16 @@ static const VConstant *accessible_constant(VParser *p, int module, VToken name)
     return value;
 }
 
+static const VConstant *unqualified_constant(VParser *p, VToken name, int imported) {
+    const VConstant *value = find_constant(current_module(p), name.text);
+    if (!value) value = accessible_constant(p, imported, name);
+    return value ? value : find_constant(V_BUILTIN_NAMESPACE, name.text);
+}
+
 static VConstant *constant_reference(VParser *p, CfStr qualifier, VToken name) {
     const VFile *scope = &p->program->files[p->file];
-    const VConstant *target = NULL;
-    if (qualifier.len) {
-        target = accessible_constant(p, v_find_import(scope, qualifier, false), name);
-    } else {
-        target = find_constant(scope->module, name.text);
-        if (!target) target = accessible_constant(p, v_find_import(scope, name.text, true), name);
-    }
+    const VConstant *target = qualifier.len ? accessible_constant(p, v_find_import(scope, qualifier, false), name)
+        : unqualified_constant(p, name, v_find_import(scope, name.text, true));
     if (!target) cf_die(name.line, "V: unknown constant '%.*s'", CF_STR_FMT(name.text));
     return &constants.data[target - constants.data];
 }
@@ -3146,9 +3172,8 @@ static VValue operand(VParser *p) {
         if (index < 0) {
             const VGlobal *global = find_global(current_module(p), tok.text);
             if (global) return global_value(p, global);
-            const VConstant *value = find_constant(current_module(p), tok.text);
             int imported = v_find_import(&p->program->files[p->file], tok.text, true);
-            if (!value) value = accessible_constant(p, imported, tok);
+            const VConstant *value = unqualified_constant(p, tok, imported);
             if (value) return constant_value(p, value);
             int id = find_function(p, current_module(p), tok.text, VT_VOID);
             if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, tok.text, VT_VOID);
@@ -5762,10 +5787,7 @@ static void register_constant(VParser *p, bool public, bool markused) {
     if (!p->declaring_records) return;
     if (find_constant(module, name.text))
         cf_die(name.line, "V: duplicate constant '%.*s'", CF_STR_FMT(name.text));
-    VConstant *data = cf_vec_reserve(constants.data, &constants.capacity, constants.count + 1, sizeof(*data));
-    if (!data) cf_die(name.line, "V: cannot allocate constants");
-    constants.data = data;
-    data[constants.count++] = entry;
+    save_constant(entry, name.line);
 }
 
 static void resolve_constant(VParser *p, VConstant *value) {
@@ -7840,6 +7862,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     enum_members.count = 0;
     enum_cases.count = 0;
     constants.count = 0;
+    register_builtin_constants();
     globals.count = 0;
     array_constants.count = 0;
     static_array_items.count = 0;
