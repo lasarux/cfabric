@@ -5828,8 +5828,8 @@ static void register_declarations(VParser *p) {
         if (attrs.cinit && !global)
             cf_die(line(p), "V: cinit attribute requires a global variable");
         /* Layout and normal code generation already visit unused concrete declarations. */
-        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && kind(p) != V_FN)
-            cf_die(line(p), "V: markused requires a constant, struct, or function declaration");
+        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && kind(p) != V_FN && kind(p) != V_TYPE)
+            cf_die(line(p), "V: markused requires a constant, struct, type, or function declaration");
         if (attrs.c_extern && !foreign)
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if (attrs.noreturn && kind(p) != V_FN)

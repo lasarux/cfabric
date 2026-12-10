@@ -3,6 +3,7 @@ struct Separator {
 	decimal string = '.'
 }
 
+@[markused]
 type SeparatorOptions = string | Separator
 
 struct Formatting {
