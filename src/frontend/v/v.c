@@ -2502,7 +2502,7 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
 
 static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types);
 
-static int find_method(VParser *p, VValue receiver, VToken name) {
+static int find_method(VParser *p, VValue receiver, VToken name, bool required) {
     uint16_t module;
     if (alias_type(receiver.type)) module = alias_of(receiver.type)->module;
     else if (record_type(receiver.type)) module = record_of(receiver.type)->module;
@@ -2511,9 +2511,13 @@ static int find_method(VParser *p, VValue receiver, VToken name) {
     if (id < 0) id = specialize_function(p, module, name, receiver.type, false);
     if (id < 0 && alias_type(receiver.type) && record_type(receiver.type)) {
         receiver.type = underlying(receiver.type);
-        return find_method(p, receiver, name);
+        return find_method(p, receiver, name, required);
     }
-    if (id < 0) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text), type_name(receiver.type));
+    if (id < 0) {
+        if (required) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text),
+                             type_name(receiver.type));
+        return -1;
+    }
     if (module != current_module(p) && !functions[id].public)
         cf_die(name.line, "V: method '%.*s' is private", CF_STR_FMT(name.text));
     return id;
@@ -3323,15 +3327,6 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = parse_interface_method(p, value, member);
                 continue;
             }
-            if (method < 0 && record_type(value.type)) {
-                VField field;
-                const VRecord *owner = select_field(record_of(value.type), member, &field);
-                if (owner && callback_type(field.type)) {
-                    check_field_access(p, owner, &field, member.line);
-                    value = parse_callback_args(p, load_field(p, value, &field), member.line);
-                    continue;
-                }
-            }
             if (array_type(value.type) && underlying(array_of(value.type)->element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
                 value = bytestr(p, value, member.line);
@@ -3359,7 +3354,19 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = message ? string_constant(p, "") : constant(p, VT_INT, 0);
                 continue;
             }
-            if (method < 0) method = find_method(p, value, member);
+            if (method < 0 && record_type(value.type)) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    VField field;
+                    const VRecord *owner = select_field(record_of(value.type), member, &field);
+                    if (owner && callback_type(field.type)) {
+                        check_field_access(p, owner, &field, member.line);
+                        value = parse_callback_args(p, load_field(p, value, &field), member.line);
+                        continue;
+                    }
+                }
+            }
+            if (method < 0) method = find_method(p, value, member, true);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
@@ -3504,7 +3511,7 @@ static VValue expression(VParser *p, int min_prec) {
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
         } else if (record_type(lhs.type) && (tok.kind == '+' || tok.kind == '-')) {
-            int method = find_method(p, lhs, tok);
+            int method = find_method(p, lhs, tok, true);
             VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
             lhs = invoke_function(p, method, args, tok.line);
         } else {

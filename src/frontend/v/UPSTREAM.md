@@ -19,6 +19,29 @@ statement to `println(rounds)` produces an overflow diagnostic for the
 implicit `int`. The uncast SHA-256 round constants in
 `vlib/crypto/sha256/sha256block_generic.v` rely on the array behavior.
 
+## Embedded structs can lose anonymous callback defaults
+
+Reference V 0.5.3 (`3845720`) emits an empty C initializer for `run` in
+this program with `V_C_ERROR_BUG_REPORT_DISABLED=1 v -gc none run main.v`.
+
+```v
+struct Inner {
+	run fn () int = fn () int { return 7 }
+}
+
+struct Outer {
+	Inner
+}
+
+fn main() {
+	value := Outer{}
+	println(value.run())
+}
+```
+
+The generated initializer contains `.run = }`, which Clang rejects.
+CFabric prints `7`.
+
 ## The reference checker rejects a high-bit `u64` enum value as negative
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 rejects this initializer with

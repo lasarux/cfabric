@@ -30,6 +30,14 @@ struct Hook {
     }
 }
 
+struct WrappedHook {
+    Hook
+}
+
+fn (wrapped WrappedHook) call(mut app App) int {
+    return 40 + app.changes
+}
+
 fn skip_changes(mut app App) int {
     return app.changes
 }
@@ -91,4 +99,6 @@ fn test_callback_field_defaults() {
     assert first.call(mut app) == 1
     assert second.call(mut app) == 2
     assert override.call(mut app) == 2
+    wrapped := WrappedHook{Hook: override}
+    assert wrapped.call(mut app) == 42
 }
