@@ -22,6 +22,19 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Digital PDP-11 target (`--arch=pdp11`)**
+  (`src/arch/bitstream_pdp11.c`, `src/arch/pdp11_enc.c`, `src/arch/bm_pdp11.c`,
+  `tests/pdp11_run.c`, `tests/test_pdp11_emu.py`, `docs/pdp11-target.md`).
+  Compiles the 16-bit integer C subset to PDP-11 machine code as a flat image
+  loaded at `01000`, with a 7-word startup stub and DL11 console I/O at
+  `177560h`-`177566h`, so images run on hardware, under SIMH, and in the
+  in-tree interpreter. The operand model is the eight PDP-11 addressing modes,
+  so most IR operations become one instruction with a memory source; EIS
+  (`MUL`/`DIV`/`ASH`/`ASHC`/`XOR`/`SOB`) is used, signed division/remainder
+  call a small emitted helper because hardware `DIV` is unsigned, and booleans
+  materialize after the branch because PDP-11 `MOV` sets `N`/`Z`. New opt-in
+  `make test-pdp11` (60/60 encoder vectors, 34 programs at `-O2` and `-O0`).
+
 - **SQLite 3.55 amalgamation builds unmodified**
   (`tests/test_sqlite.py`, `tests/sqlite/smoke.c`, `docs/sqlite.md`). The
   9.8 MB single-file `sqlite3.c` (276,609 lines, 3,390 macros) now compiles to

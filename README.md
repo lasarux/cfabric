@@ -99,6 +99,17 @@ real-mode QEMU boot shim (`make test-8086-emu`) and DOSBox output tests
 (`make test-8086-dosbox`).
 See [`docs/dos-8086-target.md`](docs/dos-8086-target.md) and `make 8086-example`.
 
+**Experimental (Digital PDP-11):** `--arch=pdp11` compiles the 16-bit integer
+C subset to PDP-11 machine code as a flat image loaded at `01000`, with a
+7-word startup stub and DL11 console I/O at `177560h`–`177566h`, so it runs on
+hardware, under SIMH, and in the in-tree interpreter. The eight addressing
+modes make most operations a single instruction with a memory operand; EIS
+(`MUL`/`DIV`/`ASH`/`ASHC`) is used, and signed division goes through a small
+emitted helper because hardware `DIV` is unsigned. Validated by golden encoder
+vectors (`make test-pdp11-enc`, 60/60) and 34 C programs at `-O2` and `-O0`
+(`make test-pdp11-emu`).
+See [`docs/pdp11-target.md`](docs/pdp11-target.md) and `make pdp11-example`.
+
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
 (the full integer subset plus compressed loads/stores and branches), x86-64

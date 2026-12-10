@@ -1,0 +1,130 @@
+# Digital PDP-11 target
+
+`cfabric --arch=pdp11` compiles the 16-bit integer C subset to **PDP-11
+machine code**. The output is a flat image loaded at `01000`, the way
+absolute-loader and paper-tape programs ran: no operating system, no
+relocation table, and a single 64 KiB address space.
+
+```sh
+./cfabric --arch=pdp11 -o hello.bin examples/hello_pdp11.c
+
+# In-tree runner (no dependencies; used by the test suite)
+tests/pdp11_run hello.bin
+
+# SIMH
+pdp11
+sim> set cpu 11/70
+sim> load 01000 hello.bin
+sim> run 01000
+```
+
+`--arch=pdp`, `--arch=pdp-11`, `--target=pdp11` and `--target=pdp11-bare` are
+aliases.
+
+## Image layout
+
+The writer emits a flat binary whose first byte is loaded at `01000`. A 7-word
+startup stub runs first:
+
+| Address | Words | Meaning |
+| --- | --- | --- |
+| `01000` | 2 | `MOV #160000, SP` — stack top at the top of RAM |
+| `01002` | 2 | `JSR R5, init` (global initializers) or two `NOP`s |
+| `01004` | 2 | `JSR R5, main` |
+| `01006` | 1 | `HALT` — the status is left in `R0` |
+
+Compiled code starts at `0100E`, followed by the string pool and the global
+data arena. The image must end below `0xD000`, leaving 4 KiB of stack below
+`0xE000`; `0xE000..0xFFFF` is the I/O page, where the console lives.
+
+String and global references are absolute 16-bit addresses patched after the
+final code size is known, so the image needs no relocation entries. Code
+labels are absolute too: `JMP @#addr` and `JSR R5, @#addr` reach anywhere in
+the 64 KiB, and a conditional branch is an inverted `Bcc` over that `JMP`
+(PDP-11 branches only reach ±256 bytes).
+
+## Code generation
+
+- **Registers:** `R0` is the accumulator and return value, `R1`/`R2`/`R3` are
+  scratch (shift counts, the `ASHC` pair, multiply halves), `R4` is the frame
+  pointer, `R5` is the link register from `JSR`, `R6`/`R7` are `SP`/`PC`.
+- **Frames:** `R4` points at the saved return address. Incoming arguments are
+  at `6(R4) + 2*k`; spilled locals are at `-2*(slot+1)(R4)`; local arrays and
+  structs sit at the bottom of the frame. Every callee saves and restores the
+  caller's `R4`, and reloads the return address from `0(R4)` before `RTS R5`
+  so nested calls are safe.
+- **Calling convention:** the caller pushes arguments right-to-left
+  (`MOV slot(R4), -(SP)`) and pops them with `ADD #2*n, SP`. The result comes
+  back in `R0`.
+- **Addressing:** the eight PDP-11 modes are the operand model, so most IR
+  operations are one instruction with a memory source: `ADD -6(R4), R0`
+  replaces a load/op/store triple. Values are still spilled between
+  operations; nothing is kept live in a register across IR nodes.
+- **Shifts:** `ASH` for left and arithmetic right shifts (the count register
+  is signed). A logical right shift uses `ASHC` on a zero-extended `R2:R3`
+  pair, because `ASH` is arithmetic only.
+- **Division:** hardware `DIV` is unsigned. `UDIV`/`UMOD` use it directly;
+  `SDIV`/`SMOD` call a small helper emitted with the image that splits off the
+  signs, divides the magnitudes, and re-applies the signs.
+- **Comparisons:** PDP-11 `MOV` sets `N` and `Z` (unlike x86), so a boolean is
+  materialized by branching first and loading `0`/`1` afterwards.
+
+## Console runtime
+
+The only wired extern is the DL11 console at its real register addresses, so
+an image runs on hardware, under SIMH, and in `tests/pdp11_run.c` unchanged:
+
+| C declaration | DL11 register |
+| --- | --- |
+| `int putchar(int c);` | wait for `XCSR` bit 7, write `XBUF` (`177566`) |
+| `int getchar(void);` | wait for `RCSR` bit 7, read `RBUF` (`177562`) |
+| `void exit(int status);` | `HALT` with the status in `R0` |
+
+`_exit`, `_Exit`, `putch`, `_putch` and `fputc` map to the same primitives.
+Any other extern call evaluates to zero; `printf`, file I/O and `malloc` are
+not implemented.
+
+## Data model and limitations
+
+- `int` and pointers are 16 bits, `long` is 32 bits in the type system; the
+  runtime arithmetic is 16-bit, so 32-bit `long` values beyond the 16-bit range
+  are not computed correctly. This is the same limitation as the 8086 backend.
+- Target is the 11/34-and-later instruction set: `MUL`, `DIV`, `ASH`, `ASHC`,
+  `XOR` and `SOB` (EIS) are used. The 11/04, 11/05 and 11/20 lack them.
+- No floating point, no MMU, no traps, no `argv` for `main`.
+- `DIV` traps on divide-by-zero and quotient overflow rather than following C
+  semantics; `SDIV`/`SMOD` still fault through it.
+- Conditional branches reach ±256 bytes, so far branches cost an extra `JMP`.
+- The encoder is validated against a golden-vector table
+  (`tests/test_pdp11_enc.py`), not against a byte-for-byte reference
+  assembler: there is no maintained PDP-11 assembler on the usual hosts.
+
+## Testing
+
+```sh
+# Instruction encoder golden vectors (60 forms)
+make test-pdp11-enc
+
+# 34 C programs at -O2 and -O0 in the in-tree interpreter
+make test-pdp11-emu
+
+# Both
+make test-pdp11
+
+# The example image
+make pdp11-example
+```
+
+`tests/pdp11_run.c` is a small interpreter for the integer subset the backend
+emits plus the DL11, and returns `R0` as the process exit status.
+`tests/test_pdp11_emu.py` uses the same 34-program corpus as the 8086 target,
+which covers arithmetic, signed and unsigned comparisons, multiply/divide
+including signed division, shifts, loops, recursion, multi-argument calls,
+function pointers, globals and initializers, string pointers, structs, local
+arrays, `switch` and `putchar`.
+
+## See also
+
+The Z80, 6502, 68000 and 8086 backends follow the same design: a small
+per-target encoder (`pdp11_enc.c`), an emitter (`bitstream_pdp11.c`) and an
+image writer (`bm_pdp11.c`) with a `--arch` dispatch in `src/main.c`.
