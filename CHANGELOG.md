@@ -42,8 +42,13 @@ All notable changes to CFabric are recorded here. The format follows
   so most IR operations become one instruction with a memory source; EIS
   (`MUL`/`DIV`/`ASH`/`ASHC`/`XOR`/`SOB`) is used, signed division/remainder
   call a small emitted helper because hardware `DIV` is unsigned, and booleans
-  materialize after the branch because PDP-11 `MOV` sets `N`/`Z`. New opt-in
-  `make test-pdp11` (60/60 encoder vectors, 34 programs at `-O2` and `-O0`).
+  materialize after the branch because PDP-11 `MOV` sets `N`/`Z`, and `RTS`
+  restores its link register from the stack. `-o *.lda` writes a DEC
+  absolute-loader image that SIMH's `load` reads directly, and the startup
+  stub waits for the console transmitter to drain before `HALT`. New opt-in
+  `make test-pdp11` (60/60 encoder vectors, 35 programs at `-O2` and `-O0`,
+  and the same 35 on SIMH's independent `pdp11`, which caught the `MOV`,
+  `CMP` and `RTS` semantics during development).
 
 - **SQLite 3.55 amalgamation builds unmodified**
   (`tests/test_sqlite.py`, `tests/sqlite/smoke.c`, `docs/sqlite.md`). The

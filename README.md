@@ -106,8 +106,10 @@ hardware, under SIMH, and in the in-tree interpreter. The eight addressing
 modes make most operations a single instruction with a memory operand; EIS
 (`MUL`/`DIV`/`ASH`/`ASHC`) is used, and signed division goes through a small
 emitted helper because hardware `DIV` is unsigned. Validated by golden encoder
-vectors (`make test-pdp11-enc`, 60/60) and 34 C programs at `-O2` and `-O0`
-(`make test-pdp11-emu`).
+vectors (`make test-pdp11-enc`, 60/60), 35 C programs at `-O2` and `-O0`
+(`make test-pdp11-emu`), and the same programs on SIMH's independent PDP-11
+(`make test-pdp11-simh`). `.lda` output is a DEC absolute-loader image that
+SIMH's `load` reads directly.
 See [`docs/pdp11-target.md`](docs/pdp11-target.md) and `make pdp11-example`.
 
 **Code size:** `--density` selects each target's compact encoding. Today that

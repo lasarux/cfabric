@@ -29,20 +29,35 @@
 /* Leave room below SP for the program's stack. */
 #define PDP11_STACK_RESERVE 0x1000u
 
-static bool write_zeros(FILE *f, uint32_t count) {
-    static const uint8_t zeros[256];
-    while (count) {
-        size_t n = count < sizeof(zeros) ? count : sizeof(zeros);
-        if (fwrite(zeros, 1, n, f) != n) return false;
-        count -= (uint32_t)n;
-    }
-    return true;
+static bool ends_with(const char *s, const char *suf) {
+    size_t sl = strlen(s), xl = strlen(suf);
+    return sl >= xl && strcmp(s + sl - xl, suf) == 0;
 }
 
-/* rel16-free helper: patch the 16-bit extension word at `off`. */
+/* Patch the 16-bit extension word at `off`. */
 static void put_addr(uint8_t *p, uint16_t addr) {
     p[0] = (uint8_t)(addr & 0xFFu);
     p[1] = (uint8_t)((addr >> 8) & 0xFFu);
+}
+
+/* DEC absolute-loader ("paper tape") blocks, as SIMH's PDP-11 LOAD command
+ * expects them: a six-byte header (01, reserved 00, 16-bit byte count that
+ * includes the header, 16-bit load address), the data bytes, and a checksum
+ * byte chosen so the byte sum of the whole block is zero.  A block with a
+ * count of six carries the transfer address and ends the file. */
+#define PDP11_LDA_DATA 252u
+
+static bool write_lda_block(FILE *f, const uint8_t *data, uint32_t len,
+                            uint16_t org, uint16_t count) {
+    uint8_t hdr[6] = { 1u, 0u, (uint8_t)(count & 0xFFu), (uint8_t)(count >> 8),
+                       (uint8_t)(org & 0xFFu), (uint8_t)(org >> 8) };
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < 6u; i++) sum = (uint8_t)(sum + hdr[i]);
+    for (uint32_t i = 0; i < len; i++)  sum = (uint8_t)(sum + data[i]);
+    uint8_t csum = (uint8_t)(-sum);
+    if (fwrite(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) return false;
+    if (len && fwrite(data, 1, len, f) != len) return false;
+    return fwrite(&csum, 1, 1u, f) == 1u;
 }
 
 void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_len,
@@ -75,6 +90,7 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
     uint32_t slot_main = b.off;
     pdp11_jsr(&b, PDP11_R5, pdp11_abs(0));
     put_addr(stub + slot_main + 2u, (uint16_t)(code_base + entry_off));
+    cf_pdp11_emit_console_drain(&b);
     pdp11_halt(&b);
     if (b.off != PDP11_STUB_LEN) cf_die(0, "pdp11: internal stub size mismatch");
 
@@ -87,19 +103,42 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
         cf_pdp11_patch_data(image, (uint16_t)str_base, (uint16_t)data_base);
     }
 
+    /* Assemble the whole image in memory so it can be written either as raw
+     * bytes or as absolute-loader blocks. */
+    uint32_t img_len = end - PDP11_ORG;
+    uint8_t *img = (uint8_t *)calloc(img_len ? img_len : 1u, 1u);
+    if (!img) {
+        free(image);
+        cf_die(0, "pdp11: out of memory for the program image");
+    }
+    memcpy(img, stub, sizeof(stub));
+    if (code_len) memcpy(img + PDP11_STUB_LEN, image, code_len);
+    if (str_len)
+        memcpy(img + (str_base - PDP11_ORG), str_pool, str_len);
+
+    bool lda = ends_with(out_path, ".lda") || ends_with(out_path, ".LDA");
     FILE *f = fopen(out_path, "wb");
     if (!f) {
+        free(img);
         free(image);
         cf_die(0, "cannot open '%s': %s", out_path, strerror(errno));
     }
 
-    bool ok = fwrite(stub, 1, sizeof(stub), f) == sizeof(stub);
-    if (ok && code_len) ok = fwrite(image, 1, code_len, f) == code_len;
-    if (ok) ok = write_zeros(f, str_base - (code_base + code_len));
-    if (ok && str_len) ok = fwrite(str_pool, 1, str_len, f) == str_len;
-    if (ok) ok = write_zeros(f, data_base - (str_base + str_len));
-    if (ok) ok = write_zeros(f, data_used);
+    bool ok;
+    if (lda) {
+        ok = true;
+        for (uint32_t i = 0; ok && i < img_len; i += PDP11_LDA_DATA) {
+            uint32_t n = img_len - i;
+            if (n > PDP11_LDA_DATA) n = PDP11_LDA_DATA;
+            ok = write_lda_block(f, img + i, n, (uint16_t)(PDP11_ORG + i),
+                                 (uint16_t)(6u + n));
+        }
+        if (ok) ok = write_lda_block(f, NULL, 0u, (uint16_t)PDP11_ORG, 6u);
+    } else {
+        ok = img_len == 0u || fwrite(img, 1, img_len, f) == img_len;
+    }
     if (fclose(f) != 0) ok = false;
+    free(img);
     free(image);
     if (!ok) cf_die(0, "failed writing pdp11 image '%s'", out_path);
 }

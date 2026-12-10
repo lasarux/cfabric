@@ -141,18 +141,29 @@ static void emit_jcc_label(uint8_t cc, uint32_t label) {
     add_fixup(P11F_LABEL, jmp + 2u, label);
 }
 
+/* Wait for the DL11 transmitter to drain before stopping.  Without this the
+ * last character can still be in flight when HALT executes (SIMH models the
+ * write as a scheduled event and drops it once the CPU stops). */
+void cf_pdp11_emit_console_drain(Pdp11Buf *b) {
+    pdp11_tstb(b, pdp11_abs(0177564u));
+    pdp11_branch(b, PDP11_BPL, -3);
+}
+
 static void emit_epilogue(void) {
     pdp11_mov(&s_b, pdp11_at(PDP11_R4), pdp11_r(PDP11_R5));      /* MOV (R4),R5  */
     pdp11_mov(&s_b, pdp11_r(PDP11_R4), pdp11_r(PDP11_SP));       /* MOV R4,SP    */
-    pdp11_add(&s_b, pdp11_imm(6), pdp11_r(PDP11_SP));            /* ADD #6,SP    */
+    /* RTS restores R5 from (SP) and pops it, so leave SP on the word JSR
+     * pushed: [ret][oldR4][oldR5][arg0] -> SP must be R4+4. */
+    pdp11_add(&s_b, pdp11_imm(4), pdp11_r(PDP11_SP));            /* ADD #4,SP    */
     pdp11_mov(&s_b, pdp11_idx(PDP11_R4, 2), pdp11_r(PDP11_R4));  /* MOV 2(R4),R4 */
     pdp11_rts(&s_b, PDP11_R5);
 }
 
-/* Jump to cc_base(cc) if (a <cc> b).  Leaves the comparison flags set. */
+/* Set the flags for (a <cc> b).  PDP-11 CMP is one of the few instructions
+ * that subtracts the *destination* from the source, so `CMP a, b` compares
+ * a against b directly and no scratch register is needed. */
 static void emit_compare(Pdp11Op a, Pdp11Op b) {
-    pdp11_mov(&s_b, a, pdp11_r(PDP11_R0));
-    pdp11_cmp(&s_b, b, pdp11_r(PDP11_R0));   /* CMP src,dst computes dst - src */
+    pdp11_cmp(&s_b, a, b);                   /* CMP src,dst computes src - dst */
 }
 
 /* OP_MEM_LD/ST effective address into R0.  R1/R2 are scratch. */
@@ -235,7 +246,7 @@ static void emit_sdivmod_helper(void) {
 
     pdp11_mov(&s_b, pdp11_at(PDP11_R4), pdp11_r(PDP11_R5));
     pdp11_mov(&s_b, pdp11_r(PDP11_R4), pdp11_r(PDP11_SP));
-    pdp11_add(&s_b, pdp11_imm(6), pdp11_r(PDP11_SP));
+    pdp11_add(&s_b, pdp11_imm(4), pdp11_r(PDP11_SP));
     pdp11_mov(&s_b, pdp11_idx(PDP11_R4, 2), pdp11_r(PDP11_R4));
     pdp11_rts(&s_b, PDP11_R5);
 }
@@ -468,8 +479,7 @@ static void emit_core(IPCore *core) {
             store_slot(dst, PDP11_R0);
             break;
         case OP_CMP_IMM:
-            load_slot(PDP11_R0, expr_slot(core, n->in0));
-            pdp11_cmp(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
+            emit_compare(slot_op(expr_slot(core, n->in0)), pdp11_imm((uint16_t)n->imm));
             materialize_cc(n->aux);
             store_slot(dst, PDP11_R0);
             break;
@@ -485,8 +495,7 @@ static void emit_core(IPCore *core) {
             store_slot(dst, PDP11_R0);
             break;
         case OP_MUX_CMP_IMM:
-            load_slot(PDP11_R0, expr_slot(core, n->in2));
-            pdp11_cmp(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
+            emit_compare(slot_op(expr_slot(core, n->in2)), pdp11_imm((uint16_t)n->imm));
             pdp11_branch(&s_b, cc_base(n->aux), 3); /* skip false-branch + BR */
             load_slot(PDP11_R0, expr_slot(core, n->in1));
             pdp11_branch(&s_b, PDP11_BR, 2);
@@ -589,23 +598,24 @@ static void emit_core(IPCore *core) {
                 load_slot(PDP11_R0, (uint16_t)s_args[0]);
                 /* Poll the console transmitter's DONE bit, then write XBUF. */
                 pdp11_tstb(&s_b, pdp11_abs(0177564u));
-                pdp11_branch(&s_b, PDP11_BPL, -2);
+                pdp11_branch(&s_b, PDP11_BPL, -3);
                 pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
             } else if (strcmp(fn, "getchar") == 0 ||
                        strcmp(fn, "getch") == 0 || strcmp(fn, "_getch") == 0) {
                 pdp11_tstb(&s_b, pdp11_abs(0177560u));
-                pdp11_branch(&s_b, PDP11_BPL, -2);
+                pdp11_branch(&s_b, PDP11_BPL, -3);
                 pdp11_movb(&s_b, pdp11_abs(0177562u), pdp11_r(PDP11_R0));
             } else if (strcmp(fn, "exit") == 0 || strcmp(fn, "_exit") == 0 ||
                        strcmp(fn, "_Exit") == 0 || strcmp(fn, "dos_exit") == 0) {
                 if (argc >= 1u) load_slot(PDP11_R0, (uint16_t)s_args[0]);
+                cf_pdp11_emit_console_drain(&s_b);
                 pdp11_halt(&s_b);
             } else if (strcmp(fn, "putch") == 0 || strcmp(fn, "_putch") == 0 ||
                        strcmp(fn, "fputc") == 0) {
                 if (argc >= 2u) load_slot(PDP11_R0, (uint16_t)s_args[1]);
                 else            load_slot(PDP11_R0, (uint16_t)s_args[0]);
                 pdp11_tstb(&s_b, pdp11_abs(0177564u));
-                pdp11_branch(&s_b, PDP11_BPL, -2);
+                pdp11_branch(&s_b, PDP11_BPL, -3);
                 pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
             } else {
                 pdp11_clr(&s_b, pdp11_r(PDP11_R0));
@@ -632,8 +642,8 @@ static void emit_core(IPCore *core) {
             emit_jcc_label(n->aux, (uint32_t)n->imm);
             break;
         case OP_BR_CMP_IMM:
-            load_slot(PDP11_R0, expr_slot(core, n->in0));
-            pdp11_cmp(&s_b, pdp11_imm((uint16_t)n->next), pdp11_r(PDP11_R0));
+            emit_compare(slot_op(expr_slot(core, n->in0)),
+                         pdp11_imm((uint16_t)n->next));
             emit_jcc_label(n->aux, (uint32_t)n->imm);
             break;
         case OP_RET:

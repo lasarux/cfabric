@@ -6,15 +6,19 @@ absolute-loader and paper-tape programs ran: no operating system, no
 relocation table, and a single 64 KiB address space.
 
 ```sh
+# Raw image at 01000 (run it with the in-tree interpreter)
 ./cfabric --arch=pdp11 -o hello.bin examples/hello_pdp11.c
-
-# In-tree runner (no dependencies; used by the test suite)
 tests/pdp11_run hello.bin
 
-# SIMH
+# DEC absolute-loader image (`load` reads the entry point from the file)
+./cfabric --arch=pdp11 -o hello.lda examples/hello_pdp11.c
 pdp11
 sim> set cpu 11/70
-sim> load 01000 hello.bin
+sim> load hello.lda
+sim> run
+
+# Or load the raw image explicitly
+sim> load hello.bin 01000
 sim> run 01000
 ```
 
@@ -23,7 +27,7 @@ aliases.
 
 ## Image layout
 
-The writer emits a flat binary whose first byte is loaded at `01000`. A 7-word
+The writer emits a flat binary whose first byte is loaded at `01000`. A 10-word
 startup stub runs first:
 
 | Address | Words | Meaning |
@@ -31,10 +35,18 @@ startup stub runs first:
 | `01000` | 2 | `MOV #160000, SP` — stack top at the top of RAM |
 | `01002` | 2 | `JSR R5, init` (global initializers) or two `NOP`s |
 | `01004` | 2 | `JSR R5, main` |
-| `01006` | 1 | `HALT` — the status is left in `R0` |
+| `01006` | 3 | wait for the DL11 transmitter to drain, then |
+| `01012` | 1 | `HALT` — the status is left in `R0` |
 
-Compiled code starts at `0100E`, followed by the string pool and the global
-data arena. The image must end below `0xD000`, leaving 4 KiB of stack below
+Compiled code starts at `01014`, followed by the string pool and the global
+data arena. The drain loop matters: a program that prints a character and then
+stops immediately would otherwise leave the last byte in flight (SIMH drops
+it, since it models the write as a scheduled event).
+
+Naming the output `*.lda` instead writes the same image in DEC absolute-loader
+format (6-byte block headers at 252 data bytes per block, a checksum byte, and
+a final count-6 block carrying the transfer address), which SIMH's `LOAD`
+command reads directly. The image must end below `0xD000`, leaving 4 KiB of stack below
 `0xE000`; `0xE000..0xFFFF` is the I/O page, where the console lives.
 
 String and global references are absolute 16-bit addresses patched after the
@@ -51,8 +63,10 @@ the 64 KiB, and a conditional branch is an inverted `Bcc` over that `JMP`
 - **Frames:** `R4` points at the saved return address. Incoming arguments are
   at `6(R4) + 2*k`; spilled locals are at `-2*(slot+1)(R4)`; local arrays and
   structs sit at the bottom of the frame. Every callee saves and restores the
-  caller's `R4`, and reloads the return address from `0(R4)` before `RTS R5`
-  so nested calls are safe.
+  caller's `R4` and reloads the return address from `0(R4)` before returning,
+  so nested calls are safe. `RTS` is the hardware form: it jumps through the
+  link register and then pops the caller's old value from the stack, so the
+  epilogue leaves `SP` on the word `JSR` pushed.
 - **Calling convention:** the caller pushes arguments right-to-left
   (`MOV slot(R4), -(SP)`) and pops them with `ADD #2*n, SP`. The result comes
   back in `R0`.
@@ -96,8 +110,9 @@ not implemented.
   semantics; `SDIV`/`SMOD` still fault through it.
 - Conditional branches reach ±256 bytes, so far branches cost an extra `JMP`.
 - The encoder is validated against a golden-vector table
-  (`tests/test_pdp11_enc.py`), not against a byte-for-byte reference
-  assembler: there is no maintained PDP-11 assembler on the usual hosts.
+  (`tests/test_pdp11_enc.py`) rather than a byte-for-byte reference assembler,
+  because there is no maintained PDP-11 assembler on the usual hosts. The
+  semantics are cross-checked on SIMH.
 
 ## Testing
 
@@ -105,15 +120,26 @@ not implemented.
 # Instruction encoder golden vectors (60 forms)
 make test-pdp11-enc
 
-# 34 C programs at -O2 and -O0 in the in-tree interpreter
+# 35 C programs at -O2 and -O0 in the in-tree interpreter
 make test-pdp11-emu
 
-# Both
+# The same 35 programs under SIMH's pdp11 (skips when it is not installed)
+make test-pdp11-simh
+
+# All three
 make test-pdp11
 
 # The example image
 make pdp11-example
 ```
+
+`tests/test_pdp11_simh.py` matters because the emitter and the in-tree
+interpreter were written together and can share a misunderstanding of the ISA.
+Running the same images on SIMH, an independent implementation, caught three
+of them during development: `MOV` sets `N`/`Z`, `CMP` compares source against
+destination (not destination against source), and `RTS` restores its register
+from the stack. SIMH is not a build dependency; point `SIMH_PDP11` at a binary
+built with `make -C simh pdp11` if it is not on `PATH`.
 
 `tests/pdp11_run.c` is a small interpreter for the integer subset the backend
 emits plus the DL11, and returns `R0` as the process exit status.

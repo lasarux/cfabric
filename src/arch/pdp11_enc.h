@@ -39,9 +39,9 @@ typedef struct {
 } Pdp11Buf;
 
 /* Raw images are loaded at 01000 by the test runner and by SIMH's `load`.
- * The startup stub occupies seven words, so compiled code starts at 0100E. */
+ * The startup stub occupies ten words, so compiled code starts at 01014. */
 #define PDP11_ORG         0x1000u
-#define PDP11_STUB_WORDS  7u
+#define PDP11_STUB_WORDS  10u
 #define PDP11_STUB_LEN    (PDP11_STUB_WORDS * 2u)
 #define PDP11_CODE_ORG    (PDP11_ORG + PDP11_STUB_LEN)
 /* Usable RAM is 000000..157777; 160000..177777 is the I/O page, where the
@@ -165,5 +165,9 @@ void pdp11_trap(Pdp11Buf *b, uint16_t code);
 /* Register save/restore helpers that operate on the stack. */
 void pdp11_push(Pdp11Buf *b, uint8_t reg);
 void pdp11_pop(Pdp11Buf *b, uint8_t reg);
+
+/* Poll the DL11 transmitter until the last character has drained.  Shared by
+ * the startup stub and by exit(), which both HALT. */
+void cf_pdp11_emit_console_drain(Pdp11Buf *b);
 
 #endif /* CF_PDP11_ENC_H */

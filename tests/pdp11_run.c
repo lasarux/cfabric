@@ -229,8 +229,11 @@ static void run(void) {
                 PC = o.is_reg ? R[o.reg] : o.addr;
                 continue;
             }
-            if (sub == 0x0080u) {                           /* RTS R: PC = (R) */
-                PC = R[reg];
+            if (sub == 0x0080u) {                           /* RTS R */
+                uint16_t target = R[reg];
+                R[reg] = rd16(SP);
+                if (reg != 6) SP = (uint16_t)(SP + 2u);
+                PC = target;
                 continue;
             }
             if (sub == 0x00C0u) {                           /* SWAB */
@@ -305,10 +308,10 @@ static void run(void) {
                 else          wr8(d.addr, sv);
                 set_nz8(sv); fl_V = false;
                 break;
-            case 0xA000u: { /* CMPB */
-                r = (uint8_t)(dv - sv);
-                fl_C = dv < sv;
-                fl_V = ((dv ^ sv) & (dv ^ r) & 0x80u) != 0;
+            case 0xA000u: { /* CMPB: src - dst (source minus destination) */
+                r = (uint8_t)(sv - dv);
+                fl_C = sv < dv;
+                fl_V = ((sv ^ dv) & (sv ^ r) & 0x80u) != 0;
                 set_nz8(r);
                 break;
             }
@@ -349,11 +352,11 @@ static void run(void) {
                 if (d.is_reg) R[d.reg] = sv; else wr16(d.addr, sv);
                 set_nz16(sv); fl_V = false;
                 break;
-            case 0x2000u: { /* CMP */
-                uint32_t w = (uint32_t)dv + (uint16_t)~sv + 1u;
+            case 0x2000u: { /* CMP: src - dst (source minus destination) */
+                uint32_t w = (uint32_t)sv + (uint16_t)~dv + 1u;
                 r = (uint16_t)w;
-                fl_C = dv < sv;
-                fl_V = ((dv ^ sv) & (dv ^ r) & 0x8000u) != 0;
+                fl_C = sv < dv;
+                fl_V = ((sv ^ dv) & (sv ^ r) & 0x8000u) != 0;
                 set_nz16(r);
                 break;
             }
