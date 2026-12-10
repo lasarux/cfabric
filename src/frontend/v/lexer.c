@@ -210,6 +210,8 @@ static unsigned rune_byte(const char **cursor, const char *end, int line, bool *
         const char *escape = strchr(escapes, ch);
         if (escape) {
             value = (unsigned char)values[escape - escapes];
+        } else if (p == end && ch >= '0' && ch <= '7') {
+            value = (unsigned)(ch - '0');
         } else {
             bool octal = ch >= '0' && ch <= '7';
             unsigned digits = 0;

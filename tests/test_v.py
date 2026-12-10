@@ -113,6 +113,8 @@ fn main() {
 """)
     invalid_rune = run(CFABRIC, "--lang=v", "-e", "fn main() { assert `ab` == 0 }", check=False)
     assert invalid_rune.returncode and "expected a single rune" in invalid_rune.stderr, invalid_rune
+    invalid_octal_rune = run(CFABRIC, "--lang=v", "-e", r"fn main() { assert `\00` == 0 }", check=False)
+    assert invalid_octal_rune.returncode and "invalid rune escape" in invalid_octal_rune.stderr, invalid_octal_rune
 
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
