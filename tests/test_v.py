@@ -130,7 +130,7 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v",
+        for fixture in ("channels_test.v", "constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v",
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
@@ -1487,6 +1487,47 @@ fn main() {
         run(exe)
 
 
+def test_channel_handoff():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "handoff.h").write_text("""
+#include <pthread.h>
+#include <stdlib.h>
+static pthread_t worker;
+static void (*receive)(void);
+static void *run_reader(void *arg) { (void)arg; receive(); return 0; }
+static void start_reader(void (*callback)(void)) {
+    receive = callback;
+    if (pthread_create(&worker, 0, run_reader, 0)) abort();
+}
+static void join_reader(void) { if (pthread_join(worker, 0)) abort(); }
+""")
+        source = root / "handoff.c.v"
+        source.write_text("""
+#include "@DIR/handoff.h"
+fn C.start_reader(fn())
+fn C.join_reader()
+__global handoff = ?chan int(none)
+__global received int
+fn reader() {
+    queue := handoff or { panic('missing channel') }
+    received = <-queue
+}
+fn main() {
+    queue := chan int{}
+    handoff = queue
+    C.start_reader(reader)
+    queue <- 42
+    C.join_reader()
+    assert received == 42 && queue.len == 0
+}
+""")
+        exe = root / "handoff"
+        for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+            run(CFABRIC, "-o", exe, source, env=env)
+            run(exe)
+
+
 def test_c_callbacks():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1717,6 +1758,7 @@ def main():
     test_c_imports()
     test_c_headers()
     test_c_global_initializers()
+    test_channel_handoff()
     test_c_callbacks()
     test_c_exports()
     if args.v3d:

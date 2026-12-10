@@ -32,7 +32,7 @@ enum {
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE,
     VT_RECORD_BASE = 32, VT_ARRAY_BASE = VT_RECORD_BASE + 1024, VT_ALIAS_BASE = VT_ARRAY_BASE + 96,
-    VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
+    VT_CHANNEL_BASE = 4096, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_FIELDS = 32,
@@ -109,7 +109,7 @@ typedef struct {
     VType exit_type;
     VValue array_scope;
     int startup_core;
-    uint32_t arguments_offset, strings_offset;
+    uint32_t arguments_offset, allocations_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used;
@@ -146,6 +146,11 @@ typedef struct {
     VType payload;
     char name[CF_IDENT_SIZE + 1];
 } VResultType;
+
+typedef struct {
+    VType element;
+    char name[CF_IDENT_SIZE];
+} VChannelType;
 
 typedef struct {
     char name[CF_IDENT_SIZE + 4];
@@ -275,6 +280,7 @@ static CF_VEC(VValue) array_items;
 static CF_VEC(VGlobal) globals;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(VResultType) results;
+static CF_VEC(VChannelType) channels;
 static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) deferred_functions;
 static uint32_t empty_array_offset;
@@ -300,7 +306,7 @@ char *const *v_source_cflags(size_t *count) {
 }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
-static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_RESULT_BASE; }
+static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_CHANNEL_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
 static VType underlying(VType type) { return alias_type(type) ? alias_of(type)->base : type; }
@@ -344,6 +350,11 @@ static bool array_type(VType type) {
     type = underlying(type);
     return type >= VT_ARRAY_BASE && type < VT_ALIAS_BASE;
 }
+static bool channel_type(VType type) {
+    type = underlying(type);
+    return type >= VT_CHANNEL_BASE && type < VT_RESULT_BASE;
+}
+static const VChannelType *channel_of(VType type) { return &channels.data[underlying(type) - VT_CHANNEL_BASE]; }
 static const VArrayType *array_of(VType type) { return &arrays[underlying(type) - VT_ARRAY_BASE]; }
 static bool pointer_type(VType type) {
     type = underlying(type);
@@ -569,6 +580,7 @@ static const char *type_name(VType type) {
     if (alias_type(type)) return alias_of(type)->name;
     if (record_type(type)) return record_of(type)->name;
     if (array_type(type)) return array_of(type)->name;
+    if (channel_type(type)) return channel_of(type)->name;
     if (callback_type(type)) return "function";
     if (result_type(type)) return results.data[type - VT_RESULT_BASE].name;
     if (pointer_type(type)) return pointer_types.data[type - VT_POINTER_BASE].name;
@@ -605,6 +617,20 @@ static VType result_tag(VType payload, int at) {
     result->payload = payload;
     snprintf(result->name, sizeof(result->name), "!%s", payload == VT_VOID ? "" : type_name(payload));
     return (VType)(VT_RESULT_BASE + results.count++);
+}
+
+static VType channel_tag(VType element, int at) {
+    for (size_t i = 0; i < channels.count; i++)
+        if (channels.data[i].element == element) return (VType)(VT_CHANNEL_BASE + i);
+    if (channels.count == VT_RESULT_BASE - VT_CHANNEL_BASE) cf_die(at, "V: too many channel types");
+    VChannelType *data = cf_vec_reserve(channels.data, &channels.capacity, channels.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate channel types");
+    channels.data = data;
+    VChannelType *channel = &data[channels.count];
+    channel->element = element;
+    int n = snprintf(channel->name, sizeof(channel->name), "chan %s", type_name(element));
+    if (n < 0 || (size_t)n >= sizeof(channel->name)) cf_die(at, "V: channel type name is too long");
+    return (VType)(VT_CHANNEL_BASE + channels.count++);
 }
 
 static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType record) {
@@ -678,7 +704,7 @@ static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
-    if (record_type(type) && underlying(type) == underlying(value.type)) {
+    if ((record_type(type) || channel_type(type)) && underlying(type) == underlying(value.type)) {
         value.type = type;
         return value;
     }
@@ -786,7 +812,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
 
 static CType abi_type(VType type) {
     type = underlying(type);
-    if (indirect_result(type) || array_type(type) || callback_type(type) || pointer_type(type) ||
+    if (indirect_result(type) || array_type(type) || channel_type(type) || callback_type(type) || pointer_type(type) ||
         type == VT_POINTER || type == VT_NIL || type == VT_ERROR)
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
@@ -1393,7 +1419,7 @@ static VValue numeric_op(VParser *p, uint8_t code, VValue a, VValue b, int at) {
 
 static int precedence(int k) {
     switch (k) {
-    case V_OR: return 1;
+    case V_ARROW: case V_OR: return 1;
     case V_AND: return 2;
     case V_EQ: case V_NE: case '<': case '>': case V_LE: case V_GE:
     case V_IN: case V_NOT_IN: case V_IS: case V_NOT_IS: return 3;
@@ -1451,9 +1477,9 @@ static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
 static const VField allocation_link = {.type = VT_POINTER};
 
-static VValue string_list(VParser *p) {
+static VValue application_allocations(VParser *p) {
     return (VValue){.type = VT_POINTER, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
-                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, p->strings_offset)};
+                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, p->allocations_offset)};
 }
 
 static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
@@ -1466,12 +1492,16 @@ static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const ch
     return record_at(p, allocation, VT_POINTER, 8);
 }
 
-/* The application owns the buffer even when a string escapes the creating function. */
+/* Buffers that can escape their creating function live until application exit. */
+static VValue allocate_application(VParser *p, VValue capacity, const char *what, int at) {
+    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime %s require a V application or test entry point", what);
+    if (p->allocations_offset == UINT32_MAX)
+        p->allocations_offset = reserve_global_storage(VT_POINTER, 8, at);
+    return allocate_linked(p, application_allocations(p), capacity, "cannot allocate V application storage");
+}
+
 static VValue allocate_string(VParser *p, VValue capacity, int at) {
-    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime strings require a V application or test entry point");
-    if (p->strings_offset == UINT32_MAX)
-        p->strings_offset = reserve_global_storage(VT_POINTER, 8, at);
-    VValue result = allocate_linked(p, string_list(p), capacity, "cannot allocate V string");
+    VValue result = allocate_application(p, capacity, "strings", at);
     result.type = VT_STRING;
     return result;
 }
@@ -1813,6 +1843,130 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
     else write_slot(p, join->slot, value);
 }
 
+/* A zero-capacity channel has a slot for a handoff to a waiting receiver. */
+enum { V_CHANNEL_HEADER = 32 };
+static const VField channel_closed = {.type = VT_BOOL, .offset = 4};
+static const VField channel_cap = {.type = VT_INT, .offset = 8};
+static const VField channel_len = {.type = VT_INT, .offset = 12};
+static const VField channel_read = {.type = VT_INT, .offset = 16};
+static const VField channel_write = {.type = VT_INT, .offset = 20};
+static const VField channel_waiters = {.type = VT_INT, .offset = 24};
+
+static VValue channel_slots(VParser *p, VValue cap) {
+    VValue one = constant(p, VT_INT, 1);
+    VValue buffered = compare(p, CC_GT, cap, constant(p, VT_INT, 0));
+    return (VValue){.type = VT_INT, .wire = emit(p, OP_MUX, FLAG_PURE, 0, cap.wire, one.wire, buffered.wire, 0)};
+}
+
+static VValue new_channel(VParser *p, VType type, VValue cap, int at) {
+    cap = coerce(p, VT_INT, cap, at, false);
+    VValue valid = compare(p, CC_GE, cap, constant(p, VT_INT, 0));
+    guard_or_panic(p, valid.wire, "negative channel capacity");
+    VType element = channel_of(type)->element;
+    VValue slots = channel_slots(p, cap);
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, slots.wire,
+                                               constant(p, VT_USIZE, element_stride(element)).wire)};
+    VValue size = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_CHANNEL_HEADER));
+    VValue channel = allocate_application(p, size, "channels", at);
+    VValue args[] = {channel, constant(p, VT_INT, 0), constant(p, VT_USIZE, V_CHANNEL_HEADER)};
+    native_call(p, "memset", VT_POINTER, args, 3, 3);
+    store_field(p, channel, &channel_cap, cap);
+    channel.type = type;
+    return channel;
+}
+
+static void channel_pause(VParser *p) {
+    native_call(p, cf_target_windows() ? "SwitchToThread" : "sched_yield", VT_INT, NULL, 0, 0);
+}
+
+static void lock_channel(VParser *p, VValue channel) {
+    uint32_t retry = label(p), acquired = label(p);
+    VValue one = constant(p, VT_INT, 1);
+    mark(p, retry);
+    uint16_t busy = emit(p, OP_ATOMIC_RMW, 0, MEM_U32, channel.wire, one.wire, WIRE_NONE,
+                         ATOMIC_ACQUIRE | (ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS));
+    branch(p, OP_BRZ, busy, acquired);
+    channel_pause(p);
+    jump(p, retry);
+    mark(p, acquired);
+}
+
+static void unlock_channel(VParser *p, VValue channel) {
+    VValue zero = constant(p, VT_INT, 0);
+    emit(p, OP_ATOMIC_ST, 0, MEM_U32, channel.wire, zero.wire, WIRE_NONE, ATOMIC_RELEASE);
+}
+
+static void channel_add(VParser *p, VValue channel, const VField *field, int delta) {
+    VValue value = load_field(p, channel, field);
+    store_field(p, channel, field, int_op(p, OP_ADD, value, constant(p, VT_INT, delta)));
+}
+
+static VValue channel_element_slot(VParser *p, VValue channel, const VField *cursor, VType element) {
+    VValue index = load_field(p, channel, cursor);
+    VValue count = channel_slots(p, load_field(p, channel, &channel_cap));
+    VValue next = int_op(p, OP_ADD, index, constant(p, VT_INT, 1));
+    store_field(p, channel, cursor, int_op(p, OP_SMOD, next, count));
+    VValue data = record_at(p, channel, VT_POINTER, V_CHANNEL_HEADER);
+    data.wire = offset_elements(p, data.wire, index, element);
+    return data;
+}
+
+static void send_channel(VParser *p, VValue channel, VValue item) {
+    uint32_t retry = label(p), ready = label(p);
+    VValue zero = constant(p, VT_INT, 0);
+    mark(p, retry);
+    lock_channel(p, channel);
+    VValue closed = load_field(p, channel, &channel_closed);
+    guard_or_panic(p, compare(p, CC_EQ, closed, constant(p, VT_BOOL, 0)).wire, "send on a closed channel");
+    VValue cap = load_field(p, channel, &channel_cap);
+    VValue queued = load_field(p, channel, &channel_len);
+    VValue space = compare(p, CC_LT, queued, channel_slots(p, cap));
+    VValue buffered = compare(p, CC_GT, cap, zero);
+    VValue waiting = compare(p, CC_GT, load_field(p, channel, &channel_waiters), zero);
+    uint16_t receiver = op(p, OP_OR, buffered.wire, waiting.wire);
+    branch(p, OP_BRNZ, op(p, OP_AND, space.wire, receiver), ready);
+    unlock_channel(p, channel);
+    channel_pause(p);
+    jump(p, retry);
+    mark(p, ready);
+    VValue dest = channel_element_slot(p, channel, &channel_write, item.type);
+    store_field(p, dest, &(VField){.type = item.type}, item);
+    channel_add(p, channel, &channel_len, 1);
+    unlock_channel(p, channel);
+}
+
+static VValue receive_channel(VParser *p, VValue channel, bool optional, int at) {
+    if (!channel_type(channel.type)) cf_die(at, "V: receive requires a channel");
+    VType element = channel_of(channel.type)->element;
+    VType option = optional ? option_tag(p, element, at) : VT_VOID;
+    uint32_t retry = label(p), ready = label(p), closed = label(p), done = label(p);
+    lock_channel(p, channel);
+    channel_add(p, channel, &channel_waiters, 1);
+    mark(p, retry);
+    branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
+    branch(p, OP_BRNZ, load_field(p, channel, &channel_closed).wire, closed);
+    unlock_channel(p, channel);
+    channel_pause(p);
+    lock_channel(p, channel);
+    jump(p, retry);
+    mark(p, ready);
+    VValue source = channel_element_slot(p, channel, &channel_read, element);
+    VValue item = load_field(p, source, &(VField){.type = element});
+    VJoin join = {.slot = WIRE_NONE};
+    store_join_value(p, &join, optional ? pack_option(p, option, item, at) : item, at);
+    channel_add(p, channel, &channel_len, -1);
+    channel_add(p, channel, &channel_waiters, -1);
+    unlock_channel(p, channel);
+    jump(p, done);
+    mark(p, closed);
+    channel_add(p, channel, &channel_waiters, -1);
+    unlock_channel(p, channel);
+    VValue empty = optional ? pack_option(p, option, (VValue){.type = VT_NONE}, at) : default_value(p, element);
+    store_join_value(p, &join, empty, at);
+    mark(p, done);
+    return join_value(p, join);
+}
+
 static int field_index(const VRecord *record, CfStr name) {
     if (record->is_sum) return -1;
     for (uint8_t i = 0; i < record->field_count; i++)
@@ -1897,6 +2051,7 @@ static void zero_union(VParser *p, const VRecord *record, VValue value) {
 
 static VValue default_value(VParser *p, VType type) {
     if (option_type(type)) return pack_option(p, type, (VValue){.type = VT_NONE}, line(p));
+    if (channel_type(type)) return new_channel(p, type, constant(p, VT_INT, 0), line(p));
     if (interface_type(type)) return interface_value(p, type, VT_VOID, constant(p, VT_POINTER, 0));
     if (record_type(type)) {
         const VRecord *record = record_of(type);
@@ -2570,6 +2725,22 @@ static VValue interpolate_string(VParser *p, VToken text) {
 
 static VValue operand(VParser *p) {
     VToken tok = token(p);
+    if (kind(p) == V_CHAN) {
+        VType type = parse_type(p);
+        expect(p, '{', "'{' after channel type");
+        VValue capacity;
+        if (take(p, '}')) {
+            capacity = constant(p, VT_INT, 0);
+        } else {
+            VToken field = expect(p, V_NAME, "cap in channel constructor");
+            if (!cf_str_eq(field.text, CF_STR_LIT("cap"))) cf_die(field.line, "V: expected cap in channel constructor");
+            expect(p, ':', "':' after channel cap");
+            capacity = expression(p, 1);
+            take(p, ',');
+            expect(p, '}', "'}' after channel capacity");
+        }
+        return new_channel(p, type, capacity, tok.line);
+    }
     if (take(p, V_FN)) return parse_function_literal(p, tok.line);
     if (take(p, '.')) {
         if (!p->expected_enum) cf_die(tok.line, "V: shorthand enum member needs a known enum type");
@@ -2948,33 +3119,33 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
     return join_value(p, join);
 }
 
-static VValue prefix(VParser *p) {
-    VToken tok = token(p);
-    if (take(p, '&')) return variable_address(p, tok.line);
-    if (take(p, '!') || take(p, '-') || take(p, '~')) {
-        if (tok.kind == '-' && kind(p) == V_INTEGER) {
-            VToken number = expect(p, V_INTEGER, "an integer");
-            return constant(p, VT_INT, integer_literal(number, true));
-        }
-        if (tok.kind == '-' && kind(p) == V_FLOAT) {
-            VToken number = expect(p, V_FLOAT, "a float");
-            return float_constant(p, VT_F64, -float_literal(number));
-        }
-        VValue arg = expression(p, 6);
-        if (tok.kind == '!') {
-            require_type(tok.line, VT_BOOL, arg);
-            return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
-                                                         arg.wire, WIRE_NONE, WIRE_NONE, 0)};
-        }
-        if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
-        if (arg.type != VT_I64) require_type(tok.line, VT_INT, arg);
-        uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
-        return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
+static VValue channel_member(VParser *p, VValue channel, VToken member) {
+    if (cf_str_eq(member.text, CF_STR_LIT("cap"))) return load_field(p, channel, &channel_cap);
+    if (cf_str_eq(member.text, CF_STR_LIT("close"))) {
+        expect(p, '(', "'(' after channel close");
+        expect(p, ')', "')' after channel close");
+        lock_channel(p, channel);
+        store_field(p, channel, &channel_closed, constant(p, VT_BOOL, 1));
+        unlock_channel(p, channel);
+        return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
     }
-    uint32_t first_operand = g_cf.node_count;
-    VValue value = operand(p);
+    const VField *field = cf_str_eq(member.text, CF_STR_LIT("len")) ? &channel_len :
+                          cf_str_eq(member.text, CF_STR_LIT("closed")) ? &channel_closed : NULL;
+    if (!field) cf_die(member.line, "V: unknown channel member '%.*s'", CF_STR_FMT(member.text));
+    lock_channel(p, channel);
+    VValue value = load_field(p, channel, field);
+    unlock_channel(p, channel);
+    if (field == &channel_len) {
+        VValue zero = constant(p, VT_INT, 0);
+        VValue buffered = compare(p, CC_GT, load_field(p, channel, &channel_cap), zero);
+        value.wire = emit(p, OP_MUX, FLAG_PURE, 0, value.wire, zero.wire, buffered.wire, 0);
+    }
+    return value;
+}
+
+static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
     while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' || kind(p) == V_AS ||
-           kind(p) == V_OR_BLOCK || (kind(p) == '?' && option_type(value.type)) ||
+           (!receiving && kind(p) == V_OR_BLOCK) || (kind(p) == '?' && option_type(value.type)) ||
            (kind(p) == '!' && result_type(value.type))) {
         int at = line(p);
         bool fallback = take(p, V_OR_BLOCK);
@@ -2998,6 +3169,10 @@ static VValue prefix(VParser *p) {
         }
         v_advance(&p->lex);
         VToken member = expect(p, V_NAME, "a member name");
+        if (channel_type(value.type)) {
+            value = channel_member(p, value, member);
+            continue;
+        }
         int method = -1;
         if (type_application_followed_by(p->lex, '(')) {
             if (record_type(value.type))
@@ -3052,12 +3227,53 @@ static VValue prefix(VParser *p) {
     return value;
 }
 
+static VValue prefix(VParser *p) {
+    VToken tok = token(p);
+    if (take(p, '&')) return variable_address(p, tok.line);
+    if (take(p, '!') || take(p, '-') || take(p, '~')) {
+        if (tok.kind == '-' && kind(p) == V_INTEGER) {
+            VToken number = expect(p, V_INTEGER, "an integer");
+            return constant(p, VT_INT, integer_literal(number, true));
+        }
+        if (tok.kind == '-' && kind(p) == V_FLOAT) {
+            VToken number = expect(p, V_FLOAT, "a float");
+            return float_constant(p, VT_F64, -float_literal(number));
+        }
+        VValue arg = expression(p, 6);
+        if (tok.kind == '!') {
+            require_type(tok.line, VT_BOOL, arg);
+            return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
+                                                         arg.wire, WIRE_NONE, WIRE_NONE, 0)};
+        }
+        if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
+        if (arg.type != VT_I64) require_type(tok.line, VT_INT, arg);
+        uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
+        return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
+    }
+    uint32_t start = g_cf.node_count;
+    if (take(p, V_ARROW)) {
+        VValue channel = postfix(p, operand(p), start, true);
+        bool optional = kind(p) == V_OR_BLOCK || kind(p) == '?';
+        return postfix(p, receive_channel(p, channel, optional, tok.line), start, false);
+    }
+    return postfix(p, operand(p), start, false);
+}
+
 static VValue expression(VParser *p, int min_prec) {
     enter(p);
     VValue lhs = prefix(p);
     for (int prec; (prec = precedence(kind(p))) >= min_prec;) {
         VToken tok = token(p);
         v_advance(&p->lex);
+        if (tok.kind == V_ARROW) {
+            if (!channel_type(lhs.type)) cf_die(tok.line, "V: send requires a channel");
+            VType element = channel_of(lhs.type)->element;
+            if (borrows_array(element)) cf_die(tok.line, "V: channels cannot retain borrowed array values");
+            VValue item = coerce(p, element, typed_expression(p, 1, element), tok.line, false);
+            send_channel(p, lhs, item);
+            lhs = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+            continue;
+        }
         if (tok.kind == V_IS || tok.kind == V_NOT_IS) {
             VType target = parse_type(p);
             lhs = interface_test(p, lhs, target, tok);
@@ -3967,8 +4183,8 @@ static bool statement(VParser *p) {
     VLexer after_name = p->lex;
     if (tok.kind == V_NAME) v_advance(&after_name);
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
-    else if (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' ||
-                                  type_application_followed_by(after_name, '('))) return expression(p, 1).terminates;
+    else if (tok.kind == V_ARROW || (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' || peek(p) == V_ARROW ||
+                                  type_application_followed_by(after_name, '(')))) return expression(p, 1).terminates;
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
 }
@@ -3992,7 +4208,7 @@ static VType builtin_type(VToken name) {
 }
 
 static bool type_starts(int k) {
-    return k == V_NAME || k == '[' || k == '(' || k == '&' || k == V_AND || k == V_FN || k == '?';
+    return k == V_NAME || k == '[' || k == '(' || k == '&' || k == V_AND || k == V_FN || k == V_CHAN || k == '?';
 }
 
 static VType parse_return_type(VParser *p) {
@@ -4113,6 +4329,12 @@ static VType parse_tuple_type(VParser *p, int at) {
 
 static VType parse_type(VParser *p) {
     int at = line(p);
+    if (take(p, V_CHAN)) {
+        enter(p);
+        VType element = parse_type(p);
+        p->depth--;
+        return channel_tag(element, at);
+    }
     if (take(p, '?')) {
         enter(p);
         VType payload = parse_type(p);
@@ -5194,7 +5416,7 @@ static void resolve_constant(VParser *p, VConstant *value) {
 }
 
 static VNamedType *register_named_type(VParser *p, VToken name, bool public, uint16_t module) {
-    if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_RESULT_BASE - VT_ALIAS_BASE)
+    if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_CHANNEL_BASE - VT_ALIAS_BASE)
         cf_die(name.line, "V: type or name limit exceeded");
     if (find_alias(module, name.text) || (module != V_C_NAMESPACE &&
         (builtin_type(name) || find_record(module, name.text) || find_generic_record(module, name.text) >= 0)))
@@ -5242,7 +5464,7 @@ static void skip_alias_target(VParser *p) {
             v_advance(&p->lex);
         } while (depth);
     }
-    if (take(p, '?')) {
+    if (take(p, '?') || take(p, V_CHAN)) {
         enter(p);
         skip_alias_target(p);
         p->depth--;
@@ -5310,7 +5532,7 @@ static uint32_t v_type_size(VParser *p, VType type, int at) {
         if (size > UINT32_MAX) cf_die(at, "V: sizeof exceeds u32");
         return (uint32_t)size;
     }
-    if (base != VT_VOID && (c_abi_scalar(base) || c_pointer(base)))
+    if (base != VT_VOID && (channel_type(base) || c_abi_scalar(base) || c_pointer(base)))
         return cf_type_size(abi_type(base));
     cf_die(at, "V: sizeof is unsupported for '%s'", type_name(type));
 }
@@ -5649,6 +5871,12 @@ static void layout_fields(VParser *p, VRecord *record) {
                 VToken none = expect(p, V_NAME, "none as an option field default");
                 if (!cf_str_eq(none.text, CF_STR_LIT("none")))
                     cf_die(none.line, "V: expected none as an option field default");
+            } else if (channel_type(type)) {
+                VLexer start = p->lex;
+                if (underlying(parse_type(p)) != underlying(type) || kind(p) != '{')
+                    cf_die(field.line, "V: expected a matching channel constructor as a field default");
+                save_field_default(member, start);
+                skip_block(&p->lex);
             } else if (nested) {
                 if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
                     cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
@@ -7090,8 +7318,8 @@ static void lower_test_entry(VParser *p, uint32_t id) {
 
 static void wrap_entry(VParser *p) {
     bool arguments = p->arguments_offset != UINT32_MAX;
-    bool strings = p->strings_offset != UINT32_MAX;
-    if (!arguments && !strings) return;
+    bool allocations = p->allocations_offset != UINT32_MAX;
+    if (!arguments && !allocations) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -7115,7 +7343,7 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
-    if (strings) release_allocations(p, string_list(p));
+    if (allocations) release_allocations(p, application_allocations(p));
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -7139,7 +7367,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
-                 .arguments_offset = UINT32_MAX, .strings_offset = UINT32_MAX};
+                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX};
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
@@ -7156,6 +7384,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     array_items.count = 0;
     callbacks.count = 0;
     results.count = 0;
+    channels.count = 0;
     pointer_types.count = 0;
     deferred_functions.count = 0;
     generic_functions.count = 0;

@@ -97,7 +97,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
     static const struct { const char *text; int kind; } words[] = {
         {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN},
         {"struct", V_STRUCT}, {"union", V_UNION}, {"type", V_TYPE}, {"enum", V_ENUM},
-        {"interface", V_INTERFACE}, {"is", V_IS}, {"as", V_AS},
+        {"interface", V_INTERFACE}, {"is", V_IS}, {"as", V_AS}, {"chan", V_CHAN},
         {"const", V_CONST}, {"mut", V_MUT},
         {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN}, {"or", V_OR_BLOCK},
         {"return", V_RETURN}, {"break", V_BREAK}, {"continue", V_CONTINUE}, {"defer", V_DEFER},
@@ -106,6 +106,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
     static const struct { const char *text; int kind; } operators[] = {
         {">>>=", V_USHR_ASSIGN}, {">>>", V_USHR}, {">>=", V_SHR_ASSIGN}, {"<<=", V_SHL_ASSIGN},
         {"...", V_INCLUSIVE}, {"..", V_RANGE}, {":=", V_DECLARE}, {"==", V_EQ}, {"!=", V_NE},
+        {"<-", V_ARROW},
         {"<=", V_LE}, {">=", V_GE}, {"&&", V_AND}, {"||", V_OR}, {"++", V_INC}, {"--", V_DEC},
         {"<<", V_SHL}, {">>", V_SHR}, {"+=", V_ADD_ASSIGN}, {"-=", V_SUB_ASSIGN}, {"*=", V_MUL_ASSIGN},
         {"/=", V_DIV_ASSIGN}, {"%=", V_MOD_ASSIGN}, {"&=", V_AND_ASSIGN}, {"|=", V_OR_ASSIGN}, {"^=", V_XOR_ASSIGN},

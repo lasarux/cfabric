@@ -167,6 +167,12 @@ literals. Native callback signatures preserve `mut` parameters and require
 matching `mut` arguments at the call site.
 Functions can return tuples, including tuple payloads in options and results.
 Assignments can unpack those tuples into multiple variables.
+Channels support typed handles, `chan T{cap: n}`, blocking sends and receives,
+buffered FIFO delivery, and handoffs between threads on unbuffered channels.
+The supported members are `cap`, `len`, `closed`, and `close()`. Receives drain
+buffered values after close and can use `or` when no value remains. Channels
+are released at application exit. Channel values containing borrowed arrays
+and native V thread creation still need support.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled
@@ -343,6 +349,7 @@ values outside the frontend's signed 32-bit `int` range.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.
+The frontend accepts the `chan Time` and `chan bool` fields in `time.Ticker`.
 The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
@@ -364,7 +371,7 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 1. **Control flow over more types.** Add optional values and `if value := …`
    bindings, and extend result payloads and error information. Extend
    `match` to sum types. Add map and custom-iterator loops as
-   their representations land, and channel `select` with channel support.
+   their representations land, and add channel `select` and V thread spawning.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    richer callback signatures.
