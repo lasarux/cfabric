@@ -317,12 +317,123 @@ def run_micro_hls_tests(tmpdir):
     return passed, failed
 
 
+def run_mimas_v2_tests(tmpdir):
+    mimas_dir = os.path.join(ROOT, "examples", "fpga", "mimas_v2")
+    vga_rs = os.path.join(mimas_dir, "vga_bars.rs")
+    top_vga = os.path.join(mimas_dir, "top_mimas_vga.v")
+    gcd_zig = os.path.join(mimas_dir, "gcd_mimas.zig")
+    top_gcd = os.path.join(mimas_dir, "top_mimas_v2.v")
+
+    vga_v = os.path.join(tmpdir, "vga_bars.v")
+    gcd_v = os.path.join(tmpdir, "gcd8.v")
+
+    for src, out_v in [(vga_rs, vga_v), (gcd_zig, gcd_v)]:
+        r = subprocess.run([CFABRIC, "--verilog", "-o", out_v, src], capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.exists(out_v):
+            print(f"FAIL mimas_v2 compile {src}:\n{r.stderr}")
+            return 0, 1
+
+    # Lint both Mimas V2 top wrappers + generated kernels
+    for name, files, top in [
+        ("mimas_v2_vga_lint", [vga_v, top_vga], "top_mimas_vga"),
+        ("mimas_v2_gcd_lint", [gcd_v, top_gcd], "top_mimas_v2"),
+    ]:
+        lint = subprocess.run(
+            ["verilator", "--lint-only", "--Wno-WIDTH", "--top-module", top] + files,
+            capture_output=True,
+            text=True,
+        )
+        if lint.returncode != 0:
+            print(f"FAIL {name}:\n{lint.stderr}")
+            return 0, 1
+
+    # Simulate 1 full 800-pixel VGA scanline on top_mimas_vga and verify all 8 color bars + HSYNC
+    tb_v = os.path.join(tmpdir, "tb_mimas_vga.v")
+    with open(tb_v, "w") as f:
+        f.write(
+            """module tb_mimas_vga;
+    reg clk = 0;
+    reg [1:0] sw = 2'b00;
+    wire hsync, vsync;
+    wire [2:0] red, green;
+    wire [1:0] blue;
+    wire [7:0] led;
+    always #5 clk = ~clk;
+
+    top_mimas_vga dut (
+        .Clk(clk), .SW(sw),
+        .VGA_HSYNC(hsync), .VGA_VSYNC(vsync),
+        .VGA_RED(red), .VGA_GREEN(green), .VGA_BLUE(blue),
+        .LED(led)
+    );
+
+    integer px;
+    integer hsync_low = 0;
+    reg [7:0] bars [0:7];
+    initial begin
+        #20 sw = 2'b01;
+        // Wait 1 pixel for pipeline alignment, then sample 800 pixels (4 clks each)
+        @(posedge clk);
+        for (px = 0; px < 800; px = px + 1) begin
+            @(posedge clk); @(posedge clk); @(posedge clk); @(posedge clk);
+            if (!hsync) hsync_low = hsync_low + 1;
+            if (px == 40)  bars[0] = {red, green, blue};
+            if (px == 120) bars[1] = {red, green, blue};
+            if (px == 200) bars[2] = {red, green, blue};
+            if (px == 280) bars[3] = {red, green, blue};
+            if (px == 360) bars[4] = {red, green, blue};
+            if (px == 440) bars[5] = {red, green, blue};
+            if (px == 520) bars[6] = {red, green, blue};
+            if (px == 600) bars[7] = {red, green, blue};
+        end
+        $display("BARS=%02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x HSYNC_LOW=%0d",
+                 bars[0], bars[1], bars[2], bars[3], bars[4], bars[5], bars[6], bars[7], hsync_low);
+        $finish;
+    end
+endmodule
+"""
+        )
+
+    obj_dir = os.path.join(tmpdir, "obj_mimas_vga")
+    sim = subprocess.run(
+        ["verilator", "--binary", "--Wno-lint", "--top-module", "tb_mimas_vga",
+         "--Mdir", obj_dir, "-o", "sim_mimas_vga", vga_v, top_vga, tb_v],
+        capture_output=True,
+        text=True,
+    )
+    if sim.returncode != 0:
+        print(f"FAIL mimas_v2_vga_sim compile:\n{sim.stderr}")
+        return 0, 1
+
+    run = subprocess.run([os.path.join(obj_dir, "sim_mimas_vga")], capture_output=True, text=True)
+    expected_line = "BARS=ff,fc,1f,1c,e3,e0,03,00 HSYNC_LOW=96"
+    if expected_line not in run.stdout:
+        print(f"FAIL mimas_v2_vga_sim: expected '{expected_line}', got:\n{run.stdout}")
+        return 0, 1
+
+    yosys = shutil.which("yosys") or ("/opt/homebrew/bin/yosys" if os.path.exists("/opt/homebrew/bin/yosys") else None)
+    if yosys:
+        ys = subprocess.run(
+            [yosys, "-q", "-p", f"read_verilog {vga_v} {top_vga}; synth_xilinx -family xc6s -top top_mimas_vga"],
+            capture_output=True,
+            text=True,
+        )
+        if ys.returncode != 0:
+            print(f"FAIL mimas_v2_vga_yosys_xc6s:\n{ys.stderr}")
+            return 0, 1
+
+    print(f"PASS {'mimas_v2_vga_bars':20s} -> {expected_line} | xc6s_synth={'ok' if yosys else 'skip'}")
+    return 1, 0
+
+
 if __name__ == "__main__":
     rc = main()
     if rc == 0 and shutil.which("verilator"):
         with tempfile.TemporaryDirectory() as td:
             mp, mf = run_micro_hls_tests(td)
             print(f"Micro FPGA HLS Summary: {mp}/{mp + mf} passed")
-            if mf:
+            vp, vf = run_mimas_v2_tests(td)
+            print(f"Mimas V2 Spartan-6 Summary: {vp}/{vp + vf} passed")
+            if mf or vf:
                 rc = 1
     sys.exit(rc)

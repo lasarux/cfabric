@@ -620,29 +620,52 @@ static void emit_verilog_core(const IPCore *core) {
                     if (b + 1 < num_bb) v_printf("                    next_state = ST_BB%u;\n", b + 2);
                     else                v_printf("                    next_state = ST_DONE;\n");
                     v_printf("                end else begin\n");
-                    if (is_signed) {
-                        v_printf("                    div_abs_a = (");
-                        emit_verilog_wire_ref(n->in0, b);
-                        v_printf(" < 0) ? (-");
-                        emit_verilog_wire_ref(n->in0, b);
-                        v_printf(") : ");
-                        emit_verilog_wire_ref(n->in0, b);
+                    if (is_signed && (!s_v_uns[n->in0] || !s_v_uns[n->in1])) {
+                        bool a_sig = !s_v_uns[n->in0];
+                        bool b_sig = !s_v_uns[n->in1];
+                        if (a_sig) {
+                            v_printf("                    div_abs_a = (");
+                            emit_verilog_wire_ref(n->in0, b);
+                            v_printf(" < 0) ? (-");
+                            emit_verilog_wire_ref(n->in0, b);
+                            v_printf(") : ");
+                            emit_verilog_wire_ref(n->in0, b);
+                            v_printf(";\n");
+                        } else {
+                            v_printf("                    div_abs_a = ");
+                            emit_verilog_wire_ref(n->in0, b);
+                            v_printf(";\n");
+                        }
+                        if (b_sig) {
+                            v_printf("                    div_abs_b = (");
+                            emit_verilog_wire_ref(n->in1, b);
+                            v_printf(" < 0) ? (-");
+                            emit_verilog_wire_ref(n->in1, b);
+                            v_printf(") : ");
+                            emit_verilog_wire_ref(n->in1, b);
+                            v_printf(";\n");
+                        } else {
+                            v_printf("                    div_abs_b = ");
+                            emit_verilog_wire_ref(n->in1, b);
+                            v_printf(";\n");
+                        }
+                        v_printf("                    next_div_neg_q = ");
+                        if (a_sig && b_sig) {
+                            v_printf("("); emit_verilog_wire_ref(n->in0, b);
+                            v_printf(" < 0) ^ ("); emit_verilog_wire_ref(n->in1, b); v_printf(" < 0)");
+                        } else if (a_sig) {
+                            v_printf("("); emit_verilog_wire_ref(n->in0, b); v_printf(" < 0)");
+                        } else {
+                            v_printf("("); emit_verilog_wire_ref(n->in1, b); v_printf(" < 0)");
+                        }
                         v_printf(";\n");
-                        v_printf("                    div_abs_b = (");
-                        emit_verilog_wire_ref(n->in1, b);
-                        v_printf(" < 0) ? (-");
-                        emit_verilog_wire_ref(n->in1, b);
-                        v_printf(") : ");
-                        emit_verilog_wire_ref(n->in1, b);
-                        v_printf(";\n");
-                        v_printf("                    next_div_neg_q = (");
-                        emit_verilog_wire_ref(n->in0, b);
-                        v_printf(" < 0) ^ (");
-                        emit_verilog_wire_ref(n->in1, b);
-                        v_printf(" < 0);\n");
-                        v_printf("                    next_div_neg_r = (");
-                        emit_verilog_wire_ref(n->in0, b);
-                        v_printf(" < 0);\n");
+                        if (a_sig) {
+                            v_printf("                    next_div_neg_r = (");
+                            emit_verilog_wire_ref(n->in0, b);
+                            v_printf(" < 0);\n");
+                        } else {
+                            v_printf("                    next_div_neg_r = 1'b0;\n");
+                        }
                     } else {
                         v_printf("                    div_abs_a = $unsigned(");
                         emit_verilog_wire_ref(n->in0, b);
