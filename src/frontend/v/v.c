@@ -4716,8 +4716,9 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
-        if (attrs.markused && kind(p) != V_CONST)
-            cf_die(line(p), "V: markused is currently supported on constants");
+        /* Struct declarations already participate in layout without a reachability check. */
+        if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT)
+            cf_die(line(p), "V: markused is currently supported on constants and structs");
         if (attrs.c_extern && !foreign)
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if (attrs.noreturn && kind(p) != V_FN)

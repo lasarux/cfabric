@@ -119,6 +119,8 @@ The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
+Struct declarations also accept `@[markused]` and participate in layout
+alongside the other declared types.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
@@ -232,8 +234,9 @@ the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
 `@[trusted]` on the Darwin pthread binding and `@[ignore_overflow]` in
 `vlib/sync/waitgroup.c.v`. It accepts the fixed-array constants `long_days`
 and `month_days` and resolves the dependencies among the integer constants
-in `vlib/time/time.v`. The next diagnostic is `@[markused]` on the `Time`
-struct in that file.
+in `vlib/time/time.v`, and accepts `@[markused]` on the `Time` struct.
+The next diagnostic is the `sizeof(int)` expression in the `int_size`
+initializer in `vlib/strconv/atoi.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

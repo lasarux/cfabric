@@ -1,6 +1,7 @@
 const long_days = ['Monday', 'Tuesday', 'Wednesday']!
 const month_days = [31, 28, 31]!
 
+@[markused]
 struct Week {
 	names [3]string
 	hours [3][2]int
