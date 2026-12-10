@@ -311,6 +311,7 @@ static void resolve_local_module(VProgram *program, const char *name, char path[
 }
 
 int v_find_import(const VFile *file, CfStr name) {
+    if (cf_str_eq(name, CF_STR_LIT("_"))) return -1;
     for (size_t i = 0; i < file->import_count; i++)
         if (cf_str_eq(name, file->imports[i].name)) return file->imports[i].module;
     return -1;
@@ -334,16 +335,14 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
     }
     if (!realpath(full, canonical)) cf_die(line, "V: cannot resolve module directory '%s': %s", full, strerror(errno));
     for (uint16_t i = 0; i < program->module_count; i++) {
-        VModule *module = &program->modules[i];
-        if (strcmp(module->directory, canonical)) continue;
-        if (module->loading) cf_die(line, "V: cyclic import of module '%s'", name);
-        return i;
+        if (!strcmp(program->modules[i].directory, canonical)) return i;
     }
     if (program->module_count == V_MAX_MODULES) cf_die(line, "V: too many modules");
     uint16_t id = program->module_count++;
-    program->modules[id] = (VModule){.directory = duplicate(canonical), .loading = true};
+    /* Publish the module ID before following imports. All declarations are
+     * registered after loading, so a cycle can reuse the same module ID. */
+    program->modules[id] = (VModule){.directory = duplicate(canonical)};
     load_directory(program, id);
-    program->modules[id].loading = false;
     return id;
 }
 
@@ -463,10 +462,9 @@ void v_load_program(VProgram *program, const char *path, const char *source) {
     if (path && !grouped) parent(canonical);
     find_project_root(program->root, canonical);
     program->module_count = 1;
-    program->modules[0] = (VModule){.directory = duplicate(canonical), .loading = true};
+    program->modules[0] = (VModule){.directory = duplicate(canonical)};
     if (grouped) load_directory(program, 0);
     else load_file(program, 0, path, source);
-    program->modules[0].loading = false;
 }
 
 void v_check_output(const VProgram *program, const char *path) {

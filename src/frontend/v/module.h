@@ -26,7 +26,6 @@ typedef struct {
 typedef struct {
     char *directory;
     CfStr name;
-    bool loading;
 } VModule;
 
 typedef struct {

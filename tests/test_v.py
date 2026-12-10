@@ -130,7 +130,7 @@ def test_modules():
         files = {
             "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
             "app/main.v": (
-                "module main\nimport geom as g\nimport probe\n"
+                "module main\nimport geom as g\nimport probe\nimport geom.scalar as _\nimport probe.util as _\n"
                 "fn main() { println(g.answer() + correction() + probe.offset()) }\n"
             ),
             "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
@@ -170,10 +170,11 @@ def test_vroot():
             "app/main.v": "import os\nimport math\nfn main() { assert math.sqrtf(25) == 5; println(os.answer()) }\n",
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
+                "pub fn unit() int { return 1 }\n"
             ),
             "vcheckout/vlib/strings/parts/platform_nix.c.v": (
-                "@[has_globals]\nmodule parts\nfn C.abs(x int) int\n"
-                "pub fn number() int { return C.abs(-42) }\n"
+                "@[has_globals]\nmodule parts\nimport os\nfn C.abs(x int) int\n"
+                "pub fn number() int { return C.abs(-41) + os.unit() }\n"
             ),
             "vcheckout/vlib/strings/parts/platform_default.v": "module parts\npub fn number() int { return 41 }\n",
             "vcheckout/vlib/strings/parts/skip_windows.c.v": "module parts\nfn broken() { missing() }\n",
