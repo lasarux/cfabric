@@ -110,6 +110,31 @@ fn test_array_clear() {
 	assert !sliced.flags.has(.is_slice)
 }
 
+fn (mut bytes Bytes) go_back(count int) {
+	bytes.trim(bytes.len - count)
+}
+
+fn test_array_trim() {
+	mut bytes := Bytes([]u8{cap: 8})
+	bytes << [u8(1), 2, 3, 4]
+	data := bytes.data
+	bytes.trim(10)
+	assert bytes.len == 4 && bytes.data == data
+	bytes.go_back(1)
+	assert bytes.len == 3 && bytes.cap == 8 && bytes.data == data
+
+	view := unsafe { bytes[..] }
+	bytes.go_back(1)
+	assert bytes.len == 2 && bytes.cap == 2 && bytes.data != data
+	bytes[0] = 9
+	assert view[0] == 1 && view[2] == 3
+
+	mut sliced := unsafe { view[1..] }
+	sliced.trim(0)
+	assert sliced.len == 0 && sliced.cap == 0 && sliced.offset == 0
+	assert view[1] == 2
+}
+
 fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }

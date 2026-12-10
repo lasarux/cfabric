@@ -4952,20 +4952,19 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 
 static VValue sort_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
+static VValue trim_array(VParser *p, VValue array, int at);
 
-static VValue clear_array(VParser *p, VValue array, int at) {
-    if (!array.writable || !array.array_binding || array_of(array.type).length)
-        cf_die(at, "V: clear requires a mutable dynamic array");
-    expect(p, ')', "')' after clear");
-    array.wire = array.array_binding - 1;
-    VValue flags = array_flags(p, array);
-    uint32_t detach = label(p), finish = label(p);
+static void branch_if_array_unshared(VParser *p, VValue array, VValue flags, uint32_t unshared) {
+    uint32_t shared = label(p);
     uint16_t is_slice = op(p, OP_AND, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
-    branch(p, OP_BRNZ, is_slice, detach);
+    branch(p, OP_BRNZ, is_slice, shared);
     VValue marker = load_field(p, array, &array_slice_marker);
-    branch(p, OP_BRZ, marker.wire, finish);
-    branch(p, OP_BRZ, load_field(p, marker, &array_has_slices).wire, finish);
-    mark(p, detach);
+    branch(p, OP_BRZ, marker.wire, unshared);
+    branch(p, OP_BRZ, load_field(p, marker, &array_has_slices).wire, unshared);
+    mark(p, shared);
+}
+
+static void detach_empty_array(VParser *p, VValue array, VValue flags) {
     VValue nil = constant(p, VT_POINTER, 0);
     VValue zero = constant(p, VT_INT, 0);
     uint32_t keep = (uint32_t)~(V_ARRAY_MANAGED | V_ARRAY_NOSCAN_DATA | V_ARRAY_IS_SLICE);
@@ -4973,6 +4972,17 @@ static VValue clear_array(VParser *p, VValue array, int at) {
     init_array_capacity(p, array, nil.wire, zero, zero, constant(p, VT_USIZE, 0), flags);
     store_field(p, array, &array_field_writer, nil);
     store_field(p, array, &array_slice_marker, nil);
+}
+
+static VValue clear_array(VParser *p, VValue array, int at) {
+    if (!array.writable || !array.array_binding || array_of(array.type).length)
+        cf_die(at, "V: clear requires a mutable dynamic array");
+    expect(p, ')', "')' after clear");
+    array.wire = array.array_binding - 1;
+    VValue flags = array_flags(p, array);
+    uint32_t finish = label(p);
+    branch_if_array_unshared(p, array, flags, finish);
+    detach_empty_array(p, array, flags);
     mark(p, finish);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, constant(p, VT_INT, 0));
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
@@ -5119,10 +5129,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("clear"))) {
+            bool clear = cf_str_eq(member.text, CF_STR_LIT("clear"));
+            if (method < 0 && array_type(value.type) && (clear || cf_str_eq(member.text, CF_STR_LIT("trim")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = clear_array(p, value, member.line);
+                    value = clear ? clear_array(p, value, member.line) : trim_array(p, value, member.line);
                     continue;
                 }
             }
@@ -5782,6 +5793,35 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
     guard_or_panic(p, owner.wire, "array mutation requires an allocation owner");
     owner.shared_owner = true;
     return owner;
+}
+
+static VValue trim_array(VParser *p, VValue array, int at) {
+    if (!array.writable || !array.array_binding || array_of(array.type).length)
+        cf_die(at, "V: trim requires a mutable dynamic array");
+    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after trim");
+    VValue zero = constant(p, VT_INT, 0);
+    guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative array trim length");
+    array.wire = array.array_binding - 1;
+    uint32_t done = label(p), empty = label(p), unshared = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_GE, size, array_length(p, array)).wire, done);
+    VValue flags = array_flags(p, array);
+    branch_if_array_unshared(p, array, flags, unshared);
+    branch(p, OP_BRZ, size.wire, empty);
+    VValue owner = array_binding_owner(p, array);
+    VValue replacement = copy_array_storage(p, array, size, size, owner);
+    init_array_capacity(p, array, array_data(p, replacement), size, size, constant(p, VT_USIZE, 0),
+                        owned_array_flags(p, array));
+    share_array_slice_marker(p, array, replacement);
+    store_field(p, array, &array_field_writer, array);
+    jump(p, done);
+    mark(p, empty);
+    detach_empty_array(p, array, flags);
+    jump(p, done);
+    mark(p, unshared);
+    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, size);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static void replace_array_binding(VParser *p, VValue binding, VValue value) {

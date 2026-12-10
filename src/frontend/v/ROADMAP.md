@@ -159,6 +159,8 @@ Array `.offset` reports the byte distance from the backing buffer's start.
 Nested slices accumulate the offset, and a copy into fresh storage resets it.
 `clear()` keeps the capacity of an unshared array. It detaches a slice or
 an array with existing slices, leaving their backing live in its owning scope.
+`trim(n)` preserves capacity for an unshared array and copies the retained
+prefix when slices exist. Negative lengths raise a runtime diagnostic.
 Unsafe code can assign a mutable dynamic array's `.len` within `0..cap`
 after initializing any newly visible elements through its backing pointer.
 Unsafe `push_many` appends numeric or boolean elements from a pointer.

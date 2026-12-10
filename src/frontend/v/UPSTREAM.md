@@ -441,3 +441,20 @@ the overlapping-buffer branch frees its clone after `write_string` has
 copied the bytes. A separate reference V probe confirmed that the builder
 retains the text after the clone is freed. CFabric checks its allocation
 registry before releasing string storage.
+
+## `array.trim()` can set a negative length in safe code
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `-1` for this program
+with `v -cc clang -gc none run main.v`.
+
+```v
+fn main() {
+	mut bytes := [u8(1), 2]
+	bytes.trim(-1)
+	println(bytes.len)
+}
+```
+
+In `vlib/builtin/array.v`, the nonnegative check only guards the shared-buffer
+path. The negative argument falls through to the assignment to `a.len`.
+CFabric raises a runtime diagnostic before updating the array.
