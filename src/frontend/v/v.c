@@ -67,6 +67,7 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t wire, string_binding;
+    uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     bool writable, terminates, shared_owner;
 } VValue;
 
@@ -75,6 +76,7 @@ typedef struct {
     int previous;
     VType type;
     uint32_t string_offset, append_array_offset;
+    uint16_t buffer_slot;
     bool mutable, element_ref, borrowed_array;
 } VLocal;
 
@@ -120,14 +122,14 @@ typedef struct {
     VType exit_type;
     VValue array_scope;
     int startup_core;
-    uint32_t arguments_offset, allocations_offset;
+    uint32_t arguments_offset, allocations_offset, adopted_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used;
 } VParser;
 
 typedef struct {
-    uint16_t slot;
+    uint16_t slot, buffer_slot;
     VType type;
     uint32_t offset;
 } VJoin;
@@ -431,6 +433,10 @@ static VType single_pointer_target(VType type) {
     if (!pointer_type(type)) return VT_VOID;
     const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
     return pointer->depth == 1 ? pointer->target : VT_VOID;
+}
+
+static bool byte_pointer(VType type) {
+    return underlying(single_pointer_target(type)) == VT_BYTE;
 }
 static VType array_pointer_target(VType type) {
     VType target = single_pointer_target(type);
@@ -1237,6 +1243,12 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
 
 static VValue snapshot_array(VParser *p, VValue array);
 
+static void write_buffer_storage(VParser *p, uint16_t slot, VValue value) {
+    VValue storage = value.buffer_storage ? (VValue){.type = VT_POINTER, .wire = value.buffer_storage - 1}
+                                         : constant(p, VT_POINTER, 0);
+    write_slot(p, slot - 1, storage);
+}
+
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
     VValue value = local->element_ref || underlying(local->type) == VT_STRING
@@ -1246,6 +1258,7 @@ static VValue local_value(VParser *p, int index) {
     if (local->mutable && !local->borrowed_array && array_type(value.type) && !array_of(value.type).length)
         value = snapshot_array(p, value);
     if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
+    if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
     value.writable = local->mutable;
     return value;
 }
@@ -1275,6 +1288,10 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         p->array_scope_used = true;
     } else if (record_type(value.type)) {
         value = snapshot_record(p, value);
+    }
+    if (byte_pointer(value.type) && g_cf.main_core_id >= 0) {
+        p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
+        write_buffer_storage(p, p->locals[index].buffer_slot, value);
     }
     write_slot(p, index, value);
 }
@@ -1716,12 +1733,19 @@ static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
 static const VField allocation_link = {.type = VT_POINTER};
+static const VField adopted_buffer = {.type = VT_POINTER, .offset = 8};
+static const VField raw_buffer_address = {.type = VT_POINTER};
+static const VField raw_buffer_capacity = {.type = VT_USIZE, .offset = 8};
+static const VField raw_buffer_adopted = {.type = VT_BOOL, .offset = 16};
+
+static VValue shared_allocation_list(VParser *p, uint32_t *offset, int at) {
+    if (*offset == UINT32_MAX) *offset = reserve_global_storage(VT_POINTER, 8, at);
+    return (VValue){.type = VT_POINTER, .shared_owner = true,
+        .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, *offset)};
+}
 
 static VValue application_allocations(VParser *p, int at) {
-    if (p->allocations_offset == UINT32_MAX)
-        p->allocations_offset = reserve_global_storage(VT_POINTER, 8, at);
-    return (VValue){.type = VT_POINTER, .shared_owner = true,
-        .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p->allocations_offset)};
+    return shared_allocation_list(p, &p->allocations_offset, at);
 }
 
 static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
@@ -1758,6 +1782,16 @@ static VValue allocate_string(VParser *p, VValue capacity, int at) {
     VValue result = allocate_application(p, capacity, "strings", at);
     result.type = VT_STRING;
     return result;
+}
+
+static void adopt_raw_buffer(VParser *p, VValue buffer, VValue storage, int at) {
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, load_field(p, storage, &raw_buffer_adopted).wire, done);
+    VValue list = shared_allocation_list(p, &p->adopted_offset, at);
+    VValue entry = allocate_linked(p, list, constant(p, VT_USIZE, 8), "cannot retain V byte buffer");
+    store_field(p, entry, &raw_buffer_address, buffer);
+    store_field(p, storage, &raw_buffer_adopted, constant(p, VT_BOOL, 1));
+    mark(p, done);
 }
 
 static VValue allocate_string_reference(VParser *p, VValue value, VType type, int at) {
@@ -1799,7 +1833,7 @@ static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at)
     return value;
 }
 
-static void release_allocations(VParser *p, VValue head) {
+static void release_allocations(VParser *p, VValue head, bool adopted) {
     uint16_t current = typed_slot(p, VT_POINTER);
     write_slot(p, current, load_field(p, head, &allocation_link));
     store_field(p, head, &allocation_link, constant(p, VT_POINTER, 0));
@@ -1808,6 +1842,10 @@ static void release_allocations(VParser *p, VValue head) {
     VValue allocation = read_slot(p, VT_POINTER, current);
     branch(p, OP_BRZ, allocation.wire, done);
     write_slot(p, current, load_field(p, allocation, &allocation_link));
+    if (adopted) {
+        VValue buffer = load_field(p, allocation, &adopted_buffer);
+        native_call(p, "free", VT_VOID, &buffer, 1, 1);
+    }
     native_call(p, "free", VT_VOID, &allocation, 1, 1);
     jump(p, loop);
     mark(p, done);
@@ -1820,7 +1858,7 @@ static void begin_array_scope(VParser *p) {
 }
 
 static void end_array_scope(VParser *p) {
-    if (p->array_scope_used) release_allocations(p, p->array_scope);
+    if (p->array_scope_used) release_allocations(p, p->array_scope, false);
 }
 
 static VValue empty_array(VParser *p, VType type) {
@@ -2264,7 +2302,9 @@ static VValue array_literal(VParser *p, VType expected) {
 static VValue join_value(VParser *p, VJoin join) {
     if (join.type == VT_VOID) cf_die(line(p), "V: expression has no value-producing branch");
     if (record_type(join.type)) return stack_value(p, join.type, join.offset);
-    return read_slot(p, join.type, join.slot);
+    VValue value = read_slot(p, join.type, join.slot);
+    if (join.buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, join.buffer_slot - 1).wire + 1;
+    return value;
 }
 
 static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
@@ -2275,11 +2315,14 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
             join->offset = reserve_stack(p, record->size, record->alignment);
         } else {
             join->slot = typed_slot(p, value.type);
+            if (byte_pointer(value.type) && g_cf.main_core_id >= 0)
+                join->buffer_slot = typed_slot(p, VT_POINTER) + 1;
         }
     }
     value = coerce(p, join->type, value, at, false);
     if (record_type(value.type)) copy_record(p, stack_value(p, value.type, join->offset), value);
     else write_slot(p, join->slot, value);
+    if (join->buffer_slot) write_buffer_storage(p, join->buffer_slot, value);
 }
 
 /* A zero-capacity channel has a slot for a handoff to a waiting receiver. */
@@ -3282,6 +3325,13 @@ static VValue allocate_raw_bytes(VParser *p, int at) {
     VValue memory = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
     VValue present = compare(p, CC_NE, memory, constant(p, VT_POINTER, 0));
     guard_or_panic(p, present.wire, "cannot allocate V byte buffer");
+    if (g_cf.main_core_id >= 0) {
+        VValue storage = stack_value(p, VT_POINTER, reserve_stack(p, 24, 8));
+        store_field(p, storage, &raw_buffer_address, memory);
+        store_field(p, storage, &raw_buffer_capacity, size);
+        store_field(p, storage, &raw_buffer_adopted, constant(p, VT_BOOL, 0));
+        memory.buffer_storage = storage.wire + 1;
+    }
     memory.type = typed_pointer_tag(VT_BYTE, 1, at);
     return memory;
 }
@@ -3740,6 +3790,67 @@ static VValue copy_string_part(VParser *p, VValue target, VValue text, VValue si
     return (VValue){.type = VT_STRING, .wire = op(p, OP_ADD, target.wire, size.wire)};
 }
 
+static bool take_string_clone(VParser *p) {
+    VLexer after = p->lex;
+    if (after.token.kind != '.') return false;
+    v_advance(&after);
+    if (after.token.kind != V_NAME || !cf_str_eq(after.token.text, CF_STR_LIT("clone"))) return false;
+    v_advance(&after);
+    if (after.token.kind != '(') return false;
+    v_advance(&after);
+    if (after.token.kind != ')') return false;
+    v_advance(&after);
+    p->lex = after;
+    return true;
+}
+
+static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
+    if (!p->unsafe) cf_die(at, "V: vstring_with_len requires unsafe");
+    VValue length = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after vstring_with_len length");
+    /* A chained clone copies the view. Its original buffer remains caller-owned. */
+    bool clone = take_string_clone(p);
+    VValue zero = constant(p, VT_INT, 0);
+    guard_or_panic(p, compare(p, CC_GE, length, zero).wire, "negative V string length");
+    VValue nonempty = compare(p, CC_NE, length, zero);
+    VValue present = compare(p, CC_NE, pointer, constant(p, VT_POINTER, 0));
+    uint16_t valid = op(p, OP_OR, present.wire, op(p, OP_LNOT, nonempty.wire, WIRE_NONE));
+    guard_or_panic(p, valid, "nil V string buffer");
+
+    length.type = VT_USIZE;
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t copy = label(p), done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    if (pointer.buffer_storage) {
+        VValue storage = {.type = VT_POINTER, .wire = pointer.buffer_storage - 1};
+        branch(p, OP_BRZ, storage.wire, copy);
+        /* An allocation site in a loop can have reused its metadata slot. */
+        VValue base = load_field(p, storage, &raw_buffer_address);
+        branch(p, OP_BRNZ, compare(p, CC_NE, base, pointer).wire, copy);
+        VValue capacity = load_field(p, storage, &raw_buffer_capacity);
+        guard_or_panic(p, compare(p, CC_LE, length, capacity).wire, "V string length exceeds buffer size");
+        if (!clone) {
+            adopt_raw_buffer(p, pointer, storage, at);
+            branch(p, OP_BRZ, nonempty.wire, done);
+            branch(p, OP_BRNZ, compare(p, CC_EQ, length, capacity).wire, copy);
+            VValue end = {.type = VT_POINTER, .wire = op(p, OP_ADD, pointer.wire, length.wire)};
+            VValue terminator = load_field(p, end, &(VField){.type = VT_BYTE});
+            branch(p, OP_BRNZ, terminator.wire, copy);
+            pointer.type = VT_STRING;
+            write_slot(p, result, pointer);
+            jump(p, done);
+        }
+    }
+    mark(p, copy);
+    branch(p, OP_BRZ, nonempty.wire, done);
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, length, constant(p, VT_USIZE, 1)), at);
+    VValue terminator = copy_string_part(p, buffer, pointer, length);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, zero.wire, 0);
+    write_slot(p, result, buffer);
+    mark(p, done);
+    return read_slot(p, VT_STRING, result);
+}
+
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
     VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
     if (to_end) return suffix;
@@ -3840,10 +3951,6 @@ static VValue map_index(VParser *p, VValue map, int at) {
     VValue key = coerce(p, type, typed_expression(p, 1, type), at, false);
     expect(p, ']', "']' after map key");
     return map_entry_value(p, map, key, kind(p) == V_OR_BLOCK, at);
-}
-
-static bool byte_pointer(VType type) {
-    return underlying(single_pointer_target(type)) == VT_BYTE;
 }
 
 static VValue byte_pointer_index(VParser *p, VValue pointer, int at) {
@@ -4496,6 +4603,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         if (take(p, '(')) {
             if (interface_type(value.type)) {
                 value = parse_interface_method(p, value, member);
+                continue;
+            }
+            if (method < 0 && (byte_pointer(value.type) || underlying(value.type) == VT_C_STRING) &&
+                cf_str_eq(member.text, CF_STR_LIT("vstring_with_len"))) {
+                value = vstring_with_len(p, value, member.line);
                 continue;
             }
             if (method < 0 && underlying(value.type) == VT_BYTE && cf_str_eq(member.text, CF_STR_LIT("is_capital"))) {
@@ -5328,7 +5440,10 @@ static void assignment(VParser *p, VAssignment context) {
         }
         if (field) store_field(p, base, field, value);
         else if (record_type(value.type)) copy_record(p, local_value(p, index), value);
-        else write_slot(p, index, value);
+        else {
+            if (local->buffer_slot) write_buffer_storage(p, local->buffer_slot, value);
+            write_slot(p, index, value);
+        }
     }
 }
 
@@ -9578,7 +9693,8 @@ static void lower_test_entry(VParser *p, uint32_t id) {
 static void wrap_entry(VParser *p) {
     bool arguments = p->arguments_offset != UINT32_MAX;
     bool allocations = p->allocations_offset != UINT32_MAX;
-    if (!arguments && !allocations) return;
+    bool adopted = p->adopted_offset != UINT32_MAX;
+    if (!arguments && !allocations && !adopted) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -9602,7 +9718,8 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
-    if (allocations) release_allocations(p, application_allocations(p, 0));
+    if (adopted) release_allocations(p, shared_allocation_list(p, &p->adopted_offset, 0), true);
+    if (allocations) release_allocations(p, application_allocations(p, 0), false);
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -9640,7 +9757,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
-                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX};
+                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .adopted_offset = UINT32_MAX};
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,

@@ -907,6 +907,14 @@ def test_string_search():
         run(exe)
     failed = run(CFABRIC, "--lang=v", "-e", "fn main() { text := 'a'\nprintln(text[..2]) }", check=False)
     assert failed.returncode and "slice out of range" in failed.stderr, failed
+    cases = (
+        ("_ = c'hello'.vstring_with_len(3)", "vstring_with_len requires unsafe"),
+        ("_ = unsafe { c'hello'.vstring_with_len(-1) }", "negative V string length"),
+        ("_ = unsafe { malloc_noscan(1).vstring_with_len(2) }", "V string length exceeds buffer size"),
+    )
+    for action, diagnostic in cases:
+        failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
 
 
 def test_array_fields():

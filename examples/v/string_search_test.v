@@ -1,3 +1,5 @@
+fn C.free(voidptr)
+
 fn split_at_first(text string, sep string) (string, string, bool) {
 	if i := text.index(sep) {
 		return text[..i], text[i + sep.len..], true
@@ -126,5 +128,33 @@ fn test_runes_string() {
 fn test_ascii_capital_bytes() {
 	for code in 0 .. 256 {
 		assert u8(code).is_capital() == (code >= 65 && code <= 90)
+	}
+}
+
+fn make_owned_string() string {
+	bytes := unsafe { malloc_noscan(4) }
+	alias := bytes
+	unsafe {
+		C.memset(bytes, 65, 3)
+		bytes[3] = 0
+		text := bytes.vstring_with_len(3)
+		assert text.str == bytes
+		assert alias.vstring_with_len(3).str == bytes
+		return text
+	}
+}
+
+fn test_vstring_with_len() {
+	assert make_owned_string() == 'AAA'
+	assert unsafe { c'hello'.vstring_with_len(3) } == 'hel'
+	assert unsafe { c'hello'.vstring_with_len(0) } == ''
+
+	unsafe {
+		bytes := malloc_noscan(4)
+		C.memset(bytes, 66, 3)
+		bytes[3] = 0
+		copy := bytes.vstring_with_len(3).clone()
+		C.free(bytes)
+		assert copy == 'BBB'
 	}
 }

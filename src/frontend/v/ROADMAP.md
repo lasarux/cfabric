@@ -375,6 +375,11 @@ tracking and autofree are planned for future heap-backed V values.
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
 allocator. C clients can release these buffers with `free`. Indexing an
 `&u8` for reads or writes requires `unsafe` and uses raw pointer offsets.
+`vstring_with_len` can adopt a known `malloc_noscan` buffer within the
+allocating function. It reuses that buffer when the requested length ends at
+its terminator. For borrowed pointers and chained `.clone()` calls it copies
+the requested bytes into application-owned storage. The caller retains the
+original allocation in those cases.
 
 ## v3d integration
 
