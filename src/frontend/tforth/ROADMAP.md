@@ -467,6 +467,18 @@ before it can expose mutable state across threads.
   observable traps and I/O in the comparison. Bounded translation validation
   is a model for testing targeted rewrites. [Alive2 paper](https://web.ist.utl.pt/nuno.lopes/pubs/alive2-pldi21.pdf)
 
+### Threads and coroutines
+
+- [ ] Start with a hosted, statically named worker and a unique join handle.
+  Transfer an owned slice on successful spawn, preserve it on failure, and
+  recover it on join. Verify both stacks and every normal exit.
+  [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
+- [ ] Add serialized, stackless suspension for a typed word. Spill the live
+  values and cleanup obligations of both stacks into a checked frame. Start
+  with eligible owners and scalars. Qualify resume and frame cleanup before
+  borrowing across suspension.
+  [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
+
 ## Acceptance tests
 
 Use `strings.tforth` as the initial example shared with a reference Forth.

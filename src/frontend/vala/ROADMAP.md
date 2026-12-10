@@ -189,6 +189,18 @@ verification is tracked in the [optional safety verification RFC](../../../docs/
 4. Run conformance comparisons as each area lands. Record remaining failures
    by version, profile, package, and target ABI.
 
+## Checked threads and coroutines
+
+- [ ] Verify captures and results through a checked joinable GLib worker.
+  Qualify payloads and their cleanup for transfer independently of their
+  reference-count implementation. Keep context-bound state on its owner.
+  [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
+- [ ] Verify ownership before existing GIO async frame lowering. Start with
+  serialized resume and owned captures, preserve `GError` cleanup, and
+  check cancellation and callback teardown. Record main-context guarantees
+  and OS-thread affinity separately.
+  [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
+
 ## Conformance criteria
 
 - [x] The [focused Vala suite](../../../tests/test_vala.py) compares selected
