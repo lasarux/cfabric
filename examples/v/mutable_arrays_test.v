@@ -342,6 +342,23 @@ fn test_string_free() {
 	assert saved.len == 0
 }
 
+fn test_tos_with_a_terminated_buffer() {
+	mut bytes := [u8(65), 0, 66, 0]!
+	borrowed := unsafe { tos(&bytes[0], 3) }
+	assert borrowed.len == 3 && borrowed[1] == 0 && borrowed[2] == 66
+	unsafe { assert borrowed.str == &bytes[0] }
+
+	mut pointer := unsafe { malloc_noscan(2) }
+	owned := unsafe {
+		pointer[0] = 67
+		pointer[1] = 0
+		tos(pointer, 1)
+	}
+	assert owned == 'C' && owned.str == pointer
+	unsafe { owned.free() }
+	assert owned.len == 0
+}
+
 fn test_utf32_buffer() {
 	mut bytes := []u8{}
 	append_encoded_rune(mut bytes, 0)

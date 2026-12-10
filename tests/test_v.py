@@ -912,6 +912,8 @@ def test_string_search():
         ("_ = unsafe { c'hello'.vstring_with_len(-1) }", "negative V string length"),
         ("_ = unsafe { malloc_noscan(1).vstring_with_len(2) }", "V string length exceeds buffer size"),
         ("text := 'hello'\ntext.free()", "string.free requires unsafe"),
+        ("_ = unsafe { tos(nil, 0) }", "nil V string buffer"),
+        ("mut bytes := [u8(65)]!\n_ = unsafe { tos(&bytes[0], 2) }", "V string length exceeds buffer size"),
     )
     for action, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)
@@ -934,6 +936,11 @@ fn main() {
     assert adopted == 'B'
     unsafe { adopted.free() }
     assert adopted.len == 0
+    mut exact := [u8(67), 68]!
+    copied := unsafe { tos(&exact[0], 2) }
+    exact[0] = 69
+    assert copied == 'CD' && copied.len == 2
+    assert unsafe { copied.str[2] } == 0
 }
 """)
 

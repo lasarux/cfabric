@@ -439,6 +439,10 @@ allocating function. It reuses that buffer when the requested length ends at
 its terminator. For borrowed pointers and chained `.clone()` calls it copies
 the requested bytes into application-owned storage. The caller retains the
 original allocation in those cases.
+`tos(ptr, len)` reuses a known NUL-terminated buffer. It adopts a tracked
+`malloc_noscan` buffer or borrows a known byte-array buffer. When it cannot
+verify the terminator within the buffer, it copies the supplied byte range
+and adds a terminator. Keep borrowed input live and terminated during use.
 
 ## v3d integration
 

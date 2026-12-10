@@ -458,3 +458,13 @@ fn main() {
 In `vlib/builtin/array.v`, the nonnegative check only guards the shared-buffer
 path. The negative argument falls through to the assignment to `a.len`.
 CFabric raises a runtime diagnostic before updating the array.
+
+## `tos` is used on builder bytes without a spare terminator slot
+
+The comment on `tos` in `vlib/builtin/string.v` describes a zero-terminated
+input, but the function stores the pointer and explicit length without
+checking for a terminator. The `test_builder_append_borrows_own_buffer` case
+in `vlib/strings/builder_append_test.v` passes a builder's live buffer to
+`tos`, including when the byte count equals the builder's capacity.
+CFabric copies that byte range into terminated storage when the source has
+no spare byte for the terminator.

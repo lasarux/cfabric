@@ -3597,6 +3597,7 @@ static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
 }
 
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
+static VValue tos_string(VParser *p, int at);
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
@@ -3628,6 +3629,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return copy_raw_bytes(p, name, "memmove");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
         return copy_raw_bytes(p, name, "memcpy");
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("tos")))
+        return tos_string(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_to_str_no_malloc")))
         return encode_utf32_buffer(p, name, true);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_decode_to_buffer")))
@@ -4129,17 +4132,23 @@ static bool take_string_clone(VParser *p) {
     return true;
 }
 
-static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
-    if (!p->unsafe) cf_die(at, "V: vstring_with_len requires unsafe");
-    VValue length = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after vstring_with_len length");
-    /* A chained clone copies the view. Its original buffer remains caller-owned. */
-    bool clone = take_string_clone(p);
+static void reuse_terminated_string(VParser *p, VValue pointer, VValue length, VValue capacity,
+                                    uint16_t result, uint32_t copy, uint32_t done) {
+    branch(p, OP_BRNZ, compare(p, CC_EQ, length, capacity).wire, copy);
+    VValue end = {.type = VT_POINTER, .wire = op(p, OP_ADD, pointer.wire, length.wire)};
+    VValue terminator = load_field(p, end, &(VField){.type = VT_BYTE});
+    branch(p, OP_BRNZ, terminator.wire, copy);
+    pointer.type = VT_STRING;
+    write_slot(p, result, pointer);
+    jump(p, done);
+}
+
+static VValue string_from_bytes(VParser *p, VValue pointer, VValue length, bool clone, bool borrow, int at) {
     VValue zero = constant(p, VT_INT, 0);
     guard_or_panic(p, compare(p, CC_GE, length, zero).wire, "negative V string length");
     VValue nonempty = compare(p, CC_NE, length, zero);
     VValue present = compare(p, CC_NE, pointer, constant(p, VT_POINTER, 0));
-    uint16_t valid = op(p, OP_OR, present.wire, op(p, OP_LNOT, nonempty.wire, WIRE_NONE));
+    uint16_t valid = borrow ? present.wire : op(p, OP_OR, present.wire, op(p, OP_LNOT, nonempty.wire, WIRE_NONE));
     guard_or_panic(p, valid, "nil V string buffer");
 
     length.type = VT_USIZE;
@@ -4156,15 +4165,13 @@ static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
         guard_or_panic(p, compare(p, CC_LE, length, capacity).wire, "V string length exceeds buffer size");
         if (!clone) {
             adopt_raw_buffer(p, pointer, storage, at);
-            branch(p, OP_BRZ, nonempty.wire, done);
-            branch(p, OP_BRNZ, compare(p, CC_EQ, length, capacity).wire, copy);
-            VValue end = {.type = VT_POINTER, .wire = op(p, OP_ADD, pointer.wire, length.wire)};
-            VValue terminator = load_field(p, end, &(VField){.type = VT_BYTE});
-            branch(p, OP_BRNZ, terminator.wire, copy);
-            pointer.type = VT_STRING;
-            write_slot(p, result, pointer);
-            jump(p, done);
+            if (!borrow) branch(p, OP_BRZ, nonempty.wire, done);
+            reuse_terminated_string(p, pointer, length, capacity, result, copy, done);
         }
+    } else if (borrow && pointer.buffer_capacity) {
+        VValue capacity = {.type = VT_USIZE, .wire = pointer.buffer_capacity - 1};
+        guard_or_panic(p, compare(p, CC_LE, length, capacity).wire, "V string length exceeds buffer size");
+        reuse_terminated_string(p, pointer, length, capacity, result, copy, done);
     }
     mark(p, copy);
     branch(p, OP_BRZ, nonempty.wire, done);
@@ -4173,6 +4180,22 @@ static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
     VValue value = read_slot(p, VT_STRING, result);
     value.string_size = length.wire + 1;
     return value;
+}
+
+static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
+    if (!p->unsafe) cf_die(at, "V: vstring_with_len requires unsafe");
+    VValue length = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after vstring_with_len length");
+    /* A chained clone copies the view. Its original buffer remains caller-owned. */
+    return string_from_bytes(p, pointer, length, take_string_clone(p), false, at);
+}
+
+static VValue tos_string(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: tos requires unsafe");
+    const VType params[] = {typed_pointer_tag(VT_BYTE, 1, at), VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 2, (VParameterMask){0}, false, args);
+    return string_from_bytes(p, args[0], args[1], false, true, at);
 }
 
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
@@ -5210,7 +5233,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("cap"))) {
             value = array_capacity(p, value);
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("data"))) {
-            value = (VValue){.type = VT_POINTER, .wire = array_data(p, value)};
+            VValue data = {.type = VT_POINTER, .wire = array_data(p, value)};
+            if (underlying(array_of(value.type).element) == VT_BYTE)
+                data.buffer_capacity = array_capacity(p, value).wire + 1;
+            value = data;
         } else if ((array_type(value.type) || underlying(value.type) == VT_ARRAY_VIEW) &&
                    cf_str_eq(member.text, CF_STR_LIT("offset"))) {
             value = load_field(p, value, &array_offset_field);
