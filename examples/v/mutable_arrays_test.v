@@ -705,6 +705,42 @@ fn test_prepend_record_from_same_array() {
 	assert items[0].value == 2 && items[1].value == 1 && items[2].value == 2
 }
 
+fn counted_filter_predicate(value int, minimum int, mut calls []int) bool {
+	calls[0] = calls[0] + 1
+	return value >= minimum
+}
+
+fn starts_nonempty(text string) bool {
+	return text != ''
+}
+
+fn make_filter_callback(mut calls []int) fn (string) bool {
+	calls[0] = calls[0] + 1
+	return starts_nonempty
+}
+
+fn select_nonempty_rows(rows [][]string) [][]string {
+	return rows.filter(it.len > 0)
+}
+
+fn test_array_filter() {
+	assert ['', 'a', '', 'β'].filter(it != '') == ['a', 'β']
+	assert [true, false, true].filter(it) == [true, true]
+	assert [1, 2, 3].filter([2, 3].filter(it > 2).len == it) == [1]
+	assert [1, 2, 3]!.filter(it > 1) == [2, 3]
+	assert select_nonempty_rows([[]string{}, ['retained']]) == [['retained']]
+
+	mut calls := [0]
+	minimum := 3
+	assert [5, 1, 4, 2].filter(counted_filter_predicate(it, minimum, mut calls)) == [5, 4]
+	assert calls[0] == 4
+	assert ['a', '', 'b'].filter(starts_nonempty) == ['a', 'b']
+	assert [1, 2, 3, 4].filter(fn (x int) bool { return x % 2 == 0 }) == [2, 4]
+	assert ['a', '', 'b'].filter(make_filter_callback(mut calls)) == ['a', 'b']
+	assert []string{}.filter(make_filter_callback(mut calls)).len == 0
+	assert calls[0] == 6
+}
+
 struct RowCollector {
 mut:
 	rows [][]string

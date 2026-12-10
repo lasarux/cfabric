@@ -468,3 +468,24 @@ in `vlib/strings/builder_append_test.v` passes a builder's live buffer to
 `tos`, including when the byte count equals the builder's capacity.
 CFabric copies that byte range into terminated storage when the source has
 no spare byte for the terminator.
+
+## A `filter` callback factory can reference an out-of-scope `it`
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this call in the
+checker. With `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`,
+Clang rejects the generated C with `use of undeclared identifier 'it'`.
+
+```v
+fn factory(n int) fn (int) bool {
+	println(n)
+	return fn (value int) bool { return value > 1 }
+}
+
+fn main() {
+	println([1, 2, 3].filter(factory(it)))
+}
+```
+
+The C backend evaluates the callback expression before the loop that binds
+`it`. Passing `factory(1)` works. CFabric diagnoses the scope error during
+frontend lowering.

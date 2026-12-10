@@ -1030,6 +1030,13 @@ fn main() {
         ("fn main() { values := [1]\nvalues.trim(0) }", "trim requires a mutable dynamic array"),
         ("fn main() { mut values := [1]\nvalues.trim(-1) }", "negative array trim length"),
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),
+        ("fn main() { _ = [1].filter(it + 1) }", "expected bool, got int"),
+        (
+            "fn predicate(i int) bool { return i > 0 }\n"
+            "fn factory(n int) fn (int) bool { return predicate }\n"
+            "fn main() { _ = [1].filter(factory(it)) }",
+            "a filter callback expression cannot refer to 'it'",
+        ),
         ("fn main() { mut values := [1]\nvalues.flags.set(.nogrow)\nvalues.ensure_cap(8) }", "array cannot grow"),
         ("fn main() { mut values := [1]\nvalues.free() }", "array.free requires unsafe"),
         ("fn main() { mut values := []int{}\nvalues.flags.set(.nogrow)\nvalues << 1 }", "array cannot grow"),

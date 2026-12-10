@@ -154,6 +154,10 @@ use the caller's scope for appends and whole dynamic array replacement.
 `prepend` inserts one element or a matching dynamic array before the existing
 elements. It uses the destination's allocation owner and detaches storage
 when shifting would overwrite a slice or an overlapping input.
+`filter` returns a dynamic array of the matching elements in their original
+order. It accepts a Boolean expression with scoped `it` or a function that
+takes one element and returns `bool`. Nested arrays in the result transfer
+to the result's allocation owner.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte

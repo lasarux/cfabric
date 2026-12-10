@@ -4438,6 +4438,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 }
 
 static VValue sort_array(VParser *p, VValue array, int at);
+static VValue filter_array(VParser *p, VValue array, int at);
 static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
@@ -4639,6 +4640,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = sort_array(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("filter"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = filter_array(p, value, member.line);
                     continue;
                 }
             }
@@ -5628,6 +5636,83 @@ static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue
     VValue writer = load_field(p, binding, &array_field_writer);
     VValue owned = compare(p, CC_EQ, writer, binding);
     extend_array(p, binding, item, owner, owned.wire, prepend, at);
+}
+
+static VValue filter_array(VParser *p, VValue array, int at) {
+    VType element = array_of(array.type).element, type = array_tag(element, 0, at);
+    VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    store_array_binding(p, result, empty_array(p, type), p->array_scope);
+    p->array_scope_used = true;
+    VValue length = array_length(p, array);
+    uint16_t counter = slot(p), pass = typed_slot(p, VT_BOOL);
+    write_slot(p, counter, constant(p, VT_INT, 0));
+    uint32_t setup = label(p), head = label(p), evaluate = label(p), test = label(p);
+    uint32_t accept = label(p), step = label(p), done = label(p);
+    jump(p, setup);
+
+    mark(p, head);
+    VValue index = read_slot(p, VT_INT, counter);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, done);
+    VValue item = load_element(p, array, index);
+    if (record_type(element)) item = snapshot_record(p, item);
+
+    int saved = p->local;
+    uint16_t it = typed_slot(p, element);
+    p->locals[it] = (VLocal){.name = CF_STR_INIT("it"), .type = element, .previous = saved};
+    p->local = it;
+    if (underlying(element) == VT_STRING) init_string_local(p, it, item);
+    else write_slot(p, it, item);
+    jump(p, test);
+
+    /* A callback expression runs before the loop. A Boolean expression
+     * runs after each element has been bound to it. */
+    mark(p, evaluate);
+    uint32_t first = g_cf.node_count;
+    VValue predicate = expression(p, 1);
+    expect(p, ')', "')' after filter predicate");
+    p->local = saved;
+    bool callback = callback_type(predicate.type);
+    uint16_t callable = WIRE_NONE;
+    if (callback) {
+        const VCallback *signature = callback_of(predicate.type);
+        if (signature->count != 1 || signature->variadic || has_mutable_parameters(signature->mutable_params) ||
+            signature->result != VT_BOOL || underlying(signature->params[0]) != underlying(element))
+            cf_die(at, "V: filter requires a function of one array element returning bool");
+        for (uint32_t i = first; i < g_cf.node_count; i++) {
+            const Node *node = &g_cf.nodes[i];
+            if (node->op == OP_FFLOP_RD && node->imm == it)
+                cf_die(at, "V: a filter callback expression cannot refer to 'it'");
+        }
+        callable = typed_slot(p, predicate.type);
+        write_slot(p, callable, predicate);
+        jump(p, head);
+    } else {
+        require_type(at, VT_BOOL, predicate);
+        write_slot(p, pass, predicate);
+        jump(p, accept);
+    }
+
+    mark(p, test);
+    if (callback) {
+        predicate = read_slot(p, predicate.type, callable);
+        uint16_t valid = compare(p, CC_NE, predicate, constant(p, VT_POINTER, 0)).wire;
+        guard_or_panic(p, valid, "cannot call a nil function");
+        item = local_value(p, it);
+        write_slot(p, pass, invoke(p, OP_CALL_IND, predicate.wire, VT_BOOL, &item, 1));
+    } else {
+        jump(p, evaluate);
+    }
+    mark(p, accept);
+    branch(p, OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
+    extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
+    mark(p, step);
+    index = read_slot(p, VT_INT, counter);
+    write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+    jump(p, head);
+    mark(p, setup);
+    jump(p, callback ? evaluate : head);
+    mark(p, done);
+    return result;
 }
 
 static VValue prepend_array(VParser *p, VValue array, int at) {
