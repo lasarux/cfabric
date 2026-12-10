@@ -29,7 +29,7 @@ Assertions stop a failing run with exit status 1.
 
 - `if`, `else if`, `else`, short-circuit `&&` and `||`, and `match`
   with scalar subjects, multiple patterns, inclusive integer ranges, and
-  boolean exhaustiveness. Branches can produce values or exit early.
+  boolean or enum exhaustiveness. Branches can produce values or exit early.
 - Bare, condition, and C-style `for` loops, including parallel assignment
   in an initializer or post clause. `for … in` supports half-open integer
   ranges, read-only arrays, and string bytes. Array and string loops
@@ -70,6 +70,7 @@ representation borrows elements from the creating
 frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
 Named scalar and array types support explicit conversions and methods.
+Options structs use `@[params]` and can receive named fields or defaults.
 
 ## C ABI and lifetimes
 
@@ -133,7 +134,7 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-unsafe builder methods in `vlib/strings/builder.c.v`. The app entry point also
+`@[heap]` struct declaration in `vlib/os/fifo.v`. The app entry point also
 needs argument slices through `os.args`, mutable calls, and a function literal.
 VTK's terminal backend uses C types and constants from system headers.
 
@@ -154,14 +155,13 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 
 1. **Control flow over more types.** Add option and result representations
    for `if value := …`, `or` blocks, and error propagation. Extend
-   `match` to enums and sum types. Add map and custom-iterator loops as
+   `match` to sum types. Add map and custom-iterator loops as
    their representations land, and channel `select` with channel support.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    callbacks with mixed-language ABI tests.
-3. **V strings and data.** Define the native representation and lifetime
-   rules for length-bearing strings, then add interpolation, structs,
-   writable and growable arrays, and slices. Keep conversions to C strings
-   and pointers explicit.
+3. **V strings and data.** Keep V strings NUL-terminated and track byte
+   lengths and lifetimes. Add interpolation and writable, growable arrays.
+   Keep conversions to C strings and pointers explicit.
 4. **Library code.** Grow the supported standard-library surface as the
    requisite language features land.

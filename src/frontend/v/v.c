@@ -71,7 +71,7 @@ typedef struct {
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
-    VType result_type;
+    VType result_type, expected_enum;
     bool in_defer, unsafe, tests, declaring_records, direct_array_access;
 } VParser;
 
@@ -130,8 +130,14 @@ typedef struct {
     VLexer target;
     VType base;
     uint16_t module, file;
+    size_t enum_first, enum_count;
     bool public, resolving;
-} VAlias;
+} VNamedType;
+
+typedef struct {
+    CfStr name;
+    int32_t value;
+} VEnumMember;
 
 static VProgram program;
 static VFunction functions[MAX_CORES];
@@ -141,7 +147,9 @@ static VRecord records[V_MAX_RECORDS];
 static uint8_t record_count;
 static VArrayType arrays[V_MAX_ARRAY_TYPES];
 static unsigned array_count;
-static CF_VEC(VAlias) aliases;
+static CF_VEC(VNamedType) named_types;
+static CF_VEC(VEnumMember) enum_members;
+static CF_VEC(uint64_t) enum_cases;
 static uint32_t empty_array_offset;
 static const char *output_path;
 
@@ -151,7 +159,8 @@ static uint16_t current_module(const VParser *p) { return p->program->files[p->f
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
 static bool alias_type(VType type) { return type >= VT_ALIAS_BASE; }
-static const VAlias *alias_of(VType type) { return &aliases.data[type - VT_ALIAS_BASE]; }
+static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
+static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
 static VType underlying(VType type) {
     return alias_type(type) ? alias_of(type)->base : type;
 }
@@ -170,8 +179,8 @@ static VRecord *find_record(uint16_t module, CfStr name) {
 static VType record_tag(const VRecord *record) { return (VType)(VT_RECORD_BASE + (record - records)); }
 
 static VType find_alias(uint16_t module, CfStr name) {
-    for (size_t i = 0; i < aliases.count; i++) {
-        const VAlias *alias = &aliases.data[i];
+    for (size_t i = 0; i < named_types.count; i++) {
+        const VNamedType *alias = &named_types.data[i];
         if (alias->module == module && cf_str_eq(cf_str_cstr(alias->name), name))
             return (VType)(VT_ALIAS_BASE + i);
     }
@@ -324,6 +333,8 @@ static void require_type(int at, VType expected, VValue value) {
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (explicit && enum_type(type) && !p->unsafe)
+        cf_die(at, "V: conversions to enum types require unsafe");
     if (explicit && (alias_type(type) || alias_type(value.type))) {
         value.type = underlying(value.type);
         value = coerce(p, underlying(type), value, at, true);
@@ -675,6 +686,20 @@ static uint8_t comparison(int k) {
 }
 
 static VValue expression(VParser *p, int min_prec);
+static VValue typed_expression(VParser *p, int min_prec, VType expected) {
+    VType before = p->expected_enum;
+    p->expected_enum = enum_type(expected) ? expected : VT_VOID;
+    VValue value = expression(p, min_prec);
+    p->expected_enum = before;
+    return value;
+}
+
+static int32_t find_enum_member(VType type, VToken name) {
+    const VNamedType *named = alias_of(type);
+    for (size_t i = named->enum_first; i < named->enum_first + named->enum_count; i++)
+        if (cf_str_eq(name.text, enum_members.data[i].name)) return enum_members.data[i].value;
+    cf_die(name.line, "V: unknown enum member '%.*s' of '%s'", CF_STR_FMT(name.text), named->name);
+}
 static bool block(VParser *p, VJoin *join);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
@@ -827,6 +852,8 @@ static VValue field_default(VParser *p, const VField *field) {
         result.type = type;
         return result;
     }
+    if (enum_type(type) && !field->has_default)
+        return constant(p, type, enum_members.data[alias_of(type)->enum_first].value);
     if (!field->has_default) return constant(p, type, 0);
     if (floating(type)) return float_constant(p, type, field->initial.real);
     return constant(p, type, field->initial.integer);
@@ -852,7 +879,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end) {
         initialized[index] = true;
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, at);
-        store_field(p, value, field, coerce(p, field->type, expression(p, 1), at, false));
+        store_field(p, value, field, coerce(p, field->type, typed_expression(p, 1, field->type), at, false));
         if (!take(p, ',') && kind(p) != end && (end == ')' || !named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
     }
@@ -1002,7 +1029,7 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
             args[i] = record_init(p, options, ')');
             break;
         }
-        args[i] = coerce(p, type, expression(p, 1), at, false);
+        args[i] = coerce(p, type, typed_expression(p, 1, type), at, false);
     }
     expect(p, ')', "')' after function arguments");
     return invoke_function(p, id, args, at);
@@ -1102,6 +1129,11 @@ static double float_literal(VToken tok) {
 
 static VValue operand(VParser *p) {
     VToken tok = token(p);
+    if (take(p, '.')) {
+        if (!p->expected_enum) cf_die(tok.line, "V: shorthand enum member needs a known enum type");
+        VToken member = expect(p, V_NAME, "an enum member");
+        return constant(p, p->expected_enum, find_enum_member(p->expected_enum, member));
+    }
     if (take(p, '(')) {
         VValue value = expression(p, 1);
         expect(p, ')', "')'");
@@ -1152,10 +1184,22 @@ static VValue operand(VParser *p) {
             }
         }
         if (index < 0 && kind(p) == '.') {
+            VType named = unqualified_alias(p, tok);
+            if (enum_type(named)) {
+                v_advance(&p->lex);
+                VToken member = expect(p, V_NAME, "an enum member");
+                return constant(p, named, find_enum_member(named, member));
+            }
             int module = v_find_import(&p->program->files[p->file], tok.text, false);
             if (module >= 0) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
+                if (take(p, '.')) {
+                    named = accessible_alias(p, (uint16_t)module, member);
+                    if (!enum_type(named)) cf_die(member.line, "V: expected an enum type");
+                    VToken variant = expect(p, V_NAME, "an enum member");
+                    return constant(p, named, find_enum_member(named, variant));
+                }
                 if (take(p, '{')) {
                     VRecord *record = accessible_record(p, (uint16_t)module, member);
                     if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
@@ -1290,7 +1334,7 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = read_slot(p, VT_BOOL, result);
             continue;
         }
-        VValue rhs = expression(p, prec + 1);
+        VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
             if (!array_type(rhs.type) || array_type(array_of(rhs.type)->element))
                 cf_die(tok.line, "V: membership requires an array with scalar elements");
@@ -1464,7 +1508,7 @@ static void return_statement(VParser *p, int at) {
     if (entry) {
         value = constant(p, VT_INT, 0);
     } else if (p->result_type != VT_VOID) {
-        value = coerce(p, p->result_type, expression(p, 1), at, false);
+        value = coerce(p, p->result_type, typed_expression(p, 1, p->result_type), at, false);
         if (record_type(value.type)) {
             copy_record(p, read_slot(p, value.type, 0), value);
             value = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
@@ -1601,12 +1645,22 @@ static bool match_control(VParser *p, VJoin *join) {
     expect(p, '{', "'{' in match");
     uint32_t end = label(p);
     unsigned bool_cases = 0;
+    const VNamedType *enumeration = enum_type(subject.type) ? alias_of(subject.type) : NULL;
+    size_t base = enum_cases.count, covered = 0;
+    if (enumeration) {
+        size_t words = (enumeration->enum_count + 63) / 64;
+        uint64_t *cases = cf_vec_reserve(enum_cases.data, &enum_cases.capacity, base + words, sizeof(*cases));
+        if (!cases) cf_die(at, "V: cannot allocate enum match cases");
+        enum_cases.data = cases;
+        enum_cases.count = base + words;
+        memset(cases + base, 0, words * sizeof(*cases));
+    }
     bool terminates = true;
     while (kind(p) && kind(p) != '}' && kind(p) != V_ELSE) {
         uint32_t body = label(p), next = label(p);
         do {
             VToken start = token(p);
-            VValue item = expression(p, 1);
+            VValue item = typed_expression(p, 1, subject.type);
             require_type(start.line, subject.type, item);
             if (take(p, V_INCLUSIVE)) {
                 require_type(start.line, VT_INT, subject);
@@ -1621,6 +1675,17 @@ static bool match_control(VParser *p, VJoin *join) {
                     /* Literal booleans alone make an exhaustive match. */
                     bool_cases |= g_cf.consts[g_cf.nodes[item.wire].imm] ? 1u : 2u;
                 }
+                if (enumeration && g_cf.nodes[item.wire].op == OP_CONST) {
+                    int64_t value = g_cf.consts[g_cf.nodes[item.wire].imm];
+                    for (size_t i = 0; i < enumeration->enum_count; i++) {
+                        if (enum_members.data[enumeration->enum_first + i].value != value) continue;
+                        uint64_t bit = UINT64_C(1) << (i % 64);
+                        uint64_t *word = &enum_cases.data[base + i / 64];
+                        covered += (*word & bit) == 0;
+                        *word |= bit;
+                        break;
+                    }
+                }
                 VValue matches = compare(p, CC_EQ, subject, item);
                 branch(p, OP_BRNZ, matches.wire, body);
             }
@@ -1632,8 +1697,15 @@ static bool match_control(VParser *p, VJoin *join) {
         if (!arm_terminates) jump(p, end);
         mark(p, next);
     }
-    if (take(p, V_ELSE)) terminates &= block(p, join);
-    else if (bool_cases != 3) cf_die(line(p), "V: match requires an exhaustive set of cases or else");
+    if (take(p, V_ELSE)) {
+        terminates &= block(p, join);
+    } else if (enumeration && covered == enumeration->enum_count) {
+        failure_exit(p, "V panic: ", string_constant(p, "invalid enum value in match"));
+        emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    } else if (bool_cases != 3) {
+        cf_die(line(p), "V: match requires an exhaustive set of cases or else");
+    }
+    enum_cases.count = base;
     expect(p, '}', "'}' after match cases");
     mark(p, end);
     return terminates;
@@ -2059,6 +2131,17 @@ static void register_foreign(VParser *p) {
 }
 
 static void register_field_default(VParser *p, VField *field) {
+    if (enum_type(field->type)) {
+        if (!take(p, '.')) {
+            VToken name = expect(p, V_NAME, "an enum type name");
+            if (unqualified_alias(p, name) != field->type)
+                cf_die(name.line, "V: expected a member of '%s'", type_name(field->type));
+            expect(p, '.', "'.' before enum member");
+        }
+        field->initial.integer = find_enum_member(field->type, expect(p, V_NAME, "an enum member"));
+        field->has_default = true;
+        return;
+    }
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken value = token(p);
@@ -2084,6 +2167,21 @@ static void register_field_default(VParser *p, VField *field) {
     field->has_default = true;
 }
 
+static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
+    uint16_t module = current_module(p);
+    if (name.text.len >= CF_IDENT_SIZE || named_types.count > UINT16_MAX - VT_ALIAS_BASE)
+        cf_die(name.line, "V: type or name limit exceeded");
+    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text))
+        cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
+    VNamedType *data = cf_vec_reserve(named_types.data, &named_types.capacity, named_types.count + 1, sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot allocate named types");
+    named_types.data = data;
+    VNamedType *type = &data[named_types.count++];
+    *type = (VNamedType){.module = module, .file = p->file, .public = public};
+    cf_str_terminate(type->name, name.text);
+    return type;
+}
+
 static void register_alias(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "a type name");
     expect(p, '=', "'=' in type declaration");
@@ -2095,22 +2193,46 @@ static void register_alias(VParser *p, bool public) {
         if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
     }
     if (kind(p) == '|') cf_die(name.line, "V: sum types are unsupported");
-    if (!p->declaring_records) return;
-    uint16_t module = current_module(p);
-    if (name.text.len >= CF_IDENT_SIZE || aliases.count > UINT16_MAX - VT_ALIAS_BASE)
-        cf_die(name.line, "V: type or name limit exceeded");
-    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text))
-        cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
-    VAlias *data = cf_vec_reserve(aliases.data, &aliases.capacity, aliases.count + 1, sizeof(*data));
-    if (!data) cf_die(name.line, "V: cannot allocate named types");
-    aliases.data = data;
-    VAlias *alias = &data[aliases.count++];
-    *alias = (VAlias){.target = target, .module = module, .file = p->file, .public = public};
-    cf_str_terminate(alias->name, name.text);
+    if (p->declaring_records) register_named_type(p, name, public)->target = target;
+}
+
+static void register_enum(VParser *p, bool public) {
+    VToken name = expect(p, V_NAME, "an enum name");
+    if (kind(p) != '{') cf_die(line(p), "V: expected '{' after enum name");
+    if (!p->declaring_records) {
+        skip_block(&p->lex);
+        return;
+    }
+    VNamedType *type = register_named_type(p, name, public);
+    type->base = VT_INT;
+    type->enum_first = enum_members.count;
+    v_advance(&p->lex);
+    int64_t next = 0;
+    while (!take(p, '}')) {
+        VToken member = expect(p, V_NAME, "an enum member");
+        if (take(p, '=')) {
+            bool negative = take(p, '-');
+            next = integer_literal(expect(p, V_INTEGER, "an integer enum value"), negative);
+        }
+        if (next > INT32_MAX) cf_die(member.line, "V: enum value overflows int");
+        for (size_t i = type->enum_first; i < enum_members.count; i++) {
+            if (cf_str_eq(member.text, enum_members.data[i].name))
+                cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
+            if (next == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
+        }
+        VEnumMember *data = cf_vec_reserve(enum_members.data, &enum_members.capacity, enum_members.count + 1,
+                                           sizeof(*data));
+        if (!data) cf_die(member.line, "V: cannot allocate enum members");
+        enum_members.data = data;
+        data[enum_members.count++] = (VEnumMember){member.text, (int32_t)next++};
+        take(p, ',');
+    }
+    type->enum_count = enum_members.count - type->enum_first;
+    if (!type->enum_count) cf_die(name.line, "V: an enum needs at least one member");
 }
 
 static void resolve_alias_type(VParser *p, VType type) {
-    VAlias *alias = &aliases.data[type - VT_ALIAS_BASE];
+    VNamedType *alias = &named_types.data[type - VT_ALIAS_BASE];
     if (alias->base) return;
     if (alias->resolving) cf_die(line(p), "V: circular type alias '%s'", alias->name);
     alias->resolving = true;
@@ -2335,6 +2457,7 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
+        else if (take(p, V_ENUM)) register_enum(p, public);
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
@@ -2342,7 +2465,7 @@ static void register_declarations(VParser *p) {
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
             skip_block(&p->lex);
         } else {
-            cf_die(line(p), "V: expected a function or struct declaration");
+            cf_die(line(p), "V: expected a function or type declaration");
         }
     }
 }
@@ -2484,7 +2607,9 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path)};
     record_count = 0;
-    aliases.count = 0;
+    named_types.count = 0;
+    enum_members.count = 0;
+    enum_cases.count = 0;
     array_count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;
@@ -2498,7 +2623,7 @@ void v_compile_pipeline(const char *source, const char *path) {
             expect(&p, 0, "end of source");
         }
         if (p.declaring_records) {
-            for (size_t i = 0; i < aliases.count; i++) resolve_alias_type(&p, (VType)(VT_ALIAS_BASE + i));
+            for (size_t i = 0; i < named_types.count; i++) resolve_alias_type(&p, (VType)(VT_ALIAS_BASE + i));
             for (uint8_t i = 0; i < record_count; i++) layout_record(&p, &records[i]);
         }
     }

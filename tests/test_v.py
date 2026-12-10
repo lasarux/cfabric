@@ -90,6 +90,7 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
+        assert run(CFABRIC, EXAMPLES / "enums_test.v", env=env).stdout == ""
 
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
