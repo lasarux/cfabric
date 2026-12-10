@@ -1526,7 +1526,7 @@ fn main() {
         run(exe)
 
 
-def test_c_opaque_storage():
+def test_c_record_storage():
     if sys.platform == "win32":
         return
     with tempfile.TemporaryDirectory() as tmp:
@@ -1582,6 +1582,12 @@ fn main() {
 """)
         run(CFABRIC, source)
         exe = root / "layout"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+        source = EXAMPLES / "poll_records.c.v"
+        run(CFABRIC, source)
+        exe = root / "poll-records"
         run(CFABRIC, "-o", exe, source)
         run(exe)
 
@@ -1866,7 +1872,7 @@ def main():
     test_c_imports()
     test_c_headers()
     test_c_global_initializers()
-    test_c_opaque_storage()
+    test_c_record_storage()
     test_channel_handoff()
     test_c_callbacks()
     test_c_exports()

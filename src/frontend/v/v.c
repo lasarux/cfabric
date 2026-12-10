@@ -18,6 +18,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -692,10 +693,10 @@ static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType recor
 
 static VType record_pointer_tag(VType record, unsigned depth, int at) {
     const VRecord *shape = record_of(record);
-    if (shape->opaque_c) {
+    if (shape->module == V_C_NAMESPACE) {
         VToken target = {cf_str_cstr(shape->name + 2), V_NAME, at};
         VType pointer = pointer_tag(target, depth, true, VT_VOID);
-        pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
+        if (shape->opaque_c) pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
         return pointer;
     }
     VToken target = {cf_str_cstr(type_name(record)), V_NAME, at};
@@ -2353,24 +2354,44 @@ static VType c_alias_type(VParser *p, VToken name) {
 
 static VType host_c_record_type(VToken name) {
     if (g_cf.target_arch != HOST_ARCH || strcmp(v_target_platform(), v_host_platform())) return VT_VOID;
-#define V_C_LAYOUT(type) {CF_STR_INIT(#type), sizeof(type), _Alignof(type)}
-    static const struct { CfStr name; uint32_t size, alignment; } layouts[] = {
+#define V_C_FIELD(tag, member, v_type) { .name = CF_STR_INIT(#member), .offset = offsetof(struct tag, member), \
+                                        .type = v_type, .public = true, .mutable = true }
+    static const VField pollfd[] = {
+        V_C_FIELD(pollfd, fd, VT_INT), V_C_FIELD(pollfd, events, VT_I16), V_C_FIELD(pollfd, revents, VT_I16),
+    };
+    static const VField winsize[] = {
+        V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
+        V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
+    };
+#undef V_C_FIELD
+#define V_C_LAYOUT(type) {CF_STR_INIT(#type), sizeof(type), _Alignof(type), NULL, 0}
+#define V_C_STRUCT(tag) {CF_STR_INIT(#tag), sizeof(struct tag), _Alignof(struct tag), tag, sizeof(tag) / sizeof(*tag)}
+    static const struct {
+        CfStr name;
+        uint32_t size, alignment;
+        const VField *fields;
+        size_t field_count;
+    } layouts[] = {
+        V_C_STRUCT(pollfd), V_C_STRUCT(winsize),
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),
         V_C_LAYOUT(pthread_attr_t), V_C_LAYOUT(sem_t), V_C_LAYOUT(atomic_uintptr_t),
     };
+#undef V_C_STRUCT
 #undef V_C_LAYOUT
     for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); i++) {
         if (!cf_str_eq(name.text, layouts[i].name)) continue;
         for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
             const VRecord *record = record_of(type);
-            if (record->opaque_c && cf_str_eq(name.text, cf_str_cstr(record->name + 2))) return type;
+            if (record->module == V_C_NAMESPACE && cf_str_eq(name.text, cf_str_cstr(record->name + 2))) return type;
         }
         VRecord *record = add_record(name.line);
         *record = (VRecord){.type = record->type, .module = V_C_NAMESPACE, .size = layouts[i].size,
-                            .alignment = layouts[i].alignment, .public = true, .laid_out = true, .opaque_c = true};
+                            .alignment = layouts[i].alignment, .public = true, .laid_out = true,
+                            .opaque_c = !layouts[i].field_count};
         snprintf(record->name, sizeof(record->name), "C.%.*s", CF_STR_FMT(name.text));
+        for (size_t j = 0; j < layouts[i].field_count; j++) add_field(record, layouts[i].fields[j], name.line);
         return record->type;
     }
     return VT_VOID;
@@ -2927,6 +2948,8 @@ static VValue operand(VParser *p) {
             if (take(p, '{')) {
                 VType type = host_c_record_type(symbol);
                 if (!type) cf_die(symbol.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(symbol.text));
+                const VRecord *record = record_of(type);
+                if (!record->opaque_c) return record_init(p, record, '}', symbol.line);
                 expect(p, '}', "'}' for an opaque C initializer");
                 return default_value(p, type);
             }
@@ -5968,8 +5991,8 @@ static void register_foreign_record(VParser *p, bool c_typedef) {
         VType pointer = pointer_tag(name, 1, true, VT_VOID);
         pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
     }
-    /* A declaration makes the C type visible behind a pointer. Its by-value
-     * layout belongs to the target C ABI and is outside this representation. */
+    /* A declaration makes the C type visible behind a pointer. Native
+     * storage for known C records uses the layout supplied by host headers. */
     skip_block(&p->lex);
 }
 
