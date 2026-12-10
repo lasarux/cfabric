@@ -69,8 +69,10 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t wire, string_binding;
+    uint16_t string_size; /* Byte-count wire plus one, or zero when absent. */
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
+    uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
     bool writable, terminates, shared_owner, borrowed_array;
 } VValue;
 
@@ -79,7 +81,7 @@ typedef struct {
     int previous;
     VType type;
     uint32_t string_offset;
-    uint16_t buffer_slot;
+    uint16_t buffer_slot, string_size;
     bool mutable, element_ref, borrowed_array, array_binding;
 } VLocal;
 
@@ -132,9 +134,10 @@ typedef struct {
 } VParser;
 
 typedef struct {
-    uint16_t slot, buffer_slot;
+    uint16_t slot, buffer_slot, string_size_slot;
     VType type;
     uint32_t offset;
+    bool has_string_size;
 } VJoin;
 
 typedef struct {
@@ -1274,6 +1277,12 @@ static void write_buffer_storage(VParser *p, uint16_t slot, VValue value) {
     write_slot(p, slot - 1, storage);
 }
 
+static void write_string_size(VParser *p, uint16_t slot, VValue value) {
+    VValue size = value.string_size ? (VValue){.type = VT_INT, .wire = value.string_size - 1}
+                                    : constant(p, VT_INT, -1);
+    write_slot(p, slot - 1, size);
+}
+
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
     VValue value = local->element_ref || underlying(local->type) == VT_STRING
@@ -1286,7 +1295,12 @@ static VValue local_value(VParser *p, int index) {
         value.array_binding = binding + 1;
     }
     value.borrowed_array = local->borrowed_array;
-    if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
+    if (underlying(local->type) == VT_STRING) {
+        value.string_binding = (uint16_t)index + 1;
+        value.string_size = local->string_size;
+        if (local->mutable && local->string_size)
+            value.string_size = read_slot(p, VT_INT, local->string_size - 1).wire + 1;
+    }
     if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
     value.writable = local->mutable;
     return value;
@@ -1300,6 +1314,13 @@ static void init_string_local(VParser *p, uint16_t index, VValue value) {
     VValue storage = stack_value(p, VT_POINTER, offset);
     store_field(p, storage, &(VField){.type = value.type}, value);
     write_slot(p, index, storage);
+    VLocal *local = &p->locals[index];
+    if (local->mutable) {
+        local->string_size = typed_slot(p, VT_INT) + 1;
+        write_string_size(p, local->string_size, value);
+    } else {
+        local->string_size = value.string_size;
+    }
 }
 
 static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
@@ -2377,6 +2398,7 @@ static VValue join_value(VParser *p, VJoin join) {
     if (record_type(join.type)) return stack_value(p, join.type, join.offset);
     VValue value = read_slot(p, join.type, join.slot);
     if (join.buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, join.buffer_slot - 1).wire + 1;
+    if (join.has_string_size) value.string_size = read_slot(p, VT_INT, join.string_size_slot - 1).wire + 1;
     return value;
 }
 
@@ -2390,12 +2412,17 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
             join->slot = typed_slot(p, value.type);
             if (byte_pointer(value.type) && g_cf.main_core_id >= 0)
                 join->buffer_slot = typed_slot(p, VT_POINTER) + 1;
+            if (underlying(value.type) == VT_STRING) join->string_size_slot = typed_slot(p, VT_INT) + 1;
         }
     }
     value = coerce(p, join->type, value, at, false);
     if (record_type(value.type)) copy_record(p, stack_value(p, value.type, join->offset), value);
     else write_slot(p, join->slot, value);
     if (join->buffer_slot) write_buffer_storage(p, join->buffer_slot, value);
+    if (join->string_size_slot) {
+        write_string_size(p, join->string_size_slot, value);
+        join->has_string_size |= value.string_size != 0;
+    }
 }
 
 /* A zero-capacity channel has a slot for a handoff to a waiting receiver. */
@@ -3440,6 +3467,8 @@ static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
     return args[0];
 }
 
+static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
@@ -3470,6 +3499,10 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return copy_raw_bytes(p, name, "memmove");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcpy")))
         return copy_raw_bytes(p, name, "memcpy");
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_to_str_no_malloc")))
+        return encode_utf32_buffer(p, name, true);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_decode_to_buffer")))
+        return encode_utf32_buffer(p, name, false);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("arguments"))) {
         expect(p, ')', "')' after arguments");
         return program_arguments(p);
@@ -3861,8 +3894,21 @@ static VValue collection_length(VParser *p, VValue value, int at) {
     if (map_type(value.type)) value = load_field(p, value, &record_of(value.type)->fields[0]);
     if (array_type(value.type)) return array_length(p, value);
     if (underlying(value.type) == VT_STRING) {
+        uint16_t result = WIRE_NONE;
+        uint32_t done = 0;
+        if (value.string_size) {
+            VValue size = {.type = VT_INT, .wire = value.string_size - 1};
+            result = typed_slot(p, VT_INT);
+            done = label(p);
+            write_slot(p, result, size);
+            branch(p, OP_BRNZ, compare(p, CC_GE, size, constant(p, VT_INT, 0)).wire, done);
+        }
         VValue size = native_call(p, "strlen", TY_U64, &value, 1, 1);
-        return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, size.wire, WIRE_NONE)};
+        VValue length = {.type = VT_INT, .wire = op(p, OP_SXTW, size.wire, WIRE_NONE)};
+        if (result == WIRE_NONE) return length;
+        write_slot(p, result, length);
+        mark(p, done);
+        return read_slot(p, VT_INT, result);
     }
     cf_die(at, "V: expected an array or a string");
 }
@@ -3961,6 +4007,7 @@ static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
 
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
     VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    if (text.string_size) suffix.string_size = int_op(p, OP_SUB, end, start).wire + 1;
     if (to_end) return suffix;
     uint16_t result = typed_slot(p, VT_STRING);
     uint32_t tail = label(p), done = label(p);
@@ -3977,7 +4024,9 @@ static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VV
     mark(p, tail);
     write_slot(p, result, suffix);
     mark(p, done);
-    return read_slot(p, VT_STRING, result);
+    VValue value = read_slot(p, VT_STRING, result);
+    value.string_size = suffix.string_size;
+    return value;
 }
 
 static VValue relative_index(VParser *p, VValue index, VValue length) {
@@ -4353,6 +4402,38 @@ static void write_utf8_rune(VParser *p, VValue dest, VValue rune, VValue width) 
     mark(p, done);
 }
 
+static VValue utf8_rune_width(VParser *p, VValue rune) {
+    VValue one = constant(p, VT_USIZE, 1);
+    VValue two = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x80));
+    VValue three = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x800));
+    VValue four = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x10000));
+    return int_op(p, OP_ADD, int_op(p, OP_ADD, one, two), int_op(p, OP_ADD, three, four));
+}
+
+static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate) {
+    if (!p->unsafe) cf_die(name.line, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
+    VValue code = coerce(p, VT_RUNE, typed_expression(p, 1, VT_RUNE), name.line, false);
+    expect(p, ',', "',' before UTF-8 output buffer");
+    expect(p, V_MUT, "'mut' before UTF-8 output buffer");
+    VValue dest = expression(p, 1);
+    if (!byte_pointer(dest.type) || !dest.writable)
+        cf_die(name.line, "V: UTF-8 output requires a mutable byte pointer");
+    expect(p, ')', "')' after UTF-8 output buffer");
+    guard_or_panic(p, dest.wire, "nil UTF-8 output buffer");
+    if (dest.buffer_capacity) {
+        VValue capacity = {.type = VT_INT, .wire = dest.buffer_capacity - 1};
+        VValue required = constant(p, VT_INT, terminate ? 5 : 4);
+        guard_or_panic(p, compare(p, CC_GE, capacity, required).wire, "UTF-8 output buffer is too small");
+    }
+    VValue rune = utf8_scalar_value(p, code);
+    VValue width = utf8_rune_width(p, rune);
+    write_utf8_rune(p, dest, rune, width);
+    if (!terminate) return (VValue){.type = VT_INT, .wire = width.wire};
+    uint16_t end = op(p, OP_ADD, dest.wire, width.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, end, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
+    return (VValue){.type = VT_STRING, .wire = dest.wire, .string_size = width.wire + 1};
+}
+
 static VValue runes_string(VParser *p, VValue array, int at) {
     expect(p, ')', "')' after string");
     VValue count = array_length(p, array);
@@ -4372,10 +4453,7 @@ static VValue runes_string(VParser *p, VValue array, int at) {
     VValue i = read_slot(p, VT_USIZE, index);
     branch(p, OP_BRNZ, compare(p, CC_GE, i, count).wire, finish);
     VValue rune = utf8_scalar_value(p, load_element(p, array, i));
-    VValue two = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x80));
-    VValue three = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x800));
-    VValue four = compare(p, CC_GE, rune, constant(p, VT_USIZE, 0x10000));
-    VValue width = int_op(p, OP_ADD, int_op(p, OP_ADD, one, two), int_op(p, OP_ADD, three, four));
+    VValue width = utf8_rune_width(p, rune);
     VValue out = read_slot(p, VT_STRING, buffer), used = read_slot(p, VT_USIZE, length);
     branch(p, OP_BRZ, out.wire, advance);
     VValue dest = {.type = VT_POINTER, .wire = op(p, OP_ADD, out.wire, used.wire)};
@@ -4551,6 +4629,17 @@ static VValue variable_address(VParser *p, int at) {
         VValue value = local_value(p, local);
         if (!p->unsafe || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
+        if (take(p, '[')) {
+            if (!array_type(value.type) || underlying(array_of(value.type).element) != VT_BYTE)
+                cf_die(at, "V: taking a local array element address requires byte elements");
+            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+            expect(p, ']', "']' after byte index");
+            check_index_bounds(p, value, index, at);
+            VValue address = element_address(p, value, index);
+            address.type = typed_pointer_tag(VT_BYTE, 1, at);
+            address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, value), index).wire + 1;
+            return address;
+        }
         while (take(p, '.')) {
             VToken member = expect(p, V_NAME, "a field name after '.'");
             if (!record_type(value.type)) cf_die(member.line, "V: address-taking requires an inline struct field");
@@ -4755,6 +4844,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {
             value.type = typed_pointer_tag(VT_BYTE, 1, member.line);
             value.string_binding = 0;
+            value.string_size = 0;
             value.writable = false;
             continue;
         }
@@ -5758,7 +5848,11 @@ static void assignment(VParser *p, VAssignment context) {
             uint16_t fits = compare(p, CC_LE, value, array_capacity(p, base)).wire;
             guard_or_panic(p, op(p, OP_AND, nonnegative, fits), "array length out of capacity");
         }
-        if (field) store_field(p, base, field, value);
+        if (field) {
+            store_field(p, base, field, value);
+            if (local && !has_path && underlying(target) == VT_STRING && local->string_size)
+                write_string_size(p, local->string_size, value);
+        }
         else if (record_type(value.type)) copy_record(p, local_value(p, index), value);
         else {
             if (local->buffer_slot) write_buffer_storage(p, local->buffer_slot, value);

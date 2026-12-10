@@ -283,6 +283,9 @@ original string for a one-element array.
 malformed byte, using the same UTF-8 validation as `split('')`.
 `[]rune.string()` encodes to one application-owned UTF-8 buffer and replaces
 invalid scalar values with U+FFFD.
+`utf32_decode_to_buffer` encodes into a caller-provided byte buffer.
+`utf32_to_str_no_malloc` adds a NUL terminator and returns a borrowed string
+with its byte count tracked within the current function.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Structs, type declarations, and functions also accept `@[markused]`. Normal

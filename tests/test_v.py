@@ -1025,6 +1025,12 @@ fn main() {
             check=False,
         )
         assert failed.returncode and diagnostic in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn main() { mut bytes := [5]u8{}\n_ = unsafe { utf32_to_str_no_malloc(65, mut &bytes[1]) } }",
+        check=False,
+    )
+    assert failed.returncode and "UTF-8 output buffer is too small" in failed.stderr, failed
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
     mut bytes := []u8{cap: 8}

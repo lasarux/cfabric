@@ -158,6 +158,36 @@ fn append_from_pointer(mut bytes []u8, src voidptr, count int) {
 	unsafe { bytes.push_many(src, count) }
 }
 
+fn append_encoded_rune(mut bytes []u8, code u32) {
+	mut buffer := [5]u8{}
+	encoded := unsafe { utf32_to_str_no_malloc(code, mut &buffer[0]) }
+	unsafe { bytes.push_many(encoded.str, encoded.len) }
+}
+
+fn test_utf32_buffer() {
+	mut bytes := []u8{}
+	append_encoded_rune(mut bytes, 0)
+	append_encoded_rune(mut bytes, u32(`A`))
+	append_encoded_rune(mut bytes, u32(`é`))
+	append_encoded_rune(mut bytes, u32(`€`))
+	append_encoded_rune(mut bytes, u32(`😀`))
+	append_encoded_rune(mut bytes, 0xd800)
+	append_encoded_rune(mut bytes, u32(0xffffffff))
+	assert bytes == [u8(0), 0x41, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80,
+		0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd]
+
+	mut buffer := [u8(0xaa), 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]!
+	mut encoded := 'initial'
+	encoded = unsafe { utf32_to_str_no_malloc(0, mut &buffer[1]) }
+	assert encoded.len == 1 && encoded[0] == 0
+	assert buffer[0] == 0xaa && buffer[1] == 0 && buffer[2] == 0 && buffer[3] == 0xaa
+	encoded = 'replacement'
+	assert encoded.len == 11
+
+	width := unsafe { utf32_decode_to_buffer(0x10ffff, mut &buffer[1]) }
+	assert width == 4 && buffer[1] == 0xf4 && buffer[4] == 0xbf && buffer[5] == 0xaa
+}
+
 fn test_push_many() {
 	mut bytes := [u8(11), 12, 13]
 	original := unsafe { bytes[..] }
