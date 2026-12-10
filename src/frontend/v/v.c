@@ -3787,6 +3787,14 @@ static VValue string_matches_bytes(VParser *p, VValue text, VValue needle, VValu
     return compare(p, CC_EQ, order, constant(p, VT_INT, 0));
 }
 
+static VValue find_string_match(VParser *p, VValue text, VValue needle) {
+    text.type = needle.type = VT_C_STRING;
+    VValue args[] = {text, needle};
+    VValue match = native_call(p, "strstr", VT_C_STRING, args, 2, 2);
+    match.type = VT_POINTER;
+    return match;
+}
+
 static VValue string_index_option(VParser *p, VValue index, VValue found, int at) {
     VType type = option_tag(p, VT_INT, at);
     VValue result = new_record(p, type);
@@ -3799,10 +3807,7 @@ static VValue search_string(VParser *p, VValue text, VStringSearch method, int a
     VValue needle = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
     expect(p, ')', "')' after search argument");
     if (method == V_STRING_INDEX || method == V_STRING_CONTAINS) {
-        text.type = needle.type = VT_C_STRING;
-        VValue args[] = {text, needle};
-        VValue match = native_call(p, "strstr", VT_C_STRING, args, 2, 2);
-        match.type = VT_POINTER;
+        VValue match = find_string_match(p, text, needle);
         VValue found = compare(p, CC_NE, match, constant(p, VT_POINTER, 0));
         if (method == V_STRING_CONTAINS) return found;
         VValue index = normalize_register(p, (VValue){.type = VT_INT, .wire = op(p, OP_SUB, match.wire, text.wire)});
@@ -3831,6 +3836,126 @@ static VValue search_string(VParser *p, VValue text, VStringSearch method, int a
     VValue found = read_slot(p, VT_BOOL, matched);
     if (method == V_STRING_SUFFIX) return found;
     return string_index_option(p, read_slot(p, VT_INT, position), found, at);
+}
+
+static void check_utf8_continuation(VParser *p, VValue byte, uint32_t invalid) {
+    VValue high = int_op(p, OP_AND, byte, constant(p, VT_USIZE, 0xc0));
+    branch(p, OP_BRNZ, compare(p, CC_NE, high, constant(p, VT_USIZE, 0x80)).wire, invalid);
+}
+
+static VValue utf8_split_width(VParser *p, VValue text, VValue remaining) {
+    /* A malformed UTF-8 sequence consumes one byte, as in V's rune decoder. */
+    VValue one = constant(p, VT_USIZE, 1), two = constant(p, VT_USIZE, 2);
+    uint16_t result = typed_slot(p, VT_USIZE);
+    uint32_t done = label(p);
+    write_slot(p, result, one);
+    VValue lead = load_element(p, text, constant(p, VT_USIZE, 0));
+    branch(p, OP_BRNZ, compare(p, CC_LT, lead, constant(p, VT_BYTE, 0xc2)).wire, done);
+    branch(p, OP_BRNZ, compare(p, CC_GT, lead, constant(p, VT_BYTE, 0xf4)).wire, done);
+    VValue third = compare(p, CC_GE, lead, constant(p, VT_BYTE, 0xe0));
+    VValue fourth = compare(p, CC_GE, lead, constant(p, VT_BYTE, 0xf0));
+    VValue width = int_op(p, OP_ADD, int_op(p, OP_ADD, two, third), fourth);
+    branch(p, OP_BRNZ, compare(p, CC_LT, remaining, width).wire, done);
+
+    VValue next = load_element(p, text, one);
+    check_utf8_continuation(p, next, done);
+    static const struct { uint8_t lead, limit, comparison; } bounds[] = {
+        {0xe0, 0xa0, CC_LT}, {0xed, 0xa0, CC_GE}, {0xf0, 0x90, CC_LT}, {0xf4, 0x90, CC_GE},
+    };
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(*bounds); i++) {
+        VValue limited = compare(p, CC_EQ, lead, constant(p, VT_BYTE, bounds[i].lead));
+        VValue outside = compare(p, bounds[i].comparison, next, constant(p, VT_BYTE, bounds[i].limit));
+        branch(p, OP_BRNZ, op(p, OP_AND, limited.wire, outside.wire), done);
+    }
+    uint32_t valid = label(p);
+    branch(p, OP_BRZ, third.wire, valid);
+    check_utf8_continuation(p, load_element(p, text, two), done);
+    branch(p, OP_BRZ, fourth.wire, valid);
+    check_utf8_continuation(p, load_element(p, text, constant(p, VT_USIZE, 3)), done);
+    mark(p, valid);
+    write_slot(p, result, width);
+    mark(p, done);
+    return read_slot(p, VT_USIZE, result);
+}
+
+static VValue split_string(VParser *p, VValue text, int at) {
+    VValue sep = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ')', "')' after split argument");
+    VValue length = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
+    VValue sep_size = native_call(p, "strlen", VT_USIZE, &sep, 1, 1);
+    VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
+    VType type = array_tag(VT_STRING, 0, at);
+    uint16_t result = typed_slot(p, type), output = typed_slot(p, VT_STRING);
+    uint16_t cursor = typed_slot(p, VT_USIZE), parts = typed_slot(p, VT_USIZE);
+    uint16_t part_end = typed_slot(p, VT_USIZE);
+    uint32_t pass = label(p), head = label(p), delimiter = label(p), no_match = label(p);
+    uint32_t emit_part = label(p), count_part = label(p), end_pass = label(p), single = label(p), done = label(p);
+    write_slot(p, result, empty_array(p, type));
+    write_slot(p, output, constant(p, VT_STRING, 0));
+    mark(p, pass);
+    write_slot(p, cursor, zero);
+    write_slot(p, parts, zero);
+    mark(p, head);
+    VValue start = read_slot(p, VT_USIZE, cursor);
+    branch(p, OP_BRNZ, compare(p, CC_GT, start, length).wire, end_pass);
+    VValue part = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    branch(p, OP_BRNZ, sep_size.wire, delimiter);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, start, length).wire, end_pass);
+    VValue width = utf8_split_width(p, part, int_op(p, OP_SUB, length, start));
+    VValue rune_end = int_op(p, OP_ADD, start, width);
+    write_slot(p, part_end, rune_end);
+    write_slot(p, cursor, rune_end);
+    jump(p, emit_part);
+
+    mark(p, delimiter);
+    VValue match = find_string_match(p, part, sep);
+    branch(p, OP_BRZ, match.wire, no_match);
+    VValue match_index = {.type = VT_USIZE, .wire = op(p, OP_SUB, match.wire, text.wire)};
+    write_slot(p, part_end, match_index);
+    write_slot(p, cursor, int_op(p, OP_ADD, match_index, sep_size));
+    jump(p, emit_part);
+    mark(p, no_match);
+    write_slot(p, part_end, length);
+    write_slot(p, cursor, int_op(p, OP_ADD, length, one));
+
+    mark(p, emit_part);
+    VValue i = read_slot(p, VT_USIZE, parts);
+    VValue out = read_slot(p, VT_STRING, output);
+    branch(p, OP_BRZ, out.wire, count_part);
+    VValue size = int_op(p, OP_SUB, read_slot(p, VT_USIZE, part_end), start);
+    VValue args[] = {{.type = VT_POINTER, .wire = out.wire}, {.type = VT_POINTER, .wire = part.wire}, size};
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    uint16_t terminator = op(p, OP_ADD, out.wire, size.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator, WIRE_NONE, zero.wire, 0);
+    VValue array = read_slot(p, type, result);
+    store_field(p, element_address(p, array, i), &(VField){.type = VT_STRING}, out);
+    out.wire = op(p, OP_ADD, terminator, one.wire);
+    write_slot(p, output, out);
+    mark(p, count_part);
+    write_slot(p, parts, int_op(p, OP_ADD, i, one));
+    jump(p, head);
+
+    /* Count first, then fill one exact-sized array and one string buffer. */
+    mark(p, end_pass);
+    branch(p, OP_BRNZ, read_slot(p, VT_STRING, output).wire, done);
+    VValue count = read_slot(p, VT_USIZE, parts);
+    branch(p, OP_BRZ, count.wire, done);
+    VValue limit = constant(p, VT_USIZE, INT32_MAX);
+    guard_or_panic(p, compare(p, CC_LE, count, limit).wire, "split has too many parts");
+    array = allocate_array(p, type, count, count, p->array_scope);
+    p->array_scope_used = true;
+    write_slot(p, result, array);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, count, one).wire, single);
+    /* A nonempty delimiter leaves room for each new terminator. */
+    VValue nonempty = compare(p, CC_NE, sep_size, zero);
+    VValue extra = {.type = VT_USIZE, .wire = emit(p, OP_MUX, FLAG_PURE, 0, one.wire, count.wire, nonempty.wire, 0)};
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, length, extra), at);
+    write_slot(p, output, buffer);
+    jump(p, pass);
+    mark(p, single);
+    store_field(p, element_address(p, array, zero), &(VField){.type = VT_STRING}, text);
+    mark(p, done);
+    return read_slot(p, type, result);
 }
 
 static VValue variable_address(VParser *p, int at) {
@@ -4033,6 +4158,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 VStringSearch search = string_search_method(member.text);
                 if (search != V_STRING_NO_SEARCH) {
                     value = search_string(p, value, search, member.line);
+                    continue;
+                }
+                if (cf_str_eq(member.text, CF_STR_LIT("split"))) {
+                    value = split_string(p, value, member.line);
                     continue;
                 }
             }

@@ -35,3 +35,30 @@ fn test_string_slices() {
 	original, rest, missing := split_at_first(text, 'z')
 	assert !missing && original == text && rest == ''
 }
+
+fn split_fields(text string, sep string) []string {
+	return text.split(sep)
+}
+
+fn test_string_split() {
+	fields := split_fields('::a::β::::', '::')
+	assert fields.len == 5
+	assert fields[0] == '' && fields[1] == 'a' && fields[2] == 'β'
+	assert fields[3] == '' && fields[4] == ''
+
+	lines := '\na\n\n'.split('\n')
+	assert lines.len == 4 && lines[0] == '' && lines[1] == 'a'
+	assert lines[2] == '' && lines[3] == ''
+	assert 'plain'.split('::')[0] == 'plain'
+	assert 'aaaaa'.split('aa')[2] == 'a'
+	assert ''.split(',').len == 1 && ''.split(',')[0] == ''
+	assert ''.split('').len == 0
+
+	chars := 'aé€😀'.split('')
+	assert chars.len == 4 && chars[0] == 'a' && chars[1] == 'é'
+	assert chars[2] == '€' && chars[3] == '😀'
+	broken := '\xe0\x80z\xf0\x9f'.split('')
+	assert broken.len == 5 && broken[2] == 'z'
+	assert broken[0].len == 1 && broken[0][0] == u8(0xe0)
+	assert broken[4].len == 1 && broken[4][0] == u8(0x9f)
+}
