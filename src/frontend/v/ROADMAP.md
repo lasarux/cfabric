@@ -139,6 +139,8 @@ The array type table grows on demand as code introduces new element types
 and fixed lengths.
 Constant fixed arrays support `[N]T{}` and `[N]T{init: value}` when `value`
 is a compile-time constant.
+Runtime array constructors evaluate `init` once for each element. The `index`
+binding is the zero-based position in the array being initialized.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
 Dynamic global arrays can start empty and accept individual elements with

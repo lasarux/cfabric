@@ -913,11 +913,13 @@ def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
     buffers = EXAMPLES / "mutable_arrays_test.v"
+    initializers = EXAMPLES / "array_initializer_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
         run(CFABRIC, fixed, env=env)
         run(CFABRIC, EXAMPLES / "callbacks_test.v", env=env)
         run(CFABRIC, buffers, env=env)
+        run(CFABRIC, initializers, env=env)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "array-fields"
         run(CFABRIC, "-o", exe, source)
@@ -927,6 +929,8 @@ def test_array_fields():
         run(CFABRIC, "-o", exe, EXAMPLES / "callbacks_test.v")
         run(exe)
         run(CFABRIC, "-o", exe, buffers)
+        run(exe)
+        run(CFABRIC, "-o", exe, initializers)
         run(exe)
 
     run(
@@ -988,6 +992,8 @@ fn main() {
         CFABRIC, "--lang=v", "-e", "fn main() { bytes := []u8{cap: -1}\nassert bytes.len == 0 }", check=False,
     )
     assert failed.returncode and "negative array length or capacity" in failed.stderr, failed
+    failed = run(CFABRIC, "--lang=v", "-e", "fn main() { a := []int{cap: 2, init: 1} }", check=False)
+    assert failed.returncode and "array init requires len" in failed.stderr, failed
     failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn read(bytes &[]u8) u8 { return bytes[0] }\nfn main() {}",

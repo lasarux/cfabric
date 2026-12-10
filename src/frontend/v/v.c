@@ -1933,7 +1933,28 @@ static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType e
     return op(p, OP_ADD, data, bytes);
 }
 
-static void fill_array(VParser *p, VValue array, VValue element) {
+typedef struct {
+    VLexer expression;
+    const char *end;
+} VArrayInitializer;
+
+static VValue array_initial_element(VParser *p, VType type, uint16_t index, const VArrayInitializer *init) {
+    if (!init) return default_value(p, type);
+    VLexer after = p->lex;
+    int local = p->local;
+    p->locals[index] = (VLocal){.name = CF_STR_INIT("index"), .type = VT_INT, .previous = local};
+    p->local = index;
+    p->lex = init->expression;
+    int at = line(p);
+    VValue value = typed_expression(p, 1, type);
+    if (token(p).text.ptr != init->end) cf_die(line(p), "V: expected the end of the array initializer");
+    value = coerce(p, type, value, at, false);
+    p->local = local;
+    p->lex = after;
+    return value;
+}
+
+static void fill_array(VParser *p, VValue array, VValue element, const VArrayInitializer *init) {
     VType type = array_of(array.type).element;
     uint16_t data = array_data(p, array), counter = slot(p);
     VValue limit = array_length(p, array), one = constant(p, VT_INT, 1);
@@ -1943,7 +1964,7 @@ static void fill_array(VParser *p, VValue array, VValue element) {
     VValue index = read_slot(p, VT_INT, counter);
     branch(p, OP_BRNZ, compare(p, CC_GE, index, limit).wire, done);
     if (!element.type) {
-        element = default_value(p, type);
+        element = array_initial_element(p, type, counter, init);
         if (borrows_array(type)) {
             element = transfer_array_value(p, element, p->array_scope);
             p->array_scope_used = true;
@@ -1998,7 +2019,7 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     if (value.repeated) {
         VStaticValue initial = array_constants.data[value.first];
         VValue element = initial.type ? lower_static_value(p, initial) : default_value(p, array_of(value.type).element);
-        fill_array(p, array, element);
+        fill_array(p, array, element, NULL);
         return array;
     }
     for (uint32_t i = 0; i < value.count; i++) {
@@ -2114,25 +2135,57 @@ static VValue array_index_of(VParser *p, VValue value, VValue list) {
     return read_slot(p, VT_INT, found);
 }
 
+static bool skip_group(VLexer *lex, int open, int close);
+
+static VArrayInitializer scan_array_initializer(VParser *p) {
+    VArrayInitializer init = {.expression = p->lex};
+    for (int kind; (kind = token(p).kind) && kind != ',' && kind != '}';) {
+        if (kind == '(' || kind == '[' || kind == '{') {
+            if (!skip_group(&p->lex, kind, kind == '(' ? ')' : kind == '[' ? ']' : '}'))
+                cf_die(line(p), "V: unterminated array initializer");
+        } else {
+            if (kind == V_NAME && peek(p) == ':') break;
+            v_advance(&p->lex);
+        }
+    }
+    init.end = token(p).text.ptr;
+    return init;
+}
+
 static VValue sized_array_literal(VParser *p, VType type) {
-    expect(p, '{', "'{' after array type");
-    if (take(p, '}')) return empty_array(p, type);
+    int at = expect(p, '{', "'{' after array type").line;
+    uint32_t fixed = array_of(type).length;
+    if (take(p, '}')) return default_value(p, type);
+    VArrayInitializer init = {0};
     VValue length = {0}, capacity = {0};
     do {
-        VToken field = expect(p, V_NAME, "len or cap in array constructor");
-        VValue *size;
-        if (cf_str_eq(field.text, CF_STR_LIT("len"))) size = &length;
-        else if (cf_str_eq(field.text, CF_STR_LIT("cap"))) size = &capacity;
-        else cf_die(field.line, "V: expected len or cap in array constructor");
-        if (size->type) cf_die(field.line, "V: duplicate array size field '%.*s'", CF_STR_FMT(field.text));
-        expect(p, ':', "':' after array size field");
-        *size = expression(p, 1);
-        require_type(field.line, VT_INT, *size);
-        guard_or_panic(p, compare(p, CC_GE, *size, constant(p, VT_INT, 0)).wire, "negative array length or capacity");
+        VToken field = expect(p, V_NAME, "len, cap, or init in array constructor");
+        expect(p, ':', "':' after array constructor field");
+        if (cf_str_eq(field.text, CF_STR_LIT("init"))) {
+            if (init.expression.token.kind) cf_die(field.line, "V: duplicate array init field");
+            init = scan_array_initializer(p);
+        } else {
+            VValue *size;
+            if (fixed) cf_die(field.line, "V: fixed array constructors only accept init");
+            if (cf_str_eq(field.text, CF_STR_LIT("len"))) size = &length;
+            else if (cf_str_eq(field.text, CF_STR_LIT("cap"))) size = &capacity;
+            else cf_die(field.line, "V: expected len, cap, or init in array constructor");
+            if (size->type) cf_die(field.line, "V: duplicate array size field '%.*s'", CF_STR_FMT(field.text));
+            *size = expression(p, 1);
+            require_type(field.line, VT_INT, *size);
+            guard_or_panic(p, compare(p, CC_GE, *size, constant(p, VT_INT, 0)).wire, "negative array length or capacity");
+        }
         if (!take(p, ',') && kind(p) != '}' && line(p) == field.line)
-            cf_die(line(p), "V: expected ',' or '}' after array size");
+            cf_die(line(p), "V: expected ',' or '}' after array constructor field");
     } while (!take(p, '}'));
+    if (fixed) {
+        VValue array = reserve_array_literal(p, type, fixed);
+        fill_array(p, array, (VValue){0}, &init);
+        return array;
+    }
     bool initialize = length.type != VT_VOID;
+    const VArrayInitializer *element = init.expression.token.kind ? &init : NULL;
+    if (element && !initialize) cf_die(at, "V: array init requires len");
     if (!initialize) length = constant(p, VT_INT, 0);
     if (!capacity.type) {
         capacity = length;
@@ -2142,7 +2195,7 @@ static VValue sized_array_literal(VParser *p, VType type) {
     }
     VValue array = allocate_array(p, type, length, capacity, p->array_scope);
     p->array_scope_used = true;
-    if (initialize) fill_array(p, array, (VValue){0});
+    if (initialize) fill_array(p, array, (VValue){0}, element);
     return array;
 }
 
@@ -2165,8 +2218,10 @@ static VValue finish_array_items(VParser *p, VType type, size_t base) {
     return array;
 }
 
+static bool fixed_array_initializer(VLexer lex);
+
 static VValue array_literal(VParser *p, VType expected) {
-    if (peek(p) == ']') {
+    if (peek(p) == ']' || fixed_array_initializer(p->lex)) {
         VType type = parse_type(p);
         if (expected && type == underlying(expected)) type = expected;
         return sized_array_literal(p, type);
@@ -2479,7 +2534,7 @@ static VValue default_value(VParser *p, VType type) {
         if (!array.length) return empty_array(p, type);
         enter(p);
         VValue value = reserve_array_literal(p, type, array.length);
-        fill_array(p, value, default_value(p, array.element));
+        fill_array(p, value, default_value(p, array.element), NULL);
         p->depth--;
         return value;
     }
