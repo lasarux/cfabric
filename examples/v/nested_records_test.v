@@ -10,6 +10,20 @@ mut:
 	item Item
 }
 
+type ItemAlias = Item
+
+fn (item Item) read_count() int {
+	return item.count
+}
+
+fn (item ItemAlias) next_count() int {
+	return item.count + 1
+}
+
+fn first_item(items []Item) Item {
+	return items[0]
+}
+
 const base_box = Box{index: 7, item: Item{label: 'base', count: 8}}
 const inherited_box = Box{
 	...base_box
@@ -96,4 +110,11 @@ fn test_record_update() {
 	updated := Box{...parent, index: 4}
 	assert updated.index == 4 && updated.item.count == 40
 	assert parent.index == 3
+}
+
+fn test_record_alias() {
+	item := ItemAlias{count: 8}
+	assert item.read_count() == 8 && item.next_count() == 9
+	assert first_item([item]).count == 8
+	assert Item(item).count == 8 && ItemAlias(Item{count: 9}).next_count() == 10
 }

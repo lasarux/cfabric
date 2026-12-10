@@ -140,7 +140,9 @@ individual fields while preserving borrowed array storage.
 Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
-Named scalar and array types support explicit conversions and methods.
+Named scalar, array, and struct types support explicit conversions and methods.
+Struct aliases reuse the original layout and can call methods on the original
+type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
 Empty interfaces store a concrete type tag and an inline scalar or existing
 pointer. They work in parameter, return, and option types, and support `is`,
 `!is`, and checked `as` expressions. Interfaces with methods accept pointers to
@@ -335,6 +337,9 @@ the packed structures and union used by the Darwin socket address declarations.
 It also parses the socket-option enum tables in `vlib/net/socket_options.c.v`.
 It accepts the mbedTLS `$d` defaults and VTK's `title_prefix` initializer,
 which concatenates a field from an app metadata constant with a suffix.
+The plain desktop build reaches the SHA-256 constant table in
+`vlib/crypto/sha256/sha256block_generic.v`. Its inferred `int` elements include
+values outside the frontend's signed 32-bit `int` range.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.

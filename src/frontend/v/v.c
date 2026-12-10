@@ -300,9 +300,16 @@ char *const *v_source_cflags(size_t *count) {
 }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
-static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_ARRAY_BASE; }
+static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_RESULT_BASE; }
+static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
+static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
+static VType underlying(VType type) { return alias_type(type) ? alias_of(type)->base : type; }
+static bool record_type(VType type) {
+    type = underlying(type);
+    return type >= VT_RECORD_BASE && type < VT_ARRAY_BASE;
+}
 static VRecord *record_of(VType type) {
-    unsigned index = type - VT_RECORD_BASE;
+    unsigned index = underlying(type) - VT_RECORD_BASE;
     return &record_blocks[index / V_RECORD_BLOCK][index % V_RECORD_BLOCK];
 }
 static VRecord *add_record(int at) {
@@ -327,18 +334,12 @@ static bool sum_type(VType type) {
 static bool embeds_error(VType type) {
     if (!record_type(type)) return false;
     const VRecord *record = record_of(type);
-    if (type == VT_RECORD_BASE) return true;
+    if (underlying(type) == VT_RECORD_BASE) return true;
     for (uint8_t i = 0; i < record->field_count; i++)
         if (record->fields[i].embedded && embeds_error(record->fields[i].type)) return true;
     return false;
 }
 
-static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_RESULT_BASE; }
-static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
-static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
-static VType underlying(VType type) {
-    return alias_type(type) ? alias_of(type)->base : type;
-}
 static bool array_type(VType type) {
     type = underlying(type);
     return type >= VT_ARRAY_BASE && type < VT_ALIAS_BASE;
@@ -627,7 +628,7 @@ static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType recor
 }
 
 static VType record_pointer_tag(VType record, unsigned depth, int at) {
-    VToken target = {cf_str_cstr(record_of(record)->name), V_NAME, at};
+    VToken target = {cf_str_cstr(type_name(record)), V_NAME, at};
     return pointer_tag(target, depth, false, record);
 }
 
@@ -677,6 +678,27 @@ static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (record_type(type) && underlying(type) == underlying(value.type)) {
+        value.type = type;
+        return value;
+    }
+    if (array_type(type) && array_type(value.type)) {
+        const VArrayType *expected = array_of(type), *actual = array_of(value.type);
+        if (expected->length == actual->length && record_type(expected->element) &&
+            underlying(expected->element) == underlying(actual->element)) {
+            value.type = type;
+            return value;
+        }
+    }
+    if (pointer_type(type) && pointer_type(value.type)) {
+        const VPointerType *expected = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+        const VPointerType *actual = &pointer_types.data[underlying(value.type) - VT_POINTER_BASE];
+        if (expected->record && expected->depth == actual->depth &&
+            underlying(expected->record) == underlying(actual->record)) {
+            value.type = type;
+            return value;
+        }
+    }
     if (option_type(type)) return pack_option(p, type, value, at);
     if (sum_type(type)) return pack_sum(p, type, value, at);
     if (interface_type(type)) return pack_interface(p, type, value, at);
@@ -1907,6 +1929,7 @@ static VValue default_value(VParser *p, VType type) {
 }
 
 static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line) {
+    if (record->is_tuple || record->is_map) cf_die(opening_line, "V: expected a struct type in literal");
     if (record->is_interface)
         cf_die(opening_line, "V: interface '%s' requires an implementing value", record->name);
     if (record->is_sum)
@@ -1919,8 +1942,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (spread) {
         if (record->is_union) cf_die(opening_line, "V: a union literal cannot copy a base value");
         int at = line(p);
-        VValue base = expression(p, 1);
-        require_type(at, value.type, base);
+        VValue base = coerce(p, value.type, expression(p, 1), at, false);
         copy_record(p, value, base);
         if (!take(p, ',') && kind(p) != end && line(p) == at)
             cf_die(line(p), "V: expected ',' or '}' after struct base value");
@@ -2057,6 +2079,14 @@ static VType unqualified_alias(VParser *p, VToken name) {
     if (type) return type;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     return module >= 0 ? accessible_alias(p, (uint16_t)module, name) : VT_VOID;
+}
+
+static VType record_name_type(VParser *p, uint16_t module, VToken name) {
+    bool local = module == current_module(p);
+    VType alias = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
+    if (record_type(alias)) return alias;
+    VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
+    return record ? record_tag(record) : VT_VOID;
 }
 
 static VType c_alias_type(VParser *p, VToken name) {
@@ -2196,11 +2226,15 @@ static int specialize_function(VParser *p, uint16_t module, VToken name, VType r
 
 static int find_method(VParser *p, VValue receiver, VToken name) {
     uint16_t module;
-    if (record_type(receiver.type)) module = record_of(receiver.type)->module;
-    else if (alias_type(receiver.type)) module = alias_of(receiver.type)->module;
+    if (alias_type(receiver.type)) module = alias_of(receiver.type)->module;
+    else if (record_type(receiver.type)) module = record_of(receiver.type)->module;
     else cf_die(name.line, "V: method receiver must be a struct or named type");
     int id = find_function(p, module, name.text, receiver.type);
     if (id < 0) id = specialize_function(p, module, name, receiver.type, false);
+    if (id < 0 && alias_type(receiver.type) && record_type(receiver.type)) {
+        receiver.type = underlying(receiver.type);
+        return find_method(p, receiver, name);
+    }
     if (id < 0) cf_die(name.line, "V: unknown method '%.*s' on '%s'", CF_STR_FMT(name.text), type_name(receiver.type));
     if (module != current_module(p) && !functions[id].public)
         cf_die(name.line, "V: method '%.*s' is private", CF_STR_FMT(name.text));
@@ -2317,9 +2351,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
         VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
-        if (record && (record->is_sum || record->is_interface)) cast = record_tag(record);
+        if (record) cast = record_tag(record);
     }
-    if (builtin_cast || alias_type(cast) || sum_type(cast) || interface_type(cast)) return parse_cast(p, name, cast);
+    if (builtin_cast || alias_type(cast) || record_type(cast)) return parse_cast(p, name, cast);
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after print argument");
@@ -2608,10 +2642,12 @@ static VValue operand(VParser *p) {
             return parse_call(p, tok, current_module(p));
         }
         if (index < 0 && kind(p) == '{') {
-            VRecord *record = unqualified_record(p, tok);
-            if (record) {
+            VType type = record_name_type(p, current_module(p), tok);
+            if (type) {
                 v_advance(&p->lex);
-                return record_init(p, record, '}', tok.line);
+                VValue value = record_init(p, record_of(type), '}', tok.line);
+                value.type = type;
+                return value;
             }
         }
         if (index < 0 && kind(p) == '[') {
@@ -2650,9 +2686,11 @@ static VValue operand(VParser *p) {
                     return constant(p, named, find_enum_member(named, variant));
                 }
                 if (take(p, '{')) {
-                    VRecord *record = accessible_record(p, (uint16_t)module, member);
-                    if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
-                    return record_init(p, record, '}', member.line);
+                    VType type = record_name_type(p, (uint16_t)module, member);
+                    if (!type) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
+                    VValue value = record_init(p, record_of(type), '}', member.line);
+                    value.type = type;
+                    return value;
                 }
                 if (kind(p) == '[') {
                     int generic = find_generic_record((uint16_t)module, member.text);
@@ -4015,8 +4053,8 @@ static VType parse_pointer_type(VParser *p) {
                              : find_generic_record((uint16_t)module, target.text);
     if (generic >= 0)
         return record_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
-    VRecord *record = module < 0 ? unqualified_record(p, target) : accessible_record(p, (uint16_t)module, target);
-    if (record) return record_pointer_tag(record_tag(record), depth, target.line);
+    VType record = record_name_type(p, module < 0 ? current_module(p) : (uint16_t)module, target);
+    if (record) return record_pointer_tag(record, depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
 }
 
@@ -4508,6 +4546,10 @@ static VStaticValue parse_static_condition(VParser *p, CfStr name) {
 
 static VStaticValue coerce_static_element(VStaticValue value, VType type, int at) {
     if (!type || !value.type || value.type == type) return value;
+    if (record_type(type) && underlying(type) == underlying(value.type)) {
+        value.type = type;
+        return value;
+    }
     if (value.type == VT_INT || value.type == VT_RUNE) {
         int64_t number = value.value.integer;
         if (narrow_integer(type)) {
@@ -5406,7 +5448,6 @@ static void resolve_alias_type(VParser *p, VType type) {
     VType base = underlying(parse_type(p));
     if (alias->module == V_C_NAMESPACE && !(c_abi_scalar(base) || c_pointer(base)))
         cf_die(alias->target.token.line, "V: C type aliases require a scalar or pointer");
-    if (record_type(base)) cf_die(alias->target.token.line, "V: supported aliases require a scalar or array type");
     alias->base = base;
     alias->resolving = false;
     g_cf.diagnostic_file = path;
@@ -5839,10 +5880,12 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         function.receiver = parse_type(p);
         if (function.borrow_receiver && !record_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct");
-        if (record_type(function.receiver)) {
+        if (alias_type(function.receiver)) {
+            if (alias_of(function.receiver)->module != module) cf_die(line(p), "V: method receiver must be a local type");
+        } else if (record_type(function.receiver)) {
             if (record_of(function.receiver)->module != module)
                 cf_die(line(p), "V: method receiver must be a local type");
-        } else if (!alias_type(function.receiver) || alias_of(function.receiver)->module != module) {
+        } else {
             cf_die(line(p), "V: method receiver must be a local type");
         }
         if (mutable) {
@@ -6706,10 +6749,8 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
             skip_constant_fallback(p);
         }
     } else if (kind(p) == '{') {
-        const VRecord *record = module == current_module(p)
-            ? unqualified_record(p, name) : accessible_record(p, (uint16_t)module, name);
-        if (!record) cf_die(name.line, "V: unknown struct '%.*s'", CF_STR_FMT(name.text));
-        type = record_tag(record);
+        type = record_name_type(p, (uint16_t)module, name);
+        if (!type) cf_die(name.line, "V: unknown struct '%.*s'", CF_STR_FMT(name.text));
         skip_block(&p->lex);
     } else {
         const VConstant *target = accessible_constant(p, module, name);
