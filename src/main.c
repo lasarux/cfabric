@@ -1664,6 +1664,14 @@ int main(int argc, char **argv) {
         input_arg = a;
     }
 
+#if CF_FRONTEND_V
+    static const char *const platform_names[] = {
+        [OS_SEL_LINUX] = "linux", [OS_SEL_MACOS] = "macos", [OS_SEL_IOS] = "ios",
+        [OS_SEL_FREEBSD] = "freebsd", [OS_SEL_NETBSD] = "netbsd", [OS_SEL_OPENBSD] = "openbsd",
+        [OS_SEL_ANDROID] = "android",
+    };
+    g_cf.target_platform = cf_target_windows() ? "windows" : platform_names[g_os_sel];
+#endif
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
                      g_cf.target_arch == ARCH_METAL);
 #if CF_FRONTEND_VALA

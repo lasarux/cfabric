@@ -1,3 +1,33 @@
+fn main() {
+	assert false, 'a test run should use the test entry point'
+}
+
+$if x64 {
+	fn target_bits() int {
+		return 64
+	}
+} $else {
+	fn target_bits() int {
+		return 32
+	}
+}
+
+fn test_comptime_branches() {
+	bits := $if test && (arm64 || amd64) {
+		target_bits()
+	} $else $if x32 {
+		32
+	} $else {
+		0
+	}
+	assert bits == 64
+	$if posix {
+		assert !($if windows { true } $else { false })
+	} $else {
+		assert $if windows { true } $else { false }
+	}
+}
+
 fn test_if_and_match() {
 	x := 4
 	label := if x < 0 {

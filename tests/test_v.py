@@ -74,6 +74,27 @@ fn main() {
         run(CFABRIC, "-o", exe, assertions)
         assert run(exe).stdout == ""
 
+        target = directory / "target.v"
+        target.write_text("""
+fn main() {
+    $if windows && amd64 {
+        println('v-target-windows-x64')
+    } $else $if linux && arm64 {
+        println('v-target-linux-arm64')
+    } $else {
+        println('v-target-other')
+    }
+}
+""")
+        run(CFABRIC, "--target=x86_64-windows", "-c", "-o", obj, target)
+        artifact = obj.read_bytes()
+        assert b"v-target-windows-x64\0" in artifact
+        assert b"v-target-other\0" not in artifact
+        run(CFABRIC, "--os=linux", "--arch=arm64", "-c", "-o", obj, target)
+        artifact = obj.read_bytes()
+        assert b"v-target-linux-arm64\0" in artifact
+        assert b"v-target-windows-x64\0" not in artifact
+
         invalid = directory / "invalid.v"
         invalid.write_text("fn main() {\n    break\n}\n")
         failed = run(CFABRIC, invalid, check=False)

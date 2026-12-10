@@ -57,7 +57,7 @@ typedef struct {
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
-    bool in_defer, unsafe;
+    bool in_defer, unsafe, tests;
 } VParser;
 
 typedef struct {
@@ -302,7 +302,9 @@ static VValue expression(VParser *p, int min_prec);
 static bool block(VParser *p, VJoin *join);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
+static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
 static bool statement(VParser *p);
+static void register_declarations(VParser *p);
 
 static VValue load_element(VParser *p, VValue list, VValue index) {
     bool bytes = list.type == VT_STRING;
@@ -436,11 +438,12 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
-    if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_UNSAFE)) {
+    if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_UNSAFE)) {
         VJoin join = {.slot = WIRE_NONE};
         bool old_unsafe = p->unsafe;
         if (tok.kind == V_IF) if_control(p, &join);
         else if (tok.kind == V_MATCH) match_control(p, &join);
+        else if (tok.kind == V_CT_IF) comptime_control(p, &join, false);
         else {
             p->unsafe = true;
             block(p, &join);
@@ -669,6 +672,7 @@ static void return_statement(VParser *p, int at) {
  * the nested expression and cannot start this construct's body. */
 static bool control_is_tail(VLexer lex) {
     int control = lex.token.kind;
+    int alternative = control == V_CT_IF ? V_CT_ELSE : control == V_IF ? V_ELSE : 0;
     do {
         v_advance(&lex);
         unsigned parens = 0;
@@ -679,19 +683,19 @@ static bool control_is_tail(VLexer lex) {
         }
         if (!lex.token.kind) return false;
         skip_block(&lex);
-        if (control != V_IF || lex.token.kind != V_ELSE) break;
+        if (!alternative || lex.token.kind != alternative) break;
         v_advance(&lex);
         if (lex.token.kind != '{') continue;
         skip_block(&lex);
         break;
-    } while (lex.token.kind == V_IF);
+    } while (lex.token.kind == control);
     if (lex.token.kind == ';') v_advance(&lex);
     return lex.token.kind == '}';
 }
 
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
-    case V_IF: case V_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
+    case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
     case V_NAME: return peek(p) != ':' && !assignment_start(p);
@@ -815,6 +819,88 @@ static bool match_control(VParser *p, VJoin *join) {
     else if (bool_cases != 3) cf_die(line(p), "V: match requires an exhaustive set of cases or else");
     expect(p, '}', "'}' after match cases");
     mark(p, end);
+    return terminates;
+}
+
+static const char *target_platform(void) {
+    if (g_cf.target_platform) return g_cf.target_platform;
+    if (cf_target_windows()) return "windows";
+#if defined(__ANDROID__)
+    return "android";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#elif defined(__OpenBSD__)
+    return "openbsd";
+#elif defined(__NetBSD__)
+    return "netbsd";
+#else
+    return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
+#endif
+}
+
+static bool comptime_flag(VParser *p, VToken name) {
+    const char *platform = target_platform();
+    CfStr flag = name.text;
+    if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
+    if (cf_str_eq(flag, CF_STR_LIT("x64")) || cf_str_eq(flag, CF_STR_LIT("little_endian"))) return true;
+    if (cf_str_eq(flag, CF_STR_LIT("x32")) || cf_str_eq(flag, CF_STR_LIT("big_endian"))) return false;
+    if (cf_str_eq(flag, CF_STR_LIT("amd64"))) return g_cf.target_arch == ARCH_X64;
+    if (cf_str_eq(flag, CF_STR_LIT("arm64")) || cf_str_eq(flag, CF_STR_LIT("aarch64"))) return g_cf.target_arch == ARCH_ARM64;
+    if (cf_str_eq(flag, CF_STR_LIT("darwin"))) return !strcmp(platform, "macos") || !strcmp(platform, "ios");
+    if (cf_str_eq(flag, CF_STR_LIT("bsd"))) return !strcmp(platform, "macos") || strstr(platform, "bsd");
+    if (cf_str_eq(flag, CF_STR_LIT("posix"))) return strcmp(platform, "windows") != 0;
+    static const char *const os_names[] = {"windows", "linux", "macos", "ios", "freebsd", "openbsd", "netbsd", "android"};
+    for (size_t i = 0; i < sizeof(os_names) / sizeof(*os_names); i++)
+        if (cf_str_eq(flag, cf_str_cstr(os_names[i]))) return !strcmp(platform, os_names[i]);
+    cf_die(name.line, "V: unsupported compile-time flag '%.*s'", CF_STR_FMT(flag));
+}
+
+static bool comptime_condition(VParser *p, int min_prec) {
+    enter(p);
+    bool value;
+    if (take(p, '!')) {
+        value = !comptime_condition(p, 3);
+    } else if (take(p, '(')) {
+        value = comptime_condition(p, 1);
+        expect(p, ')', "')' after compile-time condition");
+    } else if (kind(p) == V_TRUE || kind(p) == V_FALSE) {
+        value = take(p, V_TRUE);
+        if (!value) take(p, V_FALSE);
+    } else {
+        value = comptime_flag(p, expect(p, V_NAME, "a compile-time flag"));
+    }
+    for (int prec; (prec = kind(p) == V_OR ? 1 : kind(p) == V_AND ? 2 : 0) >= min_prec;) {
+        v_advance(&p->lex);
+        bool rhs = comptime_condition(p, prec + 1);
+        value = prec == 1 ? value || rhs : value && rhs;
+    }
+    p->depth--;
+    return value;
+}
+
+static bool comptime_control(VParser *p, VJoin *join, bool file_scope) {
+    enter(p);
+    bool chosen = false, terminates = false, otherwise = false;
+    for (;;) {
+        bool enabled = otherwise || comptime_condition(p, 1);
+        if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time branch body");
+        if (!chosen && enabled) {
+            chosen = true;
+            if (file_scope) {
+                v_advance(&p->lex);
+                register_declarations(p);
+                expect(p, '}', "'}' after declarations");
+            } else {
+                terminates = block(p, join);
+            }
+        } else {
+            skip_block(&p->lex);
+        }
+        if (otherwise || !take(p, V_CT_ELSE)) break;
+        otherwise = !take(p, V_CT_IF);
+    }
+    if (join && !chosen) cf_die(line(p), "V: no selected branch in compile-time expression");
+    p->depth--;
     return terminates;
 }
 
@@ -974,6 +1060,7 @@ static bool statement(VParser *p) {
     if (tok.kind == '{') return block(p, NULL);
     if (take(p, V_IF)) return if_control(p, NULL);
     if (take(p, V_MATCH)) return match_control(p, NULL);
+    if (take(p, V_CT_IF)) return comptime_control(p, NULL, false);
     if (take(p, V_FOR)) return emit_for(p, (CfStr){0});
     if (take(p, V_BREAK) || take(p, V_CONTINUE)) {
         loop_jump(p, tok);
@@ -1069,6 +1156,13 @@ static void register_function(VParser *p) {
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
     bodies[id] = p->lex;
     skip_block(&p->lex);
+}
+
+static void register_declarations(VParser *p) {
+    while (kind(p) && kind(p) != '}') {
+        if (take(p, V_CT_IF)) comptime_control(p, NULL, true);
+        else register_function(p);
+    }
 }
 
 static unsigned count_function_defers(VLexer lex) {
@@ -1192,22 +1286,27 @@ void v_compile_pipeline(const char *source, const char *path) {
         (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
         cf_die(0, "V: the frontend requires a hosted ARM64 or x86-64 target");
 
-    VParser p = {.lex = {.next = source, .token.line = 1}};
+    VParser p = {.lex = {.next = source, .token.line = 1}, .tests = is_test_file(path)};
     v_advance(&p.lex);
     if (take(&p, V_MODULE)) expect(&p, V_NAME, "a module name");
-    while (kind(&p)) register_function(&p);
+    register_declarations(&p);
+    expect(&p, 0, "end of source");
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
-    bool tests = is_test_file(path);
-    if (tests) {
-        if (g_cf.main_core_id >= 0) cf_die(1, "V: a test file cannot declare main");
+    if (p.tests) {
+        if (g_cf.main_core_id >= 0) {
+            IPCore *main = &g_cf.cores[g_cf.main_core_id];
+            strcpy(main->name, ".Lcf_v_test_main");
+            main->is_static = true;
+            main->ret_type = abi_type(VT_VOID);
+        }
         if (definitions == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
         g_cf.main_core_id = (int32_t)g_cf.core_count++;
     } else if (g_cf.main_core_id < 0) {
         cf_die(1, "V: expected fn main()");
     }
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
-    if (tests) lower_test_entry(&p, definitions);
+    if (p.tests) lower_test_entry(&p, definitions);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
 }

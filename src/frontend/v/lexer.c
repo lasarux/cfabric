@@ -77,6 +77,12 @@ void v_advance(VLexer *lex) {
             end++;
         }
         end++;
+    } else if (*start == '$' && v_name_char((unsigned char)start[1])) {
+        end = start + 2;
+        while (v_name_char((unsigned char)*end)) end++;
+        CfStr text = cf_str_between(start, end);
+        if (cf_str_eq(text, CF_STR_LIT("$if"))) kind = V_CT_IF;
+        else if (cf_str_eq(text, CF_STR_LIT("$else"))) kind = V_CT_ELSE;
     } else if (*start) {
         end++;
         if (strncmp(start, "!in", 3) == 0 && !v_name_char((unsigned char)start[3])) {

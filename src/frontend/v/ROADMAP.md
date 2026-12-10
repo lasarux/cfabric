@@ -37,6 +37,10 @@ Assertions stop a failing run with exit status 1.
 - `return`, lexical `defer`, function-scope `defer(fn)`, and function-local
   `goto` inside `unsafe`. Ordinary deferred blocks run on structured exits
   from their scope. The compiler evaluates return expressions before cleanup.
+- Compile-time `$if` and `$else` in declarations, statements, and value
+  expressions. Conditions can use platform and architecture flags, the
+  `test` flag, and boolean operators. Compiler-specific and custom flags
+  are future work.
 
 The frontend supports single-file functions with `int`, `bool`, and
 literal-backed `string` values, plus local read-only int arrays. Strings
