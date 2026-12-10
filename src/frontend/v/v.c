@@ -1161,7 +1161,7 @@ static void emit_return(VParser *p, VValue value) {
 
 static void return_statement(VParser *p, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
-    bool entry = p->core == &g_cf.cores[g_cf.main_core_id];
+    bool entry = g_cf.main_core_id >= 0 && p->core == &g_cf.cores[g_cf.main_core_id];
     VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
     if (entry) {
         value = constant(p, VT_INT, 0);
@@ -1778,7 +1778,35 @@ static void register_record(VParser *p, bool public) {
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
 }
 
-static void register_function(VParser *p, bool public) {
+static CfStr export_attribute(VParser *p) {
+    if (!take(p, '@')) return (CfStr){0};
+    expect(p, '[', "'[' in attribute");
+    VToken attribute = expect(p, V_NAME, "an attribute name");
+    if (!cf_str_eq(attribute.text, CF_STR_LIT("export")))
+        cf_die(attribute.line, "V: unsupported attribute '%.*s'", CF_STR_FMT(attribute.text));
+    expect(p, ':', "':' in export attribute");
+    VToken string = expect(p, V_STRING, "a C symbol name");
+    CfStr name = cf_str(string.text.ptr + 1, string.text.len - 2);
+    if (!c_symbol(name) || cf_str_eq(name, CF_STR_LIT("main")))
+        cf_die(string.line, "V: invalid or reserved C export name '%.*s'", CF_STR_FMT(name));
+    expect(p, ']', "']' after export attribute");
+    return name;
+}
+
+static void check_export(CfStr name, VToken function, const VFunction *signature, uint8_t count, uint8_t result) {
+    if (signature->receiver || cf_str_eq(function.text, CF_STR_LIT("main")))
+        cf_die(function.line, "V: C exports require a function other than main");
+    for (uint32_t i = 0; i < g_cf.core_count; i++)
+        if (!g_cf.cores[i].is_static && cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name)))
+            cf_die(function.line, "V: duplicate C export '%.*s'", CF_STR_FMT(name));
+    if (!c_abi_type(result))
+        cf_die(function.line, "V: unsupported C export result type '%s'", type_name(result));
+    for (uint8_t i = 0; i < count; i++)
+        if (!c_abi_type(signature->params[i]))
+            cf_die(function.line, "V: unsupported C export parameter type '%s'", type_name(signature->params[i]));
+}
+
+static void register_function(VParser *p, bool public, CfStr export_name) {
     expect(p, V_FN, "a function declaration");
     VFunction function = {.file = p->file, .public = public};
     CfStr names[V_MAX_PARAMS + 1] = {0};
@@ -1817,12 +1845,14 @@ static void register_function(VParser *p, bool public) {
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
+    if (export_name.len) check_export(export_name, name, &function, count, result);
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
-    if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
+    if (export_name.len) cf_str_terminate(core->name, export_name);
+    else if (module == 0 && !function.receiver) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
-    core->is_static = !is_main;
+    core->is_static = !is_main && !export_name.len;
     uint8_t hidden = record_type(result);
     core->ret_type = abi_type(is_main ? VT_INT : hidden ? VT_VOID : result);
     core->num_params = count + hidden;
@@ -1847,10 +1877,14 @@ static void register_declarations(VParser *p) {
             comptime_control(p, NULL, true);
             continue;
         }
+        CfStr export_name = export_attribute(p);
         bool public = take(p, V_PUB);
-        if (foreign_declaration(p->lex)) register_foreign(p);
+        bool foreign = foreign_declaration(p->lex);
+        if (export_name.len && (foreign || kind(p) != V_FN))
+            cf_die(line(p), "V: export attribute requires a V function");
+        if (foreign) register_foreign(p);
         else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
-        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public);
+        else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, export_name);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
             if (kind(p) != '{') cf_die(line(p), "V: expected a declaration body");
@@ -2025,7 +2059,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         if (definitions == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
         g_cf.main_core_id = (int32_t)g_cf.core_count++;
         functions[definitions] = (VFunction){0};
-    } else if (g_cf.main_core_id < 0) {
+    } else if (g_cf.main_core_id < 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active()) {
         cf_die(1, "V: expected fn main()");
     }
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);

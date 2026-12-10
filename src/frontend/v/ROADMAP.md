@@ -70,6 +70,27 @@ normal native linker. The accepted C ABI types are `int` or `i32`,
 `c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
 handles can be paired with their release functions using `defer`.
 
+Use `@[export: 'symbol']` on a V function to publish a C-callable symbol.
+The function signature uses the same fixed C ABI types as imports. A
+library source can omit `main`. Compile it to an object for a static
+archive, or ask CFabric to link it as a shared library.
+
+```v
+@[export: 'v_add']
+fn add(a int, b int) int {
+    return a + b
+}
+```
+
+```sh
+./cfabric -c -o api.o api.v
+ar rcs libvapi.a api.o
+./cfabric -shared -o libvapi.dylib api.v
+```
+
+In C, declare the symbol as `int v_add(int a, int b);` and link against
+either library. Use a `.so` suffix for a shared library on Linux.
+
 The [VTK smoke program](../../../examples/v/vtk_smoke.v) uses that path to
 render a headless frame. On macOS, point `sdk` at a VTK build directory
 containing `libvtk.dylib`.
@@ -117,8 +138,8 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
    `match` to enums and sum types. Add map and custom-iterator loops as
    their representations land, and channel `select` with channel support.
    Expand the upstream test set as each feature lands.
-2. **C interoperability.** Add explicit C-callable exports, then cover
-   by-value structs and callbacks with mixed-language ABI tests.
+2. **C interoperability.** Extend the C ABI to by-value structs and
+   callbacks with mixed-language ABI tests.
 3. **V strings and data.** Define the native representation and lifetime
    rules for length-bearing strings, then add interpolation, structs,
    writable and growable arrays, and slices. Keep conversions to C strings

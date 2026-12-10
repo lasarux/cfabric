@@ -5,6 +5,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -270,6 +271,98 @@ fn main() {
     assert failed.returncode and "conflicting C ABI signatures for 'strlen'" in failed.stderr, failed
 
 
+def test_c_exports():
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        provider = directory / "api.v"
+        provider.write_text("""
+module native_api
+
+@[export: 'cf_v_add']
+pub fn add(a int, b int) int { return a + b }
+
+@[export: 'cf_v_toggle']
+fn toggle(value bool) bool { return !value }
+
+@[export: 'cf_v_affine']
+fn affine(gain f32, delta int, base f64) f64 { return base + gain * delta }
+
+@[export: 'cf_v_greeting']
+fn greeting() &char { return c'hello from V' }
+
+@[export: 'cf_v_identity']
+fn identity(handle voidptr) voidptr { return handle }
+
+@[export: 'cf_v_size']
+fn size(value usize) usize { return value }
+""")
+        object_file = directory / "api.o"
+        archive = directory / "libvapi.a"
+        shared = directory / ("libvapi.dylib" if sys.platform == "darwin" else "libvapi.so")
+        run(CFABRIC, "-c", "-o", object_file, provider)
+        run("ar", "rcs", archive, object_file)
+        run(CFABRIC, "-shared", "-o", shared, provider)
+
+        c_client = directory / "client.c"
+        c_client.write_text("""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+
+int cf_v_add(int a, int b);
+bool cf_v_toggle(bool value);
+double cf_v_affine(float gain, int delta, double base);
+const char *cf_v_greeting(void);
+void *cf_v_identity(void *handle);
+size_t cf_v_size(size_t value);
+
+int main(void) {
+    int payload = 42;
+    assert(cf_v_add(-8, 50) == 42);
+    assert(cf_v_toggle(false) && !cf_v_toggle(true));
+    assert(cf_v_affine(1.25f, 4, 0.5) == 5.5);
+    assert(strcmp(cf_v_greeting(), "hello from V") == 0);
+    assert(cf_v_identity(&payload) == &payload);
+    assert(cf_v_size((size_t)1 << 40) == ((size_t)1 << 40));
+    return 0;
+}
+""")
+        v_client = directory / "client.v"
+        v_client.write_text("""
+fn C.cf_v_add(int, int) int
+fn C.cf_v_toggle(bool) bool
+fn C.cf_v_affine(f32, int, f64) f64
+fn C.cf_v_greeting() &char
+fn C.cf_v_identity(voidptr) voidptr
+fn C.cf_v_size(usize) usize
+fn C.strcmp(&char, &char) int
+
+fn main() {
+    assert C.cf_v_add(-8, 50) == 42
+    assert C.cf_v_toggle(false) && !C.cf_v_toggle(true)
+    assert C.cf_v_affine(1.25, 4, 0.5) == 5.5
+    assert C.strcmp(C.cf_v_greeting(), c'hello from V') == 0
+    assert C.cf_v_identity(unsafe { nil }) == unsafe { nil }
+    assert C.cf_v_size(42) == 42
+}
+""")
+        executable = directory / "client"
+        for link_args in ([archive], [shared, f"-Wl,-rpath,{directory}"]):
+            run("cc", "-o", executable, c_client, *link_args)
+            run(executable)
+            run(CFABRIC, "-o", executable, c_client, *link_args)
+            run(executable)
+            run(CFABRIC, "-o", executable, v_client, *link_args)
+            run(executable)
+        run(CFABRIC, "--link", c_client, provider)
+
+        rejected = directory / "bad_export.v"
+        rejected.write_text("@[export: 'bad']\nfn bad() string { return 'native string' }\n")
+        failed = run(CFABRIC, "-c", "-o", object_file, rejected, check=False)
+        assert failed.returncode and "unsupported C export result type 'string'" in failed.stderr, failed
+
+
 def test_v3d(checkout):
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -317,6 +410,7 @@ def main():
     test_floats()
     test_records()
     test_c_imports()
+    test_c_exports()
     if args.v3d:
         test_v3d(args.v3d)
     if args.vroot:
