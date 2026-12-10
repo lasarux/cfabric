@@ -1100,6 +1100,8 @@ fn main() {
         ("fn main() { mut values := [1]\nvalues << [2, 3]! }", "expected int, got [2]int"),
         ("fn main() { mut values := [u8(1)]\nvalues << [2, 3] }", "expected u8, got []int"),
         ("fn main() { values := [1]\nvalues.clear() }", "clear requires a mutable dynamic array"),
+        ("fn main() { values := [1]\n_ = values.pop() }", "pop requires a mutable dynamic array"),
+        ("fn main() { mut values := []int{}\n_ = values.pop() }", "array.pop: array is empty"),
         ("fn main() { values := [1]\nvalues.trim(0) }", "trim requires a mutable dynamic array"),
         ("fn main() { mut values := [1]\nvalues.trim(-1) }", "negative array trim length"),
         ("fn main() { values := [1]\nvalues.ensure_cap(8) }", "ensure_cap requires a mutable dynamic array"),

@@ -777,6 +777,35 @@ struct PrependItem {
 	value int
 }
 
+fn take_label(mut labels []string) string {
+	return labels.pop()
+}
+
+fn test_array_pop() {
+	mut labels := []string{cap: 8}
+	labels << ['first', 'last']
+	data := labels.data
+	assert take_label(mut labels) == 'last'
+	assert labels == ['first'] && labels.data == data && labels.cap == 8
+
+	mut values := [1, 2, 3]
+	view := unsafe { values[..] }
+	assert values.pop() == 3 && values.len == 2 && values.cap == 2
+	values << 9
+	assert values == [1, 2, 9] && view == [1, 2, 3]
+
+	mut rows := [['first'], ['last']]
+	row := rows.pop()
+	rows << ['new']
+	assert row == ['last'] && rows[1] == ['new']
+
+	mut records := []PrependItem{cap: 4}
+	records << PrependItem{value: 6}
+	record := records.pop()
+	records << PrependItem{value: 8}
+	assert record.value == 6 && records[0].value == 8
+}
+
 fn test_prepend_record_from_same_array() {
 	mut items := []PrependItem{cap: 6}
 	items << PrependItem{value: 1}

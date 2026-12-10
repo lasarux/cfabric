@@ -4540,6 +4540,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 static VValue sort_array(VParser *p, VValue array, int at);
 static VValue filter_array(VParser *p, VValue array, int at);
 static VValue prepend_array(VParser *p, VValue array, int at);
+static VValue pop_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
 static VValue ensure_array_capacity(VParser *p, VValue array, int at);
@@ -4784,6 +4785,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = prepend_array(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                cf_str_eq(member.text, CF_STR_LIT("pop"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = pop_array(p, value, member.line);
                     continue;
                 }
             }

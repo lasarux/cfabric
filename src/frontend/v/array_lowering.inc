@@ -196,16 +196,8 @@ static VValue ensure_array_capacity(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue trim_array(VParser *p, VValue array, int at) {
-    if (!array.writable || !array.array_binding || array_of(array.type).length)
-        cf_die(at, "V: trim requires a mutable dynamic array");
-    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after trim");
-    VValue zero = constant(p, VT_INT, 0);
-    guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative array trim length");
-    array.wire = array.array_binding - 1;
+static void shrink_array(VParser *p, VValue array, VValue size) {
     uint32_t done = label(p), empty = label(p), unshared = label(p);
-    branch(p, OP_BRNZ, compare(p, CC_GE, size, array_length(p, array)).wire, done);
     VValue flags = array_flags(p, array);
     branch_if_array_unshared(p, array, flags, unshared);
     branch(p, OP_BRZ, size.wire, empty);
@@ -219,7 +211,34 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     mark(p, unshared);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, size);
     mark(p, done);
+}
+
+static VValue trim_array(VParser *p, VValue array, int at) {
+    if (!array.writable || !array.array_binding || array_of(array.type).length)
+        cf_die(at, "V: trim requires a mutable dynamic array");
+    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after trim");
+    VValue zero = constant(p, VT_INT, 0);
+    guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative array trim length");
+    array.wire = array.array_binding - 1;
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_GE, size, array_length(p, array)).wire, done);
+    shrink_array(p, array, size);
+    mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
+static VValue pop_array(VParser *p, VValue array, int at) {
+    expect(p, ')', "')' after pop");
+    array = array_method_binding(p, array, "pop", at);
+    VValue length = array_length(p, array);
+    guard_or_panic(p, compare(p, CC_GT, length, constant(p, VT_INT, 0)).wire, "array.pop: array is empty");
+    VValue last = int_op(p, OP_SUB, length, constant(p, VT_INT, 1));
+    VValue item = load_element(p, array, last);
+    if (record_type(item.type)) item = snapshot_record(p, item);
+    shrink_array(p, array, last);
+    item.writable = false;
+    return item;
 }
 
 static void replace_array_binding(VParser *p, VValue binding, VValue value) {
