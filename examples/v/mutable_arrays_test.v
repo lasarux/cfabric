@@ -110,9 +110,20 @@ fn swap_temporary(mut bytes Bytes) {
 	assert temporary.len == 2 && temporary[0] == 4 && temporary[1] == 5
 }
 
+fn matches_array_header(mut bytes Bytes, address voidptr) bool {
+	return voidptr(&bytes) == address
+}
+
+fn (mut bytes Bytes) check_array_header(mut other Bytes) {
+	assert voidptr(&bytes) != voidptr(&other)
+	assert matches_array_header(mut bytes, voidptr(&bytes))
+	assert !matches_array_header(mut other, voidptr(&bytes))
+}
+
 fn test_array_header_swaps() {
 	mut left := Bytes([u8(1), 2, 3])
 	mut right := Bytes([u8(4), 5])
+	left.check_array_header(mut right)
 	left_data := left.data
 	right_data := right.data
 	left.swap_bytes(mut right)

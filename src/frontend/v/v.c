@@ -4655,7 +4655,8 @@ static VValue variable_address(VParser *p, int at) {
     if (local >= 0) {
         if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
         VValue value = local_value(p, local);
-        if (!p->unsafe || (!record_type(value.type) && !array_type(value.type)))
+        bool existing_reference = value.borrowed_array && kind(p) != '[' && kind(p) != '.';
+        if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
         if (take(p, '[')) {
             if (!array_type(value.type) || underlying(array_of(value.type).element) != VT_BYTE)

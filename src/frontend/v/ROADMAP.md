@@ -209,6 +209,8 @@ references of the same type. The frontend derives `!=`, `>`, `<=`, and
 `>=` from those methods.
 Named arrays can be borrowed method receivers. Array references such as
 `&[]u8` share the existing buffer and allow indexing in `unsafe` blocks.
+Taking the address of an already borrowed array uses its existing header
+for reference comparisons.
 Struct aliases reuse the original layout and can call methods on the original
 type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
 Empty interfaces store a concrete type tag and an inline scalar or existing
