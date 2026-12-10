@@ -1,0 +1,98 @@
+#include "cbridge.h"
+#include "cf_vec.h"
+#include "cfabric_ir.h"
+#include "module.h"
+
+typedef struct {
+    char *path;
+    uint16_t file;
+    bool system;
+} VHeader;
+
+typedef struct {
+    char name[CF_IDENT_SIZE];
+    uint16_t external, file;
+} VBridge;
+
+static CF_VEC(VHeader) headers;
+static CF_VEC(VBridge) bridges;
+static uint16_t units[V_MAX_FILES];
+static size_t unit_count;
+static bool linked_files[V_MAX_FILES];
+
+void v_reset_header_bridges(void) {
+    for (size_t i = 0; i < headers.count; i++) free(headers.data[i].path);
+    headers.count = bridges.count = unit_count = 0;
+    memset(linked_files, 0, sizeof(linked_files));
+}
+
+void v_add_bridge_header(uint16_t file, const char *path, bool system, int line) {
+    for (size_t i = 0; i < headers.count; i++) {
+        const VHeader *header = &headers.data[i];
+        if (header->file == file && header->system == system && !strcmp(header->path, path)) return;
+    }
+    VHeader *data = cf_vec_reserve(headers.data, &headers.capacity, headers.count + 1, sizeof(*data));
+    if (!data) cf_die(line, "V: cannot allocate C header list");
+    headers.data = data;
+    char *copy = strdup(path);
+    if (!copy) cf_die(line, "V: cannot allocate C header path");
+    data[headers.count++] = (VHeader){.path = copy, .file = file, .system = system};
+}
+
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, int line) {
+    VBridge *data = cf_vec_reserve(bridges.data, &bridges.capacity, bridges.count + 1, sizeof(*data));
+    if (!data) cf_die(line, "V: cannot allocate C header bridges");
+    bridges.data = data;
+    VBridge *bridge = &data[bridges.count++];
+    bridge->external = external;
+    bridge->file = file;
+    cf_str_terminate(bridge->name, name);
+    if (!linked_files[file]) {
+        units[unit_count++] = file;
+        linked_files[file] = true;
+    }
+}
+
+size_t v_header_bridge_units(void) { return unit_count; }
+
+static const char *bridge_type(CType type) {
+    if (type.ptr_depth) return "void *";
+    static const char *const types[] = {
+        [TY_VOID] = "void", [TY_BOOL] = "_Bool", [TY_I32] = "int32_t",
+        [TY_I16] = "int16_t", [TY_U8] = "uint8_t", [TY_U32] = "uint32_t", [TY_U64] = "uint64_t",
+        [TY_F32] = "float", [TY_F64] = "double",
+    };
+    return type.base < sizeof(types) / sizeof(*types) ? types[type.base] : NULL;
+}
+
+static bool write_bridge(FILE *out, const VBridge *bridge) {
+    const ExternFn *external = &g_cf.externs[bridge->external];
+    const char *result = bridge_type(external->ret_type);
+    if (!result) return false;
+    fprintf(out, "\n__attribute__((visibility(\"hidden\")))\n%s %s(", result, external->name);
+    if (!external->num_params) fputs("void", out);
+    for (uint8_t i = 0; i < external->num_params; i++) {
+        const char *type = bridge_type(g_cf.param_types[external->param_offset + i]);
+        if (!type) return false;
+        fprintf(out, "%s%s a%u", i ? ", " : "", type, i);
+    }
+    fputs(") {\n    ", out);
+    if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
+        fprintf(out, "return (%s)", result);
+    fprintf(out, "%s(", bridge->name);
+    for (uint8_t i = 0; i < external->num_params; i++) fprintf(out, "%sa%u", i ? ", " : "", i);
+    return fputs(");\n}\n", out) != EOF;
+}
+
+bool v_write_header_bridges(FILE *out, size_t unit) {
+    uint16_t file = units[unit];
+    fputs("#include <stdint.h>\n", out);
+    for (size_t i = 0; i < headers.count; i++) {
+        const VHeader *header = &headers.data[i];
+        if (header->file != file) continue;
+        fprintf(out, "#include %c%s%c\n", header->system ? '<' : '"', header->path, header->system ? '>' : '"');
+    }
+    for (size_t i = 0; i < bridges.count; i++)
+        if (bridges.data[i].file == file && !write_bridge(out, &bridges.data[i])) return false;
+    return !ferror(out);
+}

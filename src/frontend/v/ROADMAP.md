@@ -63,6 +63,10 @@ it locates the checkout with `v env VROOT` when an import needs it.
 Run `cfabric --help-v` for V frontend options.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
+On the host target, active `#include` directives provide C header bindings.
+Fixed-signature C declarations following an include in the same file can call
+header functions and macros through compiled C wrappers. The V functions still
+emit native code directly. Variadic declarations call separately linked C symbols.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar and read-only array fields, including nested arrays
@@ -156,7 +160,8 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
-On macOS ARM64, compilation reaches `#include` in `vlib/os/fd.c.v`.
+On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
+and reaches the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -17,6 +17,9 @@
 #if CF_FRONTEND_VALA
 #include "frontend/vala/cli.h"
 #endif
+#if CF_FRONTEND_V
+#include "frontend/v/cbridge.h"
+#endif
 #include "pkgconfig/pkgconfig.h"
 #include "link.h"
 #include "util.h"
@@ -630,6 +633,101 @@ static int merge_vala_header_bridges(const char *path) {
 }
 #endif
 
+#if CF_FRONTEND_V
+static int compile_v_header_bridge(const char *source, const char *object) {
+    size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
+    char **args = calloc(12 + includes * 2 + defines, sizeof(*args));
+    if (!args) cf_die(0, "cannot allocate V C header compiler arguments");
+    size_t argc = 0;
+    args[argc++] = "cc";
+    args[argc++] = "-std=gnu99";
+    args[argc++] = "-Werror=implicit-function-declaration";
+    args[argc++] = "-fPIC";
+#ifdef __APPLE__
+    if (g_cf.target_arch == ARCH_X64) {
+        args[argc++] = "-arch";
+        args[argc++] = "x86_64";
+    }
+#endif
+    for (size_t i = 0; i < includes; i++) {
+        args[argc++] = "-I";
+        args[argc++] = g_cf.inc_dirs[i];
+    }
+    char definitions[sizeof(g_cf.cli_defs_name) / sizeof(*g_cf.cli_defs_name)]
+                    [sizeof(*g_cf.cli_defs_name) + sizeof(*g_cf.cli_defs_val) + 4];
+    for (size_t i = 0; i < defines; i++) {
+        snprintf(definitions[i], sizeof(definitions[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
+        args[argc++] = definitions[i];
+    }
+    args[argc++] = "-c";
+    args[argc++] = (char *)source;
+    args[argc++] = "-o";
+    args[argc++] = (char *)object;
+    int result = run_cc(args, "compile a V C header bridge");
+    free(args);
+    return result;
+}
+
+static int merge_v_header_bridges(const char *path, size_t count) {
+    char directory[PATH_MAX];
+    stage_output(path, directory);
+    char output[PATH_MAX + sizeof("/merged.o")];
+    snprintf(output, sizeof(output), "%s/merged.o", directory);
+    char **args = calloc(count + 10, sizeof(*args));
+    if (!args) cf_die(0, "cannot allocate V C header linker arguments");
+    size_t argc = 0;
+    args[argc++] = "cc";
+    args[argc++] = "-nostdlib";
+#ifdef __APPLE__
+    if (g_cf.target_arch == ARCH_X64) {
+        args[argc++] = "-arch";
+        args[argc++] = "x86_64";
+    }
+#else
+    args[argc++] = "-no-pie";
+#endif
+    args[argc++] = "-Wl,-r";
+    args[argc++] = (char *)path;
+    size_t first_object = argc;
+    int result = 0;
+    for (size_t i = 0; i < count; i++) {
+        char source[PATH_MAX + 32], object[PATH_MAX + 32];
+        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, i);
+        snprintf(object, sizeof(object), "%s/headers_%zu.o", directory, i);
+        FILE *out = fopen(source, "w");
+        bool ok = out && v_write_header_bridges(out, i);
+        if (out && fclose(out) != 0) ok = false;
+        if (!ok) {
+            fprintf(stderr, "cfabric: cannot write V C header bridge '%s'\n", source);
+            result = 1;
+        } else {
+            result = compile_v_header_bridge(source, object);
+        }
+        unlink(source);
+        if (result) {
+            unlink(object);
+            break;
+        }
+        args[argc] = strdup(object);
+        if (!args[argc++]) cf_die(0, "cannot allocate V C header object path");
+    }
+    size_t object_end = argc;
+    if (!result) {
+        args[argc++] = "-o";
+        args[argc++] = output;
+        result = publish_output(run_cc(args, "merge V C header bridges"), output, path);
+    }
+    for (size_t i = first_object; i < object_end; i++) {
+        unlink(args[i]);
+        free(args[i]);
+    }
+    free(args);
+    unlink(output);
+    rmdir(directory);
+    return result;
+}
+#endif
+
 static int assemble_hosted_object(const char *path) {
     char source[PATH_MAX + 32];
     if (snprintf(source, sizeof(source), "%s.s", path) >= (int)sizeof(source))
@@ -716,6 +814,10 @@ static int write_hosted_object(const char *path) {
                : assemble_hosted_object(path);
 #if CF_FRONTEND_VALA
     if (!result && vala_has_header_bridges()) return merge_vala_header_bridges(path);
+#endif
+#if CF_FRONTEND_V
+    size_t bridges = v_header_bridge_units();
+    if (!result && bridges) return merge_v_header_bridges(path, bridges);
 #endif
     return result;
 }

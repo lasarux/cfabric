@@ -661,6 +661,64 @@ fn main() {
     assert failed.returncode and "conflicting C ABI signatures for 'strlen'" in failed.stderr, failed
 
 
+def test_c_headers():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        bindings = root / "binding.c.v"
+        bindings.write_text("""
+module main
+
+$if windows {
+    #include "@DIR/missing.h"
+} $else {
+    #include <stdint.h>
+    #include "@DIR/poll helper.h"
+    fn C.header_delta(i16) i16
+}
+
+@[export: 'poll_probe']
+fn poll_probe(value i16) i16 {
+    return C.header_delta(value)
+}
+""")
+        (root / "poll helper.h").write_text("""
+static inline int16_t header_delta(int16_t input) { return input - 7; }
+""")
+        main = root / "main.v"
+        main.write_text("""
+module main
+
+fn main() {
+    assert poll_probe(i16(-11)) == -18
+    println(poll_probe(i16(9)))
+}
+""")
+        assert run(CFABRIC, root).stdout == "2\n"
+        exe = root / "app"
+        run(CFABRIC, "-o", exe, root)
+        assert run(exe).stdout == "2\n"
+
+        obj = root / "bindings.o"
+        archive = root / "libbindings.a"
+        shared = root / ("libbindings.dylib" if sys.platform == "darwin" else "libbindings.so")
+        run(CFABRIC, "-c", "-o", obj, bindings)
+        run("ar", "rcs", archive, obj)
+        run(CFABRIC, "-shared", "-o", shared, bindings)
+        client = root / "client.c"
+        client.write_text("""
+#include <stdint.h>
+
+int16_t poll_probe(int16_t input);
+
+int main(void) {
+    return poll_probe(-11) != -18 || poll_probe(9) != 2;
+}
+""")
+        for library in (archive, shared):
+            run("cc", "-o", exe, client, library)
+            run(exe)
+
+
 def test_c_exports():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
@@ -803,6 +861,7 @@ def main():
     test_source_linker_inputs()
     test_global_array_storage()
     test_c_imports()
+    test_c_headers()
     test_c_exports()
     if args.v3d:
         test_v3d(args.v3d)

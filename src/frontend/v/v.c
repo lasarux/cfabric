@@ -1,6 +1,7 @@
 #include "frontend/frontend.h"
 #include "cfabric_ir.h"
 #include "cf_vec.h"
+#include "cbridge.h"
 #include "lexer.h"
 #include "module.h"
 
@@ -24,6 +25,7 @@
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
+    VT_I16 = TY_I16,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
     VT_ALIAS_BASE = 256, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
@@ -73,6 +75,7 @@ typedef struct {
     IPCore *core;
     VProgram *program;
     uint16_t file;
+    bool header_seen;
     VLocal locals[MAX_LOCALS];
     int local;
     VLoop *loop;
@@ -121,10 +124,10 @@ typedef struct {
 
 typedef struct {
     CfStr name;
-    uint16_t id;
+    uint16_t id, header_file;
     VType result, params[V_MAX_PARAMS];
     uint8_t count;
-    bool variadic;
+    bool variadic, bridge_used;
 } VForeign;
 
 typedef union {
@@ -413,6 +416,7 @@ static const char *type_name(VType type) {
     case VT_F64: return "f64";
     case VT_USIZE: return "usize";
     case VT_BYTE: return "u8";
+    case VT_I16: return "i16";
     case VT_RUNE: return "rune";
     case VT_C_STRING: return "&char";
     case VT_POINTER: return "voidptr";
@@ -472,7 +476,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     }
-    if (type == VT_INT && value.type == VT_BYTE) {
+    if (type == VT_INT && (value.type == VT_BYTE || value.type == VT_I16)) {
         value.type = VT_INT;
         return value;
     }
@@ -483,6 +487,15 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     }
     if (type == VT_INT && value.type == VT_RUNE && explicit)
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
+    if (type == VT_I16 && value.type == VT_INT) {
+        const Node *node = &g_cf.nodes[value.wire];
+        if (node->op == OP_CONST) {
+            int64_t n = g_cf.consts[node->imm];
+            if (n < INT16_MIN || n > INT16_MAX) cf_die(at, "V: integer literal overflows i16");
+            return constant(p, type, n);
+        }
+        if (explicit) return (VValue){.type = type, .wire = op(p, OP_SXTH, value.wire, WIRE_NONE)};
+    }
     if (type == VT_BYTE && value.type == VT_INT) {
         const Node *node = &g_cf.nodes[value.wire];
         if (node->op == OP_CONST) {
@@ -495,7 +508,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
                 value.wire, WIRE_NONE, WIRE_NONE, cf_add_const(UINT8_MAX))};
     }
     uint8_t code;
-    if ((type == VT_F32 || type == VT_F64) && (value.type == VT_INT || value.type == VT_BYTE)) code = OP_ITOF;
+    if ((type == VT_F32 || type == VT_F64) &&
+        (value.type == VT_INT || value.type == VT_BYTE || value.type == VT_I16)) code = OP_ITOF;
     else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
     else if (type == VT_F32 && value.type == VT_F64 &&
              (explicit || g_cf.nodes[value.wire].op == OP_CONST)) code = OP_F64_TO_F32;
@@ -534,6 +548,7 @@ static CType abi_type(VType type) {
 static VValue normalize_register(VParser *p, VValue value) {
     VType type = underlying(value.type);
     if (type == VT_INT) value.wire = op(p, OP_SXTW, value.wire, WIRE_NONE);
+    if (type == VT_I16) value.wire = op(p, OP_SXTH, value.wire, WIRE_NONE);
     if (type == VT_RUNE) value.wire = op(p, OP_UXTW, value.wire, WIRE_NONE);
     if (type == VT_BOOL || type == VT_BYTE) {
         unsigned mask = type == VT_BOOL ? 1 : UINT8_MAX;
@@ -565,6 +580,7 @@ static uint8_t field_memory(VType type) {
     case VT_F32: return MEM_F32;
     case VT_F64: return MEM_F64;
     case VT_INT: return MEM_I32;
+    case VT_I16: return MEM_I16;
     case VT_RUNE: return MEM_U32;
     case VT_BOOL: case VT_BYTE: return MEM_U8;
     default: return MEM_I64; /* Word-sized values and borrowed pointers. */
@@ -769,7 +785,7 @@ static VValue native_call(VParser *p, const char *name, VType result,
     return call(p, OP_EXTERN_CALL, id, result, args, count, fixed);
 }
 
-static const VForeign *find_foreign(CfStr name) {
+static VForeign *find_foreign(CfStr name) {
     for (unsigned i = 0; i < foreign_count; i++)
         if (cf_str_eq(name, foreign_functions[i].name)) return &foreign_functions[i];
     return NULL;
@@ -1180,7 +1196,7 @@ static VType unqualified_alias(VParser *p, VToken name) {
 
 static VValue print_value(VParser *p, VValue value, bool newline) {
     value.type = underlying(value.type);
-    if (value.type == VT_BYTE) value.type = VT_INT;
+    if (value.type == VT_BYTE || value.type == VT_I16) value.type = VT_INT;
     if (value.type == VT_BOOL) {
         VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
         value = (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0, yes.wire, no.wire, value.wire, 0)};
@@ -1353,7 +1369,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
     VType cast = local ? builtin_type(name) : VT_VOID;
-    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_RUNE || cast == VT_USIZE ||
+    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_I16 || cast == VT_RUNE || cast == VT_USIZE ||
                         cast == VT_POINTER || floating(cast);
     if (!builtin_cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
@@ -1388,8 +1404,15 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
 }
 
 static VValue foreign_call(VParser *p, VToken symbol) {
-    const VForeign *function = find_foreign(symbol.text);
+    VForeign *function = find_foreign(symbol.text);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
+    if (function->header_file && !function->bridge_used) {
+        if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
+            strcmp(v_target_platform(), v_host_platform()) != 0)
+            cf_die(symbol.line, "V: C header bridges require hosted output for this host");
+        v_use_header_bridge(function->header_file - 1, function->id, function->name, symbol.line);
+        function->bridge_used = true;
+    }
     VValue args[V_MAX_PARAMS];
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
@@ -1404,7 +1427,7 @@ static VValue foreign_call(VParser *p, VToken symbol) {
             int at = line(p);
             VValue value = expression(p, 1);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
-            else if (value.type == VT_BOOL || value.type == VT_BYTE) value.type = VT_INT;
+            else if (value.type == VT_BOOL || value.type == VT_BYTE || value.type == VT_I16) value.type = VT_INT;
             if (value.type == VT_NIL) value.type = VT_POINTER;
             if (value.type == VT_VOID || !c_abi_type(value.type))
                 cf_die(at, "V: unsupported C variadic argument of type %s", type_name(value.type));
@@ -1732,8 +1755,10 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = coerce(p, type, lhs, tok.line, false);
                 rhs = coerce(p, type, rhs, tok.line, false);
             }
-            if (lhs.type == VT_BYTE && rhs.type == VT_INT) lhs = coerce(p, VT_INT, lhs, tok.line, false);
-            if (lhs.type == VT_INT && rhs.type == VT_BYTE) rhs = coerce(p, VT_INT, rhs, tok.line, false);
+            if ((lhs.type == VT_BYTE || lhs.type == VT_I16) && rhs.type == VT_INT)
+                lhs = coerce(p, VT_INT, lhs, tok.line, false);
+            if (lhs.type == VT_INT && (rhs.type == VT_BYTE || rhs.type == VT_I16))
+                rhs = coerce(p, VT_INT, rhs, tok.line, false);
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || array_type(lhs.type) || record_type(lhs.type) ||
                 ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
@@ -2431,7 +2456,8 @@ static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING},
-        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
+        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i16"), VT_I16},
+        {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
         {CF_STR_INIT("f32"), VT_F32},
         {CF_STR_INIT("f64"), VT_F64}, {CF_STR_INIT("uint"), VT_USIZE},
         {CF_STR_INIT("usize"), VT_USIZE}, {CF_STR_INIT("u64"), VT_USIZE}, {CF_STR_INIT("voidptr"), VT_POINTER},
@@ -2523,7 +2549,7 @@ static VType parse_type(VParser *p) {
 }
 
 static bool c_abi_type(VType type) {
-    return type == VT_VOID || type == VT_INT || type == VT_BOOL || type == VT_USIZE || type == VT_BYTE ||
+    return type == VT_VOID || type == VT_INT || type == VT_BOOL || type == VT_USIZE || type == VT_BYTE || type == VT_I16 ||
            type == VT_RUNE || floating(type) || (type != VT_NIL && c_pointer(type));
 }
 
@@ -2581,17 +2607,39 @@ static void register_foreign(VParser *p) {
     if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&' || kind(p) == V_AND))
         signature.result = foreign_type(p);
     if (p->declaring_records) return;
-    signature.id = declare_external(p, signature.name, signature.result, signature.params,
-                                    signature.count, signature.variadic);
-    const VForeign *previous = find_foreign(signature.name);
+    VForeign *previous = find_foreign(signature.name);
     if (previous) {
-        if (previous->result != signature.result || previous->count != signature.count ||
-            previous->variadic != signature.variadic ||
+        bool matches = previous->count == signature.count && previous->variadic == signature.variadic &&
+                       same_abi_type(abi_type(previous->result), abi_type(signature.result));
+        for (uint8_t i = 0; matches && i < signature.count; i++)
+            matches = same_abi_type(abi_type(previous->params[i]), abi_type(signature.params[i]));
+        if (!matches) cf_die(symbol.line, "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(symbol.text));
+        if (previous->result != signature.result ||
             memcmp(previous->params, signature.params, signature.count * sizeof(*signature.params)))
             cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
-        return;
     }
-    foreign_functions[foreign_count++] = signature;
+    if (p->header_seen && !signature.variadic) {
+        if (previous && previous->header_file) return;
+        const VFile *file = &p->program->files[p->file];
+        char canonical[PATH_MAX];
+        const char *path = file->path ? file->path : p->program->root;
+        if (realpath(path, canonical)) path = canonical;
+        char bridge[CF_IDENT_SIZE];
+        snprintf(bridge, sizeof(bridge), "__cf_v_h_%08x_%08x",
+                 cf_str_hash(cf_str_cstr(path)), cf_str_hash(signature.name));
+        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, signature.params,
+                                        signature.count, false);
+        signature.header_file = p->file + 1;
+    } else {
+        if (previous) return;
+        signature.id = declare_external(p, signature.name, signature.result, signature.params,
+                                        signature.count, signature.variadic);
+    }
+    if (previous) *previous = signature;
+    else {
+        if (foreign_count == MAX_EXTERNS) cf_die(symbol.line, "V: too many C function declarations");
+        foreign_functions[foreign_count++] = signature;
+    }
 }
 
 static void register_field_default(VParser *p, VField *field) {
@@ -3272,23 +3320,44 @@ static int directive_platform(CfStr word) {
     return -1;
 }
 
-static void add_link_artifact(VParser *p, CfStr input, int at) {
+static void directive_path(VParser *p, CfStr input, bool source_relative, char path[PATH_MAX], int at) {
     static const CfStr vexeroot = CF_STR_INIT("@VEXEROOT/");
     static const CfStr vmodroot = CF_STR_INIT("@VMODROOT/");
+    static const CfStr dir = CF_STR_INIT("@DIR/");
     const char *root = p->program->root;
+    size_t root_len = strlen(root);
+    bool from_source = source_relative;
     if (input.len >= vexeroot.len && !memcmp(input.ptr, vexeroot.ptr, vexeroot.len)) {
         root = v_library_root(p->program);
+        root_len = strlen(root);
         input = cf_str(input.ptr + vexeroot.len, input.len - vexeroot.len);
-        if (!*root) cf_die(at, "V: cannot expand @VEXEROOT for linker input");
+        if (!root_len) cf_die(at, "V: cannot expand @VEXEROOT");
+        from_source = false;
     } else if (input.len >= vmodroot.len && !memcmp(input.ptr, vmodroot.ptr, vmodroot.len)) {
         input = cf_str(input.ptr + vmodroot.len, input.len - vmodroot.len);
+        from_source = false;
+    } else if (input.len >= dir.len && !memcmp(input.ptr, dir.ptr, dir.len)) {
+        input = cf_str(input.ptr + dir.len, input.len - dir.len);
+        from_source = true;
     } else if (input.len && *input.ptr == '/') {
-        root = "";
+        root_len = 0;
+        from_source = false;
     }
-    if (!input.len) cf_die(at, "V: #flag requires a linker input");
+    const char *source = p->program->files[p->file].path;
+    if (from_source && source) {
+        const char *slash = strrchr(source, '/');
+        root = source;
+        root_len = slash ? (size_t)(slash - source + 1) : 0;
+    }
+    if (!input.len) cf_die(at, "V: expected a directive path");
+    const char *separator = root_len && root[root_len - 1] != '/' ? "/" : "";
+    int n = snprintf(path, PATH_MAX, "%.*s%s%.*s", (int)root_len, root, separator, CF_STR_FMT(input));
+    if (n < 0 || n >= PATH_MAX) cf_die(at, "V: directive path is too long");
+}
+
+static void add_link_artifact(VParser *p, CfStr input, int at) {
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s%s%.*s", root, *root ? "/" : "", CF_STR_FMT(input));
-    if (n < 0 || (size_t)n >= sizeof(path)) cf_die(at, "V: linker input path is too long");
+    directive_path(p, input, false, path, at);
     char *extension = strrchr(path, '.');
     bool object = extension && !strcmp(extension, ".o");
     if (!extension || (!object && strcmp(extension, ".a") && strcmp(extension, ".so") &&
@@ -3309,6 +3378,39 @@ static void add_link_artifact(VParser *p, CfStr input, int at) {
     data[link_artifacts.count++] = copy;
 }
 
+static void register_c_header(VParser *p, CfStr text, int at) {
+    while (text.len && isspace((unsigned char)*text.ptr)) {
+        text.ptr++;
+        text.len--;
+    }
+    if (!text.len || (*text.ptr != '<' && *text.ptr != '"'))
+        cf_die(at, "V: #include requires a quoted path or a system header");
+    bool system = *text.ptr == '<';
+    const char *end = text.ptr + text.len;
+    const char *close = memchr(text.ptr + 1, system ? '>' : '"', text.len - 1);
+    if (!close || close == text.ptr + 1) cf_die(at, "V: invalid C header name");
+    CfStr header = cf_str_between(text.ptr + 1, close);
+    text = cf_str_between(close + 1, end);
+    while (text.len && isspace((unsigned char)*text.ptr)) {
+        text.ptr++;
+        text.len--;
+    }
+    if (text.len && (text.len < 2 || memcmp(text.ptr, "//", 2)))
+        cf_die(at, "V: unexpected text after C header name");
+    char path[PATH_MAX];
+    if (system) {
+        if (header.len >= sizeof(path)) cf_die(at, "V: C header name is too long");
+        cf_str_terminate(path, header);
+    } else {
+        char relative[PATH_MAX];
+        directive_path(p, header, true, relative, at);
+        if (!realpath(relative, path)) cf_die(at, "V: cannot open C header '%s'", relative);
+    }
+    if (strpbrk(path, "\"\\<>\r\n")) cf_die(at, "V: invalid character in C header path");
+    v_add_bridge_header(p->file, path, system, at);
+    p->header_seen = true;
+}
+
 static void register_directive(VParser *p) {
     int at = line(p);
     const char *start = p->lex.next;
@@ -3317,6 +3419,10 @@ static void register_directive(VParser *p) {
     p->lex.next = end;
     v_advance(&p->lex);
     CfStr directive = directive_word(&text, at);
+    if (cf_str_eq(directive, CF_STR_LIT("include"))) {
+        if (!p->declaring_records) register_c_header(p, text, at);
+        return;
+    }
     if (!cf_str_eq(directive, CF_STR_LIT("flag")))
         cf_die(at, "V: unsupported directive '#%.*s'", CF_STR_FMT(directive));
     if (!p->declaring_records) return;
@@ -3660,7 +3766,7 @@ static void lower_function(VParser *p, uint32_t id) {
         bool mutable = (function.mutable_params & (1u << i)) != 0;
         add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
         VType base = underlying(type);
-        if (base == VT_INT || base == VT_BOOL || base == VT_BYTE || base == VT_RUNE) {
+        if (base == VT_INT || base == VT_BOOL || base == VT_BYTE || base == VT_I16 || base == VT_RUNE) {
             write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
         } else if (record_type(type) && !mutable) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
@@ -3768,6 +3874,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         cf_die(0, "V: the frontend requires a hosted ARM64 or x86-64 target");
 
     v_free_program(&program);
+    v_reset_header_bridges();
     for (size_t i = 0; i < link_artifacts.count; i++) free(link_artifacts.data[i]);
     link_artifacts.count = 0;
     v_load_program(&program, path, source);
@@ -3791,6 +3898,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         p.declaring_records = pass == 0;
         for (uint16_t i = 0; i < program.file_count; i++) {
             p.file = i;
+            p.header_seen = false;
             p.lex = program.files[i].declarations;
             g_cf.diagnostic_file = program.files[i].path;
             register_declarations(&p);
@@ -3827,6 +3935,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     wrap_entry_with_arguments(&p);
+    if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
     v_free_program(&program);

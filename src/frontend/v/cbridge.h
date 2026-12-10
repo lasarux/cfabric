@@ -1,0 +1,13 @@
+#ifndef CF_V_CBRIDGE_H
+#define CF_V_CBRIDGE_H
+
+#include "cf_str.h"
+#include <stdio.h>
+
+void v_reset_header_bridges(void);
+void v_add_bridge_header(uint16_t file, const char *path, bool system, int line);
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, int line);
+size_t v_header_bridge_units(void);
+bool v_write_header_bridges(FILE *out, size_t unit);
+
+#endif
