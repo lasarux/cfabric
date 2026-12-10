@@ -950,6 +950,7 @@ typedef struct {
     uint32_t  m68k_code_base;
     uint8_t   m68k_target;     /* 0=raw(.bin), 1=atari_st(.prg/.tos), 2=amiga(.adf) */
     uint16_t  i8086_code_base; /* MS-DOS .COM: first byte of compiled code */
+    uint8_t   pdp11_rt11;      /* 1 = -o *.sav: RT-11 image, EMT console I/O */
     uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
                                 * a larger shared slab was planned for --link) */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */

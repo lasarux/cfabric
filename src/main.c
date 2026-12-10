@@ -2042,7 +2042,11 @@ int main(int argc, char **argv) {
     if (g_cf.target_arch == ARCH_PDP11 && g_cf.par_threads > 0)
         cf_die(0, "--parallel is not available for the PDP-11 target");
     if (g_cf.target_arch == ARCH_PDP11 && !out_path)
-        cf_die(0, "PDP-11 requires -o <output.bin> (raw image loaded at 01000)");
+        cf_die(0, "PDP-11 requires -o <output.bin|output.lda|output.sav>");
+    if (g_cf.target_arch == ARCH_PDP11)
+        g_cf.pdp11_rt11 = (out_path != NULL &&
+                           (path_ends_with(out_path, ".sav") ||
+                            path_ends_with(out_path, ".SAV"))) ? 1u : 0u;
     if (g_cf.target_arch == ARCH_Z80) {
         g_cf.z80_code_base = 0x010Cu;
         if (out_path) {

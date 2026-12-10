@@ -44,6 +44,11 @@ typedef struct {
 #define PDP11_STUB_WORDS  10u
 #define PDP11_STUB_LEN    (PDP11_STUB_WORDS * 2u)
 #define PDP11_CODE_ORG    (PDP11_ORG + PDP11_STUB_LEN)
+/* Under RT-11 the monitor has already set SP and the program must leave via
+ * EMT 350, so the stub is just the two calls plus that EMT. */
+#define PDP11_SAV_STUB_WORDS 5u
+#define PDP11_SAV_STUB_LEN   (PDP11_SAV_STUB_WORDS * 2u)
+#define PDP11_SAV_CODE_ORG   (PDP11_ORG + PDP11_SAV_STUB_LEN)
 /* Usable RAM is 000000..157777; 160000..177777 is the I/O page, where the
  * DL11 console lives at 177560..177566.  SP starts at the top of RAM. */
 #define PDP11_RAM_END     0xE000u

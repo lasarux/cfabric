@@ -594,29 +594,47 @@ static void emit_core(IPCore *core) {
         case OP_EXTERN_CALL: {
             uint32_t argc = s_argc;
             const char *fn = g_cf.externs[n->imm].name;
+            bool rt11 = g_cf.pdp11_rt11 != 0;
             if (strcmp(fn, "putchar") == 0 && argc >= 1u) {
                 load_slot(PDP11_R0, (uint16_t)s_args[0]);
-                /* Poll the console transmitter's DONE bit, then write XBUF. */
-                pdp11_tstb(&s_b, pdp11_abs(0177564u));
-                pdp11_branch(&s_b, PDP11_BPL, -3);
-                pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
+                if (rt11) {
+                    pdp11_emt(&s_b, 0341u);         /* RT-11 .TTYOUT */
+                } else {
+                    /* Poll the console transmitter's DONE bit, then write XBUF. */
+                    pdp11_tstb(&s_b, pdp11_abs(0177564u));
+                    pdp11_branch(&s_b, PDP11_BPL, -3);
+                    pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
+                }
             } else if (strcmp(fn, "getchar") == 0 ||
                        strcmp(fn, "getch") == 0 || strcmp(fn, "_getch") == 0) {
-                pdp11_tstb(&s_b, pdp11_abs(0177560u));
-                pdp11_branch(&s_b, PDP11_BPL, -3);
-                pdp11_movb(&s_b, pdp11_abs(0177562u), pdp11_r(PDP11_R0));
+                if (rt11) {
+                    pdp11_emt(&s_b, 0340u);         /* RT-11 .TTYIN */
+                } else {
+                    pdp11_tstb(&s_b, pdp11_abs(0177560u));
+                    pdp11_branch(&s_b, PDP11_BPL, -3);
+                    pdp11_movb(&s_b, pdp11_abs(0177562u), pdp11_r(PDP11_R0));
+                }
             } else if (strcmp(fn, "exit") == 0 || strcmp(fn, "_exit") == 0 ||
                        strcmp(fn, "_Exit") == 0 || strcmp(fn, "dos_exit") == 0) {
                 if (argc >= 1u) load_slot(PDP11_R0, (uint16_t)s_args[0]);
-                cf_pdp11_emit_console_drain(&s_b);
-                pdp11_halt(&s_b);
+                if (rt11) {
+                    pdp11_emt(&s_b, 0350u);         /* RT-11 .EXIT */
+                    pdp11_halt(&s_b);               /* not reached under RT-11 */
+                } else {
+                    cf_pdp11_emit_console_drain(&s_b);
+                    pdp11_halt(&s_b);
+                }
             } else if (strcmp(fn, "putch") == 0 || strcmp(fn, "_putch") == 0 ||
                        strcmp(fn, "fputc") == 0) {
                 if (argc >= 2u) load_slot(PDP11_R0, (uint16_t)s_args[1]);
                 else            load_slot(PDP11_R0, (uint16_t)s_args[0]);
-                pdp11_tstb(&s_b, pdp11_abs(0177564u));
-                pdp11_branch(&s_b, PDP11_BPL, -3);
-                pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
+                if (rt11) {
+                    pdp11_emt(&s_b, 0341u);
+                } else {
+                    pdp11_tstb(&s_b, pdp11_abs(0177564u));
+                    pdp11_branch(&s_b, PDP11_BPL, -3);
+                    pdp11_movb(&s_b, pdp11_r(PDP11_R0), pdp11_abs(0177566u));
+                }
             } else {
                 pdp11_clr(&s_b, pdp11_r(PDP11_R0));
             }
@@ -671,7 +689,7 @@ void cf_bitstream_emit_pdp11(void) {
     s_b.buf = g_cf.jit_buf;
     s_b.off = 0;
     s_b.cap = JIT_BUF_SIZE;
-    s_code_base = PDP11_CODE_ORG;
+    s_code_base = g_cf.pdp11_rt11 ? PDP11_SAV_CODE_ORG : PDP11_CODE_ORG;
     s_fix_cnt = 0;
     s_need_sdivmod = false;
 

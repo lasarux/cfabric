@@ -481,7 +481,25 @@ static void run(void) {
                 if (take) PC = (uint16_t)(PC + (int16_t)(int8_t)(IR & 0xFFu) * 2);
                 continue;
             }
-            if (IR < 0x8A00u) {                             /* EMT / TRAP */
+            if (IR < 0x8900u) {                             /* EMT: RT-11 monitor call */
+                switch (IR & 0xFFu) {
+                case 0341u:                             /* .TTYOUT: character in R0 */
+                    putchar((int)(R[0] & 0xFFu));
+                    fflush(stdout);
+                    break;
+                case 0340u:                             /* .TTYIN: character into R0 */
+                    R[0] = (uint16_t)console_in();
+                    break;
+                case 0350u:                             /* .EXIT */
+                    halted = true;
+                    exit_status = R[0] & 0xFF;
+                    return;
+                default:
+                    break;
+                }
+                continue;
+            }
+            if (IR < 0x8A00u) {                             /* TRAP */
                 halted = true; exit_status = 0;
                 return;
             }
@@ -509,13 +527,28 @@ int main(int argc, char **argv) {
     }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }
-    size_t n = fread(ram + LOAD_ADDR, 1, RAM_SIZE - LOAD_ADDR, f);
+
+    /* An RT-11 memory image starts with the load address and the length in
+     * 512-byte blocks; a raw image is just the bytes loaded at 01000. */
+    const char *dot = strrchr(argv[1], '.');
+    bool sav = dot && (strcmp(dot, ".sav") == 0 || strcmp(dot, ".SAV") == 0);
+    uint16_t load_addr = LOAD_ADDR;
+    if (sav) {
+        uint8_t hdr[4];
+        if (fread(hdr, 1, 4, f) != 4) { fclose(f); return 2; }
+        load_addr = (uint16_t)(hdr[0] | ((uint16_t)hdr[1] << 8));
+        uint32_t blocks = (uint32_t)hdr[2] | ((uint32_t)hdr[3] << 8);
+        size_t want = (size_t)blocks * 512u - 4u;
+        if (want > RAM_SIZE - load_addr) want = RAM_SIZE - load_addr;
+        (void)fread(ram + load_addr, 1, want, f);
+    } else {
+        (void)fread(ram + LOAD_ADDR, 1, RAM_SIZE - LOAD_ADDR, f);
+    }
     fclose(f);
-    (void)n;
 
     trace_on = getenv("PDP11_TRACE") != NULL;
     trace_left = trace_on ? 4000 : 0;
-    PC = LOAD_ADDR;
+    PC = load_addr;
     SP = 0xE000u;   /* top of RAM; 160000..177777 is the I/O page */
     run();
     return exit_status;

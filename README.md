@@ -109,7 +109,8 @@ emitted helper because hardware `DIV` is unsigned. Validated by golden encoder
 vectors (`make test-pdp11-enc`, 60/60), 35 C programs at `-O2` and `-O0`
 (`make test-pdp11-emu`), and the same programs on SIMH's independent PDP-11
 (`make test-pdp11-simh`). `.lda` output is a DEC absolute-loader image that
-SIMH's `load` reads directly.
+SIMH's `load` reads directly; `.sav` output is an RT-11 memory image whose
+runtime uses the monitor's EMT 340/341/350 console calls.
 See [`docs/pdp11-target.md`](docs/pdp11-target.md) and `make pdp11-example`.
 
 **Code size:** `--density` selects each target's compact encoding. Today that

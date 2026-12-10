@@ -63,7 +63,8 @@ static bool write_lda_block(FILE *f, const uint8_t *data, uint32_t len,
 void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_len,
                        uint32_t entry_off, uint32_t init_off, bool has_init,
                        const uint8_t *str_pool, uint32_t str_len, uint32_t data_used) {
-    const uint32_t code_base = PDP11_CODE_ORG;
+    bool rt11 = g_cf.pdp11_rt11 != 0;
+    const uint32_t code_base = rt11 ? PDP11_SAV_CODE_ORG : PDP11_CODE_ORG;
     uint32_t str_base  = (code_base + code_len + 1u) & ~1u;
     uint32_t data_base = (str_base + str_len + 1u) & ~1u;
     uint32_t end       = data_base + data_used;
@@ -75,10 +76,11 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
         cf_die(0, "pdp11: image does not fit in the 64 KiB address space");
 
     /* Startup stub.  The init slot is always two words so the code base is a
-     * compile-time constant. */
+     * compile-time constant.  Under RT-11 the monitor owns SP and the program
+     * returns through EMT 350, so the stub is only the two calls plus .EXIT. */
     uint8_t stub[PDP11_STUB_LEN];
     Pdp11Buf b = { stub, 0, sizeof(stub) };
-    pdp11_mov(&b, pdp11_imm(PDP11_STACK_TOP), pdp11_r(PDP11_SP));
+    if (!rt11) pdp11_mov(&b, pdp11_imm(PDP11_STACK_TOP), pdp11_r(PDP11_SP));
     uint32_t slot_init = b.off;
     if (has_init) {
         pdp11_jsr(&b, PDP11_R5, pdp11_abs(0));
@@ -90,9 +92,16 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
     uint32_t slot_main = b.off;
     pdp11_jsr(&b, PDP11_R5, pdp11_abs(0));
     put_addr(stub + slot_main + 2u, (uint16_t)(code_base + entry_off));
-    cf_pdp11_emit_console_drain(&b);
-    pdp11_halt(&b);
-    if (b.off != PDP11_STUB_LEN) cf_die(0, "pdp11: internal stub size mismatch");
+    if (rt11) {
+        pdp11_emt(&b, 0350u);                       /* RT-11 .EXIT */
+        if (b.off != PDP11_SAV_STUB_LEN)
+            cf_die(0, "pdp11: internal RT-11 stub size mismatch");
+    } else {
+        cf_pdp11_emit_console_drain(&b);
+        pdp11_halt(&b);
+        if (b.off != PDP11_STUB_LEN) cf_die(0, "pdp11: internal stub size mismatch");
+    }
+    uint32_t stub_len = b.off;
 
     /* Patch a private copy: by this point the JIT slab is no longer writable. */
     uint8_t *image = NULL;
@@ -111,8 +120,8 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
         free(image);
         cf_die(0, "pdp11: out of memory for the program image");
     }
-    memcpy(img, stub, sizeof(stub));
-    if (code_len) memcpy(img + PDP11_STUB_LEN, image, code_len);
+    memcpy(img, stub, stub_len);
+    if (code_len) memcpy(img + stub_len, image, code_len);
     if (str_len)
         memcpy(img + (str_base - PDP11_ORG), str_pool, str_len);
 
@@ -134,6 +143,24 @@ void cf_bm_pdp11_write(const char *out_path, const uint8_t *code, uint32_t code_
                                  (uint16_t)(6u + n));
         }
         if (ok) ok = write_lda_block(f, NULL, 0u, (uint16_t)PDP11_ORG, 6u);
+    } else if (rt11) {
+        /* RT-11 memory image: the load address and the length in 512-byte
+         * blocks occupy the first four bytes, the image follows, and the file
+         * is padded to a whole number of blocks. */
+        uint32_t blocks = (img_len + 4u + 511u) / 512u;
+        uint32_t total  = blocks * 512u;
+        uint32_t used   = 4u + img_len;
+        uint8_t hdr[4] = { (uint8_t)(PDP11_ORG & 0xFFu), (uint8_t)(PDP11_ORG >> 8),
+                           (uint8_t)(blocks & 0xFFu), (uint8_t)(blocks >> 8) };
+        ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
+        if (ok && img_len) ok = fwrite(img, 1, img_len, f) == img_len;
+        while (ok && used < total) {
+            static const uint8_t zeros[256];
+            uint32_t n = total - used;
+            if (n > sizeof(zeros)) n = sizeof(zeros);
+            ok = fwrite(zeros, 1, n, f) == n;
+            used += n;
+        }
     } else {
         ok = img_len == 0u || fwrite(img, 1, img_len, f) == img_len;
     }

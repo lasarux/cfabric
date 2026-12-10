@@ -46,7 +46,37 @@ it, since it models the write as a scheduled event).
 Naming the output `*.lda` instead writes the same image in DEC absolute-loader
 format (6-byte block headers at 252 data bytes per block, a checksum byte, and
 a final count-6 block carrying the transfer address), which SIMH's `LOAD`
-command reads directly. The image must end below `0xD000`, leaving 4 KiB of stack below
+command reads directly.
+
+### RT-11 images
+
+`-o *.sav` selects the RT-11 runtime.  RT-11 loads a memory image at the
+address in its first word and the program must return through the monitor, so
+this variant differs in three places:
+
+| | raw / `.lda` | `.sav` |
+| --- | --- | --- |
+| startup stub | `MOV #160000,SP`, calls, drain, `HALT` | calls, then `EMT 350` |
+| `putchar` | poll DL11 `XCSR`, write `XBUF` | `EMT 341` (`.TTYOUT`) |
+| `getchar` | poll `RCSR`, read `RBUF` | `EMT 340` (`.TTYIN`) |
+| `exit` | drain, `HALT` | `EMT 350` (`.EXIT`) |
+
+The file is the documented RT-11 memory image: a load-address word (`01000`),
+a length in 512-byte blocks, then the image padded to a whole number of
+blocks.
+
+```sh
+./cfabric --arch=pdp11 -o hello.sav examples/hello_pdp11.c
+# Under RT-11 (the distribution is not shipped here):
+#   .R HELLO
+```
+
+This container has **not** been exercised under a real RT-11 monitor, because
+no redistributable RT-11 image is available to test with.  The EMT codes are
+from the RT-11 System Reference Manual (`.TTYIN` = 340, `.TTYOUT` = 341,
+`.EXIT` = 350), and `tests/test_pdp11_sav.py` checks the container, the stub
+and those calls in the in-tree interpreter; treat RT-11 compatibility as
+unverified until it has been run on a real monitor. The image must end below `0xD000`, leaving 4 KiB of stack below
 `0xE000`; `0xE000..0xFFFF` is the I/O page, where the console lives.
 
 String and global references are absolute 16-bit addresses patched after the
@@ -123,10 +153,13 @@ make test-pdp11-enc
 # 35 C programs at -O2 and -O0 in the in-tree interpreter
 make test-pdp11-emu
 
+# The same 35 programs as RT-11 `.sav` images with EMT console I/O
+make test-pdp11-sav
+
 # The same 35 programs under SIMH's pdp11 (skips when it is not installed)
 make test-pdp11-simh
 
-# All three
+# All four
 make test-pdp11
 
 # The example image

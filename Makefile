@@ -118,7 +118,8 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
-        test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-simh pdp11-example \
+        test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh \
+        pdp11-example \
         test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
@@ -323,6 +324,11 @@ test-pdp11-enc:
 test-pdp11-emu: $(TARGET)
 	@python3 tests/test_pdp11_emu.py
 
+# RT-11 memory images (`-o *.sav`): the container, the RT-11 stub and the
+# EMT 340/341/350 console calls, run in the in-tree interpreter.
+test-pdp11-sav: $(TARGET)
+	@python3 tests/test_pdp11_sav.py
+
 # The same images on SIMH's pdp11, an independent implementation.  SIMH is not
 # a build dependency: skips (77) when `pdp11` is not installed.  Point
 # SIMH_PDP11 at a build outside PATH.
@@ -330,7 +336,7 @@ test-pdp11-simh: $(TARGET)
 	@python3 tests/test_pdp11_simh.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
-test-pdp11: test-pdp11-enc test-pdp11-emu test-pdp11-simh
+test-pdp11: test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh
 
 pdp11-example: $(TARGET)
 	@mkdir -p build/pdp11
