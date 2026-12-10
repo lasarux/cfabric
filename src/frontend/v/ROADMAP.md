@@ -40,6 +40,8 @@ Assertions stop a failing run with exit status 1.
 - `if`, `else if`, `else`, short-circuit `&&` and `||`, and `match`
   with scalar subjects, multiple patterns, inclusive integer ranges, and
   boolean or enum exhaustiveness. Branches can produce values or exit early.
+  Integer patterns compare at their original width, so a rune outside the
+  byte range cannot match a string byte by truncation.
 - Bare, condition, and C-style `for` loops, including parallel assignment
   in an initializer or post clause. `for … in` supports half-open integer
   ranges, read-only arrays, and string bytes. Array and string loops

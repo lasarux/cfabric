@@ -6165,6 +6165,29 @@ static bool match_sum(VParser *p, VJoin *join, VValue subject, VToken local) {
     return terminates;
 }
 
+static VValue compare_match_pattern(VParser *p, uint8_t cc, VValue subject, VValue pattern, int at) {
+    if (!integer_width(subject.type) || !integer_width(pattern.type)) {
+        require_type(at, subject.type, pattern);
+        return compare(p, cc, subject, pattern);
+    }
+
+    /* Compare the full pattern value. Assignment conversions can truncate runes to bytes. */
+    if (subject.type != VT_USIZE && pattern.type != VT_USIZE)
+        return compare(p, cc, subject, pattern);
+
+    bool unsigned_subject = subject.type == VT_USIZE;
+    VValue other = unsigned_subject ? pattern : subject;
+    subject.type = VT_USIZE;
+    VValue result = compare(p, cc, subject, pattern);
+    if (unsigned_integer(other.type)) return result;
+
+    /* Unsigned comparison alone treats a negative signed operand as a large value. */
+    bool matches_negative = unsigned_subject ? cc == CC_GE : cc == CC_LE;
+    VValue sign = compare(p, matches_negative ? CC_LT : CC_GE, other, constant(p, other.type, 0));
+    result.wire = op(p, matches_negative ? OP_OR : OP_AND, result.wire, sign.wire);
+    return result;
+}
+
 static bool match_control(VParser *p, VJoin *join) {
     int at = line(p);
     VToken local = {0};
@@ -6193,16 +6216,16 @@ static bool match_control(VParser *p, VJoin *join) {
         do {
             VToken start = token(p);
             VValue item = typed_expression(p, 1, subject.type);
-            require_type(start.line, subject.type, item);
             if (take(p, V_INCLUSIVE)) {
-                require_type(start.line, VT_INT, subject);
-                VValue low = compare(p, CC_GE, subject, item);
-                VValue upper = expression(p, 1);
-                require_type(start.line, VT_INT, upper);
-                VValue high = compare(p, CC_LE, subject, upper);
+                if (!integer_width(subject.type)) cf_die(start.line, "V: match ranges require an integer subject");
+                VValue low = compare_match_pattern(p, CC_GE, subject, item, start.line);
+                int upper_line = line(p);
+                VValue upper = typed_expression(p, 1, subject.type);
+                VValue high = compare_match_pattern(p, CC_LE, subject, upper, upper_line);
                 uint16_t both = op(p, OP_AND, low.wire, high.wire);
                 branch(p, OP_BRNZ, both, body);
             } else {
+                VValue matches = compare_match_pattern(p, CC_EQ, subject, item, start.line);
                 if (item.type == VT_BOOL && g_cf.nodes[item.wire].op == OP_CONST) {
                     /* Literal booleans alone make an exhaustive match. */
                     bool_cases |= g_cf.consts[g_cf.nodes[item.wire].imm] ? 1u : 2u;
@@ -6218,7 +6241,6 @@ static bool match_control(VParser *p, VJoin *join) {
                         break;
                     }
                 }
-                VValue matches = compare(p, CC_EQ, subject, item);
                 branch(p, OP_BRNZ, matches.wire, body);
             }
         } while (take(p, ',') && kind(p) != '{');

@@ -65,6 +65,47 @@ fn checked_nonnegative(value int) int {
 	}
 }
 
+fn json_token(byte u8) int {
+	return match byte {
+		`"` { 1 }
+		`-`, `0`...`9` { 2 }
+		else { 0 }
+	}
+}
+
+fn test_integer_match_patterns() {
+	assert json_token('"0-9:'[0]) == 1
+	assert json_token('"0-9:'[1]) == 2
+	assert json_token('"0-9:'[2]) == 2
+	assert json_token('"0-9:'[3]) == 2
+	assert json_token('"0-9:'[4]) == 0
+
+	zero := u8(0)
+	assert match zero {
+		256, `😀` { false }
+		else { true }
+	}
+	assert match zero {
+		`😀`...`😂` { false }
+		else { true }
+	}
+	face := `😁`
+	assert match face {
+		`😀`...`😂` { true }
+		else { false }
+	}
+	large := i64(2147483650)
+	assert match large {
+		i64(2147483648)...i64(2147483658) { true }
+		else { false }
+	}
+	max := u64(0xffffffffffffffff)
+	assert match max {
+		-1 { false }
+		else { true }
+	}
+}
+
 fn classify(value int) string {
 	label := if value < 0 {
 		return 'negative'
