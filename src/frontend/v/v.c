@@ -4042,7 +4042,8 @@ static VValue bytestr(VParser *p, VValue array, int at) {
 }
 
 typedef enum {
-    V_STRING_INDEX, V_STRING_LAST_INDEX, V_STRING_CONTAINS, V_STRING_PREFIX, V_STRING_SUFFIX, V_STRING_NO_SEARCH
+    V_STRING_INDEX, V_STRING_LAST_INDEX, V_STRING_CONTAINS, V_STRING_PREFIX, V_STRING_SUFFIX,
+    V_STRING_INDEX_BYTE, V_STRING_LAST_INDEX_BYTE, V_STRING_NO_SEARCH
 } VStringSearch;
 
 static VStringSearch string_search_method(CfStr name) {
@@ -4050,6 +4051,7 @@ static VStringSearch string_search_method(CfStr name) {
         [V_STRING_INDEX] = CF_STR_INIT("index"), [V_STRING_LAST_INDEX] = CF_STR_INIT("last_index"),
         [V_STRING_CONTAINS] = CF_STR_INIT("contains"), [V_STRING_PREFIX] = CF_STR_INIT("starts_with"),
         [V_STRING_SUFFIX] = CF_STR_INIT("ends_with"),
+        [V_STRING_INDEX_BYTE] = CF_STR_INIT("index_u8"), [V_STRING_LAST_INDEX_BYTE] = CF_STR_INIT("last_index_u8"),
     };
     for (unsigned i = 0; i < V_STRING_NO_SEARCH; i++)
         if (cf_str_eq(name, names[i])) return (VStringSearch)i;
@@ -4080,7 +4082,28 @@ static VValue string_index_option(VParser *p, VValue index, VValue found, int at
     return result;
 }
 
+static VValue search_string_byte(VParser *p, VValue text, bool last, int at) {
+    VValue needle = coerce(p, VT_BYTE, typed_expression(p, 1, VT_BYTE), at, false);
+    expect(p, ')', "')' after search byte");
+    uint16_t result = typed_slot(p, VT_INT);
+    uint32_t done = label(p);
+    write_slot(p, result, constant(p, VT_INT, -1));
+    /* The C string terminator is outside the searchable V string bytes. */
+    branch(p, OP_BRZ, needle.wire, done);
+    text.type = VT_C_STRING;
+    needle.type = VT_INT;
+    VValue args[] = {text, needle};
+    VValue match = native_call(p, last ? "strrchr" : "strchr", VT_C_STRING, args, 2, 2);
+    branch(p, OP_BRZ, match.wire, done);
+    VValue index = normalize_register(p, (VValue){.type = VT_INT, .wire = op(p, OP_SUB, match.wire, text.wire)});
+    write_slot(p, result, index);
+    mark(p, done);
+    return read_slot(p, VT_INT, result);
+}
+
 static VValue search_string(VParser *p, VValue text, VStringSearch method, int at) {
+    if (method == V_STRING_INDEX_BYTE || method == V_STRING_LAST_INDEX_BYTE)
+        return search_string_byte(p, text, method == V_STRING_LAST_INDEX_BYTE, at);
     VValue needle = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
     expect(p, ')', "')' after search argument");
     if (method == V_STRING_INDEX || method == V_STRING_CONTAINS) {

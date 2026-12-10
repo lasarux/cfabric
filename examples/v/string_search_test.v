@@ -27,6 +27,15 @@ fn test_string_search() {
 	assert !'a'.starts_with('aa') && !'a'.ends_with('aa')
 }
 
+fn test_string_byte_search() {
+	text := 'éaéza'
+	assert text.index_u8(`a`) == 2 && text.last_index_u8(`a`) == 6
+	assert text.index_u8(u8(0xa9)) == 1 && text.last_index_u8(u8(0xa9)) == 4
+	assert text.index_u8(`x`) == -1 && text.last_index_u8(`x`) == -1
+	assert text.index_u8(0) == -1 && text.last_index_u8(0) == -1
+	assert ''.index_u8(`a`) == -1 && ''.last_index_u8(0) == -1
+}
+
 fn test_string_slices() {
 	text := 'α::β::γ'
 	assert text[..2] == 'α' && text[4..6] == 'β' && text[8..] == 'γ'
