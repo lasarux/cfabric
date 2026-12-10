@@ -3554,6 +3554,14 @@ static VType parse_pointer_type(VParser *p) {
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
 }
 
+static uint32_t fixed_array_length(VParser *p) {
+    int at = line(p);
+    VStaticValue length = parse_static_value(p, CF_STR_LIT("array length"));
+    if (!integer_width(length.type) || length.value.integer <= 0 || length.value.integer > INT32_MAX)
+        cf_die(at, "V: fixed array length must be a positive int");
+    return (uint32_t)length.value.integer;
+}
+
 static VType parse_type(VParser *p) {
     int at = line(p);
     if (take(p, '?')) {
@@ -3570,12 +3578,7 @@ static VType parse_type(VParser *p) {
     }
     if (take(p, '[')) {
         int at = line(p);
-        uint32_t length = 0;
-        if (kind(p) == V_INTEGER) {
-            VToken number = expect(p, V_INTEGER, "a fixed array length");
-            length = (uint32_t)integer_literal(number, false);
-            if (!length) cf_die(number.line, "V: fixed array length must be positive");
-        }
+        uint32_t length = kind(p) == ']' ? 0 : fixed_array_length(p);
         expect(p, ']', "']' in array type");
         enter(p);
         VType element = parse_type(p);
@@ -4338,8 +4341,14 @@ static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, b
 
 static void skip_alias_target(VParser *p) {
     while (take(p, '[')) {
-        take(p, V_INTEGER);
-        expect(p, ']', "']' in array type");
+        unsigned depth = 1;
+        do {
+            int k = kind(p);
+            if (!k) cf_die(line(p), "V: expected ']' in array type");
+            if (k == '[') depth++;
+            if (k == ']') depth--;
+            v_advance(&p->lex);
+        } while (depth);
     }
     if (take(p, '?')) {
         enter(p);
@@ -5368,10 +5377,8 @@ static void register_directive(VParser *p) {
 
 static VType global_array_type(VParser *p, int at) {
     expect(p, '[', "'[' in global array length");
-    VToken number = expect(p, V_INTEGER, "a fixed global array length");
-    uint32_t length = (uint32_t)integer_literal(number, false);
-    if (!length || length > DATA_ARENA_SIZE / V_ARRAY_STRIDE)
-        cf_die(number.line, "V: global array length out of range");
+    uint32_t length = fixed_array_length(p);
+    if (length > DATA_ARENA_SIZE / V_ARRAY_STRIDE) cf_die(at, "V: global array length out of range");
     expect(p, ']', "']' after global array length");
     VType element = parse_type(p);
     if (element != VT_USIZE && element != VT_I64 && element != VT_F64 && element != VT_POINTER)

@@ -1,15 +1,17 @@
 const long_days = ['Monday', 'Tuesday', 'Wednesday']!
 const month_days = [31, 28, 31]!
-const grid_bytes = sizeof([3][2]i16)
+const hours_per_day = 2
+const week_days = hours_per_day + 1
+const grid_bytes = sizeof([week_days][hours_per_day]i16)
 const nibble_widths = [u8(0), 1, 2, 2, 3, 3, 3, 3]!
 
 @[markused]
 struct Week {
-	names [3]string
-	hours [3][2]int
+	names [week_days]string
+	hours [week_days][hours_per_day]int
 }
 
-fn total(days [3]int) int {
+fn total(days [week_days]int) int {
 	mut count := 0
 	for day in days {
 		count += day
