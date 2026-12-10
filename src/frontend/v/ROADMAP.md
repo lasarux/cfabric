@@ -173,8 +173,9 @@ argument. Calls can use the declaring module qualifier or a selective type
 import. Generic static methods accept explicit type arguments.
 Functions, methods, and callbacks support up to 127 native argument slots,
 including receiver and implicit return storage when present.
-Value comparison methods can define `==` and `<`. The frontend derives
-`!=`, `>`, `<=`, and `>=` from those methods.
+Comparison methods can define `==` and `<` with two values or two struct
+references of the same type. The frontend derives `!=`, `>`, `<=`, and
+`>=` from those methods.
 Named arrays can be borrowed method receivers. Array references such as
 `&[]u8` share the existing buffer and allow indexing in `unsafe` blocks.
 Struct aliases reuse the original layout and can call methods on the original

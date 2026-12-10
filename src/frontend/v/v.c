@@ -828,6 +828,11 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     }
+    if (record_type(type) && underlying(type) == underlying(single_pointer_target(value.type))) {
+        value.type = type;
+        value.writable = false;
+        return value;
+    }
     if (underlying(type) == VT_ARRAY_VIEW && array_type(value.type) && !array_of(value.type).length)
         return borrow_array_view(p, type, value);
     if (array_type(type) && array_type(value.type)) {
@@ -2913,7 +2918,13 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     return id;
 }
 
+static VType comparison_operand_type(VType type) {
+    VType target = single_pointer_target(type);
+    return record_type(target) ? target : type;
+}
+
 static int find_comparison_method(VParser *p, VValue receiver, VToken operator) {
+    receiver.type = comparison_operand_type(receiver.type);
     if (!record_type(receiver.type) && !alias_type(receiver.type)) return -1;
     switch (operator.kind) {
     case V_EQ: case V_NE: operator.text = CF_STR_LIT("=="); break;
@@ -2923,14 +2934,42 @@ static int find_comparison_method(VParser *p, VValue receiver, VToken operator) 
     return find_method(p, receiver, operator, false);
 }
 
+static VValue comparison_argument(VParser *p, VType type, VValue operand, int at) {
+    if (record_type(operand.type) && underlying(single_pointer_target(type)) == underlying(operand.type)) {
+        operand.type = type;
+        operand.writable = false;
+        return operand;
+    }
+    return coerce(p, type, operand, at, false);
+}
+
 static VValue invoke_comparison_method(VParser *p, int id, VToken operator, VValue lhs, VValue rhs) {
     const VFunction *function = &functions[id];
+    bool reference_equality = (operator.kind == V_EQ || operator.kind == V_NE) &&
+        record_type(single_pointer_target(lhs.type)) && record_type(single_pointer_target(rhs.type));
+    uint32_t done = 0;
+    uint16_t result = WIRE_NONE;
+    if (reference_equality) {
+        done = label(p);
+        result = typed_slot(p, VT_BOOL);
+        VValue identical = compare(p, CC_EQ, lhs, rhs);
+        write_slot(p, result, identical);
+        branch(p, OP_BRNZ, identical.wire, done);
+        branch(p, OP_BRZ, lhs.wire, done);
+        branch(p, OP_BRZ, rhs.wire, done);
+    }
+
     bool reverse = operator.kind == '>' || operator.kind == V_LE;
     VValue args[] = {
-        coerce(p, function->params[0], reverse ? rhs : lhs, operator.line, false),
-        coerce(p, function->params[1], reverse ? lhs : rhs, operator.line, false),
+        comparison_argument(p, function->params[0], reverse ? rhs : lhs, operator.line),
+        comparison_argument(p, function->params[1], reverse ? lhs : rhs, operator.line),
     };
     VValue value = invoke_function(p, id, args, operator.line);
+    if (reference_equality) {
+        write_slot(p, result, value);
+        mark(p, done);
+        value = read_slot(p, VT_BOOL, result);
+    }
     if (operator.kind == V_NE || operator.kind == V_LE || operator.kind == V_GE)
         value.wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
     return value;
@@ -3015,6 +3054,7 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         if (parameter_is_mutable(function->mutable_params, 0) && !receiver->writable)
             cf_die(at, "V: method requires a mutable receiver");
         args[0] = *receiver;
+        if (function->borrow_receiver) args[0].type = function->params[0];
     }
     parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
                function->mutable_params, function->variadic, args);
@@ -4014,10 +4054,15 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = read_slot(p, VT_BOOL, result);
             continue;
         }
-        int comparison_method = prec == 3 ? find_comparison_method(p, lhs, tok) : -1;
-        if (comparison_method >= 0 && record_type(lhs.type) && lhs.writable)
+        bool reference_comparison = prec == 3 && record_type(single_pointer_target(lhs.type));
+        int comparison_method = prec == 3 && !reference_comparison ? find_comparison_method(p, lhs, tok) : -1;
+        if (comparison_method >= 0 && !functions[comparison_method].borrow_receiver &&
+            record_type(lhs.type) && lhs.writable)
             lhs = snapshot_record(p, lhs);
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
+        if (reference_comparison &&
+            underlying(comparison_operand_type(lhs.type)) == underlying(comparison_operand_type(rhs.type)))
+            comparison_method = find_comparison_method(p, lhs, tok);
         if (comparison_method >= 0) {
             lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
         } else if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
@@ -7199,7 +7244,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
             check_mutable_parameter(function.receiver, line(p));
             set_parameter_mutable(&function.mutable_params, 0);
         }
-        function.params[count++] = function.receiver;
+        function.params[count++] = function.borrow_receiver && record_type(function.receiver)
+            ? typed_pointer_tag(function.receiver, 1, line(p)) : function.receiver;
         expect(p, ')', "')' after method receiver");
     }
     VToken name = token(p);
@@ -7241,9 +7287,10 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     if (operator && (name.kind == V_EQ || name.kind == '<') &&
-        (result != VT_BOOL || function.params[1] != function.receiver ||
-         has_mutable_parameters(function.mutable_params) || function.borrow_receiver))
-        cf_die(name.line, "V: a comparison method requires two values of the same type and returns bool");
+        (result != VT_BOOL || function.params[1] != function.params[0] ||
+         has_mutable_parameters(function.mutable_params) ||
+         (function.borrow_receiver && !pointer_type(function.params[0]))))
+        cf_die(name.line, "V: a comparison method requires two operands of the same type and returns bool");
     bool free_function = !function.receiver && !function.owner.len;
     bool is_main = module == 0 && free_function && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");

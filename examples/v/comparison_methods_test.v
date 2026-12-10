@@ -38,4 +38,71 @@ fn test_comparison_methods() {
 	mut calls := Calls{}
 	assert moment(mut calls) <= moment(mut calls)
 	assert calls.sequence == 2
+
+	early_ref := unsafe { &early }
+	same_ref := unsafe { &same }
+	assert early_ref == same_ref
+}
+
+struct Ticket {
+	number int
+}
+
+struct TicketSlot {
+	item &Ticket = unsafe { nil }
+}
+
+fn (left &Ticket) == (right &Ticket) bool {
+	return left.number == right.number
+}
+
+fn (left &Ticket) < (right &Ticket) bool {
+	return left.number < right.number
+}
+
+fn test_reference_comparison_methods() {
+	first := Ticket{number: 1}
+	duplicate := Ticket{number: 1}
+	next := Ticket{number: 2}
+	left := unsafe { &first }
+	right := unsafe { &duplicate }
+	later := unsafe { &next }
+
+	assert left != voidptr(right)
+	assert voidptr(left) != right
+	assert left == right && first == right && left == duplicate
+	assert left != later && left != unsafe { nil }
+	missing := TicketSlot{}.item
+	assert missing != left && left != missing && missing == missing
+	assert left < later && later > right && left <= right && right >= left
+	assert !(later <= left) && !(right >= later)
+	assert first < next
+}
+
+struct Handle {
+	kind int
+}
+
+fn (left &Handle) == (right &Handle) bool {
+	return voidptr(left) == voidptr(right)
+}
+
+fn (left &Handle) same_as(right &Handle) bool {
+	return left == right
+}
+
+fn same_handle(left ?&Handle, right ?&Handle) bool {
+	first := left or { return right == none }
+	second := right or { return false }
+	return first == second
+}
+
+fn test_reference_identity() {
+	mut first := Handle{kind: 7}
+	second := Handle{kind: 7}
+	left := unsafe { &first }
+	right := unsafe { &second }
+	assert first == first && left.same_as(left) && left != right
+	assert same_handle(left, left) && !same_handle(left, right)
+	assert same_handle(none, none) && !same_handle(left, none) && !same_handle(none, right)
 }

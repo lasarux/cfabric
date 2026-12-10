@@ -1076,12 +1076,13 @@ def test_comparison_methods():
         run(CFABRIC, "-o", exe, source)
         run(exe)
 
-    failed = run(
-        CFABRIC, "--lang=v", "-e",
-        "struct Time {}\nfn (a Time) == (b Time) int { return 0 }\nfn main() {}",
-        check=False,
-    )
-    assert failed.returncode and "a comparison method requires two values of the same type and returns bool" in failed.stderr, failed
+    for declaration in (
+        "fn (a Time) == (b Time) int { return 0 }",
+        "fn (a &Time) == (b Time) bool { return true }",
+        "fn (a Time) < (b &Time) bool { return true }",
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", f"struct Time {{}}\n{declaration}\nfn main() {{}}", check=False)
+        assert failed.returncode and "a comparison method requires two operands of the same type" in failed.stderr, failed
 
 
 def test_mutable_maps():

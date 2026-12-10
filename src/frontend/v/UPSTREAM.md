@@ -1,5 +1,53 @@
 # Reference V compatibility notes
 
+## Comparison methods can return a value whose type differs from the expression
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with
+`v -gc none run main.v`.
+
+```v
+struct Token { n int }
+
+fn (a Token) == (b Token) int {
+	return a.n - b.n
+}
+
+fn main() {
+	a := Token{n: 2}
+	b := Token{n: 5}
+	println(typeof(a == b).name)
+	println(a == b)
+	if a == b { println('selected') }
+}
+```
+
+It reports the expression as `bool`, prints `-3` for its value, and takes
+the true branch. CFabric requires comparison methods to return `bool`.
+
+## Comparing a value with its own reference can lose its address
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `false` for both
+comparisons in this program with `v -gc none run main.v`.
+
+```v
+struct Handle { id int }
+
+fn (a &Handle) == (b &Handle) bool {
+	return voidptr(a) == voidptr(b)
+}
+
+fn main() {
+	handle := Handle{id: 7}
+	reference := unsafe { &handle }
+	println(handle == reference)
+	println(reference == handle)
+}
+```
+
+The generated C copies the referenced object into a temporary and passes
+the temporary's address. CFabric passes the original addresses and prints
+`true` for both comparisons.
+
 ## Returning a constant map can expose its values to mutation
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `changed` for this
