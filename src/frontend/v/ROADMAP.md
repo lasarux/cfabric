@@ -61,6 +61,28 @@ and returns, methods, and overloaded binary `+` and `-`. The internal
 calling convention copies struct values into the callee's frame and
 returns them into caller-owned storage.
 
+## C ABI and lifetimes
+
+`fn C.name(...)` declares a fixed-signature C function. Call it as
+`C.name(...)` and pass C objects, archives, or shared libraries to the
+normal native linker. The accepted C ABI types are `int` or `i32`,
+`bool`, `f32`, `f64`, `usize`, `&char`, and `voidptr`.
+`c'...'` gives a pointer to a static NUL-terminated literal. Opaque native
+handles can be paired with their release functions using `defer`.
+
+The [VTK smoke program](../../../examples/v/vtk_smoke.v) uses that path to
+render a headless frame. On macOS, point `sdk` at a VTK build directory
+containing `libvtk.dylib`.
+
+```sh
+./cfabric -o /tmp/vtk-smoke examples/v/vtk_smoke.v "$sdk/libvtk.dylib" "-Wl,-rpath,$sdk"
+/tmp/vtk-smoke
+```
+
+The memory model uses lifetimes, ownership, and scoped cleanup. Current V
+struct storage is stack-backed and literal storage is static. Ownership
+tracking and autofree are planned for future heap-backed V values.
+
 ## v3d integration
 
 The Vec3 probe compiles the original `lib/v3d/vector.v` and resolves the
@@ -95,11 +117,8 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
    `match` to enums and sum types. Add map and custom-iterator loops as
    their representations land, and channel `select` with channel support.
    Expand the upstream test set as each feature lands.
-2. **C interoperability.** Parse typed `fn C.name(...)` declarations and
-   `C.name(...)` calls. Start with fixed-arity scalar and pointer signatures
-   and C string literals. Use the existing native symbol resolution and
-   linker for C objects and libraries. Add explicit C-callable exports, then
-   cover structs and callbacks with mixed-language ABI tests.
+2. **C interoperability.** Add explicit C-callable exports, then cover
+   by-value structs and callbacks with mixed-language ABI tests.
 3. **V strings and data.** Define the native representation and lifetime
    rules for length-bearing strings, then add interpolation, structs,
    writable and growable arrays, and slices. Keep conversions to C strings

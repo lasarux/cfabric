@@ -241,6 +241,35 @@ fn main() {
         run(CFABRIC, "--lang=v", "-e", source, env=env)
 
 
+def test_c_imports():
+    source = """
+fn C.strlen(text &char) usize
+fn C.strcmp(&char, &char) int
+fn C.getenv(&char) &char
+
+fn main() {
+    assert C.strlen(c'hello') == 5
+    assert C.strcmp(c'hello', c'hello') == 0
+    assert C.getenv(c'CFABRIC_V_MISSING_ENV_FOR_TEST') == unsafe { nil }
+}
+"""
+    env = os.environ.copy()
+    env.pop("CFABRIC_V_MISSING_ENV_FOR_TEST", None)
+    run(CFABRIC, "--lang=v", "-e", source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "imports.v"
+        path.write_text(source)
+        exe = Path(tmp) / "imports"
+        run(CFABRIC, "-o", exe, path)
+        run(exe, env=env)
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn C.strlen(&char) usize\nfn C.strlen(&char) int\nfn main() {}\n",
+        check=False,
+    )
+    assert failed.returncode and "conflicting C ABI signatures for 'strlen'" in failed.stderr, failed
+
+
 def test_v3d(checkout):
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
@@ -287,6 +316,7 @@ def main():
     test_modules()
     test_floats()
     test_records()
+    test_c_imports()
     if args.v3d:
         test_v3d(args.v3d)
     if args.vroot:

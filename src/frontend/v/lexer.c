@@ -79,6 +79,18 @@ void v_advance(VLexer *lex) {
     int kind = (unsigned char)*start;
     if (isdigit((unsigned char)*start) || (*start == '.' && isdigit((unsigned char)start[1]))) {
         end = scan_number(start, &kind);
+    } else if (*start == '\'' || *start == '"' || (*start == 'c' && (start[1] == '\'' || start[1] == '"'))) {
+        bool c_string = *start == 'c';
+        const char *quote = start + c_string;
+        kind = c_string ? V_CSTRING : V_STRING;
+        end = quote + 1;
+        while (*end != *quote) {
+            if (*end == '\\' && end[1]) end++;
+            if (!*end || *end == '\n' || *end == '\r')
+                cf_die(lex->token.line, "V: expected a single-line string literal");
+            end++;
+        }
+        end++;
     } else if (v_name_char((unsigned char)*start)) {
         kind = V_NAME;
         do { end++; } while (v_name_char((unsigned char)*end));
@@ -88,16 +100,6 @@ void v_advance(VLexer *lex) {
             kind = words[i].kind;
             break;
         }
-    } else if (*start == '\'' || *start == '"') {
-        kind = V_STRING;
-        end++;
-        while (*end != *start) {
-            if (*end == '\\' && end[1]) end++;
-            if (!*end || *end == '\n' || *end == '\r')
-                cf_die(lex->token.line, "V: expected a single-line string literal");
-            end++;
-        }
-        end++;
     } else if (*start == '$' && v_name_char((unsigned char)start[1])) {
         end = start + 2;
         while (v_name_char((unsigned char)*end)) end++;

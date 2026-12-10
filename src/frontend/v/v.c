@@ -12,7 +12,8 @@
  * local int literals with a statically known length. Neither uses the V ABI. */
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
-    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_RECORD_BASE = 32, VT_ARRAY = 255,
+    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY = 255,
 };
 enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32 };
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
@@ -86,6 +87,12 @@ typedef struct {
 
 typedef struct {
     CfStr name;
+    uint16_t id;
+    uint8_t result, count, params[V_MAX_PARAMS];
+} VForeign;
+
+typedef struct {
+    CfStr name;
     uint32_t offset;
     uint8_t type;
     bool public;
@@ -102,6 +109,8 @@ typedef struct {
 
 static VProgram program;
 static VFunction functions[MAX_CORES];
+static VForeign foreign_functions[MAX_EXTERNS];
+static unsigned foreign_count;
 static VRecord records[V_MAX_RECORDS];
 static uint8_t record_count;
 static const char *output_path;
@@ -167,6 +176,7 @@ static uint16_t emit(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
 }
 
 static bool floating(uint8_t type) { return type == VT_F32 || type == VT_F64; }
+static bool c_pointer(uint8_t type) { return type == VT_POINTER || type == VT_C_STRING || type == VT_NIL; }
 
 static uint8_t flags(uint8_t type) {
     if (type == VT_F32) return FLAG_FLOAT | FLAG_F32;
@@ -231,6 +241,10 @@ static const char *type_name(uint8_t type) {
     case VT_STRING: return "string";
     case VT_F32: return "f32";
     case VT_F64: return "f64";
+    case VT_USIZE: return "usize";
+    case VT_C_STRING: return "&char";
+    case VT_POINTER: return "voidptr";
+    case VT_NIL: return "nil";
     case VT_ARRAY: return "[]int";
     default: return "void";
     }
@@ -247,6 +261,17 @@ static VValue coerce(VParser *p, uint8_t type, VValue value, int at, bool explic
     else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
     else if (type == VT_F32 && value.type == VT_F64 &&
              (explicit || g_cf.nodes[value.wire].op == OP_CONST)) code = OP_F64_TO_F32;
+    else if (type == VT_USIZE && value.type == VT_INT &&
+             (explicit || (g_cf.nodes[value.wire].op == OP_CONST && g_cf.consts[g_cf.nodes[value.wire].imm] >= 0))) {
+        value.type = type;
+        return value;
+    } else if (type == VT_INT && value.type == VT_USIZE && explicit) {
+        return (VValue){.type = type, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
+    } else if ((type == VT_POINTER && value.type == VT_C_STRING) ||
+               (c_pointer(type) && value.type == VT_NIL)) {
+        value.type = type;
+        return value;
+    }
     else if (type == VT_INT && floating(value.type) && explicit) {
         uint16_t wide = emit(p, OP_FTOI, FLAG_PURE | (flags(value.type) & FLAG_F32), 0,
                              value.wire, WIRE_NONE, WIRE_NONE, 0);
@@ -260,8 +285,15 @@ static VValue coerce(VParser *p, uint8_t type, VValue value, int at, bool explic
 }
 
 static CType abi_type(uint8_t type) {
-    if (record_type(type)) return (CType){.base = TY_VOID, .ptr_depth = 1};
+    if (record_type(type) || type == VT_POINTER || type == VT_NIL) return (CType){.base = TY_VOID, .ptr_depth = 1};
+    if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
+}
+
+static VValue normalize_bool(VParser *p, VValue value) {
+    value.wire = emit(p, OP_AND_IMM, FLAG_PURE | FLAG_BOOL, 0,
+                      value.wire, WIRE_NONE, WIRE_NONE, cf_add_const(1));
+    return value;
 }
 
 static uint32_t reserve_stack(VParser *p, uint32_t size, uint32_t alignment) {
@@ -374,27 +406,53 @@ static VValue call(VParser *p, uint8_t code, int id, uint8_t result,
                             (int32_t)cf_type_size(abi_type(args[i].type)));
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
-    uint16_t wire = emit(p, code, flags(result), count, WIRE_NONE, WIRE_NONE, WIRE_NONE, id);
+    uint8_t result_flags = code == OP_EXTERN_CALL && result == VT_BOOL ? 0 : flags(result);
+    uint16_t wire = emit(p, code, result_flags, count, WIRE_NONE, WIRE_NONE, WIRE_NONE, id);
     g_cf.nodes[wire].next = count - fixed;
     p->core->has_calls = true;
     if (result == VT_INT) wire = op(p, OP_SXTW, wire, WIRE_NONE);
-    return (VValue){.type = result, .wire = wire};
+    VValue value = {.type = result, .wire = wire};
+    return result == VT_BOOL ? normalize_bool(p, value) : value;
+}
+
+static bool same_abi_type(CType a, CType b) { return a.base == b.base && a.ptr_depth == b.ptr_depth; }
+
+static uint16_t declare_external(VParser *p, CfStr name, uint8_t result,
+                                 const uint8_t *params, uint8_t count, bool variadic) {
+    uint32_t id = 0;
+    while (id < g_cf.extern_count && !cf_str_eq(name, cf_str_cstr(g_cf.externs[id].name))) id++;
+    CType return_type = abi_type(result);
+    if (id == g_cf.extern_count) {
+        if (id >= MAX_EXTERNS) cf_die(line(p), "V: too many external functions");
+        uint32_t param = cf_reserve_param_types(count);
+        for (uint8_t i = 0; i < count; i++) g_cf.param_types[param + i] = abi_type(params[i]);
+        g_cf.externs[id] = (ExternFn){.ret_type = return_type, .num_params = count,
+                                      .param_offset = param, .is_variadic = variadic};
+        cf_str_terminate(g_cf.externs[id].name, name);
+        g_cf.extern_count++;
+    } else {
+        const ExternFn *existing = &g_cf.externs[id];
+        bool matches = same_abi_type(existing->ret_type, return_type) &&
+                       existing->num_params == count && existing->is_variadic == variadic;
+        for (uint8_t i = 0; matches && i < count; i++)
+            matches = same_abi_type(g_cf.param_types[existing->param_offset + i], abi_type(params[i]));
+        if (!matches) cf_die(line(p), "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(name));
+    }
+    return (uint16_t)id;
 }
 
 static VValue native_call(VParser *p, const char *name, uint8_t result,
                           const VValue *args, uint8_t count, uint8_t fixed) {
-    uint32_t id = 0;
-    while (id < g_cf.extern_count && strcmp(g_cf.externs[id].name, name)) id++;
-    if (id == g_cf.extern_count) {
-        if (id >= MAX_EXTERNS) cf_die(line(p), "V: too many external functions");
-        uint32_t param = cf_reserve_param_types(fixed);
-        for (uint8_t i = 0; i < fixed; i++) g_cf.param_types[param + i] = abi_type(args[i].type);
-        g_cf.externs[id] = (ExternFn){.ret_type = abi_type(result), .num_params = fixed,
-                                      .param_offset = param, .is_variadic = count != fixed};
-        strcpy(g_cf.externs[id].name, name);
-        g_cf.extern_count++;
-    }
-    return call(p, OP_EXTERN_CALL, (int)id, result, args, count, fixed);
+    uint8_t params[V_MAX_PARAMS];
+    for (uint8_t i = 0; i < fixed; i++) params[i] = args[i].type;
+    uint16_t id = declare_external(p, cf_str_cstr(name), result, params, fixed, fixed != count);
+    return call(p, OP_EXTERN_CALL, id, result, args, count, fixed);
+}
+
+static const VForeign *find_foreign(CfStr name) {
+    for (unsigned i = 0; i < foreign_count; i++)
+        if (cf_str_eq(name, foreign_functions[i].name)) return &foreign_functions[i];
+    return NULL;
 }
 
 static uint16_t float_compare(VParser *p, uint8_t cc, VValue a, VValue b) {
@@ -421,6 +479,14 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
         VValue args[] = {a, b};
         a = native_call(p, "strcmp", VT_INT, args, 2, 2);
         b = constant(p, VT_INT, 0);
+    }
+    if (a.type == VT_USIZE) {
+        switch (cc) {
+        case CC_LT: cc = CC_LO; break;
+        case CC_LE: cc = CC_LS; break;
+        case CC_GT: cc = CC_HI; break;
+        case CC_GE: cc = CC_HS; break;
+        }
     }
     return (VValue){.type = VT_BOOL, .wire = emit(p, OP_CMP, FLAG_PURE | FLAG_BOOL, cc, a.wire,
                                                  b.wire, WIRE_NONE, 0)};
@@ -709,7 +775,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     bool local = module == current_module(p);
     uint8_t cast = cf_str_eq(name.text, CF_STR_LIT("int")) ? VT_INT :
                    cf_str_eq(name.text, CF_STR_LIT("f32")) ? VT_F32 :
-                   cf_str_eq(name.text, CF_STR_LIT("f64")) ? VT_F64 : VT_VOID;
+                   cf_str_eq(name.text, CF_STR_LIT("f64")) ? VT_F64 :
+                   cf_str_eq(name.text, CF_STR_LIT("usize")) ? VT_USIZE : VT_VOID;
     if (local && cast != VT_VOID) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after cast operand");
@@ -726,6 +793,19 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (!local && !functions[id].public)
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
     return parse_function_args(p, id, NULL);
+}
+
+static VValue foreign_call(VParser *p, VToken symbol) {
+    const VForeign *function = find_foreign(symbol.text);
+    if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
+    VValue args[V_MAX_PARAMS];
+    for (uint8_t i = 0; i < function->count; i++) {
+        if (i) expect(p, ',', "',' between C arguments");
+        int at = line(p);
+        args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
+    }
+    expect(p, ')', "')' after C arguments");
+    return call(p, OP_EXTERN_CALL, function->id, function->result, args, function->count, function->count);
 }
 
 static int64_t integer_literal(VToken tok, bool negative) {
@@ -785,6 +865,12 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
+    if (take(p, V_CSTRING)) {
+        tok.text = cf_str(tok.text.ptr + 1, tok.text.len - 1);
+        VValue value = literal(p, v_store_string(tok));
+        value.type = VT_C_STRING;
+        return value;
+    }
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_UNSAFE)) {
         VJoin join = {.slot = WIRE_NONE};
@@ -800,6 +886,15 @@ static VValue operand(VParser *p) {
         return join_value(p, join);
     }
     if (take(p, V_NAME)) {
+        if (cf_str_eq(tok.text, CF_STR_LIT("nil"))) {
+            if (!p->unsafe) cf_die(tok.line, "V: nil requires unsafe");
+            return constant(p, VT_NIL, 0);
+        }
+        if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
+            VToken symbol = expect(p, V_NAME, "a C function name");
+            expect(p, '(', "'(' after C function name");
+            return foreign_call(p, symbol);
+        }
         if (take(p, '(')) return parse_call(p, tok, current_module(p));
         int index = find_local(p, tok.text);
         if (index < 0 && kind(p) == '{') {
@@ -906,6 +1001,13 @@ static VValue expression(VParser *p, int min_prec) {
             require_type(tok.line, VT_ARRAY, rhs);
             lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
         } else if (prec == 3) {
+            if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
+                lhs = coerce(p, VT_USIZE, lhs, tok.line, false);
+                rhs = coerce(p, VT_USIZE, rhs, tok.line, false);
+            } else if (c_pointer(lhs.type) && c_pointer(rhs.type) && lhs.type != rhs.type) {
+                lhs = coerce(p, VT_POINTER, lhs, tok.line, false);
+                rhs = coerce(p, VT_POINTER, rhs, tok.line, false);
+            }
             if (floating(lhs.type) || floating(rhs.type)) {
                 uint8_t type = numeric_width(lhs, rhs);
                 lhs = coerce(p, type, lhs, tok.line, false);
@@ -913,7 +1015,7 @@ static VValue expression(VParser *p, int min_prec) {
             }
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || lhs.type == VT_ARRAY || record_type(lhs.type) ||
-                (lhs.type == VT_BOOL && tok.kind != V_EQ && tok.kind != V_NE))
+                ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
         } else if (record_type(lhs.type) && (tok.kind == '+' || tok.kind == '-')) {
@@ -1545,15 +1647,22 @@ static bool statement(VParser *p) {
 }
 
 static uint8_t builtin_type(VToken name) {
-    if (cf_str_eq(name.text, CF_STR_LIT("int"))) return VT_INT;
+    if (cf_str_eq(name.text, CF_STR_LIT("int")) || cf_str_eq(name.text, CF_STR_LIT("i32"))) return VT_INT;
     if (cf_str_eq(name.text, CF_STR_LIT("bool"))) return VT_BOOL;
     if (cf_str_eq(name.text, CF_STR_LIT("string"))) return VT_STRING;
     if (cf_str_eq(name.text, CF_STR_LIT("f32"))) return VT_F32;
     if (cf_str_eq(name.text, CF_STR_LIT("f64"))) return VT_F64;
+    if (cf_str_eq(name.text, CF_STR_LIT("usize"))) return VT_USIZE;
+    if (cf_str_eq(name.text, CF_STR_LIT("voidptr"))) return VT_POINTER;
     return VT_VOID;
 }
 
 static uint8_t parse_type(VParser *p) {
+    if (take(p, '&')) {
+        VToken name = expect(p, V_NAME, "'char' after '&'");
+        if (!cf_str_eq(name.text, CF_STR_LIT("char"))) cf_die(name.line, "V: only &char pointer types are supported");
+        return VT_C_STRING;
+    }
     VToken name = expect(p, V_NAME, "a type");
     uint8_t builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
@@ -1567,6 +1676,70 @@ static uint8_t parse_type(VParser *p) {
     const VRecord *record = accessible_record(p, module, name);
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
     return record_tag(record);
+}
+
+static bool c_abi_type(uint8_t type) {
+    return type == VT_VOID || type == VT_INT || type == VT_BOOL || type == VT_USIZE ||
+           floating(type) || type == VT_POINTER || type == VT_C_STRING;
+}
+
+static bool c_symbol(CfStr name) {
+    if (!name.len || name.len >= CF_IDENT_SIZE) return false;
+    if (!isalpha((unsigned char)name.ptr[0]) && name.ptr[0] != '_') return false;
+    for (size_t i = 1; i < name.len; i++)
+        if (!isalnum((unsigned char)name.ptr[i]) && name.ptr[i] != '_') return false;
+    return true;
+}
+
+static bool foreign_declaration(VLexer lex) {
+    if (lex.token.kind != V_FN) return false;
+    v_advance(&lex);
+    if (lex.token.kind != V_NAME || !cf_str_eq(lex.token.text, CF_STR_LIT("C"))) return false;
+    v_advance(&lex);
+    return lex.token.kind == '.';
+}
+
+static uint8_t foreign_type(VParser *p) {
+    int at = line(p);
+    uint8_t type;
+    if (take(p, '&')) {
+        VToken name = expect(p, V_NAME, "'char' after '&'");
+        type = cf_str_eq(name.text, CF_STR_LIT("char")) ? VT_C_STRING : VT_VOID;
+    } else {
+        type = builtin_type(expect(p, V_NAME, "a C ABI type"));
+    }
+    if (type == VT_VOID || !c_abi_type(type))
+        cf_die(at, "V: expected a supported C ABI type (int, bool, f32, f64, usize, &char or voidptr)");
+    return type;
+}
+
+static void register_foreign(VParser *p) {
+    expect(p, V_FN, "'fn'");
+    expect(p, V_NAME, "'C'");
+    expect(p, '.', "'.' in C declaration");
+    VToken symbol = expect(p, V_NAME, "a C function name");
+    if (!c_symbol(symbol.text)) cf_die(symbol.line, "V: invalid C function name");
+    VForeign signature = {.name = symbol.text};
+    expect(p, '(', "'(' in C declaration");
+    if (kind(p) != ')') {
+        do {
+            if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C parameters");
+            if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&')) v_advance(&p->lex);
+            signature.params[signature.count++] = foreign_type(p);
+        } while (take(p, ',') && kind(p) != ')');
+    }
+    VToken close = expect(p, ')', "')' after C parameters");
+    if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&')) signature.result = foreign_type(p);
+    if (p->declaring_records) return;
+    signature.id = declare_external(p, signature.name, signature.result, signature.params, signature.count, false);
+    const VForeign *previous = find_foreign(signature.name);
+    if (previous) {
+        if (previous->result != signature.result || previous->count != signature.count ||
+            memcmp(previous->params, signature.params, signature.count))
+            cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
+        return;
+    }
+    foreign_functions[foreign_count++] = signature;
 }
 
 static void register_record(VParser *p, bool public) {
@@ -1675,7 +1848,8 @@ static void register_declarations(VParser *p) {
             continue;
         }
         bool public = take(p, V_PUB);
-        if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
+        if (foreign_declaration(p->lex)) register_foreign(p);
+        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
@@ -1745,6 +1919,10 @@ static void lower_function(VParser *p, uint32_t id) {
             VValue arg = read_slot(p, type, index);
             arg.wire = op(p, OP_SXTW, arg.wire, WIRE_NONE);
             write_slot(p, index, arg);
+        } else if (type == VT_BOOL) {
+            VValue raw = read_slot(p, VT_INT, index);
+            raw.type = VT_BOOL;
+            write_slot(p, index, normalize_bool(p, raw));
         } else if (record_type(type)) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
@@ -1824,6 +2002,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path)};
     record_count = 0;
+    foreign_count = 0;
     for (int pass = 0; pass < 2; pass++) {
         p.declaring_records = pass == 0;
         for (uint16_t i = 0; i < program.file_count; i++) {
