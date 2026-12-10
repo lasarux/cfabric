@@ -1877,7 +1877,13 @@ static VValue global_value(VParser *p, const VGlobal *global) {
         return record_type(value.type) ? snapshot_record(p, value) : value;
     }
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    init_array(p, value, address.wire, constant(p, VT_INT, array_of(global->type).length));
+    uint32_t length = array_of(global->type).length;
+    if (length) {
+        init_array(p, value, address.wire, constant(p, VT_INT, length));
+    } else {
+        address.type = global->type;
+        init_array_capacity(p, value, array_data(p, address), array_length(p, address), array_capacity(p, address));
+    }
     return value;
 }
 
@@ -3759,15 +3765,15 @@ static VValue variable_address(VParser *p, int at) {
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
     expect(p, ']', "']' after global array index");
-    VArrayType type = array_of(global->type);
-    VValue length = constant(p, VT_INT, type.length);
+    VValue array = global_value(p, global);
+    VValue length = array_length(p, array);
     uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
     uint16_t upper = compare(p, CC_LT, index, length).wire;
     guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
-    uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
+    VArrayType type = array_of(global->type);
     const char *target = type.element == VT_USIZE ? "u64" : type_name(type.element);
     VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
-    return (VValue){.type = pointer, .wire = offset_elements(p, data, index, type.element)};
+    return (VValue){.type = pointer, .wire = offset_elements(p, array_data(p, array), index, type.element)};
 }
 
 static void return_result(VParser *p, VValue value, int at);
@@ -4184,8 +4190,14 @@ static bool assignment_path(VLexer *lex) {
     return true;
 }
 
+static const VGlobal *global_array_append_target(const VParser *p) {
+    if (kind(p) != V_NAME || peek(p) != V_SHL || find_local(p, token(p).text) >= 0) return NULL;
+    const VGlobal *global = find_global(current_module(p), token(p).text);
+    return global && array_type(global->type) && !array_of(global->type).length ? global : NULL;
+}
+
 static bool assignment_start(const VParser *p) {
-    if (kind(p) == V_MUT) return true;
+    if (kind(p) == V_MUT || global_array_append_target(p)) return true;
     VLexer after = p->lex;
     if (kind(p) == '*') {
         v_advance(&after);
@@ -4205,6 +4217,42 @@ static bool assignment_start(const VParser *p) {
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
+static void append_global_array(VParser *p, const VGlobal *global, int at) {
+    v_advance(&p->lex);
+    expect(p, V_SHL, "'<<' after global array");
+    if (g_cf.main_core_id < 0)
+        cf_die(at, "V: appending to a global array requires an application or test entry point");
+    VType element = array_of(global->type).element;
+    VValue item = coerce(p, element, typed_expression(p, 1, element), at, false);
+    VValue owner = application_allocations(p, at);
+    if (borrows_array(element)) item = transfer_array_value(p, item, owner);
+    VValue array = global_address(p, global);
+    array.type = global->type;
+    VValue length = array_length(p, array), capacity = array_capacity(p, array);
+    VValue limit = constant(p, VT_INT, INT32_MAX);
+    guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "global array is too large");
+    VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
+    uint32_t insert = label(p), grown = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LT, length, capacity).wire, insert);
+    VValue growth = int_op(p, OP_ADD, int_op(p, OP_ADD, capacity, capacity), constant(p, VT_INT, 4));
+    VValue saturate = compare(p, CC_GT, capacity, constant(p, VT_INT, (INT32_MAX - 4) / 2));
+    growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, limit.wire, growth.wire, saturate.wire, 0);
+    /* Earlier slices can still refer to the old data after the array grows. */
+    VValue replacement = allocate_array(p, array.type, length, growth, owner);
+    VValue dest = {.type = VT_POINTER, .wire = array_data(p, replacement)};
+    branch(p, OP_BRZ, length.wire, grown);
+    VValue src = {.type = VT_POINTER, .wire = array_data(p, array)};
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride.wire)};
+    VValue args[] = {dest, src, bytes};
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    mark(p, grown);
+    init_array_capacity(p, array, dest.wire, length, growth);
+    mark(p, insert);
+    store_field(p, element_address(p, array, length), &(VField){.type = element}, item);
+    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+}
+
 static void assign_option_pointer(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: assignment through a pointer requires unsafe");
     VValue address = prefix(p);
@@ -4222,6 +4270,11 @@ static void assign_option_pointer(VParser *p, int at) {
 
 static void assignment(VParser *p, VAssignment context) {
     int at = line(p);
+    const VGlobal *append = global_array_append_target(p);
+    if (append) {
+        append_global_array(p, append, at);
+        return;
+    }
     if (take(p, '*')) {
         assign_option_pointer(p, at);
         return;
@@ -7874,7 +7927,18 @@ static void register_global(VParser *p, bool cinit) {
             else global.type = parse_type(p);
         }
         if (take(p, '=')) {
-            if (!typed && kind(p) == '[') {
+            if (kind(p) == '[' && peek(p) == ']') {
+                if (p->declaring_records) {
+                    skip_alias_target(p);
+                } else {
+                    VType type = parse_type(p);
+                    if (!array_type(type) || array_of(type).length || (typed && underlying(global.type) != type))
+                        cf_die(name.line, "V: global array initializer must match the declared type");
+                    if (!typed) global.type = type;
+                }
+                expect(p, '{', "'{' after global array type");
+                expect(p, '}', "'}' for an empty global array");
+            } else if (!typed && kind(p) == '[') {
                 global.type = global_array_type(p, name.line);
             } else if (!typed && kind(p) == '?') {
                 if (p->declaring_records) skip_alias_target(p);
@@ -8085,7 +8149,10 @@ static void prepare_globals(VParser *p) {
         }
         if (array_type(global->type) && !global->initial.type && !global->initializer.kind) {
             VArrayType array = array_of(global->type);
-            if (!array.length) cf_die(global->line, "V: global arrays require a fixed length");
+            if (!array.length) {
+                global->offset = reserve_global_storage(global->type, V_ARRAY_HEADER, global->line);
+                continue;
+            }
             if (record_type(array.element)) cf_die(global->line, "V: global arrays of records are unsupported");
             uint32_t stride = element_stride(array.element);
             if (array.length > DATA_ARENA_SIZE / stride)

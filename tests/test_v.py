@@ -1591,6 +1591,14 @@ fn main() {
         run(CFABRIC, "-o", exe, path)
         run(exe)
 
+    dynamic = EXAMPLES / "global_arrays_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, dynamic, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "global-arrays"
+        run(CFABRIC, "-o", exe, dynamic)
+        run(exe)
+
 
 def test_scalar_global_storage():
     source = """

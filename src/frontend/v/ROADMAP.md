@@ -141,6 +141,9 @@ Constant fixed arrays support `[N]T{}` and `[N]T{init: value}` when `value`
 is a compile-time constant.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
+Dynamic global arrays can start empty and accept individual elements with
+`<<` in applications and tests. The array storage and any collections in the
+appended elements live until application exit.
 Scalar globals have writable storage. In applications, their parameterless
 function initializers run after constants and before module `init()` calls.
 Globals with option types can start at `none`, including a typed initializer
