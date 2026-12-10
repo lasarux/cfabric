@@ -101,6 +101,7 @@ The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Scalar and array literal constants and integer constant expressions can be
 referenced locally or through imports, including from other constants.
+Integer constant expressions preserve explicit widths and unsigned arithmetic.
 In applications and tests, constant initializers can call functions, use a
 result fallback, construct scalar-only structs, and read their fields.
 Runtime constant initializers run once before module initialization.
@@ -194,8 +195,10 @@ helpers. Compilation accepts the signal macro and callback in
 `vlib/os/signal.c.v`, the `-lpthread` linker flag, and the scalar global
 initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
 `project_manifest` declaration in VTK's `lib/app_info.v`. A fixture covers
-its call-and-fallback form. The next diagnostic is the unsigned shift in
-`duration_parse_limit` in `vlib/time/duration_parse.v`.
+its call-and-fallback form. Compilation also accepts the unsigned shift in
+`duration_parse_limit` in `vlib/time/duration_parse.v`. The current
+diagnostic concerns the generic `ConcurrentShard[K, V]` declaration in
+`vlib/sync/concurrent_map.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

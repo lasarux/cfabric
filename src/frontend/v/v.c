@@ -371,6 +371,20 @@ static bool narrow_integer(VType type) {
     return type == VT_BYTE || type == VT_I16 || type == VT_U16;
 }
 
+static unsigned integer_width(VType type) {
+    switch (type) {
+    case VT_BYTE: return 8;
+    case VT_I16: case VT_U16: return 16;
+    case VT_INT: case VT_RUNE: return 32;
+    case VT_I64: case VT_USIZE: return 64;
+    default: return 0;
+    }
+}
+
+static bool unsigned_integer(VType type) {
+    return type == VT_BYTE || type == VT_U16 || type == VT_RUNE || type == VT_USIZE;
+}
+
 static bool fits_narrow_integer(VType type, int64_t value, bool explicit) {
     if (type == VT_I16) return value >= INT16_MIN && value <= INT16_MAX;
     int64_t max = type == VT_U16 ? UINT16_MAX : UINT8_MAX;
@@ -584,9 +598,10 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
     else if (type == VT_F32 && value.type == VT_F64 &&
              (explicit || g_cf.nodes[value.wire].op == OP_CONST)) code = OP_F64_TO_F32;
-    else if (type == VT_USIZE &&
-             ((value.type == VT_I64 && explicit) || (value.type == VT_INT && (explicit ||
-              (g_cf.nodes[value.wire].op == OP_CONST && g_cf.consts[g_cf.nodes[value.wire].imm] >= 0))))) {
+    else if (type == VT_USIZE && integer_width(value.type) &&
+             (explicit || unsigned_integer(value.type) ||
+              (value.type != VT_I64 && g_cf.nodes[value.wire].op == OP_CONST &&
+               g_cf.consts[g_cf.nodes[value.wire].imm] >= 0))) {
         value.type = type;
         return value;
     } else if ((type == VT_POINTER && c_pointer(value.type)) ||
@@ -976,6 +991,12 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
 }
 
 static VValue int_op(VParser *p, uint8_t code, VValue a, VValue b) {
+    if (a.type == VT_USIZE) {
+        if (code == OP_SDIV) code = OP_UDIV;
+        if (code == OP_SMOD) code = OP_UMOD;
+        if (code == OP_ASR) code = OP_LSR;
+        return (VValue){.type = VT_USIZE, .wire = op(p, code, a.wire, b.wire)};
+    }
     if (a.type == VT_I64) return (VValue){.type = VT_I64, .wire = op(p, code, a.wire, b.wire)};
     uint16_t input = code == OP_LSR ? op(p, OP_UXTW, a.wire, WIRE_NONE) : a.wire;
     uint16_t result = op(p, code, input, b.wire);
@@ -1003,6 +1024,7 @@ static VType numeric_width(VValue a, VValue b) {
     if (a.type == VT_F64 && !(b.type == VT_F32 && g_cf.nodes[a.wire].op == OP_CONST)) return VT_F64;
     if (b.type == VT_F64 && !(a.type == VT_F32 && g_cf.nodes[b.wire].op == OP_CONST)) return VT_F64;
     if (a.type == VT_F32 || b.type == VT_F32) return VT_F32;
+    if (a.type == VT_USIZE || b.type == VT_USIZE) return VT_USIZE;
     if (a.type == VT_I64 || b.type == VT_I64) return VT_I64;
     if (a.type == b.type && narrow_integer(a.type)) return a.type;
     if (narrow_integer(b.type)) {
@@ -1379,7 +1401,8 @@ static VValue print_value(VParser *p, VValue value, bool newline) {
         case VT_STRING: format = "%s"; break;
         case VT_INT: format = newline ? "%d\n" : "%d"; break;
         case VT_I64: format = newline ? "%" PRId64 "\n" : "%" PRId64; break;
-        default: cf_die(line(p), "V: print expects a string, int, i64, or bool");
+        case VT_USIZE: format = newline ? "%" PRIu64 "\n" : "%" PRIu64; break;
+        default: cf_die(line(p), "V: print expects a string, integer, or bool");
         }
         VValue args[] = {string_constant(p, format), value};
         native_call(p, "printf", VT_INT, args, 2, 1);
@@ -1546,7 +1569,7 @@ static VValue function_reference(VParser *p, int id, VToken name) {
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
 }
 
-static bool take_i64_literal(VParser *p, int64_t *value);
+static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
@@ -1558,7 +1581,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (builtin_cast || alias_type(cast)) {
         int64_t literal;
-        if (underlying(cast) == VT_I64 && take_i64_literal(p, &literal)) {
+        VType base = underlying(cast);
+        if ((base == VT_I64 || base == VT_USIZE) && take_wide_integer_literal(p, base, &literal)) {
             expect(p, ')', "')' after cast operand");
             return constant(p, cast, literal);
         }
@@ -1636,7 +1660,8 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
         if (s[1] == 'b' || s[1] == 'B') base = 2;
         if (base != 10) s += 2;
     }
-    uint64_t value = 0, limit = (uint64_t)(type == VT_I64 ? INT64_MAX : INT32_MAX) + negative;
+    uint64_t value = 0, limit = type == VT_USIZE ? UINT64_MAX
+        : (uint64_t)(type == VT_I64 ? INT64_MAX : INT32_MAX) + negative;
     bool digit = false;
     for (; s < end; s++) {
         if (*s == '_' && digit && s + 1 < end && s[1] != '_') continue;
@@ -1649,15 +1674,17 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
         digit = true;
     }
     if (!digit) cf_die(tok.line, "V: invalid integer literal");
-    if (value == (UINT64_C(1) << 63)) return INT64_MIN;
-    return negative ? -(int64_t)value : (int64_t)value;
+    uint64_t bits = negative ? 0 - value : value;
+    int64_t result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
 }
 
 static int64_t integer_literal(VToken tok, bool negative) {
     return signed_integer_literal(tok, negative, VT_INT);
 }
 
-static bool take_i64_literal(VParser *p, int64_t *value) {
+static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value) {
     VLexer after = p->lex;
     bool negative = after.token.kind == '-';
     if (negative || after.token.kind == '+') v_advance(&after);
@@ -1665,7 +1692,7 @@ static bool take_i64_literal(VParser *p, int64_t *value) {
     VToken number = after.token;
     v_advance(&after);
     if (after.token.kind != ')') return false;
-    *value = signed_integer_literal(number, negative, VT_I64);
+    *value = signed_integer_literal(number, negative, type);
     p->lex = after;
     return true;
 }
@@ -2034,9 +2061,11 @@ static VValue expression(VParser *p, int min_prec) {
             VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
             lhs = invoke_function(p, method, args, tok.line);
         } else {
-            VType type = numeric_width(lhs, rhs);
+            bool shift = tok.kind == V_SHL || tok.kind == V_SHR || tok.kind == V_USHR;
+            VType type = shift && integer_width(lhs.type) ? lhs.type : numeric_width(lhs, rhs);
             lhs = coerce(p, type, lhs, tok.line, false);
-            rhs = coerce(p, type, rhs, tok.line, false);
+            if (!shift || !integer_width(rhs.type))
+                rhs = coerce(p, type, rhs, tok.line, false);
             lhs = numeric_op(p, arith_op(tok.kind), lhs, rhs, tok.line);
         }
     }
@@ -2124,7 +2153,7 @@ static void assignment(VParser *p, VAssignment context) {
         }
         value = coerce(p, field ? field->type : local->type, value, oper.line, false);
         if (arithmetic) {
-            if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64)
+            if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
                 require_type(oper.line, VT_INT, value);
             VValue before = field ? load_field(p, base, field) : local_value(p, index);
             value = numeric_op(p, arithmetic, before, value, oper.line);
@@ -3056,58 +3085,76 @@ static void register_field_default(VParser *p, VField *field) {
     field->has_default = true;
 }
 
-static int32_t constant_integer_tail(VParser *p, int32_t left, int min_prec);
-
-static int32_t constant_integer_factor(VParser *p) {
-    bool negative = take(p, '-');
-    if (!negative) take(p, '+');
-    if (take(p, '(')) {
-        enter(p);
-        int32_t value = constant_integer_tail(p, constant_integer_factor(p), 1);
-        expect(p, ')', "')' after constant expression");
-        p->depth--;
-        return negative ? (int32_t)(0u - (uint32_t)value) : value;
-    }
-    if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
-        v_advance(&p->lex);
-        expect(p, '.', "'.' before C symbol");
-        VToken symbol = expect(p, V_NAME, "a C integer constant");
-        int64_t value = c_integer_constant(symbol).value.integer;
-        if (negative) value = -value;
-        if (value < INT32_MIN || value > INT32_MAX) cf_die(symbol.line, "V: C constant does not fit int");
-        return (int32_t)value;
-    }
-    return (int32_t)integer_literal(expect(p, V_INTEGER, "an integer constant operand"), negative);
+static VStaticValue integer_bits(VType type, uint64_t bits) {
+    unsigned width = integer_width(type);
+    uint64_t mask = UINT64_MAX >> (64 - width);
+    bits &= mask;
+    if (!unsigned_integer(type) && (bits & (UINT64_C(1) << (width - 1)))) bits |= ~mask;
+    VStaticValue value = {.type = type};
+    memcpy(&value.value.integer, &bits, sizeof(bits));
+    return value;
 }
 
-static int32_t constant_integer_tail(VParser *p, int32_t left, int min_prec) {
-    for (int prec; (prec = precedence(kind(p))) >= min_prec && arith_op(kind(p));) {
-        VToken oper = token(p);
-        v_advance(&p->lex);
-        enter(p);
-        int32_t right = constant_integer_tail(p, constant_integer_factor(p), prec + 1);
-        p->depth--;
-        uint32_t a = (uint32_t)left, b = (uint32_t)right;
-        switch (oper.kind) {
-        case '+': left = (int32_t)(a + b); break;
-        case '-': left = (int32_t)(a - b); break;
-        case '*': left = (int32_t)(a * b); break;
-        case '/': case '%':
-            if (!right) cf_die(oper.line, "V: division by zero in constant expression");
-            left = (int32_t)(oper.kind == '/' ? (int64_t)left / right : (int64_t)left % right);
-            break;
-        case '&': left = (int32_t)(a & b); break;
-        case '|': left = (int32_t)(a | b); break;
-        case '^': left = (int32_t)(a ^ b); break;
-        case V_SHL: case V_SHR: case V_USHR:
-            if (b >= 32) cf_die(oper.line, "V: shift count out of range in constant expression");
-            if (oper.kind == V_SHL) left = (int32_t)(a << b);
-            else if (oper.kind == V_SHR) left >>= b;
-            else left = (int32_t)(a >> b);
-            break;
-        }
+static VType static_integer_type(VStaticValue left, VStaticValue right, VToken op) {
+    if (!integer_width(left.type) || !integer_width(right.type))
+        cf_die(op.line, "V: constant operator requires integer operands");
+    if (left.type == right.type || op.kind == V_SHL || op.kind == V_SHR || op.kind == V_USHR)
+        return left.type;
+    if (left.type == VT_USIZE || right.type == VT_USIZE) {
+        VStaticValue other = left.type == VT_USIZE ? right : left;
+        if (other.value.integer < 0 || other.type == VT_I64)
+            cf_die(op.line, "V: incompatible integer types in constant expression");
+        return VT_USIZE;
     }
-    return left;
+    if (left.type == VT_INT) {
+        VStaticValue swap = left;
+        left = right;
+        right = swap;
+    }
+    if (left.type == VT_I64 || right.type == VT_I64) return VT_I64;
+    if (right.type == VT_INT && narrow_integer(left.type) &&
+        fits_narrow_integer(left.type, right.value.integer, false)) return left.type;
+    return VT_INT;
+}
+
+static VStaticValue fold_integer(VStaticValue left, VStaticValue right, VToken op) {
+    VType type = static_integer_type(left, right, op);
+    unsigned width = integer_width(type);
+    uint64_t mask = UINT64_MAX >> (64 - width);
+    uint64_t a = (uint64_t)left.value.integer, b = (uint64_t)right.value.integer;
+    uint64_t bits;
+    switch (op.kind) {
+    case '+': bits = a + b; break;
+    case '-': bits = a - b; break;
+    case '*': bits = a * b; break;
+    case '/': case '%': {
+        if (!b) cf_die(op.line, "V: division by zero in constant expression");
+        if (unsigned_integer(type)) {
+            bits = op.kind == '/' ? a / b : a % b;
+        } else {
+            int64_t dividend = left.value.integer, divisor = right.value.integer;
+            if (dividend == INT64_MIN && divisor == -1)
+                cf_die(op.line, "V: signed division overflows in constant expression");
+            bits = op.kind == '/' ? dividend / divisor : dividend % divisor;
+        }
+        break;
+    }
+    case '&': bits = a & b; break;
+    case '|': bits = a | b; break;
+    case '^': bits = a ^ b; break;
+    case V_SHL: case V_SHR: case V_USHR:
+        if (b >= width) cf_die(op.line, "V: shift count out of range in constant expression");
+        if (op.kind == V_SHL) {
+            bits = a << b;
+        } else {
+            bits = (a & mask) >> b;
+            if (op.kind == V_SHR && !unsigned_integer(type) && left.value.integer < 0)
+                bits |= mask ^ (mask >> b);
+        }
+        break;
+    default: cf_die(op.line, "V: unsupported constant operator");
+    }
+    return integer_bits(type, bits);
 }
 
 static VType constant_cast_type(VToken token) {
@@ -3181,7 +3228,8 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
                    value.type == VT_USIZE;
     if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
     if (floating(type)) {
-        double real = floating(value.type) ? value.value.real : (double)value.value.integer;
+        double real = floating(value.type) ? value.value.real : value.type == VT_USIZE
+            ? (double)(uint64_t)value.value.integer : (double)value.value.integer;
         return (VStaticValue){.type = type, .value.real = real};
     }
     if (!integer) cf_die(at, "V: constant integer cast requires an integer");
@@ -3197,7 +3245,7 @@ static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
     return (VStaticValue){.type = type, .value.integer = n};
 }
 
-static VStaticValue parse_static_value(VParser *p, CfStr name) {
+static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     if (take(p, V_CT_IF)) return parse_static_condition(p, name);
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
@@ -3205,13 +3253,21 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
     VStaticValue entry = {0};
     if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
-        int32_t value = (int32_t)integer_literal(literal_token, negative);
-        entry.value.integer = constant_integer_tail(p, value, 1);
-    } else if (kind(p) == '(') {
-        entry.type = VT_INT;
-        int32_t value = constant_integer_factor(p);
-        if (negative) value = (int32_t)(0u - (uint32_t)value);
-        entry.value.integer = constant_integer_tail(p, value, 1);
+        entry.value.integer = integer_literal(literal_token, negative);
+    } else if (take(p, '(')) {
+        enter(p);
+        entry = parse_static_value(p, name);
+        expect(p, ')', "')' after constant expression");
+        p->depth--;
+        if (negative || positive) {
+            if (integer_width(entry.type))
+                entry = integer_bits(entry.type, negative ? 0 - (uint64_t)entry.value.integer
+                                                         : (uint64_t)entry.value.integer);
+            else if (floating(entry.type))
+                entry.value.real = negative ? -entry.value.real : entry.value.real;
+            else
+                cf_die(literal_token.line, "V: unary sign requires a numeric constant");
+        }
     } else if (take(p, V_FLOAT)) {
         entry.type = VT_F64;
         double value = float_literal(literal_token);
@@ -3231,11 +3287,12 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
         entry.value.integer = literal_token.kind == V_TRUE;
     } else if (!negative && !positive && kind(p) == '[') {
         return parse_static_array(p, name);
-    } else if (!negative && !positive && kind(p) == V_NAME &&
+    } else if (kind(p) == V_NAME &&
                cf_str_eq(literal_token.text, CF_STR_LIT("C")) && peek(p) == '.') {
         v_advance(&p->lex);
         expect(p, '.', "'.' before C symbol");
-        return c_integer_constant(expect(p, V_NAME, "a C integer constant"));
+        entry = c_integer_constant(expect(p, V_NAME, "a C integer constant"));
+        if (negative) entry = integer_bits(entry.type, 0 - (uint64_t)entry.value.integer);
     } else if (!negative && !positive && kind(p) == V_NAME && peek(p) == '(') {
         VType type = constant_cast_type(literal_token);
         if (!type) cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
@@ -3243,8 +3300,8 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
         expect(p, '(', "'(' before constant cast operand");
         enter(p);
         int64_t literal;
-        VStaticValue value = type == VT_I64 && take_i64_literal(p, &literal)
-            ? (VStaticValue){.type = VT_I64, .value.integer = literal} : parse_static_value(p, name);
+        VStaticValue value = (type == VT_I64 || type == VT_USIZE) && take_wide_integer_literal(p, type, &literal)
+            ? (VStaticValue){.type = type, .value.integer = literal} : parse_static_value(p, name);
         p->depth--;
         expect(p, ')', "')' after constant cast operand");
         return cast_static_value(value, type, literal_token.line);
@@ -3252,6 +3309,23 @@ static VStaticValue parse_static_value(VParser *p, CfStr name) {
         cf_die(literal_token.line, "V: unsupported initializer for constant '%.*s'", CF_STR_FMT(name));
     }
     return entry;
+}
+
+static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec) {
+    VStaticValue value = parse_static_atom(p, name);
+    for (int prec; (prec = precedence(kind(p))) >= min_prec && arith_op(kind(p));) {
+        VToken op = token(p);
+        v_advance(&p->lex);
+        enter(p);
+        VStaticValue right = parse_static_expression(p, name, prec + 1);
+        p->depth--;
+        value = fold_integer(value, right, op);
+    }
+    return value;
+}
+
+static VStaticValue parse_static_value(VParser *p, CfStr name) {
+    return parse_static_expression(p, name, 1);
 }
 
 static void skip_constant_args(VParser *p) {
@@ -3418,7 +3492,13 @@ static void register_enum(VParser *p, bool public) {
     int64_t next = 0;
     while (!take(p, '}')) {
         VToken member = expect(p, V_NAME, "an enum member");
-        if (take(p, '=')) next = constant_integer_tail(p, constant_integer_factor(p), 1);
+        if (take(p, '=')) {
+            VStaticValue initial = parse_static_value(p, member.text);
+            if (!integer_width(initial.type)) cf_die(member.line, "V: an enum value must be an integer");
+            next = initial.value.integer;
+            if (next < INT32_MIN || (initial.type == VT_USIZE && next < 0))
+                cf_die(member.line, "V: enum value overflows int");
+        }
         if (next > INT32_MAX) cf_die(member.line, "V: enum value overflows int");
         for (size_t i = type->enum_first; i < enum_members.count; i++) {
             if (cf_str_eq(member.text, enum_members.data[i].name))

@@ -88,3 +88,23 @@ fn main() {
 Changing the assignment to `value := 2147483648` produces an overflow
 diagnostic for the implicit `int` type on both backends. The reference
 checker tests explicitly expect a signed 32-bit limit for implicit literals.
+
+## The reference ARM64 backend uses signed division for a `u64` constant
+
+On macOS ARM64, reference V 0.5.3 (`3845720`) builds this program with both
+`v -b c -gc none` and `v -b native -gc none`.
+
+```v
+const maximum = u64(18_446_744_073_709_551_615)
+
+fn main() {
+    println(maximum / u64(2))
+    println(maximum % u64(2))
+}
+```
+
+The C backend prints `9223372036854775807` and `1`. The native backend
+prints `0` and `18446744073709551615`, consistent with treating the
+dividend as signed `-1`. A separate probe that passed the same operands
+to a function with two `u64` parameters produced the expected quotient
+on both backends.

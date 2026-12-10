@@ -360,6 +360,31 @@ fn main() {
         assert run(exe).stdout == expected
 
 
+def test_wide_integer_constants():
+    source = """
+const duration_parse_limit = u64(1) << 63
+const half = (u64(1) << 63) / u64(2)
+const maximum = u64(18_446_744_073_709_551_615)
+const sign = i64(-1) >> 63
+
+fn main() {
+    assert duration_parse_limit > u64(9_223_372_036_854_775_807)
+    assert half == u64(4_611_686_018_427_387_904)
+    assert sign == -1
+    mut value := duration_parse_limit
+    value >>= 63
+    assert value == 1
+    assert maximum / u64(2) == duration_parse_limit - 1
+    assert maximum % u64(2) == 1
+    println(duration_parse_limit)
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == "9223372036854775808\n"
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "const overflow = u64(1) << 64\nfn main() {}\n", check=False)
+    assert failed.returncode and "shift count out of range in constant expression" in failed.stderr, failed
+
+
 def test_vroot():
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
@@ -1338,6 +1363,7 @@ def main():
     test_manifest_literal()
     test_results()
     test_manifest_constants()
+    test_wide_integer_constants()
     test_vroot()
     test_floats()
     test_records()
