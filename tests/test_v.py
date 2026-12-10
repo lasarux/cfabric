@@ -118,11 +118,45 @@ fn main() {
     print("PASS: native V control flow, tests, objects, executables, C linking and diagnostics")
 
 
+def test_modules():
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        files = {
+            "v.mod": "Module { name: 'probe' }\n",
+            "app/main.v": "module main\nimport geom as g\nfn main() { println(g.answer() + correction()) }\n",
+            "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
+            "app/skip_d_optional.v": "module main\nfn broken() { missing() }\n",
+            "app/skip_test.v": "module main\nfn test_skip() { assert false }\n",
+            "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
+            "lib/geom/value.v": "module geom\nimport geom.scalar\npub fn answer() int { return scalar.value() }\n",
+            "lib/geom/scalar/value.v": "module scalar\npub fn value() int { return 43 }\n",
+        }
+        for name, source in files.items():
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        assert run(CFABRIC, project / "app").stdout == "42\n"
+        assert run(CFABRIC, "--link", project / "app").stdout == "42\n"
+        exe = project / "probe"
+        run(CFABRIC, "-o", exe, project / "app")
+        assert run(exe).stdout == "42\n"
+
+        imported = project / "lib/geom/value.v"
+        failed = run(CFABRIC, "-o", imported, project / "app", check=False)
+        assert failed.returncode and "is an input file" in failed.stderr, failed
+        assert imported.read_text() == files["lib/geom/value.v"]
+
+        (project / "lib/geom/scalar/value.v").write_text("module scalar\nfn value() int { return 43 }\n")
+        failed = run(CFABRIC, project / "app", check=False)
+        assert failed.returncode and "function 'value' is private" in failed.stderr, failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vroot", type=Path, help="run selected upstream tests from this V checkout")
     args = parser.parse_args()
     test_examples()
+    test_modules()
     if args.vroot:
         tests = args.vroot / "vlib/v/tests"
         for name, expected in UPSTREAM.items():

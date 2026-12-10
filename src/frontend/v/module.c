@@ -1,0 +1,308 @@
+#include "frontend/frontend.h"
+#include "cfabric_ir.h"
+#include "cf_vec.h"
+#include "module.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+static bool suffix(const char *text, const char *end) {
+    size_t length = strlen(text), tail = strlen(end);
+    return length >= tail && !strcmp(text + length - tail, end);
+}
+
+static bool directory(const char *path) {
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISDIR(status.st_mode);
+}
+
+static bool regular_file(const char *path) {
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISREG(status.st_mode);
+}
+
+bool v_is_source_directory(const char *path) {
+    if (!path || !directory(path)) return false;
+    DIR *dir = opendir(path);
+    if (!dir) return false;
+    bool found = false;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.' || !suffix(entry->d_name, ".v")) continue;
+        found = true;
+        break;
+    }
+    closedir(dir);
+    return found;
+}
+
+const char *v_target_platform(void) {
+    if (g_cf.target_platform) return g_cf.target_platform;
+    if (cf_target_windows()) return "windows";
+#if defined(__ANDROID__)
+    return "android";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#elif defined(__OpenBSD__)
+    return "openbsd";
+#elif defined(__NetBSD__)
+    return "netbsd";
+#else
+    return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
+#endif
+}
+
+static bool module_file(const char *name) {
+    if (*name == '.' || !suffix(name, ".v") || suffix(name, "_test.v") ||
+        suffix(name, ".c.v") || suffix(name, ".js.v") || strstr(name, "_d_") ||
+        !strcmp(name, "alias.v")) return false;
+    static const char *const platforms[] = {
+        "linux", "macos", "darwin", "windows", "android", "ios", "freebsd", "openbsd", "netbsd",
+    };
+    for (size_t i = 0; i < sizeof(platforms) / sizeof(*platforms); i++) {
+        char end[32];
+        snprintf(end, sizeof(end), "_%s.v", platforms[i]);
+        if (suffix(name, end)) {
+            const char *required = !strcmp(platforms[i], "darwin") ? "macos" : platforms[i];
+            return !strcmp(required, v_target_platform());
+        }
+    }
+    return true;
+}
+
+static char *duplicate(const char *s) {
+    char *copy = strdup(s);
+    if (!copy) cf_die(0, "V: cannot allocate source text or path");
+    return copy;
+}
+
+static void join_path(char result[PATH_MAX], const char *base, const char *name) {
+    int n = snprintf(result, PATH_MAX, "%s%s%s", base, base[strlen(base) - 1] == '/' ? "" : "/", name);
+    if (n < 0 || n >= PATH_MAX) cf_die(0, "V: module path is too long");
+}
+
+static void parent(char *path) {
+    char *last = strrchr(path, '/');
+    if (last == path) path[1] = '\0';
+    else *last = '\0';
+}
+
+static void find_project_root(VProgram *program, const char *entry_directory) {
+    strcpy(program->root, entry_directory);
+    char current[PATH_MAX];
+    strcpy(current, entry_directory);
+    for (;;) {
+        char marker[PATH_MAX];
+        join_path(marker, current, "v.mod");
+        if (regular_file(marker)) {
+            strcpy(program->root, current);
+            return;
+        }
+        if (!strcmp(current, "/")) return;
+        parent(current);
+    }
+}
+
+static bool take(VLexer *lex, int kind) {
+    if (lex->token.kind != kind) return false;
+    v_advance(lex);
+    return true;
+}
+
+static VToken expect(VLexer *lex, int kind, const char *what) {
+    VToken token = lex->token;
+    if (!take(lex, kind)) cf_die(token.line, "V: expected %s", what);
+    return token;
+}
+
+/* A module can point at its implementation beneath v.mod's directory. Resolve
+ * each prefix separately so importing alias.child also follows the alias. */
+static void resolve_alias(VProgram *program, char path[PATH_MAX]) {
+    for (unsigned depth = 0; depth < V_MAX_MODULES; depth++) {
+        char alias_file[PATH_MAX];
+        join_path(alias_file, path, "alias.v");
+        if (!regular_file(alias_file)) return;
+        const char *source = cf_load_source(alias_file);
+        if (!source) cf_die(0, "V: cannot read module alias '%s'", alias_file);
+        const char *previous = g_cf.diagnostic_file;
+        g_cf.diagnostic_file = alias_file;
+        VLexer lex = {.next = source, .token.line = 1};
+        v_advance(&lex);
+        expect(&lex, '@', "'@' in module alias");
+        expect(&lex, '[', "'[' in module alias");
+        VToken attribute = expect(&lex, V_NAME, "'alias'");
+        if (!cf_str_eq(attribute.text, CF_STR_LIT("alias"))) cf_die(attribute.line, "V: expected an alias attribute");
+        expect(&lex, ':', "':' in module alias");
+        VToken string = expect(&lex, V_STRING, "a module alias path");
+        CfStr target = cf_str(string.text.ptr + 1, string.text.len - 2);
+        static const char root[] = "@VMODROOT/";
+        if (target.len < sizeof(root) || memcmp(target.ptr, root, sizeof(root) - 1) != 0 || target.len >= PATH_MAX)
+            cf_die(string.line, "V: module aliases require a path below @VMODROOT");
+        char relative[PATH_MAX];
+        cf_str_terminate(relative, cf_str(target.ptr + sizeof(root) - 1, target.len - (sizeof(root) - 1)));
+        join_path(path, program->root, relative);
+        expect(&lex, ']', "']' in module alias");
+        expect(&lex, V_MODULE, "'module' after alias");
+        expect(&lex, V_NAME, "a module name");
+        expect(&lex, 0, "end of module alias file");
+        g_cf.diagnostic_file = previous;
+        if (!directory(path)) cf_die(0, "V: alias '%s' points to missing directory '%s'", alias_file, path);
+    }
+    cf_die(0, "V: module alias chain is too deep or cyclic");
+}
+
+static void resolve_module(VProgram *program, const char *name, char path[PATH_MAX]) {
+    strcpy(path, program->root);
+    for (const char *start = name; *start;) {
+        const char *end = strchr(start, '.');
+        if (!end) end = start + strlen(start);
+        char part[CF_IDENT_SIZE], joined[PATH_MAX];
+        cf_str_terminate(part, cf_str_between(start, end));
+        join_path(joined, path, part);
+        strcpy(path, joined);
+        if (!directory(path)) return;
+        resolve_alias(program, path);
+        start = *end ? end + 1 : end;
+    }
+}
+
+int v_find_import(const VFile *file, CfStr name) {
+    for (size_t i = 0; i < file->import_count; i++)
+        if (cf_str_eq(name, file->imports[i].name)) return file->imports[i].module;
+    return -1;
+}
+
+static void load_directory(VProgram *program, uint16_t id);
+
+static uint16_t load_import(VProgram *program, const char *name, int line) {
+    char full[PATH_MAX], canonical[PATH_MAX];
+    resolve_module(program, name, full);
+    if (!directory(full) || !realpath(full, canonical)) cf_die(line, "V: cannot find local module '%s'", name);
+    for (uint16_t i = 0; i < program->module_count; i++) {
+        VModule *module = &program->modules[i];
+        if (strcmp(module->directory, canonical)) continue;
+        if (module->loading) cf_die(line, "V: cyclic import of module '%s'", name);
+        return i;
+    }
+    if (program->module_count == V_MAX_MODULES) cf_die(line, "V: too many modules");
+    uint16_t id = program->module_count++;
+    program->modules[id] = (VModule){.directory = duplicate(canonical), .loading = true};
+    load_directory(program, id);
+    program->modules[id].loading = false;
+    return id;
+}
+
+static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
+    while (take(lex, V_IMPORT)) {
+        char name[CF_IDENT_SIZE] = "";
+        size_t used = 0;
+        VToken first = lex->token, part;
+        do {
+            part = expect(lex, V_NAME, "a module name");
+            if (used + (used != 0) + part.text.len >= sizeof(name)) cf_die(first.line, "V: module name is too long");
+            if (used) name[used++] = '.';
+            cf_str_terminate(name + used, part.text);
+            used += part.text.len;
+        } while (take(lex, '.'));
+        CfStr local = part.text;
+        if (lex->token.kind == V_NAME && cf_str_eq(lex->token.text, CF_STR_LIT("as"))) {
+            v_advance(lex);
+            local = expect(lex, V_NAME, "an import alias").text;
+        }
+        if (v_find_import(file, local) >= 0) cf_die(first.line, "V: duplicate import binding '%.*s'", CF_STR_FMT(local));
+        uint16_t module = load_import(program, name, first.line);
+        g_cf.diagnostic_file = file->path;
+        VImport *imports = cf_vec_reserve(file->imports, &file->import_capacity,
+                                         file->import_count + 1, sizeof(*imports));
+        if (!imports) cf_die(first.line, "V: cannot allocate imports");
+        file->imports = imports;
+        file->imports[file->import_count++] = (VImport){local, module};
+    }
+}
+
+static void load_file(VProgram *program, uint16_t module_id, const char *path, const char *source) {
+    if (program->file_count == V_MAX_FILES) cf_die(0, "V: too many source files");
+    VFile *file = &program->files[program->file_count++];
+    file->module = module_id;
+    file->path = path ? duplicate(path) : NULL;
+    if (!source) source = cf_load_source(path);
+    if (!source) cf_die(0, "V: cannot read source '%s'", path);
+    file->source = duplicate(source);
+    g_cf.diagnostic_file = file->path;
+    VLexer lex = {.next = file->source, .token.line = 1};
+    v_advance(&lex);
+    CfStr name = CF_STR_LIT("main");
+    if (take(&lex, V_MODULE)) name = expect(&lex, V_NAME, "a module name").text;
+    VModule *module = &program->modules[module_id];
+    if (module->name.len && !cf_str_eq(name, module->name))
+        cf_die(1, "V: directory contains both module '%.*s' and '%.*s'", CF_STR_FMT(module->name), CF_STR_FMT(name));
+    module->name = name;
+    read_imports(program, file, &lex);
+    file->declarations = lex;
+}
+
+static int compare_paths(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void load_directory(VProgram *program, uint16_t id) {
+    const char *path = program->modules[id].directory;
+    DIR *dir = opendir(path);
+    if (!dir) cf_die(0, "V: cannot open module directory '%s': %s", path, strerror(errno));
+    CF_VEC(char *) files = {0};
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!module_file(entry->d_name)) continue;
+        char full[PATH_MAX];
+        join_path(full, path, entry->d_name);
+        if (!regular_file(full)) continue;
+        char **paths = cf_vec_reserve(files.data, &files.capacity, files.count + 1, sizeof(*paths));
+        if (!paths) cf_die(0, "V: cannot allocate module file list");
+        files.data = paths;
+        files.data[files.count++] = duplicate(full);
+    }
+    closedir(dir);
+    if (!files.count) cf_die(0, "V: no source files in module directory '%s'", path);
+    qsort(files.data, files.count, sizeof(*files.data), compare_paths);
+    for (size_t i = 0; i < files.count; i++) {
+        load_file(program, id, files.data[i], NULL);
+        free(files.data[i]);
+    }
+    free(files.data);
+}
+
+void v_load_program(VProgram *program, const char *path, const char *source) {
+    char canonical[PATH_MAX];
+    if (!realpath(path ? path : ".", canonical)) cf_die(0, "V: cannot find input '%s'", path ? path : ".");
+    bool grouped = path && directory(canonical);
+    if (path && !grouped) parent(canonical);
+    find_project_root(program, canonical);
+    program->module_count = 1;
+    program->modules[0] = (VModule){.directory = duplicate(canonical), .loading = true};
+    if (grouped) load_directory(program, 0);
+    else load_file(program, 0, path, source);
+    program->modules[0].loading = false;
+}
+
+void v_check_output(const VProgram *program, const char *path) {
+    struct stat output;
+    if (!path || stat(path, &output)) return;
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        const char *input = program->files[i].path;
+        struct stat source;
+        if (input && !stat(input, &source) && source.st_dev == output.st_dev && source.st_ino == output.st_ino)
+            cf_die(0, "output '%s' is an input file", path);
+    }
+}
+
+void v_free_program(VProgram *program) {
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        free(program->files[i].path);
+        free(program->files[i].source);
+        free(program->files[i].imports);
+    }
+    for (uint16_t i = 0; i < program->module_count; i++) free(program->modules[i].directory);
+    *program = (VProgram){0};
+}

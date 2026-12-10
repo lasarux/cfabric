@@ -40,7 +40,7 @@ static bool v_name_char(unsigned char ch) { return isalnum(ch) || ch == '_'; }
 
 void v_advance(VLexer *lex) {
     static const struct { const char *text; int kind; } words[] = {
-        {"module", V_MODULE}, {"pub", V_PUB}, {"fn", V_FN}, {"mut", V_MUT},
+        {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN}, {"mut", V_MUT},
         {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN},
         {"return", V_RETURN}, {"break", V_BREAK}, {"continue", V_CONTINUE}, {"defer", V_DEFER},
         {"unsafe", V_UNSAFE}, {"goto", V_GOTO}, {"assert", V_ASSERT}, {"true", V_TRUE}, {"false", V_FALSE},

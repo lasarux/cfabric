@@ -1,0 +1,44 @@
+#ifndef CF_V_MODULE_H
+#define CF_V_MODULE_H
+
+#include "lexer.h"
+
+#include <limits.h>
+
+#define V_MAX_FILES 512
+#define V_MAX_MODULES 128
+#define V_MATH_MODULE UINT16_MAX
+
+typedef struct {
+    CfStr name;
+    uint16_t module;
+} VImport;
+
+typedef struct {
+    char *path, *source;
+    VLexer declarations;
+    VImport *imports;
+    size_t import_count, import_capacity;
+    uint16_t module;
+} VFile;
+
+typedef struct {
+    char *directory;
+    CfStr name;
+    bool loading;
+} VModule;
+
+typedef struct {
+    char root[PATH_MAX];
+    VFile files[V_MAX_FILES];
+    VModule modules[V_MAX_MODULES];
+    uint16_t file_count, module_count;
+} VProgram;
+
+void v_load_program(VProgram *program, const char *path, const char *source);
+void v_check_output(const VProgram *program, const char *path);
+void v_free_program(VProgram *program);
+int v_find_import(const VFile *file, CfStr name);
+const char *v_target_platform(void);
+
+#endif

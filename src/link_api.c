@@ -76,9 +76,10 @@ static int link_compile_tu(CfLanguage language, const char *path, uint32_t code_
     (void)vala_count;
 #endif
     {
-        const char *source = cf_load_source(path);
-        if (!source) return -1;
-        cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source, path);
+        CfLanguage selected = language == CF_LANG_AUTO ? cf_frontend_detect(path) : language;
+        const char *source = selected == CF_LANG_V ? NULL : cf_load_source(path);
+        if (!source && selected != CF_LANG_V) return -1;
+        cf_frontend_compile(selected, source, path);
     }
     if (cf_function_gc_discovering()) return 0;
 

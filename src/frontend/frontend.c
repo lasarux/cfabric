@@ -102,6 +102,9 @@ CfLanguage cf_frontend_detect(const char *path) {
             }
         }
     }
+#if CF_FRONTEND_V
+    if (v_is_source_directory(path)) return CF_LANG_V;
+#endif
     if (CF_FRONTEND_C) return CF_LANG_C;
     if (CF_FRONTEND_VALA) return CF_LANG_VALA;
     if (!CF_FRONTEND_TS && CF_FRONTEND_V) return CF_LANG_V;

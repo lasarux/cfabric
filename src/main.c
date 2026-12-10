@@ -308,7 +308,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only, bool *w
             artifact |= binary;
             if (!binary) {
                 vala_source |= source_suffix(arg, ".vala");
-                v_source |= CF_FRONTEND_V && source_suffix(arg, ".v");
+                v_source |= CF_FRONTEND_V && cf_frontend_detect(arg) == CF_LANG_V;
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
                 asm_source |= source_suffix(arg, ".s");
                 ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
@@ -953,12 +953,13 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
     (void)vala_paths;
     (void)vala_count;
 #endif
-    const char *text = cf_load_source(source);
-    if (!text) {
+    CfLanguage language = input_language(source);
+    const char *text = language == CF_LANG_V ? NULL : cf_load_source(source);
+    if (!text && language != CF_LANG_V) {
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
-    cf_frontend_compile(input_language(source), text, source);
+    cf_frontend_compile(language, text, source);
     _exit(write_hosted_object(object));
 }
 
@@ -1987,15 +1988,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    CfLanguage lang = input_language(input_arg);
     const char *source = input_arg;
-    if (!(g_cf.cli_flags & CLI_INLINE_CODE) && !vala_input_count) {
+    if (lang == CF_LANG_V && !(g_cf.cli_flags & CLI_INLINE_CODE)) {
+        source = NULL; /* The V loader owns its files and accepts directories. */
+    } else if (!(g_cf.cli_flags & CLI_INLINE_CODE) && !vala_input_count) {
         source = cf_load_source(input_arg);
         if (!source) {
             fprintf(stderr, "%s\n", g_cf.last_err);
             return 1;
         }
     }
-    CfLanguage lang = input_language(input_arg);
     if ((g_cf.cli_flags & CLI_GPU_AUTOLOOP) && lang == CF_LANG_C) {
         const char *rewritten = cf_gpu_autoloop(source);
         if (rewritten == source && g_cf.target_arch == ARCH_METAL)
@@ -2010,6 +2013,9 @@ int main(int argc, char **argv) {
     }
     HostedPending pending;
     hosted_pending_begin(&pending, input_arg, out_path, lang, object);
+#if CF_FRONTEND_V
+    if (lang == CF_LANG_V) v_set_output_path(out_path);
+#endif
 #if CF_FRONTEND_VALA
     if (vala_input_count) {
 #ifdef CF_HOSTED_POSIX

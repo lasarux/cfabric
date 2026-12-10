@@ -1,6 +1,7 @@
 #include "frontend/frontend.h"
 #include "cfabric_ir.h"
 #include "lexer.h"
+#include "module.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -48,6 +49,8 @@ typedef struct {
 typedef struct {
     VLexer lex;
     IPCore *core;
+    const VProgram *program;
+    uint16_t file;
     VLocal locals[MAX_LOCALS];
     int local;
     VLoop *loop;
@@ -66,7 +69,20 @@ typedef struct {
     uint8_t type;
 } VJoin;
 
-static VLexer bodies[MAX_CORES];
+typedef struct {
+    CfStr name;
+    VLexer body;
+    uint16_t file;
+    bool public;
+} VFunction;
+
+static VProgram program;
+static VFunction functions[MAX_CORES];
+static const char *output_path;
+
+void v_set_output_path(const char *path) { output_path = path; }
+
+static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 
 static VToken token(const VParser *p) { return p->lex.token; }
 static int kind(const VParser *p) { return p->lex.token.kind; }
@@ -207,9 +223,10 @@ static VValue string_constant(VParser *p, const char *s) {
     return literal(p, cf_store_literal(s, strlen(s) + 1));
 }
 
-static int find_function(CfStr name) {
+static int find_function(const VParser *p, uint16_t module, CfStr name) {
     for (uint32_t i = 0; i < g_cf.core_count; i++)
-        if (cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name))) return (int)i;
+        if (p->program->files[functions[i].file].module == module && cf_str_eq(name, functions[i].name))
+            return (int)i;
     return -1;
 }
 
@@ -376,21 +393,24 @@ static VValue print_value(VParser *p, VValue value, bool newline) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue parse_call(VParser *p, VToken name) {
-    if (cf_str_eq(name.text, CF_STR_LIT("int"))) {
+static VValue parse_call(VParser *p, VToken name, uint16_t module) {
+    bool local = module == current_module(p);
+    if (local && cf_str_eq(name.text, CF_STR_LIT("int"))) {
         VValue value = expression(p, 1);
         require_type(name.line, VT_INT, value);
         expect(p, ')', "')' after int operand");
         return value;
     }
-    if (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print"))) {
+    if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after print argument");
         return print_value(p, value, name.text.len == 7);
     }
-    int id = find_function(name.text);
+    int id = find_function(p, module, name.text);
     if (id < 0 || id == g_cf.main_core_id)
         cf_die(name.line, "V: unknown function '%.*s'", CF_STR_FMT(name.text));
+    if (!local && !functions[id].public)
+        cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
     const IPCore *callee = &g_cf.cores[id];
     VValue args[V_MAX_PARAMS];
     for (uint8_t i = 0; i < callee->num_params; i++) {
@@ -453,8 +473,17 @@ static VValue operand(VParser *p) {
         return join_value(p, join);
     }
     if (take(p, V_NAME)) {
-        if (take(p, '(')) return parse_call(p, tok);
+        if (take(p, '(')) return parse_call(p, tok, current_module(p));
         int index = find_local(p, tok.text);
+        if (index < 0 && kind(p) == '.') {
+            int module = v_find_import(&p->program->files[p->file], tok.text);
+            if (module >= 0) {
+                v_advance(&p->lex);
+                VToken member = expect(p, V_NAME, "a module member");
+                expect(p, '(', "'(' after module function");
+                return parse_call(p, member, (uint16_t)module);
+            }
+        }
         if (index < 0) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
         return local_value(p, index);
     }
@@ -831,24 +860,8 @@ static bool match_control(VParser *p, VJoin *join) {
     return terminates;
 }
 
-static const char *target_platform(void) {
-    if (g_cf.target_platform) return g_cf.target_platform;
-    if (cf_target_windows()) return "windows";
-#if defined(__ANDROID__)
-    return "android";
-#elif defined(__FreeBSD__)
-    return "freebsd";
-#elif defined(__OpenBSD__)
-    return "openbsd";
-#elif defined(__NetBSD__)
-    return "netbsd";
-#else
-    return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
-#endif
-}
-
 static bool comptime_flag(VParser *p, VToken name) {
-    const char *platform = target_platform();
+    const char *platform = v_target_platform();
     CfStr flag = name.text;
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
     if (cf_str_eq(flag, CF_STR_LIT("x64")) || cf_str_eq(flag, CF_STR_LIT("little_endian"))) return true;
@@ -1146,7 +1159,7 @@ static bool statement(VParser *p) {
         return false;
     }
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
-    else if (tok.kind == V_NAME && peek(p) == '(') (void)expression(p, 1);
+    else if (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.')) (void)expression(p, 1);
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
 }
@@ -1160,12 +1173,14 @@ static uint8_t scalar_type(VParser *p) {
 }
 
 static void register_function(VParser *p) {
-    take(p, V_PUB);
+    bool public = take(p, V_PUB);
     expect(p, V_FN, "a function declaration");
     VToken name = expect(p, V_NAME, "a function name");
     if (name.text.len >= CF_IDENT_SIZE || g_cf.core_count == MAX_CORES)
         cf_die(name.line, "V: function or name limit exceeded");
-    if (find_function(name.text) >= 0) cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
+    uint16_t module = current_module(p);
+    if (find_function(p, module, name.text) >= 0)
+        cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
     CfStr names[V_MAX_PARAMS];
     CType types[V_MAX_PARAMS];
     uint8_t count = 0;
@@ -1183,12 +1198,13 @@ static void register_function(VParser *p) {
     }
     expect(p, ')', "')' in function signature");
     uint8_t result = kind(p) == '{' ? VT_VOID : scalar_type(p);
-    bool is_main = cf_str_eq(name.text, CF_STR_LIT("main"));
+    bool is_main = module == 0 && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
     uint32_t id = g_cf.core_count++;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
-    cf_str_terminate(core->name, name.text);
+    if (module == 0) cf_str_terminate(core->name, name.text);
+    else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
     core->is_static = !is_main;
     core->ret_type = abi_type(is_main ? VT_INT : result);
     core->num_params = count;
@@ -1197,7 +1213,7 @@ static void register_function(VParser *p) {
     core->body_param_offset = cf_save_body_params(names, count);
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
-    bodies[id] = p->lex;
+    functions[id] = (VFunction){name.text, p->lex, p->file, public};
     skip_block(&p->lex);
 }
 
@@ -1247,7 +1263,10 @@ static void lower_function_defer_exit(VParser *p) {
 static void lower_function(VParser *p, uint32_t id) {
     p->core = &g_cf.cores[id];
     p->core->start_node = g_cf.node_count;
-    p->lex = bodies[id];
+    VFunction function = functions[id];
+    p->lex = function.body;
+    p->file = function.file;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
     p->local = -1;
     p->defer_count = p->function_defer_count = p->root_defer_count = p->label_count = p->return_count = 0;
     p->function_defer_base = p->return_slot = WIRE_NONE;
@@ -1273,7 +1292,8 @@ static void lower_function(VParser *p, uint32_t id) {
     }
     if (!block(p, NULL)) {
         if (p->core->ret_type.base != VT_VOID && (int32_t)id != g_cf.main_core_id)
-            cf_die(bodies[id].token.line, "V: function '%s' can reach the end without returning a value", p->core->name);
+            cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
+                   CF_STR_FMT(function.name));
         return_statement(p, line(p));
     }
     if (p->function_defer_base != WIRE_NONE) lower_function_defer_exit(p);
@@ -1294,7 +1314,7 @@ static bool is_test_file(const char *path) {
 static void test_call(VParser *p, int id) {
     IPCore *core = &g_cf.cores[id];
     if (core->num_params || core->ret_type.base != VT_VOID)
-        cf_die(bodies[id].token.line, "V: test function '%s' must have no parameters or return type", core->name);
+        cf_die(functions[id].body.token.line, "V: test function '%s' must have no parameters or return type", core->name);
     call(p, OP_CORE_CALL, id, VT_VOID, NULL, 0, 0);
 }
 
@@ -1304,11 +1324,12 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     strcpy(p->core->name, "main");
     p->core->ret_type = abi_type(VT_INT);
     p->core->start_node = g_cf.node_count;
-    int begin = find_function(CF_STR_LIT("testsuite_begin")), end = find_function(CF_STR_LIT("testsuite_end"));
+    int begin = find_function(p, 0, CF_STR_LIT("testsuite_begin"));
+    int end = find_function(p, 0, CF_STR_LIT("testsuite_end"));
     if (begin >= 0) test_call(p, begin);
     unsigned tests = 0;
     for (uint32_t i = 0; i < id; i++) {
-        if (strncmp(g_cf.cores[i].name, "test_", 5)) continue;
+        if (p->program->files[functions[i].file].module || strncmp(g_cf.cores[i].name, "test_", 5)) continue;
         test_call(p, (int)i);
         tests++;
     }
@@ -1329,11 +1350,17 @@ void v_compile_pipeline(const char *source, const char *path) {
         (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
         cf_die(0, "V: the frontend requires a hosted ARM64 or x86-64 target");
 
-    VParser p = {.lex = {.next = source, .token.line = 1}, .tests = is_test_file(path)};
-    v_advance(&p.lex);
-    if (take(&p, V_MODULE)) expect(&p, V_NAME, "a module name");
-    register_declarations(&p);
-    expect(&p, 0, "end of source");
+    v_free_program(&program);
+    v_load_program(&program, path, source);
+    v_check_output(&program, output_path);
+    VParser p = {.program = &program, .tests = is_test_file(path)};
+    for (uint16_t i = 0; i < program.file_count; i++) {
+        p.file = i;
+        p.lex = program.files[i].declarations;
+        g_cf.diagnostic_file = program.files[i].path;
+        register_declarations(&p);
+        expect(&p, 0, "end of source");
+    }
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
     if (p.tests) {
@@ -1345,6 +1372,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         }
         if (definitions == MAX_CORES) cf_die(1, "V: too many functions for a test entry point");
         g_cf.main_core_id = (int32_t)g_cf.core_count++;
+        functions[definitions] = (VFunction){0};
     } else if (g_cf.main_core_id < 0) {
         cf_die(1, "V: expected fn main()");
     }
@@ -1352,4 +1380,5 @@ void v_compile_pipeline(const char *source, const char *path) {
     if (p.tests) lower_test_entry(&p, definitions);
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;
+    v_free_program(&program);
 }
