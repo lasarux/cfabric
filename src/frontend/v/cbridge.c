@@ -13,8 +13,9 @@ typedef struct {
 
 typedef struct {
     char name[CF_IDENT_SIZE];
+    char initializer[CF_IDENT_SIZE];
     uint16_t external, file;
-    bool constant;
+    bool constant, c_typedef;
 } VBridge;
 
 static CF_VEC(VDirective) directives;
@@ -56,19 +57,28 @@ void v_add_bridge_define(uint16_t file, CfStr definition, int line) {
     add_directive(file, V_DEFINE, definition, line);
 }
 
-void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, int line) {
+static VBridge *add_bridge(uint16_t file, uint16_t external, CfStr name, int line) {
     VBridge *data = cf_vec_reserve(bridges.data, &bridges.capacity, bridges.count + 1, sizeof(*data));
     if (!data) cf_die(line, "V: cannot allocate C header bridges");
     bridges.data = data;
     VBridge *bridge = &data[bridges.count++];
-    bridge->external = external;
-    bridge->file = file;
-    bridge->constant = constant;
+    *bridge = (VBridge){.external = external, .file = file};
     cf_str_terminate(bridge->name, name);
     if (!linked_files[file]) {
         units[unit_count++] = file;
         linked_files[file] = true;
     }
+    return bridge;
+}
+
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, int line) {
+    add_bridge(file, external, name, line)->constant = constant;
+}
+
+void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line) {
+    VBridge *bridge = add_bridge(file, external, type, line);
+    cf_str_terminate(bridge->initializer, initializer);
+    bridge->c_typedef = c_typedef;
 }
 
 size_t v_header_bridge_units(void) { return unit_count; }
@@ -115,6 +125,9 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     char result_name[V_BRIDGE_TYPE_NAME];
     const char *result = bridge_type(external->ret_type, result_name);
     if (!result) return false;
+    if (*bridge->initializer)
+        fprintf(out, "\nstatic %s%s %s_storage = %s;\n", bridge->c_typedef ? "" : "struct ",
+                bridge->name, external->name, bridge->initializer);
     fprintf(out, "\n__attribute__((visibility(\"hidden\")))\n%s %s(", result, external->name);
     if (!external->num_params) fputs("void", out);
     for (uint8_t i = 0; i < external->num_params; i++) {
@@ -126,6 +139,7 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     fputs(") {\n    ", out);
     if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
         fprintf(out, "return (%s)", result);
+    if (*bridge->initializer) return fprintf(out, "&%s_storage;\n}\n", external->name) >= 0;
     if (bridge->constant) return fprintf(out, "(%s);\n}\n", bridge->name) >= 0;
     fprintf(out, "%s(", bridge->name);
     for (uint8_t i = 0; i < external->num_params; i++) fprintf(out, "%sa%u", i ? ", " : "", i);
@@ -144,6 +158,11 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
     uint16_t file = units[unit];
     /* V's hosted C preamble declares signal() for source macros. */
     fputs("#include <stdint.h>\n#include <signal.h>\n", out);
+    for (size_t i = 0; i < bridges.count; i++) {
+        if (bridges.data[i].file != file || !bridges.data[i].initializer[0]) continue;
+        fputs("#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n", out);
+        break;
+    }
     for (size_t i = 0; i < directives.count; i++) {
         const VDirective *directive = &directives.data[i];
         if (directive->file != file) continue;

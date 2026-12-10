@@ -143,6 +143,7 @@ typedef struct {
     char name[CF_IDENT_SIZE + 4];
     VType record;
     uint8_t depth;
+    bool c_typedef;
 } VPointerType;
 
 typedef struct {
@@ -230,10 +231,10 @@ typedef struct {
 
 typedef struct {
     CfStr name;
-    VToken initializer;
+    VToken initializer, c_type, c_initializer;
     VStaticValue initial;
     VType type;
-    uint16_t module, file, initializer_id;
+    uint16_t module, file, initializer_id, c_address;
     uint32_t offset;
     int line;
 } VGlobal;
@@ -1374,12 +1375,15 @@ static const VGlobal *find_global(uint16_t module, CfStr name) {
 }
 
 static VValue global_address(VParser *p, const VGlobal *global) {
+    if (global->c_initializer.kind)
+        return call(p, OP_EXTERN_CALL, global->c_address, global->type, NULL, 0, 0);
     return (VValue){.type = VT_POINTER,
                     .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
                                  WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset)};
 }
 
 static VValue global_value(VParser *p, const VGlobal *global) {
+    if (global->c_initializer.kind) cf_die(line(p), "V: use a C-initialized global by address");
     VValue address = global_address(p, global);
     if (!array_type(global->type)) return load_field(p, address, &(VField){.type = global->type});
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
@@ -2422,9 +2426,10 @@ static VValue bytestr(VParser *p, VValue array, int at) {
 }
 
 static VValue global_element_pointer(VParser *p, int at) {
-    if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
-    VToken name = expect(p, V_NAME, "a global array name");
+    VToken name = expect(p, V_NAME, "a global variable name");
     const VGlobal *global = find_global(current_module(p), name.text);
+    if (global && global->c_initializer.kind) return global_address(p, global);
+    if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
     VValue index = expression(p, 1);
@@ -2745,6 +2750,7 @@ static void assignment(VParser *p, VAssignment context) {
         const VField *field = NULL;
         VValue base = {0};
         if (global) {
+            if (global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
             if (array_type(global->type) || has_fields)
                 cf_die(name.line, "V: global assignment requires a scalar variable");
             storage.type = global->type;
@@ -3756,6 +3762,14 @@ static void register_foreign_constant(VParser *p) {
     save_foreign(p, (VForeign){.name = symbol.text, .line = symbol.line, .result = type, .constant = true}, NULL);
 }
 
+static void check_header_bridge(const VProgram *program, uint16_t file, int at) {
+    if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
+        strcmp(v_target_platform(), v_host_platform()) != 0) {
+        g_cf.diagnostic_file = program->files[file].path;
+        cf_die(at, "V: C header bridges require hosted output for this host");
+    }
+}
+
 static void collect_c_header_bridges(const VProgram *program) {
     bool referenced[MAX_EXTERNS] = {0};
     for (uint32_t i = 0; i < g_cf.node_count; i++) {
@@ -3766,12 +3780,17 @@ static void collect_c_header_bridges(const VProgram *program) {
         const VForeign *function = &foreign_functions[i];
         if (!function->header_file || !referenced[function->id]) continue;
         uint16_t file = function->header_file - 1;
-        if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
-            strcmp(v_target_platform(), v_host_platform()) != 0) {
-            g_cf.diagnostic_file = program->files[file].path;
-            cf_die(function->line, "V: C header bridges require hosted output for this host");
-        }
+        check_header_bridge(program, file, function->line);
         v_use_header_bridge(file, function->id, function->name, function->constant, function->line);
+    }
+    for (size_t i = 0; i < globals.count; i++) {
+        const VGlobal *global = &globals.data[i];
+        if (!global->c_initializer.kind || !referenced[global->c_address]) continue;
+        check_header_bridge(program, global->file, global->line);
+        bool c_typedef = pointer_types.data[global->type - VT_POINTER_BASE].c_typedef ||
+            find_alias(V_C_NAMESPACE, global->c_type.text);
+        v_use_c_global(global->file, global->c_address, global->c_type.text, global->c_initializer.text,
+                       c_typedef, global->line);
     }
 }
 
@@ -4539,13 +4558,17 @@ static bool foreign_record_declaration(VLexer lex) {
     return lex.token.kind == '.';
 }
 
-static void register_foreign_record(VParser *p) {
+static void register_foreign_record(VParser *p, bool c_typedef) {
     expect(p, V_STRUCT, "'struct'");
     expect(p, V_NAME, "'C' before foreign type name");
     expect(p, '.', "'.' before foreign type name");
     VToken name = expect(p, V_NAME, "a foreign type name");
     if (!c_symbol(name.text)) cf_die(name.line, "V: invalid foreign type name");
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after foreign type name");
+    if (p->declaring_records && c_typedef) {
+        VType pointer = pointer_tag(name, 1, true, VT_VOID);
+        pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
+    }
     /* A declaration makes the C type visible behind a pointer. Its by-value
      * layout belongs to the target C ABI and is outside this representation. */
     skip_block(&p->lex);
@@ -4699,6 +4722,7 @@ typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
     bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn, trusted, ignore_overflow;
+    bool cinit;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -4761,6 +4785,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.noinit = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("c_extern"))) {
                 attrs.c_extern = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("cinit"))) {
+                attrs.cinit = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("no_profile"))) {
                 attrs.no_profile = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("no_trace"))) {
@@ -5355,26 +5381,43 @@ static VType global_array_type(VParser *p, int at) {
     return array_tag(element, length, at);
 }
 
-static void register_global(VParser *p) {
+static VToken cinit_name(VParser *p, const char *what) {
+    VToken prefix = expect(p, V_NAME, "'C' in a C initializer");
+    if (!cf_str_eq(prefix.text, CF_STR_LIT("C")))
+        cf_die(prefix.line, "V: expected a C-qualified %s", what);
+    expect(p, '.', "'.' after C");
+    VToken name = expect(p, V_NAME, what);
+    if (!c_symbol(name.text)) cf_die(name.line, "V: invalid C identifier");
+    return name;
+}
+
+static void register_global(VParser *p, bool cinit) {
     VToken name = expect(p, V_NAME, "a global variable name");
     VGlobal global = {.name = name.text, .line = name.line, .file = p->file, .module = current_module(p)};
-    bool typed = line(p) == name.line && type_starts(kind(p));
-    if (typed) {
-        if (p->declaring_records) skip_alias_target(p);
-        else global.type = parse_type(p);
-    }
-    if (take(p, '=')) {
-        if (!typed && kind(p) == '[') {
-            global.type = global_array_type(p, name.line);
-        } else if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
-            global.initializer = expect(p, V_NAME, "a global initializer");
-            expect(p, '(', "'(' after global initializer name");
-            expect(p, ')', "')' after a parameterless global initializer");
-        } else {
-            global.initial = parse_static_value(p, name.text);
+    if (cinit) {
+        global.c_type = cinit_name(p, "type name");
+        expect(p, '=', "'=' in a C-initialized global");
+        global.c_initializer = cinit_name(p, "initializer name");
+        if (!p->declaring_records) global.type = pointer_tag(global.c_type, 1, true, VT_VOID);
+    } else {
+        bool typed = line(p) == name.line && type_starts(kind(p));
+        if (typed) {
+            if (p->declaring_records) skip_alias_target(p);
+            else global.type = parse_type(p);
         }
-    } else if (!typed) {
-        cf_die(name.line, "V: a global needs a type or an initializer");
+        if (take(p, '=')) {
+            if (!typed && kind(p) == '[') {
+                global.type = global_array_type(p, name.line);
+            } else if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
+                global.initializer = expect(p, V_NAME, "a global initializer");
+                expect(p, '(', "'(' after global initializer name");
+                expect(p, ')', "')' after a parameterless global initializer");
+            } else {
+                global.initial = parse_static_value(p, name.text);
+            }
+        } else if (!typed) {
+            cf_die(name.line, "V: a global needs a type or an initializer");
+        }
     }
     if (p->declaring_records) return;
     if (find_global(global.module, name.text))
@@ -5399,6 +5442,7 @@ static void register_declarations(VParser *p) {
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
         bool foreign_record = foreign_record_declaration(p->lex);
+        bool global = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"));
         if (attrs.params && kind(p) != V_STRUCT)
             cf_die(line(p), "V: params attribute requires a struct");
         if (attrs.noinit && kind(p) != V_STRUCT)
@@ -5409,6 +5453,8 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
+        if (attrs.cinit && !global)
+            cf_die(line(p), "V: cinit attribute requires a global variable");
         /* Struct declarations already participate in layout without a reachability check. */
         if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && !foreign)
             cf_die(line(p), "V: markused requires a constant, struct, or C declaration");
@@ -5424,16 +5470,16 @@ static void register_declarations(VParser *p) {
              attrs.conditional || attrs.ignore_overflow || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
-        else if (foreign_record) register_foreign_record(p);
+        else if (foreign_record) register_foreign_record(p, attrs.c_typedef);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
-        else if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("__global"))) {
+        else if (global) {
             v_advance(&p->lex);
             if (take(p, '(')) {
-                while (!take(p, ')')) register_global(p);
+                while (!take(p, ')')) register_global(p, attrs.cinit);
             } else {
-                register_global(p);
+                register_global(p, attrs.cinit);
             }
         }
         else if ((kind(p) == V_STRUCT || kind(p) == V_UNION) && p->declaring_records)
@@ -5535,6 +5581,16 @@ static void prepare_globals(VParser *p) {
     for (size_t i = 0; i < globals.count; i++) {
         VGlobal *global = &globals.data[i];
         g_cf.diagnostic_file = p->program->files[global->file].path;
+        if (global->c_initializer.kind) {
+            const char *path = g_cf.diagnostic_file ? g_cf.diagnostic_file : p->program->root;
+            char full[PATH_MAX];
+            if (realpath(path, full)) path = full;
+            char symbol[CF_IDENT_SIZE];
+            snprintf(symbol, sizeof(symbol), "__cf_v_g_%08x_%08x",
+                     cf_str_hash(cf_str_cstr(path)), cf_str_hash(global->name));
+            global->c_address = declare_external(p, cf_str_cstr(symbol), global->type, NULL, 0, false);
+            continue;
+        }
         if (array_type(global->type) && !global->initial.type && !global->initializer.kind) {
             const VArrayType *array = array_of(global->type);
             if (!array->length) cf_die(global->line, "V: global arrays require a fixed length");

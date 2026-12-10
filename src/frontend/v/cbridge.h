@@ -9,6 +9,7 @@ void v_add_bridge_header(uint16_t file, const char *path, bool system, int line)
 void v_add_bridge_insert(uint16_t file, const char *path, int line);
 void v_add_bridge_define(uint16_t file, CfStr definition, int line);
 void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, int line);
+void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line);
 size_t v_header_bridge_units(void);
 bool v_write_header_bridges(FILE *out, size_t unit);
 

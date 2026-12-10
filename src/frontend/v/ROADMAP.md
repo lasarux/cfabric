@@ -181,6 +181,9 @@ calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
 opaque pointers. Typed declarations such as `pub const C.memory_order_relaxed i32`
 read C macro or enum values through the host bridge when used in V expressions.
+`@[cinit]` can declare foreign global storage initialized by a C macro,
+such as `PTHREAD_MUTEX_INITIALIZER`. V accesses this storage through a
+pointer. The host C compiler supplies its layout and initializer.
 `#flag` can select C compiler options, library search paths, linker options,
 and C source, object, archive, or shared library inputs for a hosted link.
 A missing `.o` can use its neighboring `.c` source. `#pkgconfig` uses the
@@ -277,8 +280,9 @@ alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
 `C.mach_absolute_time()` in a constant initializer in
 `vlib/time/time_darwin.c.v`. It accepts the `&ZoneinfoLoaderNode` global
 pointer type in `vlib/time/zoneinfo.c.v` and folds the `zoneinfo_vroot_zip`
-initializer. The next diagnostic is the unsupported `@[cinit]` attribute in
-`vlib/time/zoneinfo_files_nix.c.v`.
+initializer and the `@[cinit]` mutex declaration in
+`vlib/time/zoneinfo_files_nix.c.v`. The next diagnostic is a constant array
+in `vlib/encoding/utf8/utf8_tables.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

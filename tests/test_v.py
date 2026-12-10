@@ -1354,6 +1354,48 @@ int main(void) {
             run(exe)
 
 
+def test_c_global_initializers():
+    if sys.platform == "win32":
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "config.h").write_text("""
+struct Config { int value; };
+#define CONFIG_INITIALIZER {41}
+static inline int step_config(struct Config *config) { return ++config->value; }
+""")
+        source = root / "globals.c.v"
+        source.write_text("""
+@[has_globals]
+module main
+
+#flag -lpthread
+@[typedef]
+struct C.pthread_mutex_t {}
+@[cinit]
+__global mutex C.pthread_mutex_t = C.PTHREAD_MUTEX_INITIALIZER
+fn C.pthread_mutex_lock(&C.pthread_mutex_t) int
+fn C.pthread_mutex_unlock(&C.pthread_mutex_t) int
+
+#include "@DIR/config.h"
+struct C.Config {}
+@[cinit]
+__global config C.Config = C.CONFIG_INITIALIZER
+fn C.step_config(&C.Config) int
+
+fn main() {
+    assert C.pthread_mutex_lock(&mutex) == 0
+    assert C.step_config(&config) == 42
+    assert C.step_config(&config) == 43
+    assert C.pthread_mutex_unlock(&mutex) == 0
+}
+""")
+        run(CFABRIC, source)
+        exe = root / "cinit"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+
 def test_c_callbacks():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1582,6 +1624,7 @@ def main():
     test_scalar_global_storage()
     test_c_imports()
     test_c_headers()
+    test_c_global_initializers()
     test_c_callbacks()
     test_c_exports()
     if args.v3d:
