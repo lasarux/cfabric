@@ -188,7 +188,8 @@ typedef struct {
     VType type;
     uint16_t module, file, generic, bindings;
     uint8_t field_count, pack;
-    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option, is_interface, is_map;
+    bool public, has_array, params, noinit, laid_out, laying_out;
+    bool is_union, is_sum, is_option, is_interface, is_map, is_tuple;
 } VRecord;
 
 typedef struct {
@@ -319,6 +320,7 @@ static VRecord *add_record(int at) {
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
 static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
 static bool map_type(VType type) { return record_type(type) && record_of(type)->is_map; }
+static bool tuple_type(VType type) { return record_type(type) && record_of(type)->is_tuple; }
 static bool sum_type(VType type) {
     return record_type(type) && record_of(type)->is_sum && !record_of(type)->is_option;
 }
@@ -3112,9 +3114,16 @@ static void assignment(VParser *p, VAssignment context) {
         cf_die(oper.line, "V: expected an assignment or update");
     v_advance(&p->lex);
     VValue values[V_MAX_PARAMS];
+    VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
+    const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
+    if (tuple && count != tuple->field_count) cf_die(oper.line, "V: assignment needs %u targets", tuple->field_count);
     for (unsigned i = 0; i < count; i++) {
-        if (i) expect(p, ',', "',' between assignment values");
-        values[i] = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
+        if (tuple) values[i] = load_field(p, first, &tuple->fields[i]);
+        else if (!i) values[i] = first;
+        else {
+            expect(p, ',', "',' between assignment values");
+            values[i] = expression(p, 1);
+        }
         if (count > 1 && record_type(values[i].type)) values[i] = snapshot_record(p, values[i]);
     }
     for (unsigned i = 0; i < count; i++) {
@@ -3285,6 +3294,24 @@ static void return_result(VParser *p, VValue value, int at) {
     emit_return(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
 }
 
+static VValue return_expression(VParser *p, VType type, int at) {
+    VType payload = option_type(type) ? record_of(type)->fields[0].type : type;
+    if (!tuple_type(payload)) return typed_expression(p, 1, type);
+    const VRecord *tuple = record_of(payload);
+    VValue first = typed_expression(p, 1, tuple->fields[0].type);
+    if (kind(p) != ',') return first;
+    VValue value = new_record(p, payload);
+    store_field(p, value, &tuple->fields[0], coerce(p, tuple->fields[0].type, first, at, false));
+    for (uint8_t i = 1; i < tuple->field_count; i++) {
+        expect(p, ',', "',' between return values");
+        const VField *field = &tuple->fields[i];
+        VValue item = typed_expression(p, 1, field->type);
+        store_field(p, value, field, coerce(p, field->type, item, at, false));
+    }
+    if (kind(p) == ',') cf_die(line(p), "V: too many return values");
+    return value;
+}
+
 static void return_statement(VParser *p, int at) {
     if (p->in_defer) cf_die(at, "V: return is illegal inside defer");
     if (p->in_constant) cf_die(at, "V: return is illegal in a constant initializer");
@@ -3296,11 +3323,11 @@ static void return_statement(VParser *p, int at) {
     } else if (result_type(p->result_type)) {
         VType payload = result_payload_type(p->result_type);
         if (payload != VT_VOID || (kind(p) != '}' && kind(p) != ';' && line(p) == at))
-            value = typed_expression(p, 1, payload);
+            value = return_expression(p, payload, at);
         return_result(p, value, at);
         return;
     } else if (p->result_type != VT_VOID) {
-        value = coerce(p, p->result_type, typed_expression(p, 1, p->result_type), at, false);
+        value = coerce(p, p->result_type, return_expression(p, p->result_type, at), at, false);
         value = transfer_returned_array(p, value);
         if (record_type(value.type)) {
             copy_record(p, read_slot(p, value.type, 0), value);
@@ -3899,7 +3926,7 @@ static VType builtin_type(VToken name) {
 }
 
 static bool type_starts(int k) {
-    return k == V_NAME || k == '[' || k == '&' || k == V_AND || k == V_FN || k == '?';
+    return k == V_NAME || k == '[' || k == '(' || k == '&' || k == V_AND || k == V_FN || k == '?';
 }
 
 static VType parse_return_type(VParser *p) {
@@ -3973,6 +4000,51 @@ static uint32_t fixed_array_length(VParser *p) {
     return (uint32_t)length.value.integer;
 }
 
+static VType parse_tuple_type(VParser *p, int at) {
+    VType items[V_MAX_PARAMS];
+    uint8_t count = 0;
+    enter(p);
+    do {
+        if (count == V_MAX_PARAMS) cf_die(at, "V: too many types in return tuple");
+        items[count++] = parse_type(p);
+    } while (take(p, ',') && kind(p) != ')');
+    expect(p, ')', "')' after tuple types");
+    p->depth--;
+    if (count < 2) cf_die(at, "V: a return tuple needs at least two types");
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+        const VRecord *record = record_of(type);
+        if (!record->is_tuple || record->field_count != count) continue;
+        uint8_t i = 0;
+        while (i < count && record->fields[i].type == items[i]) i++;
+        if (i == count) return type;
+    }
+    VRecord *record = add_record(at);
+    *record = (VRecord){.type = record->type, .alignment = 1, .field_count = count, .module = V_MAX_MODULES,
+                        .public = true, .laid_out = true, .is_tuple = true};
+    size_t name_len = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        VType item = items[i];
+        VRecord *nested = record_type(item) ? record_of(item) : NULL;
+        if (nested) layout_record(p, nested);
+        uint32_t size = nested ? nested->size : cf_type_size(abi_type(item));
+        uint32_t align = nested ? nested->alignment : cf_type_align(abi_type(item));
+        if (align > record->alignment) record->alignment = align;
+        uint64_t offset = ((uint64_t)record->size + align - 1) & ~(uint64_t)(align - 1);
+        if (offset + size + record->alignment - 1 > INT32_MAX) cf_die(at, "V: return tuple layout is too large");
+        record->fields[i] = (VField){.type = item, .offset = (uint32_t)offset};
+        record->size = (uint32_t)offset + size;
+        record->has_array |= borrows_array(item);
+        int n = snprintf(record->name + name_len, sizeof(record->name) - name_len,
+                         "%c%s", i ? ',' : '(', type_name(item));
+        if (n < 0 || (size_t)n >= sizeof(record->name) - name_len - 1)
+            cf_die(at, "V: return tuple type name is too long");
+        name_len += (size_t)n;
+    }
+    memcpy(record->name + name_len, ")", 2);
+    record->size = (record->size + record->alignment - 1) & ~(record->alignment - 1);
+    return record->type;
+}
+
 static VType parse_type(VParser *p) {
     int at = line(p);
     if (take(p, '?')) {
@@ -3987,6 +4059,7 @@ static VType parse_type(VParser *p) {
         p->depth--;
         return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params, line(p));
     }
+    if (take(p, '(')) return parse_tuple_type(p, at);
     if (take(p, '[')) {
         int at = line(p);
         uint32_t length = kind(p) == ']' ? 0 : fixed_array_length(p);
@@ -5093,6 +5166,13 @@ static void skip_alias_target(VParser *p) {
     if (take(p, '?')) {
         enter(p);
         skip_alias_target(p);
+        p->depth--;
+        return;
+    }
+    if (take(p, '(')) {
+        enter(p);
+        do { skip_alias_target(p); } while (take(p, ',') && kind(p) != ')');
+        expect(p, ')', "')' after tuple types");
         p->depth--;
         return;
     }

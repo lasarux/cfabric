@@ -130,7 +130,8 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v", "nested_records_test.v",
+        for fixture in ("constant_maps_test.v", "enums_test.v", "generics_test.v", "interfaces_test.v",
+                        "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
                         "string_escapes_test.v", "sum_types_test.v", "unions_test.v"):

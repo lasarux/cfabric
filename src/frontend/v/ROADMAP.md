@@ -162,6 +162,8 @@ and a conditional trace function.
 Function values can reference named functions or noncapturing function
 literals. Native callback signatures preserve `mut` parameters and require
 matching `mut` arguments at the call site.
+Functions can return tuples, including tuple payloads in options and results.
+Assignments can unpack those tuples into multiple variables.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled
@@ -331,8 +333,8 @@ headers. It accepts the fixed-array initializers in `vlib/net/address.c.v` and
 the packed structures and union used by the Darwin socket address declarations.
 It also parses the socket-option enum tables in `vlib/net/socket_options.c.v`.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
-passes the `cube_faces()` array return declaration and reaches the tuple return
-type in `vlib/strings/cut.v`.
+passes the `cube_faces()` array return declaration and the tuple return types
+in `vlib/strings/cut.v`. It reaches the mutable string builder.
 The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 

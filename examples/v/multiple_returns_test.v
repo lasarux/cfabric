@@ -1,0 +1,33 @@
+fn pieces(found bool) (string, string, bool) {
+	if found {
+		return 'one', 'two', true
+	}
+	return 'one', '', false
+}
+
+fn forward_pieces(found bool) (string, string, bool) {
+	return pieces(found)
+}
+
+fn find_span(found bool) ?(int, int) {
+	if !found {
+		return none
+	}
+	return 2, 4
+}
+
+fn count_args() !(int, []string) {
+	return 2, ['desktop', 'help']
+}
+
+fn test_multiple_returns() {
+	left, mut right, found := forward_pieces(true)
+	assert left == 'one' && right == 'two' && found
+	_, right, _ = pieces(false)
+	assert right == ''
+	start, end := find_span(true) or { panic('missing span') }
+	assert start == 2 && end == 4
+	assert find_span(false) == none
+	count, args := count_args() or { panic(err.msg()) }
+	assert count == args.len && args[1] == 'help'
+}
