@@ -253,7 +253,8 @@ reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
 `string.split` preserves empty fields and splits into UTF-8 runes when the
 delimiter is empty. The parts share a single backing buffer when copying
-is needed.
+is needed. `[]string.join` allocates a single result buffer and reuses the
+original string for a one-element array.
 The `@[markused]` constant attribute preserves argument initialization even
 when the constant is unused.
 Structs, type declarations, and functions also accept `@[markused]`. Normal

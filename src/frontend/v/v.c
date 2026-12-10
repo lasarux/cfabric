@@ -3644,6 +3644,13 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
+static VValue copy_string_part(VParser *p, VValue target, VValue text, VValue size) {
+    target.type = text.type = VT_POINTER;
+    VValue args[] = {target, text, size};
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    return (VValue){.type = VT_STRING, .wire = op(p, OP_ADD, target.wire, size.wire)};
+}
+
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
     VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
     if (to_end) return suffix;
@@ -3655,10 +3662,8 @@ static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VV
     VValue size = int_op(p, OP_SUB, end, start);
     size.type = VT_USIZE;
     VValue buffer = allocate_string(p, int_op(p, OP_ADD, size, constant(p, VT_USIZE, 1)), at);
-    VValue args[] = {{.type = VT_POINTER, .wire = buffer.wire}, {.type = VT_POINTER, .wire = suffix.wire}, size};
-    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
-    uint16_t terminator = op(p, OP_ADD, buffer.wire, size.wire);
-    emit(p, OP_MEM_ST, 0, MEM_U8, terminator, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
+    VValue terminator = copy_string_part(p, buffer, suffix, size);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, constant(p, VT_BYTE, 0).wire, 0);
     write_slot(p, result, buffer);
     jump(p, done);
     mark(p, tail);
@@ -3923,13 +3928,11 @@ static VValue split_string(VParser *p, VValue text, int at) {
     VValue out = read_slot(p, VT_STRING, output);
     branch(p, OP_BRZ, out.wire, count_part);
     VValue size = int_op(p, OP_SUB, read_slot(p, VT_USIZE, part_end), start);
-    VValue args[] = {{.type = VT_POINTER, .wire = out.wire}, {.type = VT_POINTER, .wire = part.wire}, size};
-    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
-    uint16_t terminator = op(p, OP_ADD, out.wire, size.wire);
-    emit(p, OP_MEM_ST, 0, MEM_U8, terminator, WIRE_NONE, zero.wire, 0);
+    VValue terminator = copy_string_part(p, out, part, size);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator.wire, WIRE_NONE, zero.wire, 0);
     VValue array = read_slot(p, type, result);
     store_field(p, element_address(p, array, i), &(VField){.type = VT_STRING}, out);
-    out.wire = op(p, OP_ADD, terminator, one.wire);
+    out.wire = op(p, OP_ADD, terminator.wire, one.wire);
     write_slot(p, output, out);
     mark(p, count_part);
     write_slot(p, parts, int_op(p, OP_ADD, i, one));
@@ -3956,6 +3959,69 @@ static VValue split_string(VParser *p, VValue text, int at) {
     store_field(p, element_address(p, array, zero), &(VField){.type = VT_STRING}, text);
     mark(p, done);
     return read_slot(p, type, result);
+}
+
+static VValue join_strings(VParser *p, VValue array, int at) {
+    VValue sep = coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ')', "')' after join argument");
+    VValue count = array_length(p, array);
+    VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t single = label(p), done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    branch(p, OP_BRZ, count.wire, done);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, count, one).wire, single);
+
+    VValue sep_size = native_call(p, "strlen", VT_USIZE, &sep, 1, 1);
+    VValue limit = constant(p, VT_USIZE, INT32_MAX);
+    guard_or_panic(p, compare(p, CC_LE, sep_size, limit).wire, "joined string is too long");
+    count.type = VT_USIZE;
+    VValue separators = int_op(p, OP_SUB, count, one);
+    VValue total = int_op(p, OP_MUL, separators, sep_size);
+    guard_or_panic(p, compare(p, CC_LE, total, limit).wire, "joined string is too long");
+    uint16_t index = typed_slot(p, VT_USIZE), length = typed_slot(p, VT_USIZE);
+    uint32_t measure = label(p), allocate = label(p);
+    write_slot(p, index, zero);
+    write_slot(p, length, total);
+    mark(p, measure);
+    VValue i = read_slot(p, VT_USIZE, index);
+    branch(p, OP_BRNZ, compare(p, CC_GE, i, count).wire, allocate);
+    VValue text = load_element(p, array, i);
+    VValue size = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
+    total = read_slot(p, VT_USIZE, length);
+    VValue remaining = int_op(p, OP_SUB, limit, total);
+    guard_or_panic(p, compare(p, CC_LE, size, remaining).wire, "joined string is too long");
+    write_slot(p, length, int_op(p, OP_ADD, total, size));
+    write_slot(p, index, int_op(p, OP_ADD, i, one));
+    jump(p, measure);
+
+    mark(p, allocate);
+    total = read_slot(p, VT_USIZE, length);
+    branch(p, OP_BRZ, total.wire, done);
+    VValue buffer = allocate_string(p, int_op(p, OP_ADD, total, one), at);
+    write_slot(p, result, buffer);
+    uint16_t output = typed_slot(p, VT_STRING);
+    uint32_t copy = label(p), terminate = label(p);
+    write_slot(p, output, buffer);
+    write_slot(p, index, zero);
+    mark(p, copy);
+    i = read_slot(p, VT_USIZE, index);
+    text = load_element(p, array, i);
+    size = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
+    VValue end = copy_string_part(p, read_slot(p, VT_STRING, output), text, size);
+    write_slot(p, output, end);
+    VValue next = int_op(p, OP_ADD, i, one);
+    branch(p, OP_BRNZ, compare(p, CC_GE, next, count).wire, terminate);
+    write_slot(p, output, copy_string_part(p, end, sep, sep_size));
+    write_slot(p, index, next);
+    jump(p, copy);
+    mark(p, terminate);
+    emit(p, OP_MEM_ST, 0, MEM_U8, end.wire, WIRE_NONE, zero.wire, 0);
+    jump(p, done);
+    mark(p, single);
+    write_slot(p, result, load_element(p, array, zero));
+    mark(p, done);
+    return read_slot(p, VT_STRING, result);
 }
 
 static VValue variable_address(VParser *p, int at) {
@@ -4169,6 +4235,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = sort_array(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && array_type(value.type) && array_of(value.type).element == VT_STRING &&
+                cf_str_eq(member.text, CF_STR_LIT("join"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = join_strings(p, value, member.line);
                     continue;
                 }
             }

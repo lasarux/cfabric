@@ -62,3 +62,18 @@ fn test_string_split() {
 	assert broken[0].len == 1 && broken[0][0] == u8(0xe0)
 	assert broken[4].len == 1 && broken[4][0] == u8(0x9f)
 }
+
+fn join_fields(fields []string, sep string) string {
+	return fields.join(sep)
+}
+
+fn test_string_join() {
+	assert join_fields([]string{}, 'ignored') == ''
+	assert join_fields(['only'], 'ignored') == 'only'
+	assert join_fields(['', ''], '') == ''
+	assert join_fields(['α', '', 'β', ''], '::') == 'α::::β::'
+	assert join_fields(['a', 'β', 'c'], '') == 'aβc'
+	assert join_fields('a\n\nβ\n'.split('\n'), '\n') == 'a\n\nβ\n'
+	labels := ['skip', 'a', 'β', 'skip']
+	assert labels[1..3].join('—') == 'a—β'
+}
