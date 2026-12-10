@@ -430,6 +430,40 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, "--lang=v", "-e", source, env=env)
 
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = root / "main.v"
+        gate = root / "gate"
+        gate.mkdir()
+        (gate / "gate.v").write_text("""
+module gate
+
+@[noinit; params]
+pub struct Handle {
+pub:
+    fd int = 7
+}
+
+pub fn open() Handle { return Handle{fd: 42} }
+pub fn descriptor(handle Handle) int { return handle.fd }
+""")
+        main.write_text("""
+import gate
+
+fn main() {
+    handle := gate.open()
+    assert gate.descriptor(handle) == 42
+    assert gate.descriptor() == 7
+    assert gate.descriptor(fd: 9) == 9
+}
+""")
+        run(CFABRIC, main)
+        for imports, literal in (("import gate", "gate.Handle{}"),
+                                 ("import gate { Handle }", "Handle{fd: 9}")):
+            main.write_text(f"{imports}\nfn main() {{ handle := {literal}\nprintln(handle.fd) }}\n")
+            failed = run(CFABRIC, main, check=False)
+            assert failed.returncode and "@[noinit] struct 'Handle'" in failed.stderr, failed
+
 
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"

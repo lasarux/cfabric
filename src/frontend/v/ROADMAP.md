@@ -77,6 +77,7 @@ cannot be returned.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
 Scalar-only structs support value returns into caller-owned storage.
+Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
 Mutable parameters and receivers borrow scalar-only structs from callers.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
@@ -166,8 +167,8 @@ On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `FileBufferMode` resolves its C enum values through the host's standard headers,
 `os.args` accepts its `@[markused]` attribute, and `C.sysconf` accepts its
-`i64` return type. The next diagnostic is `@[noinit]` on `os.Pipe`
-in `vlib/os/pipe.c.v`.
+`i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`; the next
+diagnostic is `@[c_extern]` on `v_os_posix_spawn` in `vlib/os/process_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

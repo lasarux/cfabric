@@ -153,7 +153,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file;
     uint8_t field_count;
-    bool public, has_array, params;
+    bool public, has_array, params, noinit;
 } VRecord;
 
 typedef struct {
@@ -1156,7 +1156,9 @@ static VValue field_default(VParser *p, const VField *field) {
     return constant(p, type, 0);
 }
 
-static VValue record_init(VParser *p, const VRecord *record, int end) {
+static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line) {
+    if (end == '}' && record->noinit && record->module != current_module(p))
+        cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
     bool named = end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
@@ -1347,7 +1349,7 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
         if (options && (kind(p) == ')' || (kind(p) == V_NAME && peek(p) == ':'))) {
-            args[i] = record_init(p, options, ')');
+            args[i] = record_init(p, options, ')', at);
             break;
         }
         bool marked_mutable = take(p, V_MUT);
@@ -1597,7 +1599,7 @@ static VValue operand(VParser *p) {
             VRecord *record = unqualified_record(p, tok);
             if (record) {
                 v_advance(&p->lex);
-                return record_init(p, record, '}');
+                return record_init(p, record, '}', tok.line);
             }
         }
         if (index < 0 && kind(p) == '.') {
@@ -1620,7 +1622,7 @@ static VValue operand(VParser *p) {
                 if (take(p, '{')) {
                     VRecord *record = accessible_record(p, (uint16_t)module, member);
                     if (!record) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
-                    return record_init(p, record, '}');
+                    return record_init(p, record, '}', member.line);
                 }
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
                 const VConstant *value = accessible_constant(p, module, member);
@@ -3113,7 +3115,7 @@ static void resolve_alias_type(VParser *p, VType type) {
     p->depth--;
 }
 
-static void register_record(VParser *p, bool public, bool params) {
+static void register_record(VParser *p, bool public, bool params, bool noinit) {
     expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, "a struct name");
     if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
@@ -3122,7 +3124,7 @@ static void register_record(VParser *p, bool public, bool params) {
     if (find_record(module, name.text) || find_alias(module, name.text))
         cf_die(name.line, "V: duplicate struct '%.*s'", CF_STR_FMT(name.text));
     VRecord *record = &records[record_count++];
-    *record = (VRecord){.module = module, .file = p->file, .public = public, .params = params,
+    *record = (VRecord){.module = module, .file = p->file, .public = public, .params = params, .noinit = noinit,
                         .alignment = 1, .body = p->lex};
     cf_str_terminate(record->name, name.text);
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
@@ -3194,7 +3196,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused;
+    bool markused, noinit;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3235,6 +3237,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.manualfree = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("markused"))) {
                 attrs.markused = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("noinit"))) {
+                attrs.noinit = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -3557,6 +3561,8 @@ static void register_declarations(VParser *p) {
         bool foreign_record = foreign_record_declaration(p->lex);
         if (attrs.params && kind(p) != V_STRUCT)
             cf_die(line(p), "V: params attribute requires a struct");
+        if (attrs.noinit && kind(p) != V_STRUCT)
+            cf_die(line(p), "V: noinit attribute requires a struct");
         /* Our supported by-value structs never expose their backing address,
          * so their @heap allocation can be elided. */
         if (attrs.heap && kind(p) != V_STRUCT)
@@ -3578,7 +3584,7 @@ static void register_declarations(VParser *p) {
             v_advance(&p->lex);
             register_global_array(p);
         }
-        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params);
+        else if (kind(p) == V_STRUCT && p->declaring_records) register_record(p, public, attrs.params, attrs.noinit);
         else if (kind(p) == V_FN && !p->declaring_records) register_function(p, public, attrs);
         else if (kind(p) == V_STRUCT || kind(p) == V_FN) {
             while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
