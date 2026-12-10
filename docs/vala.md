@@ -205,7 +205,8 @@ With `--pkg gio-2.0`, checked top-level async functions can take scalar
 parameters, return a scalar or `void`, and hold owned integer arrays across
 `yield`. Use `GLib.Idle.add (name.callback); yield;` to suspend and resume
 on the task's main context, or use `yield name (...)` for a checked async
-call. The checker rejects an unowned view used after either suspension,
+call. The frame records its starting OS thread and checks it at resume
+and destruction. The checker rejects an unowned view used after either suspension,
 including uses in a catch handler. Checked `try` supports one catch clause.
 An async `main` handles its errors locally.
 

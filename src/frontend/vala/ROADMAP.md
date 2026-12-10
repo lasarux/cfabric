@@ -196,9 +196,10 @@ verification is tracked in the [optional safety verification RFC](../../../docs/
 - [ ] Qualify retained payloads, shared captures, and context affinity.
   [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
 - [x] Check owned integer arrays and unowned views across GIO idle suspension
-  and yielded checked calls. Cover error propagation into a checked catch.
-- [ ] Qualify cancellation, callback teardown, additional capture types,
-  and their thread affinity.
+  and yielded checked calls. Cover error propagation into a checked catch,
+  and guard resume and frame destruction with the starting thread identity.
+- [ ] Qualify GIO cancellation acknowledgement, additional callback
+  lifetimes, and more capture types.
   [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
 
 ## Conformance criteria

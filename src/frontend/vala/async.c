@@ -8,6 +8,14 @@ enum {
     ASYNC_WAITING = ASYNC_ERROR + 8, ASYNC_PARAMS = ASYNC_WAITING + 8,
 };
 
+static bool checked_async(void) {
+    return (g_cf.cli_flags & CLI_CHECKED_VIEWS) != 0;
+}
+
+static unsigned async_parameters_offset(void) {
+    return ASYNC_PARAMS + (checked_async() ? cf_ptr_size() : 0);
+}
+
 static VExpr pointer(uint16_t wire) { return vala_value(VP(TY_VOID), wire); }
 
 static VExpr native(VParser *p, const char *name, VType type, VExpr *args, uint8_t count) {
@@ -15,6 +23,13 @@ static VExpr native(VParser *p, const char *name, VType type, VExpr *args, uint8
                         .flags = V_BIND_GOBJECT};
     for (uint8_t i = 0; i < count; i++) binding.params[i] = args[i].type;
     return vala_call_binding(p, &binding, args, count);
+}
+
+static void check_async_thread(VParser *p, uint16_t frame) {
+    VExpr current = native(p, "g_thread_self", VP(TY_VOID), NULL, 0);
+    uint16_t owner = vala_load_pointer(p, frame, ASYNC_PARAMS);
+    uint16_t same = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, current.wire, owner, V_NONE, 0);
+    vala_abort_unless(p, same);
 }
 
 static VExpr frame_value(VType type, uint16_t frame, uint32_t offset) {
@@ -145,7 +160,7 @@ void vala_async_enter(VParser *p, VAsyncState *state) {
     state->result = vala_read_parameter(p, VP(TY_VOID));
     state->task = vala_read_parameter(p, VP(TY_VOID));
     state->frame = task_frame(p, state->task).wire;
-    state->size = ASYNC_PARAMS;
+    state->size = async_parameters_offset();
     p->self = V_NONE;
     p->result = V_NONE;
     p->error_out = V_NONE;
@@ -168,7 +183,7 @@ static void async_output_storage(VParser *p, const VFunction *fn, uint16_t frame
     uint16_t saved_frame = p->async->frame;
     uint32_t saved_size = p->async->size;
     p->async->frame = frame;
-    p->async->size = ASYNC_PARAMS;
+    p->async->size = async_parameters_offset();
     uint8_t output = 0;
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
@@ -209,7 +224,7 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
 
     VAsyncState *state = p->async;
     state->frame = vala_allocate(p, size);
-    state->size = ASYNC_PARAMS;
+    state->size = async_parameters_offset();
     for (uint8_t i = 0; i < inputs; i++) {
         VExpr target = vala_async_parameter(p, args[i].type);
         vala_assign(p, target, args[i], true);
@@ -217,13 +232,16 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     uint16_t destroy = vala_native_core(p, "async_frame_destroy", 1);
     native(p, "g_task_set_task_data", VT(TY_VOID),
            (VExpr[]){task, pointer(state->frame), pointer(vala_core_pointer(p, destroy))}, 3);
-    bool checked = (g_cf.cli_flags & CLI_CHECKED_VIEWS) != 0;
+    bool checked = checked_async();
     VExpr context;
     if (checked) {
         context = native(p, "g_task_get_context", VP(TY_VOID), &task, 1);
         native(p, "g_main_context_ref", VP(TY_VOID), &context, 1);
         VExpr acquired = native(p, "g_main_context_acquire", VT(TY_BOOL), &context, 1);
         vala_abort_unless(p, acquired.wire);
+        VExpr thread = native(p, "g_thread_self", VP(TY_VOID), NULL, 0);
+        VExpr owner = native(p, "g_thread_ref", VP(TY_VOID), &thread, 1);
+        vala_store_pointer(p, state->frame, ASYNC_PARAMS, owner.wire);
     }
     vala_call_abi(p, OP_CORE_CALL, fn->async_resume, VT(TY_VOID), (VExpr[]){source, nil, task}, 3, 3);
     if (checked) {
@@ -236,6 +254,7 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     core = p->core = &g_cf.cores[destroy];
     core->start_node = g_cf.node_count;
     uint16_t frame = vala_read_parameter(p, VP(TY_VOID));
+    if (checked) check_async_thread(p, frame);
     if (async_owns(p, fn->result)) {
         VExpr result = finish_value(p, frame);
         result.owned_reference = true;
@@ -246,6 +265,10 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     for (uint8_t i = 0; i < fn->async_outputs; i++) {
         outputs[i].owned_reference = async_owns(p, outputs[i].type);
         vala_discard(p, outputs[i]);
+    }
+    if (checked) {
+        VExpr owner = pointer(vala_load_pointer(p, frame, ASYNC_PARAMS));
+        native(p, "g_thread_unref", VT(TY_VOID), &owner, 1);
     }
     vala_free(p, frame);
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
@@ -360,7 +383,9 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
     VExpr task = pointer(vala_load_pointer(p, data, V_CLOSURE_PAYLOAD));
     VType ticket_type = VT(TY_U32);
     uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, V_CLOSURE_PAYLOAD + cf_ptr_size())).wire;
-    VExpr waiting = frame_value(ticket_type, task_frame(p, task.wire).wire, ASYNC_WAITING);
+    uint16_t frame = task_frame(p, task.wire).wire;
+    if (checked_async()) check_async_thread(p, frame);
+    VExpr waiting = frame_value(ticket_type, frame, ASYNC_WAITING);
     uint16_t match = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, ticket,
                                vala_rvalue(p, waiting).wire, V_NONE, 0);
     uint32_t done = cf_new_label(vala_line(p));
@@ -375,6 +400,7 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
 
 void vala_emit_async_dispatcher(VParser *p) {
     VAsyncState *state = p->async;
+    if (checked_async()) check_async_thread(p, state->frame);
     VExpr current = vala_rvalue(p, frame_value(VT(TY_U32), state->frame, ASYNC_STATE));
     vala_branch(p, OP_BRZ, current.wire, state->first);
     for (size_t i = 0; i < state->count; i++) {

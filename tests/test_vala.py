@@ -3827,6 +3827,9 @@ def test_checked_async(directory):
                             (bare_yield, "checked yield requires a known async call")):
             result = run(*args, path, env=env)
             assert result.returncode == 1 and error in result.stderr, result
+    result = run(*args, "--emit-only", "--netlist", good)
+    expect(result)
+    assert all(symbol in result.stderr for symbol in ("g_thread_self", "g_thread_ref", "g_thread_unref")), result
 
 
 def test_checked_thread(directory):
