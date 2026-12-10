@@ -173,6 +173,8 @@ the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
 pointer with `+`, `-`, `+=`, `-=`, `++`, or `--` and call `vmemmove`,
 `vmemcpy`, `vmemset`, or `vmemcmp` through the native C ABI.
+Mutable dynamic array headers support bitwise flag updates such as
+`values.flags |= .noslices`.
 Unsafe `vbytes(len)` wraps a `voidptr` or `&u8` in a byte array without
 copying. The caller manages the backing memory. Returning the view or
 storing it in a struct preserves the backing pointer. `clone()` copies its

@@ -1758,6 +1758,11 @@ static VValue float_op(VParser *p, uint8_t code, VValue a, uint16_t b) {
 }
 
 static VValue numeric_op(VParser *p, uint8_t code, VValue a, VValue b, int at) {
+    if (a.type == array_flags_type) {
+        if (code != OP_AND && code != OP_OR && code != OP_XOR)
+            cf_die(at, "V: array flags support only bitwise operations");
+        return (VValue){.type = a.type, .wire = op(p, code, a.wire, b.wire)};
+    }
     if (!floating(a.type)) {
         VValue result = int_op(p, code, a, b);
         if (narrow_integer(a.type)) {
@@ -5054,7 +5059,8 @@ static VValue prefix(VParser *p) {
                                                          arg.wire, WIRE_NONE, WIRE_NONE, 0)};
         }
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
-        if (arg.type != VT_I64) require_type(tok.line, VT_INT, arg);
+        if (arg.type != VT_I64 && !(tok.kind == '~' && arg.type == array_flags_type))
+            require_type(tok.line, VT_INT, arg);
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
     }
@@ -5230,7 +5236,8 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = invoke_function(p, method, args, tok.line);
         } else {
             bool shift = tok.kind == V_SHL || tok.kind == V_SHR || tok.kind == V_USHR;
-            VType type = shift && integer_width(lhs.type) ? lhs.type : numeric_width(lhs, rhs);
+            VType type = lhs.type == array_flags_type || (shift && integer_width(lhs.type))
+                ? lhs.type : numeric_width(lhs, rhs);
             lhs = coerce(p, type, lhs, tok.line, false);
             if (!shift || !integer_width(rhs.type))
                 rhs = coerce(p, type, rhs, tok.line, false);
@@ -5409,8 +5416,12 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer path) 
         } else {
             VField field;
             v_advance(&path);
-            if (!record_type(type) || !select_field(record_of(type), path.token, &field)) return VT_VOID;
-            type = field.type;
+            if (array_type(type) && cf_str_eq(path.token.text, CF_STR_LIT("flags"))) {
+                type = array_flags_type;
+            } else {
+                if (!record_type(type) || !select_field(record_of(type), path.token, &field)) return VT_VOID;
+                type = field.type;
+            }
             v_advance(&path);
         }
     }
@@ -5495,7 +5506,8 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
 static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
     if (byte_pointer(before.type)) return offset_byte_pointer(p, before, value, arithmetic, at);
     value = coerce(p, before.type, value, at, false);
-    if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
+    if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 &&
+        value.type != VT_USIZE && value.type != array_flags_type)
         require_type(at, VT_INT, value);
     return numeric_op(p, arithmetic, before, value, at);
 }
@@ -5736,7 +5748,7 @@ static void assignment(VParser *p, VAssignment context) {
     v_advance(&p->lex);
     if (count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic)) return;
     VType expected[V_MAX_TUPLE_ITEMS] = {0};
-    if (oper.kind == '=')
+    if (oper.kind == '=' || arithmetic)
         for (unsigned i = 0; i < count; i++) expected[i] = assignment_target_type(p, names[i], paths[i]);
     VValue values[V_MAX_TUPLE_ITEMS];
     VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
@@ -5814,6 +5826,9 @@ static void assignment(VParser *p, VAssignment context) {
                     base.wire = base.array_binding - 1;
                     storage = (VField){.type = VT_INT, .offset = V_ARRAY_LENGTH};
                     array_length_target = true;
+                } else if (array_type(base.type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
+                    base = array_method_binding(p, base, "assigning array flags", member.line);
+                    storage = (VField){.type = array_flags_type, .offset = V_ARRAY_FLAGS};
                 } else {
                     storage = mutable_field(p, base, member);
                 }

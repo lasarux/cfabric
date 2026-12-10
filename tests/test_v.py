@@ -1164,6 +1164,8 @@ fn main() {
             "a filter callback expression cannot refer to 'it'",
         ),
         ("fn main() { mut values := [1]\nvalues.flags.set(.nogrow)\nvalues.ensure_cap(8) }", "array cannot grow"),
+        ("fn main() { mut values := [1]\nvalues.flags += .noslices }", "array flags support only bitwise operations"),
+        ("fn main() { mut values := [1]!\nvalues.flags |= .noslices }", "assigning array flags requires a mutable dynamic array"),
         ("fn main() { mut values := [1]\nvalues.flags.set(.nogrow)\nvalues.grow_cap(1) }", "array cannot grow"),
         ("fn main() { mut values := [1]\nvalues.grow_cap(2147483647) }", "array capacity is too large"),
         ("fn main() { mut values := [1]\nvalues.free() }", "array.free requires unsafe"),

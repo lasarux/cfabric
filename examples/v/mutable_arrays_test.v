@@ -666,6 +666,27 @@ mut:
 	bytes []u8
 }
 
+fn (mut buffer Buffer) disable_slices() {
+	unsafe { buffer.bytes.flags |= .noslices }
+}
+
+fn test_array_flag_updates() {
+	mut buffer := Buffer{bytes: []u8{len: 1, cap: 2, init: 7}}
+	buffer.disable_slices()
+	assert buffer.bytes.flags.has(.noslices)
+	buffer.bytes.flags |= .nogrow | .nofree
+	assert buffer.bytes.flags.has(.nogrow | .nofree)
+	buffer.bytes.flags &= ~.nogrow
+	buffer.bytes.flags ^= .nofree
+	assert !buffer.bytes.flags.has(.nogrow)
+	assert !buffer.bytes.flags.has(.nofree)
+	assert buffer.bytes.len == 1 && buffer.bytes.cap == 2 && buffer.bytes[0] == 7
+
+	mut bytes := []u8{}
+	bytes.flags = .noslices
+	assert bytes.flags.has(.noslices)
+}
+
 fn test_empty_array_header() {
 	header := array{}
 	assert header.len == 0 && header.cap == 0 && header.element_size == 0
