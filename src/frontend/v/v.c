@@ -72,7 +72,7 @@ typedef struct {
     uint16_t wire, string_binding;
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
-    bool writable, terminates, shared_owner;
+    bool writable, terminates, shared_owner, borrowed_array;
 } VValue;
 
 typedef struct {
@@ -1286,6 +1286,7 @@ static VValue local_value(VParser *p, int index) {
         if (local->array_binding) value = snapshot_array(p, value);
         value.array_binding = binding + 1;
     }
+    value.borrowed_array = local->borrowed_array;
     if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
     if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
     value.writable = local->mutable;
@@ -4882,7 +4883,15 @@ static VValue prefix(VParser *p) {
         VType target = single_pointer_target(address.type);
         if (option_type(target)) return record_at(p, address, target, 0);
         if (underlying(target) == VT_STRING) return load_field(p, address, &(VField){.type = target});
-        cf_die(tok.line, "V: dereferencing currently requires a string or option reference");
+        if (array_type(target)) {
+            uint16_t valid = compare(p, CC_NE, address, constant(p, VT_POINTER, 0)).wire;
+            guard_or_panic(p, valid, "cannot dereference a nil array reference");
+        } else if (address.borrowed_array && array_type(address.type)) {
+            target = address.type;
+        } else {
+            cf_die(tok.line, "V: dereferencing requires an array, string, or option reference");
+        }
+        return snapshot_array(p, record_at(p, address, underlying(target), 0));
     }
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
@@ -9794,7 +9803,7 @@ static void lower_function(VParser *p, uint32_t id) {
         VType type = function.params[i];
         bool mutable = parameter_is_mutable(function.mutable_params, i);
         add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
-        if (mutable && array_type(type))
+        if ((mutable || (!i && function.borrow_receiver)) && array_type(type))
             p->locals[index].borrowed_array = true;
         VType base = underlying(type);
         if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {

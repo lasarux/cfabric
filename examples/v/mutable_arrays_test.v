@@ -84,6 +84,35 @@ fn (mut bytes Bytes) allow_slices() {
 	bytes.flags.clear(.noslices)
 }
 
+fn (mut bytes Bytes) as_bytes() []u8 {
+	bytes.flags.clear(.noslices)
+	return *bytes
+}
+
+fn (bytes &Bytes) read_bytes() []u8 {
+	return *bytes
+}
+
+fn dereference_bytes(bytes &[]u8) []u8 {
+	return *bytes
+}
+
+fn make_bytes() []u8 {
+	mut bytes := Bytes([]u8{cap: 2})
+	bytes.flags.set(.noslices)
+	bytes << u8(7)
+	return bytes.as_bytes()
+}
+
+fn test_array_references() {
+	bytes := make_bytes()
+	assert bytes.len == 1 && bytes[0] == 7
+	assert !bytes.flags.has(.noslices)
+	named := Bytes(bytes)
+	assert named.read_bytes()[0] == 7
+	assert dereference_bytes(unsafe { &bytes })[0] == 7
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)

@@ -1008,6 +1008,12 @@ fn main() {
     )
     assert failed.returncode and "indexing an array pointer requires unsafe" in failed.stderr, failed
     failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn main() { mut bytes := [u8(1)]\n_ = *bytes }",
+        check=False,
+    )
+    assert failed.returncode and "dereferencing requires an array, string, or option reference" in failed.stderr, failed
+    failed = run(
         CFABRIC, "--lang=v", "-e", """
 interface IntReader { read() int }
 interface TextReader { read() string }
