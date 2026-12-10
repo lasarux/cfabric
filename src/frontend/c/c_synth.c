@@ -10900,15 +10900,18 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
     /* ---- Synthesize any outlined parallel loop bodies ---- */
     if (s_par_site_count > 0) synth_parallel_sites();
 
-    /* A function address in a file-scope initializer may precede its definition. */
+    /* Bind initializer addresses after seeing all definitions. Hosted objects
+     * resolve data references through linker relocations. */
     for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
         GlobalInit *init = &g_cf.global_inits[i];
-        if (init->sym_kind != INIT_EXTERN || g_cf.externs[init->sym_id].is_var) continue;
-        int cid = cf_synth_find_symbol(SYM_CORE, symbol_name(SYM_EXTERN, init->sym_id));
-        if (cid >= 0 && g_cf.cores[cid].is_defined) {
-            init->sym_kind = INIT_CORE;
-            init->sym_id = (uint16_t)cid;
-        }
+        if (init->sym_kind != INIT_EXTERN) continue;
+        bool is_var = g_cf.externs[init->sym_id].is_var;
+        if (is_var && (g_cf.cli_flags & CLI_HOSTED_OBJ)) continue;
+        CfStr name = symbol_name(SYM_EXTERN, init->sym_id);
+        int id = cf_synth_find_symbol(is_var ? SYM_GLOBAL : SYM_CORE, name);
+        if (id < 0 || (!is_var && !g_cf.cores[id].is_defined)) continue;
+        init->sym_kind = is_var ? INIT_GLOBAL : INIT_CORE;
+        init->sym_id = (uint16_t)id;
     }
 
     /* Forward-declared-but-undefined functions were converted to externs

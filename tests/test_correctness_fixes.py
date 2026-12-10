@@ -69,6 +69,24 @@ def differential_cases():
         }
     """
 
+    out["extern_global_address_initializer"] = r"""
+        #include <stdio.h>
+        extern int value;
+        static int *pointer = &value;
+        int value = 7;
+
+        typedef int (*Handler)(void);
+        static int handler(void) { return 29; }
+        extern Handler handlers[2];
+        static Handler *selected = &handlers[1];
+        Handler handlers[2] = {0, handler};
+
+        int main(void) {
+            printf("%d %d %d\n", pointer == &value, *pointer, (*selected)());
+            return 0;
+        }
+    """
+
     out["inline_assembly_barrier"] = r"""
         #include <stdio.h>
         static int input(int *n) { return (*n)++; }
