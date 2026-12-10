@@ -84,6 +84,28 @@ fn (mut bytes Bytes) write_byte(value u8) {
 	bytes << value
 }
 
+fn (mut bytes Bytes) append_bytes(mut other Bytes) {
+	bytes << *other
+}
+
+fn test_array_append_ranges() {
+	mut bytes := Bytes([u8(1), 2])
+	mut other := Bytes([u8(3), 4, 5])
+	previous := unsafe { bytes[..] }
+	bytes.append_bytes(mut other)
+	assert bytes.len == 5 && bytes[4] == 5
+	assert other.len == 3 && other[0] == 3
+	assert previous.len == 2 && previous[1] == 2
+	bytes << bytes
+	assert bytes.len == 10 && bytes[5] == 1 && bytes[9] == 5
+	bytes << []u8{}
+	assert bytes.len == 10
+
+	mut buffer := Buffer{bytes: [u8(6)]}
+	buffer.bytes << [u8(7), 8]
+	assert buffer.bytes == [u8(6), 7, 8]
+}
+
 fn test_append_through_mutable_receiver() {
 	mut bytes := Bytes([u8(1), 2])
 	previous := unsafe { bytes[..] }
@@ -323,11 +345,18 @@ fn append_row(mut rows [][]string) {
 	rows << ['borrowed', 'append']
 }
 
+fn append_rows(mut rows [][]string) {
+	additions := [['one'], ['two', 'three']]
+	rows << additions
+}
+
 fn test_append_through_mutable_parameter() {
 	mut rows := [['caller']]
 	append_row(mut rows)
 	assert rows.len == 2 && rows[0][0] == 'caller'
 	assert rows[1][0] == 'borrowed' && rows[1][1] == 'append'
+	append_rows(mut rows)
+	assert rows.len == 4 && rows[2][0] == 'one' && rows[3][1] == 'three'
 }
 
 fn make_collector() RowCollector {

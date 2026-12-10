@@ -143,13 +143,14 @@ Runtime array constructors evaluate `init` once for each element. The `index`
 binding is the zero-based position in the array being initialized.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
-Dynamic global arrays can start empty and accept individual elements with
-`<<` in applications and tests. The array storage and any collections in the
+Dynamic global arrays can start empty and accept appends with `<<` in
+applications and tests. The array storage and any collections in the
 appended elements live until application exit.
-Mutable local arrays accept individual elements with `<<`. The current
-function owns their appended storage and transfers any returned arrays to
-the caller. Borrowed mutable array parameters and receivers can update
-existing elements and append using the caller's allocation scope.
+With `<<`, a mutable dynamic array can append one element or every element
+of a dynamic array of the same element type, including itself. Appended
+collections transfer to the destination's allocation owner. Mutable locals
+use the current function's scope. Borrowed mutable parameters and receivers
+use the caller's scope.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
