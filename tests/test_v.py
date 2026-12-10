@@ -1029,6 +1029,10 @@ fn main() {
         ("bytes := [u8(65)]\n_ = vmemset(bytes.data, 0, 1)", "vmemset requires unsafe"),
         ("bytes := [u8(65)]\n_ = unsafe { vmemset(bytes.data, 0, 2) }", "memory fill length exceeds buffer size"),
         ("bytes := [u8(65)]\n_ = unsafe { vmemset(bytes.data, 0, -1) }", "negative byte count"),
+        ("_ = vmemcmp(c'a', c'b', 1)", "vmemcmp requires unsafe"),
+        ("bytes := [u8(65)]\n_ = unsafe { vmemcmp(bytes.data, c'AB', 2) }", "memory compare length exceeds buffer size"),
+        ("bytes := [u8(65)]\n_ = unsafe { vmemcmp(c'AB', bytes.data, 2) }", "memory compare length exceeds buffer size"),
+        ("_ = unsafe { vmemcmp(c'a', c'b', -1) }", "negative byte count"),
     )
     for action, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)

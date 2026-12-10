@@ -357,6 +357,20 @@ fn test_array_memory_fill() {
 	assert bytes[2] == 7 && bytes[3] == 7 && bytes[4] == 7
 }
 
+fn test_memory_compare() {
+	bytes := [u8(0), 255, 7]
+	text := 'true'
+	unsafe {
+		assert vmemcmp(bytes.data, bytes.data, bytes.len) == 0
+		assert vmemcmp(bytes.data, c'\x00\x01', 2) > 0
+		assert vmemcmp(c'\x00\x01', bytes.data, 2) < 0
+		assert vmemcmp(text.str, c'true', text.len) == 0
+		assert vmemcmp(text.str, c'false', 0) == 0
+		assert vmemcmp(text.str, nil, text.len) == 0
+		assert vmemcmp(nil, text.str, text.len) == 0
+	}
+}
+
 fn (mut bytes Bytes) write_repeated_rune(code u32, count int) {
 	mut buffer := [5]u8{}
 	encoded := unsafe { utf32_to_str_no_malloc(code, mut &buffer[0]) }

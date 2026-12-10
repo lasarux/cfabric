@@ -3685,6 +3685,12 @@ static void check_memory_call(VParser *p, const VValue *pointers, unsigned count
     guard_or_panic(p, compare(p, CC_GE, size, constant(p, VT_INT, 0)).wire, "negative byte count");
 }
 
+static void check_memory_extent(VParser *p, VValue pointer, VValue size, const char *diagnostic) {
+    if (!pointer.buffer_capacity) return;
+    VValue capacity = {.type = VT_INT, .wire = pointer.buffer_capacity - 1};
+    guard_or_panic(p, compare(p, CC_LE, size, capacity).wire, diagnostic);
+}
+
 static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
     if (!p->unsafe) cf_die(name.line, "V: %.*s requires unsafe", CF_STR_FMT(name.text));
     VValue dest = expression(p, 1);
@@ -3718,14 +3724,28 @@ static VValue set_raw_bytes(VParser *p, int at) {
     parse_args(p, params, 0, 3, (VParameterMask){0}, false, args);
     uint32_t done = label(p);
     check_memory_call(p, args, 1, args[2], done);
-    if (args[0].buffer_capacity) {
-        VValue capacity = {.type = VT_INT, .wire = args[0].buffer_capacity - 1};
-        guard_or_panic(p, compare(p, CC_LE, args[2], capacity).wire, "memory fill length exceeds buffer size");
-    }
+    check_memory_extent(p, args[0], args[2], "memory fill length exceeds buffer size");
     args[2].type = VT_USIZE;
     native_call(p, "memset", VT_POINTER, args, 3, 3);
     mark(p, done);
     return args[0];
+}
+
+static VValue compare_raw_bytes(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: vmemcmp requires unsafe");
+    const VType params[] = {VT_POINTER, VT_POINTER, VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 3, (VParameterMask){0}, false, args);
+    uint32_t done = label(p);
+    uint16_t result = typed_slot(p, VT_INT);
+    write_slot(p, result, constant(p, VT_INT, 0));
+    check_memory_call(p, args, 2, args[2], done);
+    check_memory_extent(p, args[0], args[2], "memory compare length exceeds buffer size");
+    check_memory_extent(p, args[1], args[2], "memory compare length exceeds buffer size");
+    args[2].type = VT_USIZE;
+    write_slot(p, result, native_call(p, "memcmp", VT_INT, args, 3, 3));
+    mark(p, done);
+    return read_slot(p, VT_INT, result);
 }
 
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
@@ -3766,6 +3786,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return copy_raw_bytes(p, name, "memcpy");
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemset")))
         return set_raw_bytes(p, name.line);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcmp")))
+        return compare_raw_bytes(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("tos")))
         return tos_string(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_to_str_no_malloc")))
