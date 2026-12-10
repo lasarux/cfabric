@@ -1522,6 +1522,21 @@ static VForeign *find_foreign(CfStr name) {
     return NULL;
 }
 
+static void save_foreign(VParser *p, VForeign signature, const VType *params);
+
+static VForeign *resolve_foreign_call(VParser *p, VToken symbol) {
+    VForeign *function = find_foreign(symbol.text);
+    if (function) return function;
+    /* V exposes this libc declaration through its implicit builtin module. */
+    if (cf_str_eq(symbol.text, CF_STR_LIT("memset"))) {
+        const VType params[] = {VT_POINTER, VT_INT, VT_USIZE};
+        save_foreign(p, (VForeign){.name = symbol.text, .line = symbol.line, .count = 3,
+                                   .result = VT_POINTER, .c_extern = true}, params);
+        return find_foreign(symbol.text);
+    }
+    return NULL;
+}
+
 static uint16_t float_compare(VParser *p, uint8_t cc, VValue a, VValue b) {
     if (cc == CC_LT || cc == CC_LE) {
         VValue swap = a;
@@ -3316,7 +3331,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
 }
 
 static VValue foreign_call(VParser *p, VToken symbol) {
-    VForeign *function = find_foreign(symbol.text);
+    VForeign *function = resolve_foreign_call(p, symbol);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
     if (function->constant) cf_die(symbol.line, "V: C constant '%.*s' is not callable", CF_STR_FMT(symbol.text));
     VValue args[MAX_CALL_ARGS];
@@ -9163,7 +9178,7 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
         if (module == V_C_NAMESPACE) {
             type = c_alias_type(p, name);
             if (!type) {
-                const VForeign *function = find_foreign(name.text);
+                const VForeign *function = resolve_foreign_call(p, name);
                 if (!function || function->constant)
                     cf_die(name.line, "V: undeclared C function '%.*s'", CF_STR_FMT(name.text));
                 type = function->result;

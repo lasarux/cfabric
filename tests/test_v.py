@@ -2202,7 +2202,13 @@ fn identity(handle voidptr) voidptr { return handle }
 fn size(value usize) usize { return value }
 
 @[export: 'cf_v_alloc_bytes']
-fn alloc_bytes(size int) &u8 { return unsafe { malloc_noscan(size) } }
+fn alloc_bytes(size int) &u8 {
+    unsafe {
+        buffer := malloc_noscan(size)
+        C.memset(buffer, 42, uint(size))
+        return buffer
+    }
+}
 """)
         object_file = directory / "api.o"
         archive = directory / "libvapi.a"
@@ -2237,7 +2243,6 @@ int main(void) {
     assert(cf_v_size((size_t)1 << 40) == ((size_t)1 << 40));
     unsigned char *bytes = cf_v_alloc_bytes(8);
     assert(bytes);
-    memset(bytes, 42, 8);
     assert(bytes[0] == 42 && bytes[7] == 42);
     free(bytes);
     free(cf_v_alloc_bytes(0));
