@@ -131,6 +131,9 @@ normal native linker. The accepted C ABI types include `int` or `i32`,
 `bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), `C.ptrdiff_t`, and pointers
 such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 Variadic C calls apply the default C argument promotions.
+CFabric accepts `@[trusted]` on C declarations, which can be called outside
+`unsafe` blocks. `@[ignore_overflow]` uses the native wrapping arithmetic
+already provided for integer operations.
 Named and inline function types can cross the C interface when their
 parameters and results use ABI-compatible scalars, `voidptr`, or `&char`.
 Header wrappers preserve those callback signatures with C function pointer
@@ -220,8 +223,10 @@ Compilation accepts `#insert`, `C.ptrdiff_t` bindings, and typed C constant
 declarations in `vlib/sync/stdatomic/1.declarations.c.v` and the
 `union DataConversion` declaration in `vlib/sync/tls.v`. It also accepts
 the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
-`@[noreturn]` declarations in `vlib/sync/sync.c.v`. The next diagnostic
-is the `@[trusted]` attribute in `vlib/sync/sync_darwin.c.v`.
+`@[noreturn]` declarations in `vlib/sync/sync.c.v`. CFabric also accepts
+`@[trusted]` on the Darwin pthread binding and `@[ignore_overflow]` in
+`vlib/sync/waitgroup.c.v`. The next diagnostic is the fixed-array constant
+`long_days` in `vlib/time/time.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

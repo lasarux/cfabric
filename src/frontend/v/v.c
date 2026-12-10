@@ -3929,7 +3929,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn;
+    bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn, trusted, ignore_overflow;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3998,6 +3998,12 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.no_trace = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noreturn"))) {
                 attrs.noreturn = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("trusted"))) {
+                /* Fixed-signature C declarations are already callable outside unsafe blocks. */
+                attrs.trusted = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("ignore_overflow"))) {
+                /* Native integer arithmetic already wraps at its result width. */
+                attrs.ignore_overflow = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
@@ -4640,10 +4646,12 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: c_extern is currently supported on C functions");
         if (attrs.noreturn && kind(p) != V_FN)
             cf_die(line(p), "V: noreturn attribute requires a function");
+        if (attrs.trusted && kind(p) != V_FN)
+            cf_die(line(p), "V: trusted attribute requires a function");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
-             attrs.conditional || attrs.deprecated.present || attrs.deprecated.deadline.len))
+             attrs.conditional || attrs.ignore_overflow || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p);
