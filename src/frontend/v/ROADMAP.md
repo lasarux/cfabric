@@ -288,6 +288,10 @@ Conditional function attributes such as `@[if debug ?]` omit disabled
 direct calls and their argument evaluation while preserving type checks.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
+Byte methods classify letters, digits, and whitespace independently of the
+host locale. `ascii_str` and `repeat` preserve raw byte values and their
+length, including NUL. `str`, `str_escaped`, `hex`, and `hex_full`
+produce the corresponding text representations.
 String search returns byte offsets with `index` and `last_index` and also
 supports `contains`, `starts_with`, and `ends_with`. `index_after` and
 `index_after_` search from a supplied byte offset and return an option

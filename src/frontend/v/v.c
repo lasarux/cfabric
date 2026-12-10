@@ -4154,6 +4154,7 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
+#include "byte_lowering.inc"
 #include "string_lowering.inc"
 
 static VValue relative_index(VParser *p, VValue index, VValue length) {
@@ -4596,15 +4597,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 value = vstring_with_len(p, value, member.line);
                 continue;
             }
-            bool letter = cf_str_eq(member.text, CF_STR_LIT("is_letter"));
-            if (method < 0 && underlying(value.type) == VT_BYTE &&
-                (letter || cf_str_eq(member.text, CF_STR_LIT("is_capital")))) {
-                expect(p, ')', "')' after byte predicate");
-                if (letter) value.wire = op(p, OP_OR, value.wire, constant(p, VT_BYTE, 'a' ^ 'A').wire);
-                VValue first = compare(p, CC_GE, value, constant(p, VT_BYTE, letter ? 'a' : 'A'));
-                VValue last = compare(p, CC_LE, value, constant(p, VT_BYTE, letter ? 'z' : 'Z'));
-                value = (VValue){.type = VT_BOOL, .wire = op(p, OP_AND, first.wire, last.wire)};
-                continue;
+            if (method < 0 && underlying(value.type) == VT_BYTE) {
+                VValue result = byte_method(p, value, member);
+                if (result.type) {
+                    value = result;
+                    continue;
+                }
             }
             if (method < 0 && underlying(value.type) == VT_STRING) {
                 if (cf_str_eq(member.text, CF_STR_LIT("free"))) {

@@ -190,12 +190,41 @@ fn test_runes_string() {
 	}
 }
 
-fn test_ascii_letter_bytes() {
+fn test_byte_predicates() {
 	for code in 0 .. 256 {
 		upper := code >= 65 && code <= 90
 		lower := code >= 97 && code <= 122
-		assert u8(code).is_capital() == upper
-		assert u8(code).is_letter() == (upper || lower)
+		digit := code >= 48 && code <= 57
+		byte := u8(code)
+		assert byte.is_capital() == upper
+		assert byte.is_letter() == (upper || lower)
+		assert byte.is_alnum() == (upper || lower || digit)
+		assert byte.is_space() == ((code >= 9 && code <= 13) || code == 32 || code == 133 || code == 160)
+		assert byte.is_digit() == digit
+		assert byte.is_hex_digit() == (digit || (code >= 65 && code <= 70) || (code >= 97 && code <= 102))
+		assert byte.is_oct_digit() == (code >= 48 && code <= 55)
+		assert byte.is_bin_digit() == (code == 48 || code == 49)
+	}
+}
+
+fn test_byte_strings() {
+	assert u8(0).str() == '0' && u8(255).str() == '255'
+	assert u8(0).hex() == '00' && u8(15).hex() == '0f'
+	assert u8(16).hex_full() == '10' && u8(255).hex_full() == 'ff'
+	assert u8(97).ascii_str() == 'a' && u8(97).repeat(3) == 'aaa'
+	assert u8(97).repeat(0) == '' && u8(97).repeat(-5) == ''
+	assert u8(10).str_escaped() == '`\\n`' && u8(27).str_escaped() == '`\\e`'
+	assert u8(127).str_escaped() == '0x7f' && u8(160).str_escaped() == '0xa0'
+	assert u8(126).str_escaped() == '~'
+
+	nul := u8(0).ascii_str()
+	assert nul.len == 1 && nul[0] == 0
+	raw := u8(0).repeat(3)
+	assert raw.len == 3 && raw[2] == 0
+	assert unsafe { raw.str[3] } == 0
+	for code in 128 .. 256 {
+		text := u8(code).ascii_str()
+		assert text.len == 1 && text[0] == u8(code)
 	}
 }
 
