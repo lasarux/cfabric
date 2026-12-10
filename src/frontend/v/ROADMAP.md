@@ -372,6 +372,8 @@ containing `libvtk.dylib`.
 The memory model uses lifetimes, ownership, and scoped cleanup. Current V
 struct storage is stack-backed and literal storage is static. Ownership
 tracking and autofree are planned for future heap-backed V values.
+Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
+allocator. C clients can release these buffers with `free`.
 
 ## v3d integration
 

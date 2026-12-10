@@ -3254,6 +3254,23 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     return builtin_cast || alias_type(cast) || record_type(cast) ? cast : VT_VOID;
 }
 
+static VValue allocate_raw_bytes(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: malloc_noscan requires unsafe");
+    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    expect(p, ')', "')' after allocation size");
+    VValue zero = constant(p, VT_INT, 0);
+    guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative allocation size");
+    VValue nonempty = compare(p, CC_NE, size, zero);
+    VValue one = constant(p, VT_USIZE, 1);
+    size.wire = emit(p, OP_MUX, FLAG_PURE, 0, size.wire, one.wire, nonempty.wire, 0);
+    size.type = VT_USIZE;
+    VValue memory = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
+    VValue present = compare(p, CC_NE, memory, constant(p, VT_POINTER, 0));
+    guard_or_panic(p, present.wire, "cannot allocate V byte buffer");
+    memory.type = typed_pointer_tag(VT_BYTE, 1, at);
+    return memory;
+}
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
@@ -3278,6 +3295,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("malloc_noscan")))
+        return allocate_raw_bytes(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("arguments"))) {
         expect(p, ')', "')' after arguments");
         return program_arguments(p);
@@ -4293,7 +4312,8 @@ static VValue variable_address(VParser *p, int at) {
     guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
     VArrayType type = array_of(global->type);
     const char *target = type.element == VT_USIZE ? "u64" : type_name(type.element);
-    VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
+    VType pointer = type.element == VT_BYTE ? typed_pointer_tag(VT_BYTE, 1, at)
+        : pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
     return (VValue){.type = pointer, .wire = offset_elements(p, array_data(p, array), index, type.element)};
 }
 
@@ -4430,7 +4450,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value.writable = false;
         }
         if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {
-            value.type = pointer_tag((VToken){CF_STR_LIT("u8"), V_NAME, member.line}, 1, false, VT_VOID);
+            value.type = typed_pointer_tag(VT_BYTE, 1, member.line);
             value.string_binding = 0;
             value.writable = false;
             continue;
@@ -6145,7 +6165,7 @@ static VType parse_pointer_type(VParser *p) {
         if (cf_str_eq(target.text, CF_STR_LIT("char")))
             return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false, VT_VOID);
         VType builtin = builtin_type(target);
-        if (builtin == VT_STRING) return typed_pointer_tag(builtin, depth, target.line);
+        if (builtin == VT_STRING || builtin == VT_BYTE) return typed_pointer_tag(builtin, depth, target.line);
         if (builtin) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
         if (record_type(bound) || array_type(bound) || underlying(bound) == VT_STRING)

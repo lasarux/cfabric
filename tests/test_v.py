@@ -2200,6 +2200,9 @@ fn identity(handle voidptr) voidptr { return handle }
 
 @[export: 'cf_v_size']
 fn size(value usize) usize { return value }
+
+@[export: 'cf_v_alloc_bytes']
+fn alloc_bytes(size int) &u8 { return unsafe { malloc_noscan(size) } }
 """)
         object_file = directory / "api.o"
         archive = directory / "libvapi.a"
@@ -2213,6 +2216,7 @@ fn size(value usize) usize { return value }
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 int cf_v_add(int a, int b);
@@ -2221,6 +2225,7 @@ double cf_v_affine(float gain, int delta, double base);
 const char *cf_v_greeting(void);
 void *cf_v_identity(void *handle);
 size_t cf_v_size(size_t value);
+unsigned char *cf_v_alloc_bytes(int size);
 
 int main(void) {
     int payload = 42;
@@ -2230,6 +2235,12 @@ int main(void) {
     assert(strcmp(cf_v_greeting(), "hello from V") == 0);
     assert(cf_v_identity(&payload) == &payload);
     assert(cf_v_size((size_t)1 << 40) == ((size_t)1 << 40));
+    unsigned char *bytes = cf_v_alloc_bytes(8);
+    assert(bytes);
+    memset(bytes, 42, 8);
+    assert(bytes[0] == 42 && bytes[7] == 42);
+    free(bytes);
+    free(cf_v_alloc_bytes(0));
     return 0;
 }
 """)
@@ -2263,6 +2274,13 @@ fn main() {
         rejected.write_text("@[export: 'bad']\nfn bad() string { return 'native string' }\n")
         failed = run(CFABRIC, "-c", "-o", object_file, rejected, check=False)
         assert failed.returncode and "unsupported C export result type 'string'" in failed.stderr, failed
+
+    for allocation, diagnostic in (
+        ("malloc_noscan(1)", "malloc_noscan requires unsafe"),
+        ("unsafe { malloc_noscan(-1) }", "negative allocation size"),
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ _ = {allocation} }}", check=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
 
 
 def test_v3d(checkout):
