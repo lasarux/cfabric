@@ -162,10 +162,14 @@ def test_modules():
         files = {
             "v.mod": "Module { name: 'probe' base_url: 'src' dependencies: [] }\n",
             "app/main.v": (
-                "module main\nimport geom as g { answer, Pair }\nimport probe\n"
+                "module main\nimport geom as g { answer, Pair, Digits }\nimport probe\n"
                 "import geom.scalar as _\nimport probe.util as _\n"
+                "struct Bag { entries Digits }\n"
                 "fn echo(pair Pair) int { return pair.value }\n"
-                "fn main() { println(echo(Pair{value: answer()}) + correction() + probe.offset()) }\n"
+                "fn main() {\n"
+                "    assert Bag{}.entries.len == 0\n"
+                "    println(echo(Pair{value: answer()}) + correction() + probe.offset())\n"
+                "}\n"
             ),
             "app/helpers.v": "module main\nfn correction() int { return -1 }\n",
             "app/skip_d_optional.v": "module main\nfn broken() { missing() }\n",
@@ -173,6 +177,7 @@ def test_modules():
             "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
             "lib/geom/value.v": (
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
+                "pub type Digits = Bytes\ntype Bytes = []u8\n"
                 "pub fn answer() int { return scalar.value() }\n"
             ),
             "lib/geom/scalar/value.v": "module scalar\npub fn value() int { return 43 }\n",
@@ -384,6 +389,11 @@ def test_array_fields():
         check=False,
     )
     assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e", "type First = Second\ntype Second = []First\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "circular type alias" in failed.stderr, failed
     for bounds in ("-1..1", "2..1", "1..4"):
         failed = run(
             CFABRIC, "--lang=v", "-e", f"fn main() {{ println([1, 2, 3][{bounds}].len) }}", check=False

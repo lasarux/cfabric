@@ -43,7 +43,7 @@ Assertions stop a failing run with exit status 1.
   `test` flag, and boolean operators. Compiler-specific and custom flags
   are future work.
 
-The frontend supports functions with `int`, `bool`, `f32`, `f64`, and
+The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 literal-backed `string` values, plus read-only arrays. Strings
 use a C-compatible representation within this subset. Indexing reads an
 array element or a string byte and checks its bounds. String `println`
@@ -69,6 +69,7 @@ structs. Array slices borrow the original elements. The current
 representation borrows elements from the creating
 frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
+Named scalar and array types support explicit conversions and methods.
 
 ## C ABI and lifetimes
 
@@ -132,7 +133,7 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-`Builder = []u8` type declaration in `vlib/strings/builder.c.v`. The app entry point also
+unsafe builder methods in `vlib/strings/builder.c.v`. The app entry point also
 needs argument slices through `os.args`, mutable calls, and a function literal.
 VTK's terminal backend uses C types and constants from system headers.
 

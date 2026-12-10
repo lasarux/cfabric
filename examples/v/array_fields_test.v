@@ -4,6 +4,16 @@ struct Table {
     labels []string = []string{}
 }
 
+type ByteRow = []u8
+
+fn (row ByteRow) checksum() int {
+    mut total := 0
+    for cell in row {
+        total += int(cell)
+    }
+    return total
+}
+
 fn (t Table) cell(row int, column int) string {
     return t.rows[row][column]
 }
@@ -46,4 +56,12 @@ fn test_array_slices() {
     assert args[3..].len == 0
     assert args[..].len == args.len
     assert ([]string{})[..].len == 0
+}
+
+fn test_named_byte_array() {
+    row := ByteRow([u8(250), 5, 6])
+    assert row.len == 3 && row[1] == u8(5)
+    assert row.checksum() == 261
+    assert row[0] + 10 == u8(4)
+    assert u8(-1) == 255
 }
