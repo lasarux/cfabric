@@ -1493,13 +1493,27 @@ static VValue application_allocations(VParser *p) {
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, p->allocations_offset)};
 }
 
-static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
+static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure, bool shared) {
     VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
     VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
     VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
     guard_or_panic(p, present.wire, failure);
-    store_field(p, allocation, &allocation_link, load_field(p, head, &allocation_link));
-    store_field(p, head, &allocation_link, allocation);
+    if (shared) {
+        /* Channels and strings can be allocated by callbacks on different threads. */
+        VValue expected = stack_value(p, VT_POINTER, reserve_stack(p, 8, 8));
+        VValue previous = {.type = VT_POINTER, .wire = emit(p, OP_ATOMIC_LD, 0, MEM_I64,
+                           head.wire, WIRE_NONE, WIRE_NONE, ATOMIC_RELAXED)};
+        store_field(p, expected, &allocation_link, previous);
+        uint32_t retry = label(p);
+        mark(p, retry);
+        store_field(p, allocation, &allocation_link, load_field(p, expected, &allocation_link));
+        uint16_t linked = emit(p, OP_ATOMIC_CAS, FLAG_BOOL, MEM_I64, head.wire, expected.wire,
+                               allocation.wire, ATOMIC_RELEASE | (ATOMIC_RELAXED << ATOMIC_ORDER_BITS));
+        branch(p, OP_BRZ, linked, retry);
+    } else {
+        store_field(p, allocation, &allocation_link, load_field(p, head, &allocation_link));
+        store_field(p, head, &allocation_link, allocation);
+    }
     return record_at(p, allocation, VT_POINTER, 8);
 }
 
@@ -1508,7 +1522,7 @@ static VValue allocate_application(VParser *p, VValue capacity, const char *what
     if (g_cf.main_core_id < 0) cf_die(at, "V: runtime %s require a V application or test entry point", what);
     if (p->allocations_offset == UINT32_MAX)
         p->allocations_offset = reserve_global_storage(VT_POINTER, 8, at);
-    return allocate_linked(p, application_allocations(p), capacity, "cannot allocate V application storage");
+    return allocate_linked(p, application_allocations(p), capacity, "cannot allocate V application storage", true);
 }
 
 static VValue allocate_string(VParser *p, VValue capacity, int at) {
@@ -1722,7 +1736,7 @@ static VValue transfer_array(VParser *p, VValue source, VValue owner) {
     VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire,
                                                constant(p, VT_USIZE, element_stride(element)).wire)};
     VValue capacity = int_op(p, OP_ADD, bytes, constant(p, VT_USIZE, V_ARRAY_HEADER));
-    VValue array = allocate_linked(p, owner, capacity, "cannot allocate V array");
+    VValue array = allocate_linked(p, owner, capacity, "cannot allocate V array", false);
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
     array.type = source.type;
     init_array(p, array, data.wire, length);

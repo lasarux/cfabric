@@ -1573,13 +1573,19 @@ __global handoff = ?chan int(none)
 __global received int
 fn reader() {
     queue := handoff or { panic('missing channel') }
-    received = <-queue
+    buffer := chan int{cap: 1}
+    item := <-queue
+    buffer <- item
+    received = <-buffer
 }
 fn main() {
     queue := chan int{}
     handoff = queue
     C.start_reader(reader)
-    queue <- 42
+    buffer := chan int{cap: 1}
+    buffer <- 42
+    item := <-buffer
+    queue <- item
     C.join_reader()
     assert received == 42 && queue.len == 0
 }
