@@ -154,6 +154,32 @@ fn test_array_length_assignment() {
 	assert buffer.bytes.len == 1 && buffer.bytes[0] == 7
 }
 
+fn append_from_pointer(mut bytes []u8, src voidptr, count int) {
+	unsafe { bytes.push_many(src, count) }
+}
+
+fn test_push_many() {
+	mut bytes := [u8(11), 12, 13]
+	original := unsafe { bytes[..] }
+	append_from_pointer(mut bytes, bytes.data, bytes.len)
+	assert bytes == [u8(11), 12, 13, 11, 12, 13]
+	assert original == [u8(11), 12, 13]
+	unsafe {
+		bytes.push_many(nil, 2)
+		bytes.push_many(bytes.data, -1)
+	}
+	assert bytes.len == 6
+
+	mut values := []i16{}
+	source := [i16(7), 8, 9]
+	unsafe { values.push_many(source.data, source.len) }
+	assert values == source
+
+	mut buffer := Buffer{bytes: [u8(1)]}
+	append_from_pointer(mut buffer.bytes, bytes.data, bytes.len)
+	assert buffer.bytes == [u8(1), 11, 12, 13, 11, 12, 13]
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)

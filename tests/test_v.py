@@ -1017,12 +1017,28 @@ fn main() {
         ("bytes.len = 1", "assigning an array length requires unsafe"),
         ("unsafe { bytes.len += 1 }", "array length out of capacity"),
         ("unsafe { bytes.len = -1 }", "array length out of capacity"),
+        ("bytes.push_many(bytes.data, 1)", "push_many requires unsafe"),
+        ("bytes.flags.set(.nogrow)\nunsafe { bytes.push_many(bytes.data, 1) }", "array cannot grow"),
     ):
         failed = run(
             CFABRIC, "--lang=v", "-e", f"fn main() {{ mut bytes := [u8(1)]\n{action} }}",
             check=False,
         )
         assert failed.returncode and diagnostic in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    mut bytes := []u8{cap: 8}
+    seed := [u8(1), 2]
+    unsafe {
+        bytes.push_many(seed.data, seed.len)
+        ptr := &u8(bytes.data)
+        ptr[2] = 3
+        ptr[3] = 4
+        bytes.push_many(ptr + 1, 3)
+    }
+    assert bytes == [u8(1), 2, 2, 3, 4]
+}
+""")
     failed = run(
         CFABRIC, "--lang=v", "-e", """
 interface IntReader { read() int }
