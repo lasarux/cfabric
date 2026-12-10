@@ -216,7 +216,7 @@ typedef struct {
 
 typedef struct {
     VType type;
-    bool untyped_float;
+    bool untyped_float, repeated;
     VScalar value;
     uint32_t first, count;
 } VStaticValue;
@@ -232,7 +232,7 @@ typedef struct {
     uint32_t value_offset, state_offset;
     uint32_t array_first, array_count;
     size_t aliased_constant;
-    bool public, process_arguments, resolving, markused, untyped_float;
+    bool public, process_arguments, resolving, markused, untyped_float, array_repeated;
 } VConstant;
 
 typedef struct {
@@ -1157,6 +1157,7 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
 static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized);
+static VValue default_value(VParser *p, VType type);
 
 static bool runtime_constant(const VConstant *value) {
     return value->initializer.kind || value->expression.token.kind;
@@ -1169,7 +1170,7 @@ static VValue constant_value(VParser *p, const VConstant *value) {
         return call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
     if (array_type(value->type) || map_type(value->type))
         return lower_static_value(p, (VStaticValue){.type = value->type, .first = value->array_first,
-                                                  .count = value->array_count});
+                                                  .count = value->array_count, .repeated = value->array_repeated});
     return scalar_value(p, value->type, value->value);
 }
 
@@ -1509,6 +1510,26 @@ static void store_array_literal_element(VParser *p, VValue array, uint32_t index
     store_field(p, array, &(VField){.type = value.type, .offset = offset}, value);
 }
 
+static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType element) {
+    uint16_t bytes = op(p, OP_MUL, index.wire, constant(p, VT_USIZE, element_stride(element)).wire);
+    return op(p, OP_ADD, data, bytes);
+}
+
+static void fill_array(VParser *p, VValue array, VValue element) {
+    uint16_t data = array_data(p, array), counter = slot(p);
+    VValue limit = array_length(p, array), one = constant(p, VT_INT, 1);
+    write_slot(p, counter, constant(p, VT_INT, 0));
+    uint32_t head = label(p), done = label(p);
+    mark(p, head);
+    VValue index = read_slot(p, VT_INT, counter);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, limit).wire, done);
+    VValue address = {.type = VT_POINTER, .wire = offset_elements(p, data, index, element.type)};
+    store_field(p, address, &(VField){.type = element.type}, element);
+    write_slot(p, counter, int_op(p, OP_ADD, index, one));
+    jump(p, head);
+    mark(p, done);
+}
+
 static VValue lower_static_value(VParser *p, VStaticValue value) {
     if (map_type(value.type)) {
         VValue map = new_record(p, value.type);
@@ -1541,16 +1562,17 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
     if (!value.count) return empty_array(p, value.type);
     VValue array = reserve_array_literal(p, value.type, value.count);
+    if (value.repeated) {
+        VStaticValue initial = array_constants.data[value.first];
+        VValue element = initial.type ? lower_static_value(p, initial) : default_value(p, array_of(value.type)->element);
+        fill_array(p, array, element);
+        return array;
+    }
     for (uint32_t i = 0; i < value.count; i++) {
         VValue element = lower_static_value(p, array_constants.data[value.first + i]);
         store_array_literal_element(p, array, i, element);
     }
     return array;
-}
-
-static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType element) {
-    uint16_t bytes = op(p, OP_MUL, index.wire, constant(p, VT_USIZE, element_stride(element)).wire);
-    return op(p, OP_ADD, data, bytes);
 }
 
 static VValue load_element(VParser *p, VValue list, VValue index) {
@@ -1675,7 +1697,6 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
-static VValue default_value(VParser *p, VType type);
 static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line);
 
 static VValue initialize_field_default(VParser *p, const VRecord *owner, const VField *field) {
@@ -1741,8 +1762,7 @@ static VValue default_value(VParser *p, VType type) {
         if (!array->length) return empty_array(p, type);
         enter(p);
         VValue value = reserve_array_literal(p, type, array->length);
-        VValue element = default_value(p, array->element);
-        for (uint32_t i = 0; i < array->length; i++) store_array_literal_element(p, value, i, element);
+        fill_array(p, value, default_value(p, array->element));
         p->depth--;
         return value;
     }
@@ -4274,6 +4294,57 @@ static uint32_t finish_static_items(size_t base, bool save, int at) {
     return (uint32_t)first;
 }
 
+static bool fixed_array_initializer(VLexer lex) {
+    do {
+        unsigned brackets = 0;
+        int at;
+        do {
+            if (!lex.token.kind) return false;
+            at = lex.token.line;
+            if (lex.token.kind == '[') brackets++;
+            if (lex.token.kind == ']') brackets--;
+            v_advance(&lex);
+        } while (brackets);
+        if (lex.token.line != at) return false;
+    } while (lex.token.kind == '[');
+    while (lex.token.kind == '&' || lex.token.kind == V_AND || lex.token.kind == '?') v_advance(&lex);
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    if (lex.token.kind == '.') {
+        v_advance(&lex);
+        if (lex.token.kind != V_NAME) return false;
+        v_advance(&lex);
+    }
+    return lex.token.kind == '{' || type_application_followed_by(lex, '{');
+}
+
+static VStaticValue parse_fixed_array_constant(VParser *p, CfStr name, int at) {
+    if (p->scanning_static) {
+        skip_alias_target(p);
+        if (kind(p) != '{') cf_die(line(p), "V: expected '{' after fixed array type");
+        skip_block(&p->lex);
+        return (VStaticValue){0};
+    }
+    VType type = parse_type(p);
+    const VArrayType *array = array_of(type);
+    expect(p, '{', "'{' after fixed array type");
+    VStaticValue initial = {0};
+    if (!take(p, '}')) {
+        enter(p);
+        VToken field = expect(p, V_NAME, "init in fixed array literal");
+        if (!cf_str_eq(field.text, CF_STR_LIT("init"))) cf_die(field.line, "V: expected init in fixed array literal");
+        expect(p, ':', "':' after init");
+        initial = coerce_static_element(parse_static_value(p, name), array->element, at);
+        take(p, ',');
+        expect(p, '}', "'}' after fixed array initializer");
+        p->depth--;
+    }
+    size_t base = static_array_items.count;
+    collect_static_items(&initial, 1, at);
+    uint32_t first = finish_static_items(base, true, at);
+    return (VStaticValue){.type = type, .first = first, .count = array->length, .repeated = true};
+}
+
 static VStaticValue parse_static_array(VParser *p, CfStr name) {
     int at = line(p);
     if (peek(p) == ']') {
@@ -4282,6 +4353,7 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
         expect(p, '}', "'}' for an empty constant array");
         return (VStaticValue){.type = type};
     }
+    if (fixed_array_initializer(p->lex)) return parse_fixed_array_constant(p, name, at);
     expect(p, '[', "'[' in constant array");
     size_t base = static_array_items.count;
     bool save = p->declaring_records || p->saving_static;
@@ -4490,7 +4562,8 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (!value->type || runtime_constant(value) || value->process_arguments)
         cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
-    return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float, .value = value->value,
+    return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float, .repeated = value->array_repeated,
+                          .value = value->value,
                           .first = value->array_first, .count = value->array_count};
 }
 
@@ -4625,6 +4698,7 @@ static void set_static_constant(VConstant *entry, VStaticValue value) {
     entry->value = value.value;
     entry->array_first = value.first;
     entry->array_count = value.count;
+    entry->array_repeated = value.repeated;
 }
 
 static bool c_constant_reference(VLexer lex) {

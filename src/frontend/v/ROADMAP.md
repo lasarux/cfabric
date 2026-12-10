@@ -108,6 +108,8 @@ cannot be returned. Read-only fixed arrays support `[value, ...]!` literals
 and `[N]T` types in fields and parameters. Array literals also accept elements
 on separate lines without commas. Fixed array lengths can use
 compile-time integer expressions and are part of the type.
+Constant fixed arrays support `[N]T{}` and `[N]T{init: value}` when `value`
+is a compile-time constant.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
 Scalar globals have writable storage. In applications, their parameterless

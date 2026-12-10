@@ -37,3 +37,13 @@ fn test_fixed_array_fields() {
 	}
 	assert week.names[2] == 'Wednesday' && week.hours[2][0] == 10
 }
+const fill_len = 16
+const addr_ip6_any = [fill_len]u8{init: u8(0)}
+const filled = [4]int{init: 7}
+const defaulted = [3]int{}
+
+fn test_fixed_array_constant_initializers() {
+	assert addr_ip6_any.len == 16 && addr_ip6_any[15] == 0
+	assert filled.len == 4 && filled[0] == 7 && filled[3] == 7
+	assert defaulted.len == 3 && defaulted[2] == 0
+}
