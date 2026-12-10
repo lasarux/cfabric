@@ -572,11 +572,9 @@ static VType array_tag(VType element, uint32_t length, int at) {
     VArrayType *array = &arrays[array_count];
     array->element = element;
     array->length = length;
-    if (length) snprintf(array->name, sizeof(array->name), "[%u]%s", length, type_name(element));
-    else {
-        memcpy(array->name, "[]", 2);
-        cf_str_terminate(array->name + 2, cf_str_cstr(type_name(element)));
-    }
+    int n = length ? snprintf(array->name, sizeof(array->name), "[%u]%s", length, type_name(element))
+                   : snprintf(array->name, sizeof(array->name), "[]%s", type_name(element));
+    if (n < 0 || (size_t)n >= sizeof(array->name)) cf_die(at, "V: array type name is too long");
     return (VType)(VT_ARRAY_BASE + array_count++);
 }
 
@@ -1196,6 +1194,8 @@ static VValue empty_array(VParser *p, VType type) {
 }
 
 static VValue array_length(VParser *p, VValue array) {
+    uint32_t length = array_of(array.type)->length;
+    if (length) return constant(p, VT_INT, length);
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE, MEM_I32, array.wire,
                          WIRE_NONE, WIRE_NONE, V_ARRAY_LENGTH);
     return (VValue){.type = VT_INT, .wire = wire};
@@ -1330,15 +1330,13 @@ static VValue array_literal(VParser *p) {
     do {
         if (i == count) cf_die(line(p), "V: expected ']' after array elements");
         VValue value = expression(p, 1);
-        if (i == 0) {
-            element = value.type;
-            array.type = array_tag(element, 0, at);
-        }
+        if (i == 0) element = value.type;
         value = coerce(p, element, value, at, false);
         store_array_literal_element(p, array, i++, value);
     } while (take(p, ',') && kind(p) != ']');
     expect(p, ']', "']'");
     if (i != count) cf_die(at, "V: invalid array literal");
+    array.type = array_tag(element, take(p, '!') ? count : 0, at);
     return array;
 }
 
@@ -1374,10 +1372,17 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
-static VValue field_default(VParser *p, const VField *field) {
-    VType type = field->type;
-    if (array_type(type)) return empty_array(p, type);
-    if (field->has_default) return scalar_value(p, type, field->initial);
+static VValue default_value(VParser *p, VType type) {
+    if (array_type(type)) {
+        const VArrayType *array = array_of(type);
+        if (!array->length) return empty_array(p, type);
+        enter(p);
+        VValue value = reserve_array_literal(p, type, array->length);
+        VValue element = default_value(p, array->element);
+        for (uint32_t i = 0; i < array->length; i++) store_array_literal_element(p, value, i, element);
+        p->depth--;
+        return value;
+    }
     if (underlying(type) == VT_STRING) {
         VValue result = string_constant(p, "");
         result.type = type;
@@ -1429,7 +1434,9 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     for (uint8_t i = 0; i < record->field_count; i++) {
         if (initialized[i]) continue;
         const VField *field = &record->fields[i];
-        store_field(p, value, field, field_default(p, field));
+        VValue initial = field->has_default ? scalar_value(p, field->type, field->initial)
+                                            : default_value(p, field->type);
+        store_field(p, value, field, initial);
     }
     return value;
 }
@@ -3084,17 +3091,19 @@ static VType parse_type(VParser *p) {
         p->depth--;
         return callback_tag(signature.result, signature.params, signature.count, line(p));
     }
-    if (kind(p) == '[') {
+    if (take(p, '[')) {
         int at = line(p);
-        unsigned depth = 0;
-        do {
-            expect(p, '[', "'[' in array type");
-            expect(p, ']', "']' in array type");
-            if (++depth > V_MAX_ARRAY_TYPES) cf_die(at, "V: array type is nested too deeply");
-        } while (kind(p) == '[');
+        uint32_t length = 0;
+        if (kind(p) == V_INTEGER) {
+            VToken number = expect(p, V_INTEGER, "a fixed array length");
+            length = (uint32_t)integer_literal(number, false);
+            if (!length) cf_die(number.line, "V: fixed array length must be positive");
+        }
+        expect(p, ']', "']' in array type");
+        enter(p);
         VType element = parse_type(p);
-        while (depth--) element = array_tag(element, 0, at);
-        return element;
+        p->depth--;
+        return array_tag(element, length, at);
     }
     if (kind(p) == '&' || kind(p) == V_AND) return parse_pointer_type(p);
     VToken name = expect(p, V_NAME, "a type");
@@ -3471,7 +3480,8 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     expect(p, ']', "']' after constant array");
     if (i != count) cf_die(at, "V: invalid constant array literal");
     p->depth--;
-    return (VStaticValue){.type = array_tag(element, 0, at), .first = (uint32_t)first, .count = count};
+    VType type = array_tag(element, take(p, '!') ? count : 0, at);
+    return (VStaticValue){.type = type, .first = (uint32_t)first, .count = count};
 }
 
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
@@ -3697,7 +3707,10 @@ static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
 }
 
 static void skip_alias_target(VParser *p) {
-    while (take(p, '[')) expect(p, ']', "']' in array type");
+    while (take(p, '[')) {
+        take(p, V_INTEGER);
+        expect(p, ']', "']' in array type");
+    }
     if (take(p, V_FN)) {
         enter(p);
         expect(p, '(', "'(' in callback type");

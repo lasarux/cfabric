@@ -641,12 +641,16 @@ fn main() {
 
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
+    fixed = EXAMPLES / "fixed_arrays_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
+        run(CFABRIC, fixed, env=env)
         run(CFABRIC, EXAMPLES / "callbacks_test.v", env=env)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "array-fields"
         run(CFABRIC, "-o", exe, source)
+        run(exe)
+        run(CFABRIC, "-o", exe, fixed)
         run(exe)
         run(CFABRIC, "-o", exe, EXAMPLES / "callbacks_test.v")
         run(exe)
@@ -662,6 +666,12 @@ def test_array_fields():
         check=False,
     )
     assert failed.returncode and "circular type alias" in failed.stderr, failed
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn accept(values [2]int) {}\nfn main() { accept([1, 2, 3]!) }",
+        check=False,
+    )
+    assert failed.returncode and "expected [2]int, got [3]int" in failed.stderr, failed
     for bounds in ("-1..1", "2..1", "1..4"):
         failed = run(
             CFABRIC, "--lang=v", "-e", f"fn main() {{ println([1, 2, 3][{bounds}].len) }}", check=False

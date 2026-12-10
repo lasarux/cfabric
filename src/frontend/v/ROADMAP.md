@@ -16,6 +16,7 @@ Build CFabric with `make` or select the standalone frontend with
 /tmp/cfabric-v-hello
 ./cfabric examples/v/control_flow.v
 ./cfabric examples/v/control_flow_test.v
+./cfabric examples/v/fixed_arrays_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
 ./cfabric examples/v/unions_test.v
@@ -86,7 +87,9 @@ Structs support scalar and read-only array fields, including nested arrays
 such as `[][]string`. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals
 use the creating frame for storage. Array-bearing values are immutable and
-cannot be returned.
+cannot be returned. Read-only fixed arrays support `[value, ...]!` literals
+and `[N]T` types in fields and parameters. Fixed array lengths are part of
+their type.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
 Scalar globals have writable storage. In applications, their parameterless
@@ -225,8 +228,9 @@ declarations in `vlib/sync/stdatomic/1.declarations.c.v` and the
 the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
 `@[noreturn]` declarations in `vlib/sync/sync.c.v`. CFabric also accepts
 `@[trusted]` on the Darwin pthread binding and `@[ignore_overflow]` in
-`vlib/sync/waitgroup.c.v`. The next diagnostic is the fixed-array constant
-`long_days` in `vlib/time/time.v`.
+`vlib/sync/waitgroup.c.v`. It accepts the fixed-array constants `long_days`
+and `month_days` in `vlib/time/time.v`. The next diagnostic is the reference
+to another constant in the initializer of `seconds_per_hour` in that file.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
