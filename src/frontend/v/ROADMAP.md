@@ -73,6 +73,8 @@ frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
 Named scalar and array types support explicit conversions and methods.
 Options structs use `@[params]` and can receive named fields or defaults.
+Function values can reference named functions or noncapturing function
+literals. Callbacks use the private V calling convention.
 Scalar literal constants and integer constant expressions can be referenced
 locally or through imports.
 In applications and tests, parameterless scalar function initializers run
@@ -140,8 +142,8 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-`WalkDirFn` callback type in `vlib/os/os.v`. The app entry point also
-needs argument slices through `os.args`, mutable calls, and a function literal.
+the deprecation annotation in `vlib/os/os.v`. The app entry point also
+needs access to `os.args` and mutable calls.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests

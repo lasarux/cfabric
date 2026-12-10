@@ -14,7 +14,8 @@
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
-    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160, VT_ALIAS_BASE = 256,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
+    VT_ALIAS_BASE = 256, VT_CALLBACK_BASE = 32768,
 };
 enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32,
@@ -92,6 +93,11 @@ typedef struct {
 } VFunction;
 
 typedef struct {
+    VType result, params[V_MAX_PARAMS];
+    uint8_t count;
+} VCallback;
+
+typedef struct {
     CfStr name;
     uint16_t id;
     VType result, params[V_MAX_PARAMS];
@@ -164,6 +170,8 @@ static CF_VEC(VNamedType) named_types;
 static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
+static CF_VEC(VCallback) callbacks;
+static CF_VEC(uint16_t) callbacks_to_lower;
 static uint32_t empty_array_offset;
 static const char *output_path;
 
@@ -172,14 +180,19 @@ void v_set_output_path(const char *path) { output_path = path; }
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
-static bool alias_type(VType type) { return type >= VT_ALIAS_BASE; }
+static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_CALLBACK_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
 static VType underlying(VType type) {
     return alias_type(type) ? alias_of(type)->base : type;
 }
-static bool array_type(VType type) { return underlying(type) >= VT_ARRAY_BASE; }
+static bool array_type(VType type) {
+    type = underlying(type);
+    return type >= VT_ARRAY_BASE && type < VT_ALIAS_BASE;
+}
 static const VArrayType *array_of(VType type) { return &arrays[underlying(type) - VT_ARRAY_BASE]; }
+static bool callback_type(VType type) { return underlying(type) >= VT_CALLBACK_BASE; }
+static const VCallback *callback_of(VType type) { return &callbacks.data[underlying(type) - VT_CALLBACK_BASE]; }
 static bool borrows_array(VType type) {
     return array_type(type) || (record_type(type) && record_of(type)->has_array);
 }
@@ -199,6 +212,22 @@ static VType find_alias(uint16_t module, CfStr name) {
             return (VType)(VT_ALIAS_BASE + i);
     }
     return VT_VOID;
+}
+
+static VType callback_tag(VType result, const VType *params, uint8_t count, int at) {
+    for (size_t i = 0; i < callbacks.count; i++) {
+        const VCallback *type = &callbacks.data[i];
+        if (type->result == result && type->count == count && !memcmp(type->params, params, count * sizeof(*params)))
+            return (VType)(VT_CALLBACK_BASE + i);
+    }
+    if (callbacks.count > UINT16_MAX - VT_CALLBACK_BASE) cf_die(at, "V: too many callback types");
+    VCallback *data = cf_vec_reserve(callbacks.data, &callbacks.capacity, callbacks.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate callback types");
+    callbacks.data = data;
+    VCallback *type = &data[callbacks.count];
+    *type = (VCallback){.result = result, .count = count};
+    memcpy(type->params, params, count * sizeof(*params));
+    return (VType)(VT_CALLBACK_BASE + callbacks.count++);
 }
 
 static VToken token(const VParser *p) { return p->lex.token; }
@@ -313,6 +342,7 @@ static const char *type_name(VType type) {
     if (alias_type(type)) return alias_of(type)->name;
     if (record_type(type)) return record_of(type)->name;
     if (array_type(type)) return array_of(type)->name;
+    if (callback_type(type)) return "function";
     switch (type) {
     case VT_INT: return "int";
     case VT_BOOL: return "bool";
@@ -348,6 +378,10 @@ static void require_type(int at, VType expected, VValue value) {
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (callback_type(type) && underlying(type) == underlying(value.type)) {
+        value.type = type;
+        return value;
+    }
     if (explicit && enum_type(type) && !p->unsafe)
         cf_die(at, "V: conversions to enum types require unsafe");
     if (explicit && (alias_type(type) || alias_type(value.type))) {
@@ -408,7 +442,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
 
 static CType abi_type(VType type) {
     type = underlying(type);
-    if (record_type(type) || array_type(type) || type == VT_POINTER || type == VT_NIL)
+    if (record_type(type) || array_type(type) || callback_type(type) || type == VT_POINTER || type == VT_NIL)
         return (CType){.base = TY_VOID, .ptr_depth = 1};
     if (type == VT_C_STRING) return (CType){.base = TY_I8, .ptr_depth = 1};
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
@@ -563,7 +597,10 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
     uint8_t result_flags = code == OP_EXTERN_CALL && result == VT_BOOL ? 0 : flags(result);
-    uint16_t wire = emit(p, code, result_flags, count, WIRE_NONE, WIRE_NONE, WIRE_NONE, id);
+    uint16_t target = code == OP_CALL_IND ? (uint16_t)id : WIRE_NONE;
+    if (code == OP_CALL_IND)
+        id = result == VT_VOID ? 0 : result_flags & FLAG_F32 ? 3 : result_flags & FLAG_FLOAT ? 2 : 1;
+    uint16_t wire = emit(p, code, result_flags, count, target, WIRE_NONE, WIRE_NONE, id);
     g_cf.nodes[wire].next = count - fixed;
     p->core->has_calls = true;
     return normalize_register(p, (VValue){.type = result, .wire = wire});
@@ -765,7 +802,9 @@ static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
 static void resolve_alias_type(VParser *p, VType type);
+static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
+static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 
 static VValue empty_array(VParser *p, VType type) {
     if (empty_array_offset == UINT32_MAX) {
@@ -1035,6 +1074,16 @@ static VValue math_call(VParser *p, VToken name) {
 
 /* Private V calls pass record arguments by address. The callee copies each
  * argument into its own frame and returns records to caller-owned storage. */
+static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {
+    if (!record_type(type)) return call(p, op_code, target, type, args, count, count);
+    VValue abi_args[V_MAX_PARAMS + 1];
+    VValue result = new_record(p, type);
+    abi_args[0] = result;
+    memcpy(abi_args + 1, args, count * sizeof(*args));
+    call(p, op_code, target, VT_VOID, abi_args, count + 1, count + 1);
+    return result;
+}
+
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
     if (function->unsafe_call && !p->unsafe) {
@@ -1043,17 +1092,7 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
         else fprintf(stderr, "cfabric: line %d: ", at);
         fprintf(stderr, "warning: V: call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
     }
-    if (!record_type(function->result)) {
-        uint8_t count = function->param_count;
-        return call(p, OP_CORE_CALL, id, function->result, args, count, count);
-    }
-    VValue abi_args[V_MAX_PARAMS + 1];
-    VValue result = new_record(p, function->result);
-    abi_args[0] = result;
-    memcpy(abi_args + 1, args, function->param_count * sizeof(*args));
-    uint8_t count = function->param_count + 1;
-    call(p, OP_CORE_CALL, id, VT_VOID, abi_args, count, count);
-    return result;
+    return invoke(p, OP_CORE_CALL, id, function->result, args, function->param_count);
 }
 
 static int find_method(VParser *p, VValue receiver, VToken name) {
@@ -1068,15 +1107,10 @@ static int find_method(VParser *p, VValue receiver, VToken name) {
     return id;
 }
 
-static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
-    const VFunction *function = &functions[id];
-    int at = line(p);
-    VValue args[V_MAX_PARAMS];
-    uint8_t first = receiver ? 1 : 0;
-    if (receiver) args[0] = *receiver;
-    for (uint8_t i = first; i < function->param_count; i++) {
-        VType type = function->params[i];
-        const VRecord *options = i + 1 == function->param_count && record_type(type) &&
+static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VValue args[V_MAX_PARAMS]) {
+    for (uint8_t i = first; i < count; i++) {
+        VType type = params[i];
+        const VRecord *options = i + 1 == count && record_type(type) &&
             record_of(type)->params ? record_of(type) : NULL;
         if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
@@ -1087,7 +1121,36 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         args[i] = coerce(p, type, typed_expression(p, 1, type), at, false);
     }
     expect(p, ')', "')' after function arguments");
+}
+
+static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
+    const VFunction *function = &functions[id];
+    int at = line(p);
+    VValue args[V_MAX_PARAMS];
+    if (receiver) args[0] = *receiver;
+    parse_args(p, function->params, receiver ? 1 : 0, function->param_count, args);
     return invoke_function(p, id, args, at);
+}
+
+static VValue parse_callback_args(VParser *p, VValue callable, int at) {
+    if (!callback_type(callable.type)) cf_die(at, "V: value is not a function");
+    /* Parsing a nested function literal in an argument may grow the type table. */
+    VCallback signature = *callback_of(callable.type);
+    VValue args[V_MAX_PARAMS];
+    parse_args(p, signature.params, 0, signature.count, args);
+    uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
+    guard_or_panic(p, valid, "cannot call a nil function");
+    return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
+}
+
+static VValue function_reference(VParser *p, int id, VToken name) {
+    const VFunction *function = &functions[id];
+    if (id == g_cf.main_core_id || function->unsafe_call)
+        cf_die(name.line, "V: cannot take this function as a callback");
+    if (p->program->files[function->file].module != current_module(p) && !function->public)
+        cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
+    VType type = callback_tag(function->result, function->params, function->param_count, name.line);
+    return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
 }
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
@@ -1184,6 +1247,7 @@ static double float_literal(VToken tok) {
 
 static VValue operand(VParser *p) {
     VToken tok = token(p);
+    if (take(p, V_FN)) return parse_function_literal(p, tok.line);
     if (take(p, '.')) {
         if (!p->expected_enum) cf_die(tok.line, "V: shorthand enum member needs a known enum type");
         VToken member = expect(p, V_NAME, "an enum member");
@@ -1229,8 +1293,11 @@ static VValue operand(VParser *p) {
             expect(p, '(', "'(' after C function name");
             return foreign_call(p, symbol);
         }
-        if (take(p, '(')) return parse_call(p, tok, current_module(p));
         int index = find_local(p, tok.text);
+        if (take(p, '(')) {
+            if (index >= 0) return parse_callback_args(p, local_value(p, index), tok.line);
+            return parse_call(p, tok, current_module(p));
+        }
         if (index < 0 && kind(p) == '{') {
             VRecord *record = unqualified_record(p, tok);
             if (record) {
@@ -1262,16 +1329,21 @@ static VValue operand(VParser *p) {
                 }
                 if (take(p, '(')) return parse_call(p, member, (uint16_t)module);
                 const VConstant *value = accessible_constant(p, module, member);
-                if (!value) cf_die(member.line, "V: unknown module member '%.*s'", CF_STR_FMT(member.text));
-                return constant_value(p, value);
+                if (value) return constant_value(p, value);
+                int id = find_function(p, (uint16_t)module, member.text, VT_VOID);
+                if (id >= 0) return function_reference(p, id, member);
+                cf_die(member.line, "V: unknown module member '%.*s'", CF_STR_FMT(member.text));
             }
         }
         if (index < 0) {
             const VConstant *value = find_constant(current_module(p), tok.text);
-            if (!value)
-                value = accessible_constant(p, v_find_import(&p->program->files[p->file], tok.text, true), tok);
-            if (!value) cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
-            return constant_value(p, value);
+            int imported = v_find_import(&p->program->files[p->file], tok.text, true);
+            if (!value) value = accessible_constant(p, imported, tok);
+            if (value) return constant_value(p, value);
+            int id = find_function(p, current_module(p), tok.text, VT_VOID);
+            if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, tok.text, VT_VOID);
+            if (id >= 0) return function_reference(p, id, tok);
+            cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
         }
         return local_value(p, index);
     }
@@ -1287,7 +1359,7 @@ static VValue collection_length(VParser *p, VValue value, int at) {
     cf_die(at, "V: expected an array or a string");
 }
 
-static void check_collection_bounds(VParser *p, uint16_t valid, const char *message) {
+static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
     uint32_t ok = label(p);
     branch(p, OP_BRNZ, valid, ok);
     failure_exit(p, "V panic: ", string_constant(p, message));
@@ -1304,8 +1376,7 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
     uint16_t ordered = compare(p, CC_LE, start, end).wire;
     uint16_t in_range = compare(p, CC_LE, end, length).wire;
-    check_collection_bounds(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)),
-                            "slice out of range");
+    guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
     uint16_t data = offset_elements(p, array_data(p, array), start);
     VValue result = stack_value(p, underlying(array.type), reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, result, data, int_op(p, OP_SUB, end, start));
@@ -1324,7 +1395,7 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
         VValue length = collection_length(p, collection, at);
         VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
         VValue in_range = compare(p, CC_LT, index, length);
-        check_collection_bounds(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
+        guard_or_panic(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
     }
     return load_element(p, collection, index);
 }
@@ -1352,8 +1423,12 @@ static VValue prefix(VParser *p) {
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wire, WIRE_NONE)};
     }
     VValue value = operand(p);
-    while (kind(p) == '.' || kind(p) == '[') {
+    while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(') {
         int at = line(p);
+        if (take(p, '(')) {
+            value = parse_callback_args(p, value, at);
+            continue;
+        }
         if (take(p, '[')) {
             value = indexed_value(p, value, at);
             continue;
@@ -2092,7 +2167,35 @@ static VType builtin_type(VToken name) {
     return VT_VOID;
 }
 
+static bool type_starts(int k) { return k == V_NAME || k == '[' || k == '&' || k == V_FN; }
+
+static VCallback parse_callback_signature(VParser *p, CfStr *names) {
+    VCallback signature = {0};
+    expect(p, '(', "'(' in callback signature");
+    if (kind(p) != ')') {
+        do {
+            if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many callback parameters");
+            if (names) {
+                names[signature.count] = expect(p, V_NAME, "a callback parameter name").text;
+            } else if (kind(p) == V_NAME && type_starts(peek(p))) {
+                v_advance(&p->lex);
+            }
+            signature.params[signature.count++] = parse_type(p);
+        } while (take(p, ',') && kind(p) != ')');
+    }
+    VToken close = expect(p, ')', "')' after callback parameters");
+    if (line(p) == close.line && type_starts(kind(p))) signature.result = parse_type(p);
+    if (borrows_array(signature.result)) cf_die(close.line, "V: a callback cannot return a borrowed array");
+    return signature;
+}
+
 static VType parse_type(VParser *p) {
+    if (take(p, V_FN)) {
+        enter(p);
+        VCallback signature = parse_callback_signature(p, NULL);
+        p->depth--;
+        return callback_tag(signature.result, signature.params, signature.count, line(p));
+    }
     if (kind(p) == '[') {
         int at = line(p);
         unsigned depth = 0;
@@ -2331,7 +2434,7 @@ static void register_constant(VParser *p, bool public) {
 
 static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
     uint16_t module = current_module(p);
-    if (name.text.len >= CF_IDENT_SIZE || named_types.count > UINT16_MAX - VT_ALIAS_BASE)
+    if (name.text.len >= CF_IDENT_SIZE || named_types.count >= VT_CALLBACK_BASE - VT_ALIAS_BASE)
         cf_die(name.line, "V: type or name limit exceeded");
     if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text))
         cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
@@ -2344,16 +2447,37 @@ static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
     return type;
 }
 
+static void skip_alias_target(VParser *p) {
+    while (take(p, '[')) expect(p, ']', "']' in array type");
+    if (take(p, V_FN)) {
+        enter(p);
+        expect(p, '(', "'(' in callback type");
+        unsigned depth = 1;
+        while (kind(p) && depth) {
+            int k = kind(p);
+            int at = line(p);
+            v_advance(&p->lex);
+            if (k == '(') depth++;
+            if (k == ')') {
+                depth--;
+                if (!depth && at == line(p) && type_starts(kind(p))) skip_alias_target(p);
+            }
+        }
+        if (depth) cf_die(line(p), "V: unterminated callback type");
+        p->depth--;
+    } else if (take(p, '&')) {
+        expect(p, V_NAME, "a pointer type");
+    } else {
+        expect(p, V_NAME, "an alias target type");
+        if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
+    }
+}
+
 static void register_alias(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "a type name");
     expect(p, '=', "'=' in type declaration");
     VLexer target = p->lex;
-    while (take(p, '[')) expect(p, ']', "']' in array type");
-    if (take(p, '&')) expect(p, V_NAME, "a pointer type");
-    else {
-        expect(p, V_NAME, "an alias target type");
-        if (take(p, '.')) expect(p, V_NAME, "a qualified target type");
-    }
+    skip_alias_target(p);
     if (kind(p) == '|') cf_die(name.line, "V: sum types are unsupported");
     if (p->declaring_records) register_named_type(p, name, public)->target = target;
 }
@@ -2639,6 +2763,38 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: expected a function, type, or constant declaration");
         }
     }
+}
+
+static VValue parse_function_literal(VParser *p, int at) {
+    if (kind(p) == '[') cf_die(at, "V: function literals with captures are unsupported");
+    CfStr names[V_MAX_PARAMS + 1] = {0};
+    VCallback signature = parse_callback_signature(p, names + 1);
+    if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
+    if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
+    uint16_t *queue = cf_vec_reserve(callbacks_to_lower.data, &callbacks_to_lower.capacity,
+                                     callbacks_to_lower.count + 1, sizeof(*queue));
+    if (!queue) cf_die(at, "V: cannot allocate callback work list");
+    callbacks_to_lower.data = queue;
+    uint32_t id = g_cf.core_count++;
+    queue[callbacks_to_lower.count++] = (uint16_t)id;
+    IPCore *core = &g_cf.cores[id];
+    cf_reset_core(core);
+    snprintf(core->name, sizeof(core->name), ".Lcf_v_lambda_%u", id);
+    core->is_static = true;
+    uint8_t hidden = record_type(signature.result);
+    core->ret_type = abi_type(hidden ? VT_VOID : signature.result);
+    core->num_params = signature.count + hidden;
+    core->param_offset = cf_reserve_param_types(core->num_params);
+    if (hidden) g_cf.param_types[core->param_offset] = abi_type(signature.result);
+    for (uint8_t i = 0; i < signature.count; i++)
+        g_cf.param_types[core->param_offset + hidden + i] = abi_type(signature.params[i]);
+    core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
+    VFunction *function = &functions[id];
+    *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
+                            .result = signature.result, .param_count = signature.count};
+    memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
+    skip_block(&p->lex);
+    return function_reference(p, (int)id, (VToken){function->name, V_FN, at});
 }
 
 static unsigned count_function_defers(VLexer lex) {
@@ -2935,6 +3091,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     enum_members.count = 0;
     enum_cases.count = 0;
     constants.count = 0;
+    callbacks.count = 0;
+    callbacks_to_lower.count = 0;
     array_count = 0;
     empty_array_offset = UINT32_MAX;
     foreign_count = 0;
@@ -2970,6 +3128,7 @@ void v_compile_pipeline(const char *source, const char *path) {
         cf_die(1, "V: expected fn main()");
     }
     for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
+    for (size_t i = 0; i < callbacks_to_lower.count; i++) lower_function(&p, callbacks_to_lower.data[i]);
     for (size_t i = 0; i < constants.count; i++)
         if (constants.data[i].initializer.kind) lower_constant_getter(&p, &constants.data[i]);
     lower_program_init(&p);

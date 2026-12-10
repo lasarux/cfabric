@@ -403,9 +403,12 @@ def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         run(CFABRIC, source, env=env)
+        run(CFABRIC, EXAMPLES / "callbacks_test.v", env=env)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "array-fields"
         run(CFABRIC, "-o", exe, source)
+        run(exe)
+        run(CFABRIC, "-o", exe, EXAMPLES / "callbacks_test.v")
         run(exe)
 
     failed = run(
