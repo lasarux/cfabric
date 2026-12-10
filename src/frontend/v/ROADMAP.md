@@ -183,6 +183,8 @@ Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. Methods can use the concrete receiver's type arguments
 and declare additional ones, as shown in `examples/v/generics_test.v`.
+Sum-type constraints such as `[T Number]` limit specialization to the
+variants of the named sum, including variants of nested sums.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.

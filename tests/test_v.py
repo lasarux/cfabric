@@ -234,6 +234,7 @@ def test_modules():
                 "}\n"
                 "fn make_bag() Bag { return Bag{} }\n"
                 "fn echo(pair Pair) int { return pair.value }\n"
+                "fn bounded[T g.Number](value T) T { return g.numeric[T](value) }\n"
                 "fn main() {\n"
                 "    bag := make_bag()\n"
                 "    assert bag.entries.len == 2 && bag.entries[0] == 42 && bag.entries[1] == 17\n"
@@ -242,6 +243,7 @@ def test_modules():
                 "    assert combined == 126\n"
                 "    assert origin.value == 0 && Pair.make(3).value == 3\n"
                 "    assert g.Pair.make(4).value == 4\n"
+                "    assert bounded[int](3) == 3\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
@@ -255,6 +257,8 @@ def test_modules():
             "lib/geom/value.v": (
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
                 "pub fn Pair.make(value int) Pair { return Pair{value: value} }\n"
+                "pub type Number = int | f64\n"
+                "pub fn numeric[T Number](value T) T { return value }\n"
                 "pub type Digits = Bytes\ntype Bytes = []u8\n"
                 "pub fn make_digits(initial u8) Digits { return Digits([initial, 17]) }\n"
                 "pub const answer_id = 42\npub const marker = `!`\n"
@@ -939,6 +943,23 @@ def test_variadic_functions():
     for source, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+
+
+def test_generic_constraints():
+    declarations = """
+type Number = int | f64
+type Count = int
+struct Box[T Number] { value T }
+fn identity[T Number](value T) T { return value }
+"""
+    for body, actual in (
+        ("identity[string]('text')", "string"),
+        ("identity[Count](Count(1))", "Count"),
+        ("identity[Number](Number(1))", "Number"),
+        ("assert Box[string]{value: 'text'}.value == 'text'", "string"),
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", declarations + f"fn main() {{ {body} }}", check=False)
+        assert failed.returncode and f"type '{actual}' does not satisfy constraint 'Number'" in failed.stderr, failed
 
 
 def test_comparison_methods():
@@ -2094,6 +2115,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_generic_constraints()
     test_comparison_methods()
     test_mutable_maps()
     test_untyped_array_views()

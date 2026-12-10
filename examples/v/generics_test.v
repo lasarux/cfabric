@@ -37,3 +37,27 @@ fn test_generic_calls_and_methods() {
 	assert updated.first == 'round two'
 	assert updated.second_value() == i64(12_000_000_000)
 }
+
+type Whole = int | i64
+type Number = Whole | f64
+
+struct Measurement[T Number] {
+	value T
+}
+
+fn double[T Number](value T) T {
+	return value + value
+}
+
+fn (entry Pair[A, B]) replace_number[C Number](value C) Pair[A, C] {
+	return entry.replace[C](value)
+}
+
+fn test_generic_sum_constraints() {
+	assert double[int](3) == 6
+	assert double[f64](1.25) == 2.5
+	measurement := Measurement[i64]{value: i64(9_000_000_000)}
+	assert double[i64](measurement.value) == i64(18_000_000_000)
+	entry := score('round three', 7).replace_number[f64](2.5)
+	assert entry.first == 'round three' && entry.second == 2.5
+}

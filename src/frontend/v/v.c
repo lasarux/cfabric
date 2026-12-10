@@ -51,6 +51,7 @@ typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
     CfStr names[V_MAX_PARAMS];
+    VLexer constraints[V_MAX_PARAMS];
     uint8_t count;
 } VTypeParams;
 
@@ -2479,6 +2480,47 @@ static bool type_application_followed_by(VLexer lex, int suffix) {
 
 static void layout_record(VParser *p, VRecord *record);
 
+static bool satisfies_type_constraint(VParser *p, VType constraint, VType actual, bool *visited) {
+    if (!sum_type(constraint)) return constraint == actual;
+    VRecord *sum = record_of(constraint);
+    size_t index = sum->type - VT_RECORD_BASE;
+    if (visited[index]) return false;
+    visited[index] = true;
+    layout_record(p, sum);
+    for (uint32_t i = 0; i < sum->field_count; i++)
+        if (satisfies_type_constraint(p, sum->fields[i].type, actual, visited)) return true;
+    return false;
+}
+
+static void check_type_constraints(VParser *p, const VTypeBindings *bindings, uint16_t file,
+                                   uint16_t binding_id, int at) {
+    VLexer after = p->lex;
+    uint16_t caller_file = p->file, caller_bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
+    for (uint8_t i = 0; i < bindings->params.count; i++) {
+        VLexer constraint_source = bindings->params.constraints[i];
+        if (!constraint_source.token.kind) continue;
+        p->file = file;
+        p->bindings = binding_id;
+        p->lex = constraint_source;
+        g_cf.diagnostic_file = p->program->files[file].path;
+        enter(p);
+        VType constraint = parse_type(p);
+        p->depth--;
+        g_cf.diagnostic_file = path;
+        if (interface_type(constraint))
+            cf_die(at, "V: interface type constraints are unsupported");
+        VType actual = bindings->types[i];
+        bool visited[V_MAX_RECORDS] = {0};
+        if (!satisfies_type_constraint(p, constraint, actual, visited))
+            cf_die(at, "V: type '%s' does not satisfy constraint '%s' for '%.*s'",
+                   type_name(actual), type_name(constraint), CF_STR_FMT(bindings->params.names[i]));
+    }
+    p->lex = after;
+    p->file = caller_file;
+    p->bindings = caller_bindings;
+}
+
 static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) {
     const VGenericRecord *generic = &generic_records.data[id];
     if (!generic->public && generic->module != current_module(p))
@@ -2495,12 +2537,14 @@ static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) 
             return record;
         }
     }
+    uint16_t binding_id = save_type_bindings(&bindings, name.line);
+    check_type_constraints(p, &bindings, generic->file, binding_id, name.line);
     VRecord *record = add_record(name.line);
     *record = (VRecord){.type = record->type, .module = generic->module, .file = generic->file,
                         .public = generic->public, .params = generic->params, .noinit = generic->noinit,
                         .pack = generic->pack,
                         .alignment = 1, .body = generic->body, .generic = (uint16_t)(id + 1),
-                        .bindings = save_type_bindings(&bindings, name.line)};
+                        .bindings = binding_id};
     cf_str_terminate(record->name, generic->name);
     size_t length = generic->name.len;
     for (uint8_t i = 0; i < bindings.params.count; i++) {
@@ -6395,6 +6439,10 @@ static VTypeParams type_parameter_names(VParser *p) {
         for (uint8_t i = 0; i < params.count; i++)
             if (cf_str_eq(name.text, params.names[i]))
                 cf_die(name.line, "V: duplicate generic type parameter '%.*s'", CF_STR_FMT(name.text));
+        if (kind(p) == V_NAME) {
+            params.constraints[params.count] = p->lex;
+            skip_alias_target(p);
+        }
         params.names[params.count++] = name.text;
     } while (take(p, ',') && kind(p) != ']');
     expect(p, ']', "']' after generic type parameters");
@@ -7046,9 +7094,13 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         VTypeParams explicit = type_parameter_names(p);
         for (uint8_t i = 0; i < explicit.count; i++) {
             CfStr param = explicit.names[i];
-            if (parameter_index(&generic.type_params, param) >= 0) continue;
-            if (generic.type_params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic parameters");
-            generic.type_params.names[generic.type_params.count++] = param;
+            int index = parameter_index(&generic.type_params, param);
+            if (index < 0) {
+                if (generic.type_params.count == V_MAX_PARAMS) cf_die(name.line, "V: too many generic parameters");
+                index = generic.type_params.count++;
+                generic.type_params.names[index] = param;
+            }
+            generic.type_params.constraints[index] = explicit.constraints[i];
         }
     }
     if (!generic.type_params.count) {
@@ -7119,7 +7171,9 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
     VLexer after = p->lex;
     uint16_t file = p->file, caller_bindings = p->bindings;
     const char *path = g_cf.diagnostic_file;
-    p->bindings = save_type_bindings(&bindings, name.line);
+    uint16_t binding_id = save_type_bindings(&bindings, name.line);
+    check_type_constraints(p, &bindings, generic->file, binding_id, name.line);
+    p->bindings = binding_id;
     p->lex = generic->declaration;
     p->file = generic->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
