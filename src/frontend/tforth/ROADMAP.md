@@ -165,7 +165,9 @@ views are currently local to the borrowing word.
   conflicting owner and alias access while the view is live.
 - [x] Consume a mutable slice view with `split-mut` and produce two disjoint
   exclusive views. Keep the owner borrowed through both views.
-- [ ] Support reborrowing while retaining a suspended parent view.
+- [x] Support a shared reborrow while retaining its suspended mutable parent.
+  Preserve its origin through shared results and respect disjoint siblings.
+- [ ] Extend the rules to nested exclusive reborrows.
   [Borrow splitting](https://doc.rust-lang.org/nomicon/borrow-splitting.html)
 - [x] Infer last use of shared slices across stack copies, calls, and control
   flow before a write through the owner.

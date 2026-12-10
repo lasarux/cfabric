@@ -67,6 +67,12 @@ equal the input length. Either half can be split again. Each view retains
 the owner's origin, so the owner stays exclusively borrowed until all
 resulting views are discarded.
 
+Use `reborrow` to read part of a mutable borrow through a shared view.
+It leaves the mutable parent underneath the shared child. Discard every
+child copy before accessing or discarding the parent. Subslice and
+borrowed-result calls preserve that relationship. A disjoint sibling
+from `split-mut` remains usable while the parent is suspended.
+
 ## Loans on the return stack
 
 ```forth
@@ -216,6 +222,7 @@ filesystem operations available to the process.
 | `slice@` | `( S i64 -- S i64 )` |
 | `slice-sub` | `( slice i64 i64 -- slice )` |
 | `split-mut` | `( mut-slice i64 -- mut-slice mut-slice )` |
+| `reborrow` | `( mut-slice -- mut-slice slice )` |
 | `slice!` | `( W i64 i64 -- W )` |
 | `bytes-new` | `( i64 -- owned-bytes )` |
 | `borrow` | `( owned-bytes -- owned-bytes c-addr )` |

@@ -1388,6 +1388,24 @@ def test_split_mut():
                     expected=result, error=error, no_opt=no_opt)
 
 
+def test_shared_reborrows():
+    helper = ": first_cell ( slice@input -- slice@input ) 0 1 slice-sub ; "
+    cases = (
+        ("2 slice-new borrow-mut 1 split-mut reborrow >r swap 0 42 slice! "
+         "swap r> drop 2drop 0 slice@ swap drop", 42, ""),
+        ("1 slice-new borrow-mut reborrow first_cell drop 0 42 slice! drop 0 slice@ swap drop", 42, ""),
+        ("1 slice-new borrow-mut reborrow first_cell >r 0 42 slice! r> 2drop drop 0", 1, "live reborrow"),
+        ("1 slice-new borrow-mut reborrow >r 0 slice@ drop r> 2drop drop 0", 1, "live reborrow"),
+        ("1 slice-new borrow-mut reborrow >r drop r> 2drop 0", 1, "live reborrow"),
+        ("2 slice-new borrow-mut reborrow >r 1 split-mut r> drop 2drop drop 0", 1, "live reborrow"),
+        ("1 slice-new borrow-mut reborrow dup >r drop 0 42 slice! r> 2drop drop 0", 1, "live reborrow"),
+    )
+    for flags in ((), ("--tforth-direct",)):
+        for body, result, error in cases:
+            run(*flags, "--lang=tforth", "-e", helper + f": main ( -- i64 ) {body} ;",
+                expected=result, error=error)
+
+
 def test_owned_slice_threads():
     worker = "thread-worker : fill ( owned-slice -- owned-slice ) 0 42 slice! ;\n"
     body = "1 slice-new spawn-thread fill if >r r> join-thread else 0 17 slice! then 0 slice@ swap drop"
@@ -1580,6 +1598,7 @@ if __name__ == "__main__":
     test_shared_slice_last_use()
     test_borrowed_slice_result()
     test_split_mut()
+    test_shared_reborrows()
     test_owned_slice_threads()
     test_owned_slice_tasks()
     test_native_slice_safety_parity()

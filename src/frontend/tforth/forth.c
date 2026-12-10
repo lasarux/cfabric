@@ -95,6 +95,7 @@ typedef struct {
     unsigned id;
     unsigned extent; /* Second value ID for a direct slice descriptor. */
     unsigned owner; /* Local allocation or declared input origin, zero when untracked. */
+    unsigned exclusive; /* Identity of a mutable slice or of the parent of a shared reborrow. */
     bool literal;
     int64_t integer;
 } ForthValue;
@@ -128,7 +129,7 @@ typedef struct {
     ForthLexer lexer;
     const ForthWord *word;
     ForthDoLoop *do_loop;
-    unsigned next_value, locals, next_label;
+    unsigned next_value, locals, next_label, next_exclusive;
     unsigned next_declaration, result_origin;
     unsigned resume_labels[MAX_LOCALS], resume_count, frame_slots;
     unsigned loop_depth;
@@ -155,7 +156,7 @@ typedef enum {
     FORTH_FETCH, FORTH_STORE, FORTH_PAIR_FETCH, FORTH_PAIR_STORE,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BYTES_NEW, FORTH_BORROW, FORTH_BORROW_MUT, FORTH_LEN, FORTH_BYTES_LEN,
-    FORTH_GET, FORTH_SET, FORTH_SLICE_SUB, FORTH_SPLIT_MUT,
+    FORTH_GET, FORTH_SET, FORTH_SLICE_SUB, FORTH_SPLIT_MUT, FORTH_REBORROW,
     FORTH_STRING_SKIP, FORTH_COMPARE, FORTH_SEARCH,
     FORTH_UTF8, FORTH_IS_UTF8, FORTH_STR_SLICE, FORTH_STR_LEN, FORTH_STR_BYTES,
     FORTH_STRING_NEW, FORTH_STRING_APPEND,
@@ -197,7 +198,7 @@ static const char *const primitive_names[] = {
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
     [FORTH_BYTES_NEW] = "bytes-new", [FORTH_BORROW_MUT] = "borrow-mut", [FORTH_BYTES_LEN] = "bytes-len",
     [FORTH_GET] = "slice@", [FORTH_SET] = "slice!", [FORTH_SLICE_SUB] = "slice-sub",
-    [FORTH_SPLIT_MUT] = "split-mut",
+    [FORTH_SPLIT_MUT] = "split-mut", [FORTH_REBORROW] = "reborrow",
     [FORTH_STRING_SKIP] = "/string", [FORTH_COMPARE] = "compare", [FORTH_SEARCH] = "search",
     [FORTH_UTF8] = "utf8", [FORTH_IS_UTF8] = "utf8?", [FORTH_STR_SLICE] = "str-slice",
     [FORTH_STR_LEN] = "str-len", [FORTH_STR_BYTES] = "str>bytes",
@@ -869,6 +870,7 @@ static void declare_value(ForthValue value) {
 static ForthValue copy_value(ForthBody *body, ForthValue source, ForthToken token) {
     ForthValue dest = new_value(body, source.type, token);
     dest.owner = source.owner;
+    dest.exclusive = source.exclusive;
     return dest;
 }
 
@@ -929,6 +931,19 @@ static void check_owner_access(const ForthBody *body, ForthValue owner, ForthTok
     check_stack_loans(&body->returns, owner, token, access);
 }
 
+static bool has_reborrow(const ForthStack *stack, unsigned exclusive) {
+    for (unsigned i = 0; i < stack->count; i++)
+        if (stack->values[i].type == FORTH_SLICE && stack->values[i].exclusive == exclusive)
+            return true;
+    return false;
+}
+
+static void check_parent_access(const ForthBody *body, ForthValue view, ForthToken token) {
+    if (view.type == FORTH_MUT_SLICE &&
+        (has_reborrow(&body->stack, view.exclusive) || has_reborrow(&body->returns, view.exclusive)))
+        cf_die(token.line, "tforth: '%.*s' cannot use a mutable slice with a live reborrow", CF_STR_FMT(token.text));
+}
+
 static void check_copy(ForthValue value, ForthToken token) {
     if (is_owner(value.type) || is_exclusive_view(value.type) ||
         value.type == FORTH_THREAD || value.type == FORTH_TASK)
@@ -951,6 +966,7 @@ static void require_hosted(ForthToken token) {
 
 static void discard(ForthBody *body, ForthToken token) {
     ForthValue value = pop(&body->stack, token);
+    check_parent_access(body, value, token);
     if (value.type == FORTH_THREAD) cf_die(token.line, "tforth: a thread handle must be joined");
     if (value.type == FORTH_TASK) cf_die(token.line, "tforth: a task handle must finish or be cancelled");
     if (is_owner(value.type)) {
@@ -997,7 +1013,10 @@ static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) 
     ForthValue result = {.id = WIRE_NONE, .type = FORTH_VOID};
     if (word->result != FORTH_VOID) {
         result = new_value(body, word->result, token);
-        if (result.type == FORTH_SLICE) result.owner = args[word->result_source].owner;
+        if (result.type == FORTH_SLICE) {
+            result.owner = args[word->result_source].owner;
+            result.exclusive = args[word->result_source].exclusive;
+        }
         push(&body->stack, result, token);
     }
     if (body->direct) {
@@ -1380,13 +1399,32 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
             emit("%s __tf_p%u = (%s)__tf_p%u;\nlong long __tf_n%u = __tf_n%u;\n",
                  value_ctype(type), view.id, value_ctype(type), owner.id, view.id, owner.id);
         }
+        if (type == FORTH_MUT_SLICE) view.exclusive = ++body->next_exclusive;
         push(stack, owner, token);
+        push(stack, view, token);
+        break;
+    }
+    case FORTH_REBORROW: {
+        ForthValue parent = pop_type(stack, FORTH_MUT_SLICE, token);
+        check_parent_access(body, parent, token);
+        ForthValue view = new_value(body, FORTH_SLICE, token);
+        view.owner = parent.owner;
+        view.exclusive = parent.exclusive;
+        if (body->direct) {
+            direct_value(view, TF_ALIAS, 0, parent.id, WIRE_NONE, 0, false, token);
+            cf_tf_value(view.extent, TY_I64, TF_ALIAS, 0, parent.extent, WIRE_NONE, 0, false, token.line);
+        } else {
+            declare_value(view);
+            assign(view, parent);
+        }
+        push(stack, parent, token);
         push(stack, view, token);
         break;
     }
     case FORTH_LEN:
     case FORTH_BYTES_LEN: {
         ForthValue slice = primitive == FORTH_LEN ? pop_slice(body, token) : pop(stack, token);
+        check_parent_access(body, slice, token);
         if (slice.type == FORTH_SLICE) cf_tf_loans_use(slice.id, token.line);
         if (primitive == FORTH_BYTES_LEN && !is_byte_view(slice.type) && slice.type != FORTH_OWNED_BYTES)
             cf_die(token.line, "tforth: 'bytes-len' expects a byte buffer or view, got %s",
@@ -1401,6 +1439,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_GET: {
         ForthValue index = pop_type(stack, FORTH_I64, token);
         ForthValue slice = pop_slice(body, token);
+        check_parent_access(body, slice, token);
         if (is_owner(slice.type)) check_owner_access(body, slice, token, OWNER_READ);
         if (slice.type == FORTH_SLICE) cf_tf_loans_use(slice.id, token.line);
         ForthValue result = new_value(body, FORTH_I64, token);
@@ -1437,8 +1476,11 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
     case FORTH_SPLIT_MUT: {
         ForthValue middle = pop_type(stack, FORTH_I64, token);
         ForthValue source = pop_type(stack, FORTH_MUT_SLICE, token);
+        check_parent_access(body, source, token);
         ForthValue left = copy_value(body, source, token);
         ForthValue right = copy_value(body, source, token);
+        left.exclusive = ++body->next_exclusive;
+        right.exclusive = ++body->next_exclusive;
         if (body->direct) {
             direct_value(left, TF_ALIAS, 0, source.id, WIRE_NONE, 0, false, token);
             cf_tf_value(left.extent, TY_I64, TF_ALIAS, 0, middle.id, WIRE_NONE, 0, false, token.line);
@@ -1460,6 +1502,7 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         ForthValue value = pop_type(stack, FORTH_I64, token);
         ForthValue index = pop_type(stack, FORTH_I64, token);
         ForthValue slice = pop_slice(body, token);
+        check_parent_access(body, slice, token);
         if (slice.type == FORTH_SLICE)
             cf_die(token.line, "tforth: 'slice!' requires an owned-slice or mut-slice");
         if (is_owner(slice.type)) check_owner_access(body, slice, token, OWNER_SLICE_WRITE);
@@ -2074,7 +2117,7 @@ static void emit_indexed_stack(ForthBody *body, ForthToken token, bool roll) {
     check_copy(first, token);
     for (unsigned i = 1; i < stack->count; i++) {
         ForthValue value = stack->values[i];
-        if (value.type != first.type || value.owner != first.owner)
+        if (value.type != first.type || value.owner != first.owner || value.exclusive != first.exclusive)
             cf_die(token.line, "tforth: '%.*s' needs a literal index for mixed stack types or origins",
                    CF_STR_FMT(token.text));
     }
@@ -2125,7 +2168,7 @@ static bool direct_primitive(ForthPrimitive primitive) {
            (primitive >= FORTH_DIVMOD && primitive <= FORTH_RSHIFT) ||
            primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_BORROW_MUT ||
            primitive == FORTH_LEN || primitive == FORTH_GET || primitive == FORTH_SET || primitive == FORTH_SLICE_SUB ||
-           primitive == FORTH_SPLIT_MUT || primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
+           primitive == FORTH_SPLIT_MUT || primitive == FORTH_REBORROW || primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }
 
 static void task_stack_slots(const ForthStack *stack, unsigned first, ForthToken token, bool save) {
@@ -2447,6 +2490,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_SET:
     case FORTH_SLICE_SUB:
     case FORTH_SPLIT_MUT:
+    case FORTH_REBORROW:
         emit_buffer_op(body, token, primitive);
         break;
     case FORTH_TASK_START: {
@@ -2538,6 +2582,16 @@ static void check_stack_join(const ForthStack *a, const ForthStack *b, ForthToke
         if (a->values[i].type != b->values[i].type)
             cf_die(token.line, "tforth: stack types differ at '%.*s' in slot %u (%s versus %s)",
                    CF_STR_FMT(token.text), i + 1, type_names[a->values[i].type], type_names[b->values[i].type]);
+        if (a->values[i].exclusive != b->values[i].exclusive) {
+            unsigned origin_a = a->values[i].exclusive, origin_b = b->values[i].exclusive;
+            /* An unborrowed mutable view can select either incoming capability.
+             * A reborrow may still be associated with an incoming parent. */
+            if (a->values[i].type != FORTH_MUT_SLICE || !left.data ||
+                has_reborrow(left.data, origin_a) || has_reborrow(left.returns, origin_a) ||
+                has_reborrow(right.data, origin_b) || has_reborrow(right.returns, origin_b))
+                cf_die(token.line, "tforth: reborrow origin differs at '%.*s' in stack slot %u",
+                       CF_STR_FMT(token.text), i + 1);
+        }
         if (a->values[i].owner != b->values[i].owner &&
             !(left.data && joins_owners(left, right, a->values[i], b->values[i])))
             cf_die(token.line, "tforth: ownership differs at '%.*s' in stack slot %u",
