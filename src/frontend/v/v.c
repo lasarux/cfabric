@@ -110,7 +110,7 @@ typedef struct {
     uint16_t file;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count, mutable_params;
-    bool public, direct_array_access, unsafe_call;
+    bool public, direct_array_access, unsafe_call, inactive;
     VDeprecation deprecated;
 } VFunction;
 
@@ -128,8 +128,9 @@ typedef struct {
     uint16_t id, header_file;
     VType result;
     uint32_t param_offset;
+    int line;
     uint8_t count;
-    bool variadic, bridge_used, c_extern;
+    bool variadic, c_extern;
 } VForeign;
 
 typedef union {
@@ -1366,6 +1367,7 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
 
 static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     const VFunction *function = &functions[id];
+    uint32_t first_arg = g_cf.node_count;
     int at = line(p);
     VValue args[V_MAX_PARAMS];
     if (receiver) {
@@ -1374,7 +1376,13 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         args[0] = *receiver;
     }
     parse_args(p, function->params, receiver ? 1 : 0, function->param_count, function->mutable_params, args);
-    return invoke_function(p, id, args, at);
+    VValue value = invoke_function(p, id, args, at);
+    /* A disabled call still checks its arguments, including their types. */
+    if (function->inactive) {
+        g_cf.node_count = first_arg;
+        return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+    }
+    return value;
 }
 
 static VValue parse_callback_args(VParser *p, VValue callable, int at) {
@@ -1447,13 +1455,6 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
 static VValue foreign_call(VParser *p, VToken symbol) {
     VForeign *function = find_foreign(symbol.text);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
-    if (function->header_file && !function->bridge_used) {
-        if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
-            strcmp(v_target_platform(), v_host_platform()) != 0)
-            cf_die(symbol.line, "V: C header bridges require hosted output for this host");
-        v_use_header_bridge(function->header_file - 1, function->id, function->name, symbol.line);
-        function->bridge_used = true;
-    }
     VValue args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
@@ -1745,6 +1746,7 @@ static VValue prefix(VParser *p) {
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
     }
+    uint32_t first_operand = g_cf.node_count;
     VValue value = operand(p);
     while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(') {
         int at = line(p);
@@ -1761,6 +1763,7 @@ static VValue prefix(VParser *p) {
         if (take(p, '(')) {
             int method = find_method(p, value, member);
             value = parse_function_args(p, method, &value);
+            if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
             int index = field_index(record, member.text);
@@ -2653,7 +2656,7 @@ static void register_foreign(VParser *p, bool c_extern) {
     expect(p, '.', "'.' in C declaration");
     VToken symbol = expect(p, V_NAME, "a C function name");
     if (!c_symbol(symbol.text)) cf_die(symbol.line, "V: invalid C function name");
-    VForeign signature = {.name = symbol.text, .c_extern = c_extern};
+    VForeign signature = {.name = symbol.text, .line = symbol.line, .c_extern = c_extern};
     VType params[MAX_CALL_ARGS];
     expect(p, '(', "'(' in C declaration");
     if (kind(p) != ')') {
@@ -2719,6 +2722,25 @@ static void register_foreign(VParser *p, bool c_extern) {
             foreign_params.count = end;
         }
         foreign_functions[foreign_count++] = signature;
+    }
+}
+
+static void collect_c_header_bridges(const VProgram *program) {
+    bool referenced[MAX_EXTERNS] = {0};
+    for (uint32_t i = 0; i < g_cf.node_count; i++) {
+        const Node *node = &g_cf.nodes[i];
+        if (node->op == OP_EXTERN_CALL) referenced[node->imm] = true;
+    }
+    for (unsigned i = 0; i < foreign_count; i++) {
+        const VForeign *function = &foreign_functions[i];
+        if (!function->header_file || !referenced[function->id]) continue;
+        uint16_t file = function->header_file - 1;
+        if ((!cli_input && !(g_cf.cli_flags & CLI_HOSTED)) || g_cf.target_arch != HOST_ARCH ||
+            strcmp(v_target_platform(), v_host_platform()) != 0) {
+            g_cf.diagnostic_file = program->files[file].path;
+            cf_die(function->line, "V: C header bridges require hosted output for this host");
+        }
+        v_use_header_bridge(file, function->id, function->name, function->line);
     }
 }
 
@@ -3212,7 +3234,7 @@ static void layout_record(VParser *p, VRecord *record) {
 typedef struct {
     CfStr export_name;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
-    bool markused, noinit, c_extern, no_profile, no_trace;
+    bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -3240,6 +3262,12 @@ static VAttributes declaration_attributes(VParser *p) {
             VToken attribute = token(p);
             if (take(p, V_UNSAFE)) {
                 attrs.unsafe_call = true;
+                continue;
+            }
+            if (take(p, V_IF)) {
+                bool enabled = comptime_condition(p, 1);
+                attrs.conditional = true;
+                attrs.inactive |= !enabled;
                 continue;
             }
             expect(p, V_NAME, "an attribute name");
@@ -3359,6 +3387,8 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     }
     expect(p, ')', "')' in function signature");
     VType result = kind(p) == '{' ? VT_VOID : parse_type(p);
+    if (attrs.conditional && result != VT_VOID)
+        cf_die(name.line, "V: conditional functions cannot return values");
     if (borrows_array(result)) cf_die(name.line, "V: a borrowed array cannot be returned");
     if (operator && (count != 2 || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
@@ -3391,6 +3421,7 @@ static void register_function(VParser *p, bool public, VAttributes attrs) {
     function.body = p->lex;
     function.result = result;
     function.param_count = count;
+    function.inactive = attrs.inactive;
     functions[id] = function;
     skip_block(&p->lex);
 }
@@ -3599,7 +3630,7 @@ static void register_declarations(VParser *p) {
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
-             attrs.deprecated.present || attrs.deprecated.deadline.len))
+             attrs.conditional || attrs.deprecated.present || attrs.deprecated.deadline.len))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern);
         else if (foreign_record) register_foreign_record(p);
@@ -3885,7 +3916,7 @@ static void lower_function(VParser *p, uint32_t id) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));
         }
     }
-    unsigned function_defers = count_function_defers(p->lex);
+    unsigned function_defers = function.inactive ? 0 : count_function_defers(p->lex);
     if (function_defers) {
         if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
         p->return_label = label(p);
@@ -3897,7 +3928,7 @@ static void lower_function(VParser *p, uint32_t id) {
     }
     if ((int32_t)id == g_cf.main_core_id && p->startup_core >= 0)
         call(p, OP_CORE_CALL, p->startup_core, VT_VOID, NULL, 0, 0);
-    if (!block(p, NULL)) {
+    if (function.inactive || !block(p, NULL)) {
         if (p->result_type != VT_VOID && (int32_t)id != g_cf.main_core_id)
             cf_die(function.body.token.line, "V: function '%.*s' can reach the end without returning a value",
                    CF_STR_FMT(function.name));
@@ -4049,6 +4080,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
     wrap_entry_with_arguments(&p);
+    collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_codegen(start, parsed, cf_now_ns());
     g_cf.diagnostic_file = NULL;

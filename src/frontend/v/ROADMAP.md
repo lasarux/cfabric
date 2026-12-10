@@ -87,6 +87,8 @@ Function values can reference named functions or noncapturing function
 literals. Callbacks use the private V calling convention.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
+Conditional function attributes such as `@[if debug ?]` omit disabled
+direct calls and their argument evaluation while preserving type checks.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
 The `@[markused]` constant attribute preserves argument initialization even
@@ -172,8 +174,9 @@ and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `os.args` accepts its `@[markused]` attribute, and `C.sysconf` accepts its
 `i64` return type. The frontend accepts `@[noinit]` on `os.Pipe`, the
 eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
-instrumentation attributes on the process helpers. The next diagnostic is
-`@[if race ?]` in `vlib/os/race.c.v`.
+instrumentation and conditional function attributes on the process and race
+helpers. The next diagnostic is the function-like `#define` in
+`vlib/os/signal.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

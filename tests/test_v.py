@@ -605,6 +605,45 @@ fn main() {
         assert " quiet " not in counters, counters
 
 
+def test_conditional_functions():
+    source = """
+struct Receiver {
+    value int
+}
+
+@[if hooks ?]
+fn hook(value int) { println(value) }
+
+@[if hooks ?]
+fn (r Receiver) hook(value int) { println(r.value + value) }
+
+fn receiver() Receiver {
+    println('receiver')
+    return Receiver{20}
+}
+
+fn argument() int {
+    println('argument')
+    return 2
+}
+
+fn main() {
+    hook(argument())
+    receiver().hook(argument())
+    callback := hook
+    callback(9)
+    println('done')
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == "done\n"
+    enabled = run(CFABRIC, "-Dhooks", "--lang=v", "-e", source)
+    assert enabled.stdout == "argument\n2\nreceiver\nargument\n22\n9\ndone\n"
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "@[if hooks ?]\nfn hook(value int) {}\nfn main() { hook('x') }",
+                 check=False)
+    assert failed.returncode and "expected int, got string" in failed.stderr, failed
+
+
 def test_source_linker_inputs():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -983,6 +1022,7 @@ def main():
     test_constant_initialization()
     test_program_arguments()
     test_instrumentation_attributes()
+    test_conditional_functions()
     test_source_linker_inputs()
     test_global_array_storage()
     test_c_imports()
