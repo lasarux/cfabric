@@ -84,6 +84,32 @@ fn (mut bytes Bytes) write_byte(value u8) {
 	bytes << value
 }
 
+fn (mut bytes Bytes) clear_buffer() {
+	bytes.clear()
+}
+
+fn test_array_clear() {
+	mut bytes := Bytes([]u8{cap: 8})
+	bytes.write_byte(u8(1))
+	data := bytes.data
+	bytes.clear_buffer()
+	assert bytes.len == 0 && bytes.cap == 8 && bytes.data == data
+	bytes.write_byte(u8(2))
+	assert bytes.data == data
+
+	view := unsafe { bytes[..] }
+	bytes.clear_buffer()
+	assert bytes.len == 0 && bytes.cap == 0 && bytes.offset == 0
+	bytes.write_byte(u8(3))
+	assert view.len == 1 && view[0] == 2 && bytes[0] == 3
+
+	mut sliced := unsafe { [u8(4), 5, 6][1..] }
+	assert sliced.offset == 1 && sliced.flags.has(.is_slice)
+	sliced.clear()
+	assert sliced.len == 0 && sliced.cap == 0 && sliced.offset == 0
+	assert !sliced.flags.has(.is_slice)
+}
+
 fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }

@@ -980,6 +980,7 @@ fn main() {
         ("fn main() { mut values := [1]!\nvalues << 2 }", "cannot append to a fixed array"),
         ("fn main() { mut values := [1]\nvalues << [2, 3]! }", "expected int, got [2]int"),
         ("fn main() { mut values := [u8(1)]\nvalues << [2, 3] }", "expected u8, got []int"),
+        ("fn main() { values := [1]\nvalues.clear() }", "clear requires a mutable dynamic array"),
         ("fn main() { mut values := []int{}\nvalues.flags.set(.nogrow)\nvalues << 1 }", "array cannot grow"),
         ("fn main() { values := [1]\nvalues.flags.clear(.noslices) }", "changing array flags requires a mutable array"),
     ):
