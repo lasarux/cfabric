@@ -54,8 +54,12 @@ calls respect module visibility, and `alias.v` can redirect an import
 through `@VMODROOT`, including for nested modules.
 The package named in `v.mod` can keep its own sources in `base_url`, as
 VTK does with `lib/`. Package-qualified submodules resolve from the checkout root.
-An unresolved local `math` import can use the native implementations of
-`sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
+CFabric searches the installed V standard library after project modules.
+It uses `VLIBROOT` if set, then `VROOT/vlib` if `VROOT` is set. By default
+it locates the checkout with `v env VROOT` when an import needs it.
+Run `cfabric --help-v` for V frontend options.
+When the project has no local `math` module, CFabric uses its native
+implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs with scalar fields support literals, field reads, value parameters
 and returns, methods, and overloaded binary `+` and `-`. The internal
 calling convention copies struct values into the callee's frame and
@@ -144,6 +148,5 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
    rules for length-bearing strings, then add interpolation, structs,
    writable and growable arrays, and slices. Keep conversions to C strings
    and pointers explicit.
-4. **Library code.** Extend module resolution to installed libraries and
-   grow the supported standard-library surface as the requisite language
-   features land.
+4. **Library code.** Grow the supported standard-library surface as the
+   requisite language features land.

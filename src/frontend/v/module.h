@@ -31,8 +31,9 @@ typedef struct {
 
 typedef struct {
     char root[PATH_MAX];
+    char vlib[PATH_MAX], vlib_project_root[PATH_MAX];
     char project_name[CF_IDENT_SIZE], base_url[PATH_MAX];
-    bool manifest_read;
+    bool manifest_read, vlib_checked;
     VFile files[V_MAX_FILES];
     VModule modules[V_MAX_MODULES];
     uint16_t file_count, module_count;

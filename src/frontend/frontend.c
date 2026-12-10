@@ -61,6 +61,23 @@ bool cf_frontend_option_has_arg(const char *arg) {
 }
 
 CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
+#if CF_FRONTEND_V
+    if (!strcmp(argv[*index], "--help-v")) {
+        fprintf(stderr,
+            "CFabric V options\n"
+            "  cfabric [options] <file.v|directory> [program arguments]\n"
+            "  --lang=v -e <source>      Run inline V source\n"
+            "  --exe -o <path>          Emit a native executable\n"
+            "  -c -o <path>             Emit a native object (can be archived with ar)\n"
+            "  -shared -o <path>        Link a native shared library\n"
+            "\n"
+            "Standard library lookup after project modules:\n"
+            "  VLIBROOT                 Use this directory as vlib\n"
+            "  VROOT                    Use vlib under this V checkout\n"
+            "  v env VROOT              Find the checkout using v on PATH by default\n");
+        return CF_FRONTEND_EXIT;
+    }
+#endif
 #if CF_FRONTEND_VALA
     return vala_cli_option(argc, argv, index);
 #else
@@ -74,6 +91,9 @@ CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
 void cf_frontend_help_topics(void) {
 #if CF_FRONTEND_VALA
     vala_cli_help_topic();
+#endif
+#if CF_FRONTEND_V
+    fprintf(stderr, "  --help-v               Show V frontend and library options\n");
 #endif
 }
 

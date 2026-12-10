@@ -2,11 +2,17 @@
 #include "cfabric_ir.h"
 #include "cf_vec.h"
 #include "module.h"
+#include "util.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+extern char **environ;
 
 static bool suffix(const char *text, const char *end) {
     size_t length = strlen(text), tail = strlen(end);
@@ -89,20 +95,82 @@ static void parent(char *path) {
     else *last = '\0';
 }
 
-static void find_project_root(VProgram *program, const char *entry_directory) {
-    strcpy(program->root, entry_directory);
+static void find_project_root(char root[PATH_MAX], const char *entry_directory) {
+    strcpy(root, entry_directory);
     char current[PATH_MAX];
     strcpy(current, entry_directory);
     for (;;) {
         char marker[PATH_MAX];
         join_path(marker, current, "v.mod");
         if (regular_file(marker)) {
-            strcpy(program->root, current);
+            strcpy(root, current);
             return;
         }
         if (!strcmp(current, "/")) return;
         parent(current);
     }
+}
+
+static bool query_vroot(char root[PATH_MAX]) {
+    int fd[2];
+    if (pipe(fd) != 0) return false;
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    pid_t pid;
+    if (!error) {
+        error = posix_spawn_file_actions_addclose(&actions, fd[0]);
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO);
+        if (!error && fd[1] != STDOUT_FILENO) error = posix_spawn_file_actions_addclose(&actions, fd[1]);
+        if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        char *const args[] = {"v", "env", "VROOT", NULL};
+        if (!error) error = posix_spawnp(&pid, args[0], &actions, NULL, args, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fd[1]);
+    if (error) {
+        close(fd[0]);
+        return false;
+    }
+
+    size_t length = 0;
+    ssize_t n = 0;
+    while (length < PATH_MAX) {
+        n = read(fd[0], root + length, PATH_MAX - length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        length += (size_t)n;
+    }
+    close(fd[0]);
+    if (!cf_wait_child(pid) || n < 0 || length == PATH_MAX) return false;
+    while (length && (root[length - 1] == '\n' || root[length - 1] == '\r')) length--;
+    if (!length || memchr(root, '\n', length) || memchr(root, '\r', length) || memchr(root, '\0', length))
+        return false;
+    root[length] = '\0';
+    return true;
+}
+
+static void discover_vlib(VProgram *program) {
+    if (program->vlib_checked) return;
+    program->vlib_checked = true;
+    const char *vlib = getenv("VLIBROOT");
+    if (vlib && *vlib) {
+        if (strlen(vlib) >= sizeof(program->vlib)) cf_die(0, "V: VLIBROOT path is too long");
+        strcpy(program->vlib, vlib);
+        char absolute[PATH_MAX];
+        if (realpath(vlib, absolute)) {
+            parent(absolute);
+            find_project_root(program->vlib_project_root, absolute);
+        }
+        return;
+    }
+    const char *vroot = getenv("VROOT");
+    char detected[PATH_MAX];
+    if (!vroot || !*vroot) {
+        if (!query_vroot(detected)) return;
+        vroot = detected;
+    }
+    join_path(program->vlib, vroot, "vlib");
+    strcpy(program->vlib_project_root, vroot);
 }
 
 static bool take(VLexer *lex, int kind) {
@@ -119,7 +187,7 @@ static VToken expect(VLexer *lex, int kind, const char *what) {
 
 /* A module can point at its implementation beneath v.mod's directory. Resolve
  * each prefix separately so importing alias.child also follows the alias. */
-static void resolve_alias(VProgram *program, char path[PATH_MAX]) {
+static void resolve_alias(const char *root_directory, char path[PATH_MAX]) {
     for (unsigned depth = 0; depth < V_MAX_MODULES; depth++) {
         char alias_file[PATH_MAX];
         join_path(alias_file, path, "alias.v");
@@ -142,7 +210,7 @@ static void resolve_alias(VProgram *program, char path[PATH_MAX]) {
             cf_die(string.line, "V: module aliases require a path below @VMODROOT");
         char relative[PATH_MAX];
         cf_str_terminate(relative, cf_str(target.ptr + sizeof(root) - 1, target.len - (sizeof(root) - 1)));
-        join_path(path, program->root, relative);
+        join_path(path, root_directory, relative);
         expect(&lex, ']', "']' in module alias");
         expect(&lex, V_MODULE, "'module' after alias");
         expect(&lex, V_NAME, "a module name");
@@ -153,7 +221,7 @@ static void resolve_alias(VProgram *program, char path[PATH_MAX]) {
     cf_die(0, "V: module alias chain is too deep or cyclic");
 }
 
-static void resolve_components(VProgram *program, const char *name, char path[PATH_MAX]) {
+static void resolve_components(const char *root_directory, const char *name, char path[PATH_MAX]) {
     for (const char *start = name; *start;) {
         const char *end = strchr(start, '.');
         if (!end) end = start + strlen(start);
@@ -162,7 +230,7 @@ static void resolve_components(VProgram *program, const char *name, char path[PA
         join_path(joined, path, part);
         strcpy(path, joined);
         if (!directory(path)) return;
-        resolve_alias(program, path);
+        resolve_alias(root_directory, path);
         start = *end ? end + 1 : end;
     }
 }
@@ -206,9 +274,9 @@ static void read_project_manifest(VProgram *program) {
     g_cf.diagnostic_file = previous;
 }
 
-static void resolve_module(VProgram *program, const char *name, char path[PATH_MAX]) {
+static void resolve_local_module(VProgram *program, const char *name, char path[PATH_MAX]) {
     strcpy(path, program->root);
-    resolve_components(program, name, path);
+    resolve_components(program->root, name, path);
     if (directory(path)) return;
 
     read_project_manifest(program);
@@ -218,7 +286,7 @@ static void resolve_module(VProgram *program, const char *name, char path[PATH_M
     if (name[prefix] == '.') {
         /* A package-qualified submodule starts at the checkout root. */
         strcpy(path, program->root);
-        resolve_components(program, name + prefix + 1, path);
+        resolve_components(program->root, name + prefix + 1, path);
     } else if (program->base_url[0]) {
         join_path(path, program->root, program->base_url);
     } else {
@@ -236,9 +304,19 @@ static void load_directory(VProgram *program, uint16_t id);
 
 static uint16_t load_import(VProgram *program, const char *name, int line) {
     char full[PATH_MAX], canonical[PATH_MAX];
-    resolve_module(program, name, full);
-    if (!directory(full) && !strcmp(name, "math")) return V_MATH_MODULE;
-    if (!directory(full) || !realpath(full, canonical)) cf_die(line, "V: cannot find local module '%s'", name);
+    resolve_local_module(program, name, full);
+    if (!directory(full)) {
+        if (!strcmp(name, "math")) return V_MATH_MODULE;
+        discover_vlib(program);
+        if (!program->vlib[0])
+            cf_die(line, "V: cannot find module '%s' (set VLIBROOT or VROOT, or put v on PATH)", name);
+        strcpy(full, program->vlib);
+        const char *module_root = program->vlib_project_root[0] ? program->vlib_project_root : program->vlib;
+        resolve_components(module_root, name, full);
+        if (!directory(full))
+            cf_die(line, "V: cannot find module '%s' in the project or '%s'", name, program->vlib);
+    }
+    if (!realpath(full, canonical)) cf_die(line, "V: cannot resolve module directory '%s': %s", full, strerror(errno));
     for (uint16_t i = 0; i < program->module_count; i++) {
         VModule *module = &program->modules[i];
         if (strcmp(module->directory, canonical)) continue;
@@ -337,7 +415,7 @@ void v_load_program(VProgram *program, const char *path, const char *source) {
     if (!realpath(path ? path : ".", canonical)) cf_die(0, "V: cannot find input '%s'", path ? path : ".");
     bool grouped = path && directory(canonical);
     if (path && !grouped) parent(canonical);
-    find_project_root(program, canonical);
+    find_project_root(program->root, canonical);
     program->module_count = 1;
     program->modules[0] = (VModule){.directory = duplicate(canonical), .loading = true};
     if (grouped) load_directory(program, 0);

@@ -39,6 +39,10 @@ def test_examples():
     expected = "Hello, world!\n"
     assert run(CFABRIC, HELLO).stdout == expected
 
+    assert "--help-v" in run(CFABRIC, "--help").stderr
+    help_v = run(CFABRIC, "--help-v").stderr
+    assert "CFabric V options" in help_v and "v env VROOT" in help_v, help_v
+
     source = r'''
 module main
 /* outer /* nested */ comment */
@@ -156,6 +160,70 @@ def test_modules():
         (project / "lib/geom/scalar/value.v").write_text("module scalar\nfn value() int { return 43 }\n")
         failed = run(CFABRIC, project / "app", check=False)
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
+
+
+def test_vroot():
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = Path(tmp)
+        main = scratch / "app/main.v"
+        files = {
+            "app/main.v": "import os\nimport math\nfn main() { assert math.sqrtf(25) == 5; println(os.answer()) }\n",
+            "vcheckout/vlib/os/os.v": (
+                "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
+            ),
+            "vcheckout/vlib/strings/parts/parts.v": "module parts\npub fn number() int { return 42 }\n",
+            "vcheckout/vlib/math/math.v": "module math\nthis is outside the native math subset\n",
+        }
+        for name, source in files.items():
+            path = scratch / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        empty_path = scratch / "empty"
+        empty_path.mkdir()
+        env = {**os.environ, "PATH": str(empty_path)}
+        env.pop("VROOT", None)
+        env.pop("VLIBROOT", None)
+        failed = run(CFABRIC, main, env=env, check=False)
+        assert failed.returncode and "put v on PATH" in failed.stderr, failed
+
+        log = scratch / "v_calls"
+        v = scratch / "bin" / "v"
+        v.parent.mkdir()
+        v.write_text(
+            "#!/bin/sh\n"
+            'test "$#" = 2 && test "$1" = env && test "$2" = VROOT || exit 1\n'
+            'printf "%s\\n" "$*" >> "$CFABRIC_TEST_VROOT_LOG"\n'
+            'printf "%s\\n" "$CFABRIC_TEST_DISCOVERED_VROOT"\n'
+        )
+        v.chmod(0o755)
+        env.update(
+            PATH=str(v.parent) + os.pathsep + os.environ.get("PATH", os.defpath),
+            CFABRIC_TEST_VROOT_LOG=str(log),
+            CFABRIC_TEST_DISCOVERED_VROOT=str(scratch / "vcheckout"),
+        )
+        assert run(CFABRIC, main, env=env).stdout == "42\n"
+        assert log.read_text() == "env VROOT\n"
+
+        env["VROOT"] = str(scratch / "missing")
+        failed = run(CFABRIC, main, env=env, check=False)
+        assert failed.returncode and f"'{scratch / 'missing' / 'vlib'}'" in failed.stderr, failed
+        assert log.read_text() == "env VROOT\n"
+
+        env["VLIBROOT"] = str(scratch / "vcheckout" / "vlib")
+        assert run(CFABRIC, main, env=env).stdout == "42\n"
+        del env["VLIBROOT"]
+
+        env["VROOT"] = str(scratch / "vcheckout")
+        exe = scratch / "probe"
+        run(CFABRIC, "-o", exe, main, env=env)
+        assert run(exe).stdout == "42\n"
+
+        del env["VROOT"]
+        local = main.parent / "os"
+        local.mkdir()
+        (local / "os.v").write_text("module os\npub fn answer() int { return 7 }\n")
+        assert run(CFABRIC, main, env=env).stdout == "7\n"
+        assert log.read_text() == "env VROOT\n"
 
 
 def test_floats():
@@ -404,6 +472,7 @@ def main():
     args = parser.parse_args()
     test_examples()
     test_modules()
+    test_vroot()
     test_floats()
     test_records()
     test_c_imports()
