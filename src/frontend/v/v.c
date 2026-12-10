@@ -5786,6 +5786,26 @@ static bool assignment_path(VLexer *lex) {
     return true;
 }
 
+static VType assignment_target_type(const VParser *p, VToken name, VLexer path) {
+    int local = find_local(p, name.text);
+    const VGlobal *global = local < 0 ? find_global(current_module(p), name.text) : NULL;
+    VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
+    /* Resolve the type without evaluating any index expressions. */
+    while (path.token.kind == '.' || path.token.kind == '[') {
+        if (path.token.kind == '[') {
+            if (!array_type(type) || !skip_group(&path, '[', ']')) return VT_VOID;
+            type = array_of(type).element;
+        } else {
+            VField field;
+            v_advance(&path);
+            if (!record_type(type) || !select_field(record_of(type), path.token, &field)) return VT_VOID;
+            type = field.type;
+            v_advance(&path);
+        }
+    }
+    return type;
+}
+
 static bool array_append_start(const VParser *p) {
     if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
@@ -6256,8 +6276,12 @@ static void assignment(VParser *p, VAssignment context) {
         cf_die(oper.line, "V: expected an assignment or update");
     v_advance(&p->lex);
     if (count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic)) return;
+    VType expected[V_MAX_TUPLE_ITEMS] = {0};
+    if (oper.kind == '=')
+        for (unsigned i = 0; i < count; i++) expected[i] = assignment_target_type(p, names[i], paths[i]);
     VValue values[V_MAX_TUPLE_ITEMS];
-    VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) : expression(p, 1);
+    VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
+                   typed_expression(p, 1, expected[0]);
     const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
     if (tuple && count != tuple->field_count) cf_die(oper.line, "V: assignment needs %u targets", tuple->field_count);
     for (unsigned i = 0; i < count; i++) {
@@ -6265,7 +6289,7 @@ static void assignment(VParser *p, VAssignment context) {
         else if (!i) values[i] = first;
         else {
             expect(p, ',', "',' between assignment values");
-            values[i] = expression(p, 1);
+            values[i] = typed_expression(p, 1, expected[i]);
         }
         if (count > 1 && record_type(values[i].type)) values[i] = snapshot_record(p, values[i]);
     }

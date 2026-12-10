@@ -68,3 +68,23 @@ fn test_enum_backing_type() {
     }
     assert count == 2
 }
+
+struct ModeSlot {
+mut:
+    value Mode
+}
+
+fn test_shorthand_enum_assignment() {
+    mut mode := Mode.idle
+    mut scan := ScanState.cell
+    mode, scan = .running, .newline
+    assert mode == .running && scan == .newline
+
+    mut slot := ModeSlot{}
+    slot.value = .stopped
+    assert slot.value == .stopped
+
+    mut modes := [Mode.idle]
+    modes[0] = .running
+    assert modes[0] == .running
+}

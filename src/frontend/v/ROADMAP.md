@@ -320,6 +320,8 @@ They support indexing, lookup fallback with `or`, `in`, `!in`, and `.len`.
 The current representation uses read-only key and value arrays with linear lookup.
 Constant arrays can contain struct literals with compile-time field values.
 Arrays of enums can use shorthand members after the first typed element.
+Assignments can use shorthand members such as `state = .running` when the
+destination's enum type is known.
 A constant array can use an explicit type on its first element and infer
 that type for the remaining numeric literals.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
