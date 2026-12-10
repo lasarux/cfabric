@@ -2617,6 +2617,14 @@ static bool inline_into_core(uint32_t caller_id) {
         if (n.op == OP_CORE_CALL && core_is_inlinable((uint32_t)n.imm, caller_id, g_cf_node_heat[i])) {
             IPCore *cal = &g_cf.cores[n.imm];
             bool has_ret = !(cal->ret_type.base == TY_VOID && cal->ret_type.ptr_depth == 0);
+            /* On IA-32 a 64-bit integer return arrives as a lo/hi pair in
+             * eax:edx and the call site stores it into the hidden result slot
+             * carried by OP_CORE_CALL.in2 - the wire the frontend hands back
+             * as the call's value.  Inlining has to copy the pair into that
+             * slot, so remember it and never route the wide value through a
+             * word-sized return slot. */
+            bool wide_ret = ty_is_wide_int(cal->ret_type);
+            uint16_t wide_ret_slot = wide_ret ? n.in2 : WIRE_NONE;
             uint32_t cal_span = cal->end_node - cal->start_node;
 
             /* Detect which callee slots are live and which params are read-only */
@@ -2663,7 +2671,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 new_slots_total++;
                 if (!cal->slots[s].is_fp) new_int_slots++;
             }
-            if (has_ret && !direct_return) new_slots_total++;
+            if (has_ret && !direct_return && !wide_ret) new_slots_total++;
 
             /* Gate looping callees against register-pressure thrashing in already-saturated callers */
             uint32_t cal_loops = count_core_loops(cal);
@@ -2720,7 +2728,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     slot_map[s] = ns;
                 }
                 int ret_slot = -1;
-                if (has_ret && !direct_return) {
+                if (has_ret && !direct_return && !wide_ret) {
                     bool rfp = ty_is_float(cal->ret_type);
                     uint16_t rs = cf_add_core_slot(caller, (FlopSlot){
                         .is_fp = rfp, .is_f32 = ty_is_f32(cal->ret_type),
@@ -2760,7 +2768,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 n_pending = 0;
 
                 /* 3. Pre-allocate fresh labels for all labels in callee + end_lbl */
-                uint32_t end_lbl = direct_return ? 0 : cf_new_label(0);
+                uint32_t end_lbl = (direct_return && !wide_ret) ? 0 : cf_new_label(0);
                 for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
                     const Node *cn = &g_cf.nodes[j];
                     if (!(cn->flags & FLAG_DEAD) && cn->op == OP_LABEL) {
@@ -2803,11 +2811,43 @@ static bool inline_into_core(uint32_t caller_id) {
                          * (no STACK_ADDR operand to rebase for it). */
                         cn.imm += (int32_t)stack_rebase;
                     } else if (cn.op == OP_RET) {
-                        if (direct_return) {
+                        if (direct_return && !wide_ret) {
                             s_caller_map[i] = cn.in0;
                             continue;
                         }
-                        if (ret_slot >= 0 && cn.in0 != WIRE_NONE) {
+                        if (wide_ret) {
+                            /* Store the lo/hi pair the callee returns into the
+                             * caller's hidden result slot.  The call's value is
+                             * then that slot, matching the real ABI.  Small
+                             * copies are unrolled, as the frontend does, so
+                             * every backend sees plain word loads and stores. */
+                            if (cn.in0 != WIRE_NONE && wide_ret_slot != WIRE_NONE) {
+                                uint16_t dst = s_caller_map[wide_ret_slot];
+                                for (int32_t off = 0; off < 8; off += 4) {
+                                    Node ld;
+                                    memset(&ld, 0, sizeof(ld));
+                                    ld.op  = OP_MEM_LD;
+                                    ld.aux = (uint8_t)(MEM_AUX(MEM_U32, 0) | MEM_AUX_VOLATILE);
+                                    ld.reg = REG_NONE;
+                                    ld.in0 = cn.in0;
+                                    ld.in1 = ld.in2 = WIRE_NONE;
+                                    ld.imm = off;
+                                    uint16_t lw = (uint16_t)out_cnt;
+                                    s_inl_buf[out_cnt++] = ld;
+
+                                    Node st;
+                                    memset(&st, 0, sizeof(st));
+                                    st.op  = OP_MEM_ST;
+                                    st.aux = (uint8_t)(MEM_AUX(MEM_U32, 0) | MEM_AUX_VOLATILE);
+                                    st.reg = REG_NONE;
+                                    st.in0 = dst;
+                                    st.in1 = WIRE_NONE;
+                                    st.in2 = lw;
+                                    st.imm = off;
+                                    s_inl_buf[out_cnt++] = st;
+                                }
+                            }
+                        } else if (ret_slot >= 0 && cn.in0 != WIRE_NONE) {
                             Node wr;
                             memset(&wr, 0, sizeof(wr));
                             wr.op    = OP_FFLOP_WR;
@@ -2834,7 +2874,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     s_cal_map[j] = (uint16_t)out_cnt;
                     s_inl_buf[out_cnt++] = cn;
                 }
-                if (direct_return) continue;
+                if (direct_return && !wide_ret) continue;
 
                 /* 5. Emit end_lbl and read return value wire */
                 Node el;
@@ -2845,7 +2885,12 @@ static bool inline_into_core(uint32_t caller_id) {
                 el.imm = (int32_t)end_lbl;
                 s_inl_buf[out_cnt++] = el;
 
-                if (ret_slot >= 0) {
+                if (wide_ret) {
+                    /* The value is the caller's hidden result slot, which the
+                     * OP_RET handling above filled with the pair. */
+                    s_caller_map[i] = wide_ret_slot != WIRE_NONE ? s_caller_map[wide_ret_slot]
+                                                                 : WIRE_NONE;
+                } else if (ret_slot >= 0) {
                     Node rd;
                     memset(&rd, 0, sizeof(rd));
                     rd.op    = OP_FFLOP_RD;
