@@ -28,11 +28,13 @@ enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
-    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160,
-    VT_ALIAS_BASE = 256, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
+    VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE,
+    VT_RECORD_BASE = 32, VT_ARRAY_BASE = VT_RECORD_BASE + 1024, VT_ALIAS_BASE = VT_ARRAY_BASE + 96,
+    VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
 };
 enum {
-    V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_RECORDS = 128, V_MAX_FIELDS = 32,
+    V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_FIELDS = 32,
+    V_MAX_RECORDS = VT_ARRAY_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_MAX_ARRAY_TYPES = VT_ALIAS_BASE - VT_ARRAY_BASE,
     V_ARRAY_LENGTH = 8, V_ARRAY_HEADER = 16, V_ARRAY_STRIDE = 8,
     V_C_NAMESPACE = V_MAX_MODULES + 1,
@@ -177,6 +179,7 @@ typedef struct {
     VLexer body;
     VField fields[V_MAX_FIELDS];
     uint32_t size, alignment;
+    VType type;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
     bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option, is_interface;
@@ -245,8 +248,9 @@ static VFunction functions[MAX_CORES];
 static VForeign foreign_functions[MAX_EXTERNS];
 static CF_VEC(VType) foreign_params;
 static unsigned foreign_count;
-static VRecord records[V_MAX_RECORDS];
-static uint8_t record_count;
+/* Layout can register more types while retaining pointers to earlier records. */
+static VRecord *record_blocks[V_MAX_RECORDS / V_RECORD_BLOCK];
+static unsigned record_count;
 static CF_VEC(VLexer) field_defaults;
 static CF_VEC(VGenericRecord) generic_records;
 static CF_VEC(VTypeBindings) type_bindings;
@@ -287,8 +291,23 @@ char *const *v_source_cflags(size_t *count) {
 }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
-static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
-static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
+static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_ARRAY_BASE; }
+static VRecord *record_of(VType type) {
+    unsigned index = type - VT_RECORD_BASE;
+    return &record_blocks[index / V_RECORD_BLOCK][index % V_RECORD_BLOCK];
+}
+static VRecord *add_record(int at) {
+    if (record_count == V_MAX_RECORDS) cf_die(at, "V: too many concrete record types");
+    unsigned block = record_count / V_RECORD_BLOCK;
+    if (!record_blocks[block]) {
+        record_blocks[block] = malloc(V_RECORD_BLOCK * sizeof(VRecord));
+        if (!record_blocks[block]) cf_die(at, "V: cannot allocate record types");
+    }
+    VType type = VT_RECORD_BASE + record_count++;
+    VRecord *record = record_of(type);
+    record->type = type;
+    return record;
+}
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
 static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
 static bool sum_type(VType type) {
@@ -297,7 +316,7 @@ static bool sum_type(VType type) {
 static bool embeds_error(VType type) {
     if (!record_type(type)) return false;
     const VRecord *record = record_of(type);
-    if (record == &records[0]) return true;
+    if (type == VT_RECORD_BASE) return true;
     for (uint8_t i = 0; i < record->field_count; i++)
         if (record->fields[i].embedded && embeds_error(record->fields[i].type)) return true;
     return false;
@@ -328,9 +347,11 @@ static bool borrows_array(VType type) {
 }
 
 static VRecord *find_record(uint16_t module, CfStr name) {
-    for (uint8_t i = 0; i < record_count; i++)
-        if (!records[i].generic && records[i].module == module &&
-            cf_str_eq(cf_str_cstr(records[i].name), name)) return &records[i];
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+        VRecord *record = record_of(type);
+        if (!record->generic && record->module == module && cf_str_eq(cf_str_cstr(record->name), name))
+            return record;
+    }
     return NULL;
 }
 
@@ -360,7 +381,7 @@ static uint16_t save_type_bindings(const VTypeBindings *bindings, int at) {
     return (uint16_t)type_bindings.count;
 }
 
-static VType record_tag(const VRecord *record) { return (VType)(VT_RECORD_BASE + (record - records)); }
+static VType record_tag(const VRecord *record) { return record->type; }
 
 static VType find_alias(uint16_t module, CfStr name) {
     for (size_t i = 0; i < named_types.count; i++) {
@@ -1735,7 +1756,7 @@ static VRecord *unqualified_record(VParser *p, VToken name) {
     if (record) return record;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) return accessible_record(p, (uint16_t)module, name);
-    return cf_str_eq(name.text, CF_STR_LIT("Error")) ? &records[0] : NULL;
+    return cf_str_eq(name.text, CF_STR_LIT("Error")) ? record_of(VT_RECORD_BASE) : NULL;
 }
 
 static int unqualified_generic_record(VParser *p, CfStr name) {
@@ -1779,8 +1800,8 @@ static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) 
     if (kind(p) != '[') cf_die(name.line, "V: generic struct '%.*s' requires type arguments", CF_STR_FMT(name.text));
     VTypeBindings bindings = {.params = generic->type_params};
     parse_type_arguments(p, &bindings, 0);
-    for (uint8_t i = 0; i < record_count; i++) {
-        VRecord *record = &records[i];
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+        VRecord *record = record_of(type);
         if (record->generic == id + 1 &&
             !memcmp(type_bindings.data[record->bindings - 1].types, bindings.types,
                     bindings.params.count * sizeof(*bindings.types))) {
@@ -1788,9 +1809,8 @@ static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) 
             return record;
         }
     }
-    if (record_count == V_MAX_RECORDS) cf_die(name.line, "V: too many concrete structs");
-    VRecord *record = &records[record_count++];
-    *record = (VRecord){.module = generic->module, .file = generic->file,
+    VRecord *record = add_record(name.line);
+    *record = (VRecord){.type = record->type, .module = generic->module, .file = generic->file,
                         .public = generic->public, .params = generic->params, .noinit = generic->noinit,
                         .alignment = 1, .body = generic->body, .generic = (uint16_t)(id + 1),
                         .bindings = save_type_bindings(&bindings, name.line)};
@@ -4495,10 +4515,9 @@ static VNamedType *register_named_type(VParser *p, VToken name, bool public, uin
 }
 
 static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, bool public) {
-    if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
-        cf_die(name.line, "V: record name or type limit exceeded");
-    VRecord *record = &records[record_count++];
-    *record = (VRecord){.module = current_module(p), .file = p->file, .public = public,
+    if (name.text.len >= CF_IDENT_SIZE) cf_die(name.line, "V: record name is too long");
+    VRecord *record = add_record(name.line);
+    *record = (VRecord){.type = record->type, .module = current_module(p), .file = p->file, .public = public,
                         .alignment = 1, .body = body};
     cf_str_terminate(record->name, name.text);
     return record;
@@ -4913,9 +4932,10 @@ static void layout_record(VParser *p, VRecord *record) {
 }
 
 static VType option_tag(VParser *p, VType payload, int at) {
-    for (uint8_t i = 0; i < record_count; i++)
-        if (records[i].is_option && records[i].fields[0].type == payload)
-            return record_tag(&records[i]);
+    for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
+        const VRecord *option = record_of(type);
+        if (option->is_option && option->fields[0].type == payload) return type;
+    }
 
     uint32_t size;
     if (record_type(payload)) {
@@ -4925,10 +4945,10 @@ static VType option_tag(VParser *p, VType payload, int at) {
     } else {
         size = cf_type_size(abi_type(payload));
     }
-    if (record_count == V_MAX_RECORDS || size > INT32_MAX - 15u)
+    if (size > INT32_MAX - 15u)
         cf_die(at, "V: option type layout limit exceeded");
-    VRecord *option = &records[record_count++];
-    *option = (VRecord){.size = 8 + ((size + 7) & ~7u), .alignment = 8, .module = V_MAX_MODULES,
+    VRecord *option = add_record(at);
+    *option = (VRecord){.type = option->type, .size = 8 + ((size + 7) & ~7u), .alignment = 8, .module = V_MAX_MODULES,
                         .field_count = 1, .public = true, .has_array = borrows_array(payload),
                         .laid_out = true, .is_sum = true, .is_option = true};
     option->fields[0] = (VField){.type = payload, .offset = 8};
@@ -6311,9 +6331,9 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
                  .arguments_offset = UINT32_MAX, .strings_offset = UINT32_MAX};
-    records[0] = (VRecord){.name = "Error", .module = V_MAX_MODULES, .public = true, .laid_out = true,
-                           .size = 1, .alignment = 1};
-    record_count = 1;
+    record_count = 0;
+    *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
+                              .public = true, .laid_out = true, .size = 1, .alignment = 1};
     field_defaults.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;
@@ -6346,7 +6366,8 @@ void v_compile_pipeline(const char *source, const char *path) {
         }
         if (p.declaring_records) {
             for (size_t i = 0; i < named_types.count; i++) resolve_alias_type(&p, (VType)(VT_ALIAS_BASE + i));
-            for (uint8_t i = 0; i < record_count; i++) layout_record(&p, &records[i]);
+            for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++)
+                layout_record(&p, record_of(type));
         }
     }
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;

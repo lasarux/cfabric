@@ -297,8 +297,9 @@ initializer and the `@[cinit]` mutex declaration in
 `vlib/time/zoneinfo_files_nix.c.v`. It parses the comma-free constant table in
 `vlib/encoding/utf8/utf8_tables.v` and VTK's `ControlContext` interface.
 It accepts the `@[markused]` function in `vlib/json2/attr_utils.v` and
-the interfaces with methods in `vlib/json2/custom.v`. The build reaches
-`vlib/json2/decode.v`, where the compiler exceeds its limit on record types.
+the interfaces with methods in `vlib/json2/custom.v`. The record registry grows
+in blocks and holds the types required by `vlib/json2/decode.v`. The build
+reaches the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

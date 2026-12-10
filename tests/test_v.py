@@ -764,6 +764,24 @@ def test_array_fields():
         assert failed.returncode == 1 and "slice out of range" in failed.stderr, failed
 
 
+def test_record_table_growth():
+    # Cross several allocation blocks and exercise type IDs above one byte.
+    declarations = "\n".join(f"struct Data{i} {{ value int = {i} }}" for i in range(300))
+    source = declarations + """
+struct Pair {
+    first Data0
+    last Data299
+}
+fn get_last(pair Pair) ?Data299 { return pair.last }
+fn main() {
+    pair := Pair{}
+    last := get_last(pair) or { panic('missing record') }
+    assert pair.first.value == 0 && last.value == 299
+}
+"""
+    run(CFABRIC, "--lang=v", "-e", source)
+
+
 def test_constant_initialization():
     source = """
 const saved = capture()
@@ -1642,6 +1660,7 @@ def main():
     test_sum_types()
     test_interpolation()
     test_array_fields()
+    test_record_table_growth()
     test_constant_initialization()
     test_program_arguments()
     test_instrumentation_attributes()
