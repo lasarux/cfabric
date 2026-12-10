@@ -154,7 +154,8 @@ use the caller's scope for appends and whole dynamic array replacement.
 Dereferencing an array reference with `*` yields the array value, including
 the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
-pointer and call `vmemmove`, `vmemcpy`, or `vmemset` through the native C ABI.
+pointer with `+`, `-`, `+=`, `-=`, `++`, or `--` and call `vmemmove`,
+`vmemcpy`, or `vmemset` through the native C ABI.
 Array `.offset` reports the byte distance from the backing buffer's start.
 Nested slices accumulate the offset, and a copy into fresh storage resets it.
 `clear()` keeps the capacity of an unshared array. It detaches a slice or

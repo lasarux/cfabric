@@ -923,6 +923,17 @@ def test_string_search():
     for action, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+    for action, diagnostic in (
+        ("pointer += 1", "byte pointer arithmetic requires unsafe"),
+        ("unsafe { pointer += 1.5 }", "byte pointer offset must be an integer"),
+        ("unsafe { pointer *= 2 }", "byte pointer arithmetic requires addition or subtraction"),
+    ):
+        failed = run(
+            CFABRIC, "--lang=v", "-e",
+            f"fn main() {{ bytes := [u8(65)]\nmut pointer := unsafe {{ &u8(bytes.data) }}\n{action} }}",
+            check=False,
+        )
+        assert failed.returncode and diagnostic in failed.stderr, failed
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
     mut stack := [5]u8{}

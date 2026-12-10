@@ -1701,6 +1701,15 @@ static uint8_t arith_op(int k) {
     }
 }
 
+static VValue offset_byte_pointer(VParser *p, VValue pointer, VValue offset, uint8_t arithmetic, int at) {
+    if (!p->unsafe) cf_die(at, "V: byte pointer arithmetic requires unsafe");
+    if (arithmetic != OP_ADD && arithmetic != OP_SUB)
+        cf_die(at, "V: byte pointer arithmetic requires addition or subtraction");
+    if (!integer_width(underlying(offset.type)))
+        cf_die(at, "V: byte pointer offset must be an integer");
+    return (VValue){.type = pointer.type, .wire = op(p, arithmetic, pointer.wire, offset.wire)};
+}
+
 static VType numeric_width(VValue a, VValue b) {
     if (a.type == VT_F64 && !(b.type == VT_F32 && g_cf.nodes[a.wire].op == OP_CONST)) return VT_F64;
     if (b.type == VT_F64 && !(a.type == VT_F32 && g_cf.nodes[b.wire].op == OP_CONST)) return VT_F64;
@@ -5547,10 +5556,8 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
             lhs = concatenate_strings(p, lhs, rhs, tok.line);
-        } else if ((tok.kind == '+' || tok.kind == '-') && byte_pointer(lhs.type) &&
-                   integer_width(underlying(rhs.type))) {
-            if (!p->unsafe) cf_die(tok.line, "V: byte pointer arithmetic requires unsafe");
-            lhs = (VValue){.type = lhs.type, .wire = op(p, arith_op(tok.kind), lhs.wire, rhs.wire)};
+        } else if ((tok.kind == '+' || tok.kind == '-') && byte_pointer(lhs.type)) {
+            lhs = offset_byte_pointer(p, lhs, rhs, arith_op(tok.kind), tok.line);
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
@@ -6085,6 +6092,8 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
 }
 
 static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
+    if (byte_pointer(before.type)) return offset_byte_pointer(p, before, value, arithmetic, at);
+    value = coerce(p, before.type, value, at, false);
     if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
         require_type(at, VT_INT, value);
     return numeric_op(p, arithmetic, before, value, at);
@@ -6111,8 +6120,8 @@ static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, 
     VValue before = arithmetic ? map_entry_value(p, map, key, false, oper.line) : (VValue){0};
     VValue value = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1)
         : typed_expression(p, 1, value_type);
-    value = coerce(p, value_type, value, oper.line, false);
-    if (arithmetic) value = updated_value(p, before, value, arithmetic, oper.line);
+    value = arithmetic ? updated_value(p, before, value, arithmetic, oper.line) :
+                         coerce(p, value_type, value, oper.line, false);
     VValue owner = map_allocation_owner(p, map);
     if (borrows_array(value_type)) value = transfer_array_value(p, value, owner);
     VValue keys = load_field(p, map, &record->fields[0]);
@@ -6344,15 +6353,16 @@ static void assignment(VParser *p, VAssignment context) {
         bool local_array = array_type(target) && !field && !local->borrowed_array;
         if (!map && !local_array && borrows_array(stored))
             cf_die(oper.line, "V: cannot replace borrowed array storage");
-        value = coerce(p, target, value, oper.line, false);
-        if (map) {
-            if (arithmetic) cf_die(oper.line, "V: a map assignment requires '='");
-            VValue current = field ? load_field(p, base, field) : local_value(p, index);
-            value = transfer_array_value(p, value, map_allocation_owner(p, current));
-        }
         if (arithmetic) {
+            if (map) cf_die(oper.line, "V: a map assignment requires '='");
             VValue before = field ? load_field(p, base, field) : local_value(p, index);
             value = updated_value(p, before, value, arithmetic, oper.line);
+        } else {
+            value = coerce(p, target, value, oper.line, false);
+            if (map) {
+                VValue current = field ? load_field(p, base, field) : local_value(p, index);
+                value = transfer_array_value(p, value, map_allocation_owner(p, current));
+            }
         }
         if (array_length_target) {
             uint16_t nonnegative = compare(p, CC_GE, value, constant(p, VT_INT, 0)).wire;

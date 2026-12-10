@@ -343,6 +343,37 @@ fn test_array_memory_fill() {
 	assert bytes[2] == 7 && bytes[3] == 7 && bytes[4] == 7
 }
 
+fn (mut bytes Bytes) write_repeated_rune(code u32, count int) {
+	mut buffer := [5]u8{}
+	encoded := unsafe { utf32_to_str_no_malloc(code, mut &buffer[0]) }
+	total := count * encoded.len
+	bytes.ensure_cap(bytes.len + total)
+	mut dest := unsafe { &u8(bytes.data) + bytes.len }
+	for _ in 0 .. count {
+		unsafe {
+			vmemcpy(dest, encoded.str, encoded.len)
+			dest += encoded.len
+		}
+	}
+	unsafe { bytes.len += total }
+}
+
+fn test_byte_pointer_updates() {
+	mut bytes := Bytes([u8(1)])
+	bytes.write_repeated_rune(u32(`é`), 2)
+	assert bytes.len == 5 && bytes[0] == 1
+	unsafe {
+		mut pointer := &u8(bytes.data)
+		pointer += 3
+		assert pointer[0] == 0xc3 && pointer[1] == 0xa9
+		pointer -= u8(2)
+		pointer++
+		assert pointer[0] == 0xa9
+		pointer--
+		assert pointer[0] == 0xc3
+	}
+}
+
 @[unsafe]
 fn (mut bytes Bytes) write_in_place(src &u8, count int) {
 	before := bytes
