@@ -363,6 +363,23 @@ fn main() {
         run(CFABRIC, "--lang=v", "-e", source, env=env)
 
 
+def test_array_fields():
+    source = EXAMPLES / "array_fields_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "array-fields"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "struct Table { rows [][]string }\nfn escape() Table { return Table{rows: [['x']]} }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
+
+
 def test_c_imports():
     source = """
 fn C.strlen(text &char) uint
@@ -528,6 +545,7 @@ def main():
     test_vroot()
     test_floats()
     test_records()
+    test_array_fields()
     test_c_imports()
     test_c_exports()
     if args.v3d:

@@ -1,0 +1,38 @@
+struct Table {
+    scale int = 2
+    rows [][]string
+    labels []string = []string{}
+}
+
+fn (t Table) cell(row int, column int) string {
+    return t.rows[row][column]
+}
+
+fn total_length(rows [][]string) int {
+    mut total := 0
+    for row in rows {
+        for cell in row {
+            total += cell.len
+        }
+    }
+    return total
+}
+
+fn test_array_fields() {
+    empty := Table{}
+    assert empty.rows.len == 0
+    assert empty.labels.len == 0
+    rows := [['first', 'second'], []string{}, ['third']]
+    t := Table{rows: rows}
+    assert t.scale == 2 && t.rows.len == 3
+    assert t.cell(0, 1) == 'second' && t.rows[1].len == 0
+    assert total_length(t.rows) == 16
+    assert 'third' in t.rows[2]
+}
+
+fn test_array_branch_values() {
+    a := if true { [1.25, 2.5] } else { []f64{} }
+    assert a.len == 2 && a[1] == 2.5
+    b := [[true, false], [false, true]]
+    assert b[0][0] && !b[0][1] && b[1][1]
+}

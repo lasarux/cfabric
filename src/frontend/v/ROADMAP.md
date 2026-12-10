@@ -32,7 +32,7 @@ Assertions stop a failing run with exit status 1.
   boolean exhaustiveness. Branches can produce values or exit early.
 - Bare, condition, and C-style `for` loops, including parallel assignment
   in an initializer or post clause. `for … in` supports half-open integer
-  ranges, read-only int arrays, and string bytes. Array and string loops
+  ranges, read-only arrays, and string bytes. Array and string loops
   can bind the index and value. `break` and `continue` can name an outer loop.
 - `return`, lexical `defer`, function-scope `defer(fn)`, and function-local
   `goto` inside `unsafe`. Ordinary deferred blocks run on structured exits
@@ -44,7 +44,7 @@ Assertions stop a failing run with exit status 1.
   are future work.
 
 The frontend supports functions with `int`, `bool`, `f32`, `f64`, and
-literal-backed `string` values, plus local read-only int arrays. Strings
+literal-backed `string` values, plus read-only arrays. Strings
 use a C-compatible representation within this subset. Indexing reads an
 array element or a string byte and checks its bounds. String `println`
 calls libc's `puts` through the C ABI.
@@ -63,10 +63,11 @@ Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
-Structs with scalar fields support literals, scalar literal defaults, field
-reads, value parameters and returns, methods, and overloaded binary `+` and `-`. The internal
-calling convention copies struct values into the callee's frame and
-returns them into caller-owned storage.
+Structs support scalar and read-only array fields, including nested arrays
+such as `[][]string`. Arrays can be passed to functions and stored in local
+structs. The current representation borrows elements from the creating
+frame, so array-bearing values are immutable and cannot be returned.
+Scalar-only structs support value returns into caller-owned storage.
 
 ## C ABI and lifetimes
 
@@ -129,8 +130,8 @@ generic presenter functions.
 
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
-desktop's dependencies. On macOS ARM64, compilation currently stops at the
-`[][]string` field in `vlib/strings/tabwriter.v`. The app entry point also
+desktop's dependencies. On macOS ARM64, compilation reaches the
+`Builder = []u8` type declaration in `vlib/strings/builder.c.v`. The app entry point also
 needs argument slices through `os.args`, mutable calls, and a function literal.
 VTK's terminal backend uses C types and constants from system headers.
 
