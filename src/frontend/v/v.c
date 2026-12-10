@@ -4927,11 +4927,12 @@ static void register_field_default(VParser *p, VField *field) {
         p->lex = start;
         VStaticValue initial = parse_static_value(p, field->name);
         if (initial.type != type && initial.type != field->type) {
-            bool integer = initial.type == VT_INT;
-            bool fits = integer && (type == VT_I64 || (narrow_integer(type) &&
+            bool integer = initial.type == VT_INT || initial.type == VT_RUNE;
+            bool fits = integer && (type == VT_I64 || (type == VT_INT && initial.value.integer <= INT32_MAX) ||
+                (narrow_integer(type) &&
                 fits_narrow_integer(type, initial.value.integer, false)) ||
                 ((type == VT_RUNE || type == VT_USIZE) && initial.value.integer >= 0));
-            if (!fits && !(floating(type) && (integer || floating(initial.type))))
+            if (!fits && !(floating(type) && (initial.type == VT_INT || floating(initial.type))))
                 cf_die(value.line, "V: expected a %s constant as a struct field default", type_name(field->type));
             initial = cast_static_value(initial, type, value.line);
         }

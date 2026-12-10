@@ -18,6 +18,18 @@ fn system_code(failure SystemError) int {
 	return failure.code
 }
 
+const separator = `é`
+
+@[params]
+struct LineOptions {
+	delim u8 = `\n`
+	separator u8 = separator
+}
+
+fn delimiter(options LineOptions) u8 {
+	return options.delim
+}
+
 fn checked(value int) ?int {
 	if value < 0 {
 		return none
@@ -56,4 +68,10 @@ fn test_option_propagation() {
 fn test_named_field_default() {
 	assert system_code() == -1
 	assert system_code(code: 0) == 0
+}
+
+fn test_rune_field_defaults() {
+	assert delimiter() == 10
+	assert delimiter(delim: 0) == 0
+	assert LineOptions{}.separator == 233
 }
