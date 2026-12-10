@@ -38,6 +38,27 @@ static void v_skip_trivia(VLexer *p) {
 
 static bool v_name_char(unsigned char ch) { return isalnum(ch) || ch == '_'; }
 
+static const char *scan_number(const char *s, int *kind) {
+    *kind = V_INTEGER;
+    if (*s == '0' && s[1] && strchr("xXoObB", s[1])) {
+        s += 2;
+    } else {
+        while (isdigit((unsigned char)*s) || *s == '_') s++;
+        if (s[0] == '.' && s[1] != '.') {
+            *kind = V_FLOAT;
+            s++;
+            while (isdigit((unsigned char)*s) || *s == '_') s++;
+        }
+        if (*s == 'e' || *s == 'E') {
+            *kind = V_FLOAT;
+            s++;
+            if (*s == '+' || *s == '-') s++;
+        }
+    }
+    while (v_name_char((unsigned char)*s)) s++;
+    return s;
+}
+
 void v_advance(VLexer *lex) {
     static const struct { const char *text; int kind; } words[] = {
         {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN}, {"mut", V_MUT},
@@ -55,9 +76,8 @@ void v_advance(VLexer *lex) {
     v_skip_trivia(lex);
     const char *start = lex->next, *end = start;
     int kind = (unsigned char)*start;
-    if (isdigit((unsigned char)*start)) {
-        kind = V_INTEGER;
-        do { end++; } while (v_name_char((unsigned char)*end));
+    if (isdigit((unsigned char)*start) || (*start == '.' && isdigit((unsigned char)start[1]))) {
+        end = scan_number(start, &kind);
     } else if (v_name_char((unsigned char)*start)) {
         kind = V_NAME;
         do { end++; } while (v_name_char((unsigned char)*end));

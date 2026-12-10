@@ -3,12 +3,17 @@
 #include "lexer.h"
 #include "module.h"
 
+#include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 
 /* Strings in this subset are immutable, NUL-terminated literals. Arrays are
  * local int literals with a statically known length. Neither uses the V ABI. */
-enum { VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8, VT_ARRAY = 255 };
+enum {
+    VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
+    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_ARRAY = 255,
+};
 enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128 };
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
@@ -130,15 +135,34 @@ static uint16_t emit(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
     return cf_ir_append(op, flags, aux, a, b, c, imm);
 }
 
-static uint8_t flags(uint8_t type) { return type == VT_BOOL ? FLAG_BOOL : 0; }
+static bool floating(uint8_t type) { return type == VT_F32 || type == VT_F64; }
+
+static uint8_t flags(uint8_t type) {
+    if (type == VT_F32) return FLAG_FLOAT | FLAG_F32;
+    if (type == VT_F64) return FLAG_FLOAT;
+    return type == VT_BOOL ? FLAG_BOOL : 0;
+}
 
 static uint16_t op(VParser *p, uint8_t code, uint16_t a, uint16_t b) {
     return emit(p, code, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
 }
 
 static VValue constant(VParser *p, uint8_t type, int64_t n) {
-    return (VValue){.type = type, .wire = emit(p, OP_CONST, FLAG_PURE | flags(type) | (n >= 0 ? FLAG_NONNEG : 0),
+    uint8_t attrs = FLAG_PURE | flags(type) | (!floating(type) && n >= 0 ? FLAG_NONNEG : 0);
+    return (VValue){.type = type, .wire = emit(p, OP_CONST, attrs,
                                              0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(n))};
+}
+
+static VValue float_constant(VParser *p, uint8_t type, double value) {
+    if (type == VT_F32) {
+        float narrow = (float)value;
+        uint32_t bits;
+        memcpy(&bits, &narrow, sizeof(bits));
+        return constant(p, type, bits);
+    }
+    int64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return constant(p, type, bits);
 }
 
 static uint32_t label(VParser *p) { return cf_new_label(line(p)); }
@@ -150,11 +174,14 @@ static void branch(VParser *p, uint8_t code, uint16_t cond, uint32_t dest) {
 static void jump(VParser *p, uint32_t dest) { branch(p, OP_JMP, WIRE_NONE, dest); }
 static void mark(VParser *p, uint32_t dest) { branch(p, OP_LABEL, WIRE_NONE, dest); }
 
-static uint16_t slot(VParser *p) {
+static uint16_t typed_slot(VParser *p, uint8_t type) {
     if (p->core->num_locals >= MAX_LOCALS) cf_die(line(p), "V: too many local slots");
-    cf_flop_count(p->core, 0);
-    return cf_add_core_slot(p->core, (FlopSlot){0});
+    bool fp = floating(type);
+    cf_flop_count(p->core, fp);
+    return cf_add_core_slot(p->core, (FlopSlot){.is_fp = fp, .is_f32 = type == VT_F32});
 }
+
+static uint16_t slot(VParser *p) { return typed_slot(p, VT_INT); }
 
 static VValue read_slot(VParser *p, uint8_t type, uint16_t index) {
     return (VValue){.type = type, .wire = emit(p, OP_FFLOP_RD, FLAG_PURE | flags(type), 0,
@@ -170,6 +197,8 @@ static const char *type_name(uint8_t type) {
     case VT_INT: return "int";
     case VT_BOOL: return "bool";
     case VT_STRING: return "string";
+    case VT_F32: return "f32";
+    case VT_F64: return "f64";
     case VT_ARRAY: return "[]int";
     default: return "void";
     }
@@ -177,6 +206,25 @@ static const char *type_name(uint8_t type) {
 
 static void require_type(int at, uint8_t expected, VValue value) {
     if (value.type != expected) cf_die(at, "V: expected %s, got %s", type_name(expected), type_name(value.type));
+}
+
+static VValue coerce(VParser *p, uint8_t type, VValue value, int at, bool explicit) {
+    if (value.type == type) return value;
+    uint8_t code;
+    if (floating(type) && value.type == VT_INT) code = OP_ITOF;
+    else if (type == VT_F64 && value.type == VT_F32) code = OP_F32_TO_F64;
+    else if (type == VT_F32 && value.type == VT_F64 &&
+             (explicit || g_cf.nodes[value.wire].op == OP_CONST)) code = OP_F64_TO_F32;
+    else if (type == VT_INT && floating(value.type) && explicit) {
+        uint16_t wide = emit(p, OP_FTOI, FLAG_PURE | (flags(value.type) & FLAG_F32), 0,
+                             value.wire, WIRE_NONE, WIRE_NONE, 0);
+        return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wide, WIRE_NONE)};
+    } else {
+        require_type(at, type, value);
+        return value;
+    }
+    return (VValue){.type = type, .wire = emit(p, code, FLAG_PURE | flags(type), 0,
+                                              value.wire, WIRE_NONE, WIRE_NONE, 0)};
 }
 
 static CType abi_type(uint8_t type) {
@@ -192,7 +240,7 @@ static int find_local(const VParser *p, CfStr name) {
 static uint16_t add_local(VParser *p, VToken name, uint8_t type, bool mutable, uint32_t length) {
     if (find_local(p, name.text) >= 0)
         cf_die(name.line, "V: redefinition of '%.*s'", CF_STR_FMT(name.text));
-    uint16_t index = slot(p);
+    uint16_t index = typed_slot(p, type);
     if (!cf_str_eq(name.text, CF_STR_LIT("_"))) {
         p->locals[index] = (VLocal){name.text, p->local, type, mutable, length};
         p->local = index;
@@ -232,8 +280,10 @@ static int find_function(const VParser *p, uint16_t module, CfStr name) {
 
 static VValue call(VParser *p, uint8_t code, int id, uint8_t result,
                    const VValue *args, uint8_t count, uint8_t fixed) {
+    uint8_t gp = 0, fp = 0;
     for (uint8_t i = 0; i < count; i++) {
-        uint16_t arg = emit(p, OP_ARG, flags(args[i].type), i, args[i].wire, WIRE_NONE, WIRE_NONE,
+        uint8_t index = floating(args[i].type) ? fp++ : gp++;
+        uint16_t arg = emit(p, OP_ARG, flags(args[i].type), index, args[i].wire, WIRE_NONE, WIRE_NONE,
                             (int32_t)cf_type_size(abi_type(args[i].type)));
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
@@ -260,7 +310,26 @@ static VValue native_call(VParser *p, const char *name, uint8_t result,
     return call(p, OP_EXTERN_CALL, (int)id, result, args, count, fixed);
 }
 
+static uint16_t float_compare(VParser *p, uint8_t cc, VValue a, VValue b) {
+    if (cc == CC_LT || cc == CC_LE) {
+        VValue swap = a;
+        a = b;
+        b = swap;
+        cc = cc == CC_LT ? CC_GT : CC_GE;
+    }
+    uint8_t cmp_flags = FLAG_PURE | FLAG_BOOL | (flags(a.type) & FLAG_F32);
+    if (cc == CC_EQ || cc == CC_NE) {
+        /* GE is ordered on both backends. Test both directions for equality. */
+        uint16_t le = emit(p, OP_FCMP, cmp_flags, CC_GE, b.wire, a.wire, WIRE_NONE, 0);
+        uint16_t ge = emit(p, OP_FCMP, cmp_flags, CC_GE, a.wire, b.wire, WIRE_NONE, 0);
+        uint16_t equal = op(p, OP_AND, le, ge);
+        return cc == CC_EQ ? equal : op(p, OP_LNOT, equal, WIRE_NONE);
+    }
+    return emit(p, OP_FCMP, cmp_flags, cc, a.wire, b.wire, WIRE_NONE, 0);
+}
+
 static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
+    if (floating(a.type)) return (VValue){.type = VT_BOOL, .wire = float_compare(p, cc, a, b)};
     if (a.type == VT_STRING) {
         VValue args[] = {a, b};
         a = native_call(p, "strcmp", VT_INT, args, 2, 2);
@@ -291,6 +360,29 @@ static uint8_t arith_op(int k) {
     case V_USHR: case V_USHR_ASSIGN: return OP_LSR;
     default: return 0;
     }
+}
+
+static uint8_t numeric_width(VValue a, VValue b) {
+    if (a.type == VT_F64 && !(b.type == VT_F32 && g_cf.nodes[a.wire].op == OP_CONST)) return VT_F64;
+    if (b.type == VT_F64 && !(a.type == VT_F32 && g_cf.nodes[b.wire].op == OP_CONST)) return VT_F64;
+    return a.type == VT_F32 || b.type == VT_F32 ? VT_F32 : VT_INT;
+}
+
+static VValue float_op(VParser *p, uint8_t code, VValue a, uint16_t b) {
+    return (VValue){.type = a.type, .wire = emit(p, code, FLAG_PURE | flags(a.type), 0,
+                                                a.wire, b, WIRE_NONE, 0)};
+}
+
+static VValue numeric_op(VParser *p, uint8_t code, VValue a, VValue b, int at) {
+    if (!floating(a.type)) return int_op(p, code, a, b);
+    switch (code) {
+    case OP_ADD: code = OP_FADD; break;
+    case OP_SUB: code = OP_FSUB; break;
+    case OP_MUL: code = OP_FMUL; break;
+    case OP_SDIV: code = OP_FDIV; break;
+    default: cf_die(at, "V: unsupported floating-point operator");
+    }
+    return float_op(p, code, a, b.wire);
 }
 
 static int precedence(int k) {
@@ -393,13 +485,52 @@ static VValue print_value(VParser *p, VValue value, bool newline) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
+static VValue math_call(VParser *p, VToken name) {
+    bool min = cf_str_eq(name.text, CF_STR_LIT("min"));
+    bool max = cf_str_eq(name.text, CF_STR_LIT("max"));
+    bool abs = cf_str_eq(name.text, CF_STR_LIT("abs"));
+    bool sqrtf = cf_str_eq(name.text, CF_STR_LIT("sqrtf"));
+    bool sqrt = cf_str_eq(name.text, CF_STR_LIT("sqrt"));
+    bool finite = cf_str_eq(name.text, CF_STR_LIT("is_finite"));
+    if (!min && !max && !abs && !sqrtf && !sqrt && !finite)
+        cf_die(name.line, "V: unsupported math function '%.*s'", CF_STR_FMT(name.text));
+    VValue a = expression(p, 1), b = {0};
+    if (min || max) {
+        expect(p, ',', "',' between math arguments");
+        b = coerce(p, a.type, expression(p, 1), name.line, false);
+    }
+    expect(p, ')', "')' after math arguments");
+    if (sqrtf || sqrt || finite) a = coerce(p, sqrtf ? VT_F32 : VT_F64, a, name.line, false);
+    if (sqrtf || sqrt) return float_op(p, OP_FSQRT, a, WIRE_NONE);
+    if (finite) return compare(p, CC_LT, float_op(p, OP_FABS, a, WIRE_NONE), float_constant(p, a.type, INFINITY));
+    if (!floating(a.type)) require_type(name.line, VT_INT, a);
+    if (abs) {
+        if (floating(a.type)) return float_op(p, OP_FABS, a, WIRE_NONE);
+        a.wire = op(p, OP_SXTW, op(p, OP_ABS, a.wire, WIRE_NONE), WIRE_NONE);
+        return a;
+    }
+    VValue choose_a = compare(p, min ? CC_LT : CC_GT, a, b);
+    if (floating(a.type)) {
+        /* Preserve the NaN operand. When both operands are ordered and equal,
+         * the reference function returns its second argument. */
+        VValue a_nan = compare(p, CC_NE, a, a), b_nan = compare(p, CC_NE, b, b);
+        uint16_t ordered_b = op(p, OP_LNOT, b_nan.wire, WIRE_NONE);
+        choose_a.wire = op(p, OP_OR, a_nan.wire, op(p, OP_AND, ordered_b, choose_a.wire));
+    }
+    return (VValue){.type = a.type, .wire = emit(p, OP_MUX, FLAG_PURE | flags(a.type), 0,
+                                                a.wire, b.wire, choose_a.wire, 0)};
+}
+
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
+    if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
-    if (local && cf_str_eq(name.text, CF_STR_LIT("int"))) {
+    uint8_t cast = cf_str_eq(name.text, CF_STR_LIT("int")) ? VT_INT :
+                   cf_str_eq(name.text, CF_STR_LIT("f32")) ? VT_F32 :
+                   cf_str_eq(name.text, CF_STR_LIT("f64")) ? VT_F64 : VT_VOID;
+    if (local && cast != VT_VOID) {
         VValue value = expression(p, 1);
-        require_type(name.line, VT_INT, value);
-        expect(p, ')', "')' after int operand");
-        return value;
+        expect(p, ')', "')' after cast operand");
+        return coerce(p, cast, value, name.line, true);
     }
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
@@ -416,8 +547,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     for (uint8_t i = 0; i < callee->num_params; i++) {
         if (i) expect(p, ',', "',' between arguments");
         int at = line(p);
-        args[i] = expression(p, 1);
-        require_type(at, g_cf.param_types[callee->param_offset + i].base, args[i]);
+        args[i] = coerce(p, g_cf.param_types[callee->param_offset + i].base, expression(p, 1), at, false);
     }
     expect(p, ')', "')' after function arguments");
     return call(p, OP_CORE_CALL, id, callee->ret_type.base, args, callee->num_params, callee->num_params);
@@ -448,6 +578,27 @@ static int64_t integer_literal(VToken tok, bool negative) {
     return negative ? -(int64_t)value : value;
 }
 
+static double float_literal(VToken tok) {
+    char text[128];
+    if (tok.text.len >= sizeof(text)) cf_die(tok.line, "V: floating-point literal is too long");
+    size_t count = 0;
+    for (size_t i = 0; i < tok.text.len; i++) {
+        char ch = tok.text.ptr[i];
+        if (ch == '_') {
+            if (!i || i + 1 == tok.text.len || !isdigit((unsigned char)tok.text.ptr[i - 1]) ||
+                !isdigit((unsigned char)tok.text.ptr[i + 1]))
+                cf_die(tok.line, "V: invalid separator in floating-point literal");
+        } else {
+            text[count++] = ch;
+        }
+    }
+    text[count] = '\0';
+    char *end;
+    double value = strtod(text, &end);
+    if (end != text + count || !isfinite(value)) cf_die(tok.line, "V: invalid or out-of-range floating-point literal");
+    return value;
+}
+
 static VValue operand(VParser *p) {
     VToken tok = token(p);
     if (take(p, '(')) {
@@ -457,6 +608,7 @@ static VValue operand(VParser *p) {
     }
     if (take(p, '[')) return array_literal(p);
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
+    if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_UNSAFE)) {
@@ -506,12 +658,17 @@ static VValue prefix(VParser *p) {
             VToken number = expect(p, V_INTEGER, "an integer");
             return constant(p, VT_INT, integer_literal(number, true));
         }
+        if (tok.kind == '-' && kind(p) == V_FLOAT) {
+            VToken number = expect(p, V_FLOAT, "a float");
+            return float_constant(p, VT_F64, -float_literal(number));
+        }
         VValue arg = expression(p, 6);
         if (tok.kind == '!') {
             require_type(tok.line, VT_BOOL, arg);
             return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
                                                          arg.wire, WIRE_NONE, WIRE_NONE, 0)};
         }
+        if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
         require_type(tok.line, VT_INT, arg);
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, wire, WIRE_NONE)};
@@ -550,15 +707,21 @@ static VValue expression(VParser *p, int min_prec) {
             require_type(tok.line, VT_ARRAY, rhs);
             lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
         } else if (prec == 3) {
+            if (floating(lhs.type) || floating(rhs.type)) {
+                uint8_t type = numeric_width(lhs, rhs);
+                lhs = coerce(p, type, lhs, tok.line, false);
+                rhs = coerce(p, type, rhs, tok.line, false);
+            }
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || lhs.type == VT_ARRAY ||
                 (lhs.type == VT_BOOL && tok.kind != V_EQ && tok.kind != V_NE))
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
         } else {
-            require_type(tok.line, VT_INT, lhs);
-            require_type(tok.line, VT_INT, rhs);
-            lhs = int_op(p, arith_op(tok.kind), lhs, rhs);
+            uint8_t type = numeric_width(lhs, rhs);
+            lhs = coerce(p, type, lhs, tok.line, false);
+            rhs = coerce(p, type, rhs, tok.line, false);
+            lhs = numeric_op(p, arith_op(tok.kind), lhs, rhs, tok.line);
         }
     }
     p->depth--;
@@ -609,10 +772,10 @@ static void assignment(VParser *p, VAssignment context) {
         if (index < 0) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
         const VLocal *local = &p->locals[index];
         if (!local->mutable) cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
-        require_type(oper.line, local->type, value);
+        value = coerce(p, local->type, value, oper.line, false);
         if (arithmetic) {
-            require_type(oper.line, VT_INT, value);
-            value = int_op(p, arithmetic, local_value(p, index), value);
+            if (!floating(value.type)) require_type(oper.line, VT_INT, value);
+            value = numeric_op(p, arithmetic, local_value(p, index), value, oper.line);
         }
         write_slot(p, index, value);
     }
@@ -671,7 +834,7 @@ static void record_defer(VParser *p) {
 static void emit_return(VParser *p, VValue value) {
     uint16_t saved = p->return_slot;
     if (value.type != VT_VOID && (p->defer_count || p->root_defer_count || saved != WIRE_NONE)) {
-        if (saved == WIRE_NONE) saved = slot(p);
+        if (saved == WIRE_NONE) saved = typed_slot(p, value.type);
         write_slot(p, saved, value);
     }
     if (p->function_defer_base != WIRE_NONE) {
@@ -695,7 +858,7 @@ static void return_statement(VParser *p, int at) {
     VValue value = {.type = VT_VOID, .wire = WIRE_NONE};
     if (entry) value = constant(p, VT_INT, 0);
     else if (p->core->ret_type.base != VT_VOID) value = expression(p, 1);
-    require_type(at, p->core->ret_type.base, value);
+    value = coerce(p, p->core->ret_type.base, value, at, false);
     emit_return(p, value);
 }
 
@@ -760,10 +923,10 @@ static bool block(VParser *p, VJoin *join) {
             if (kind(p) == '}' && value.type != VT_VOID) {
                 if (value.type == VT_ARRAY) cf_die(at, "V: array-valued branches are unsupported");
                 if (join->slot == WIRE_NONE) {
-                    join->slot = slot(p);
+                    join->slot = typed_slot(p, value.type);
                     join->type = value.type;
                 }
-                require_type(at, join->type, value);
+                value = coerce(p, join->type, value, at, false);
                 write_slot(p, join->slot, value);
                 yielded = true;
             }
@@ -1169,6 +1332,8 @@ static uint8_t scalar_type(VParser *p) {
     if (cf_str_eq(name.text, CF_STR_LIT("int"))) return VT_INT;
     if (cf_str_eq(name.text, CF_STR_LIT("bool"))) return VT_BOOL;
     if (cf_str_eq(name.text, CF_STR_LIT("string"))) return VT_STRING;
+    if (cf_str_eq(name.text, CF_STR_LIT("f32"))) return VT_F32;
+    if (cf_str_eq(name.text, CF_STR_LIT("f64"))) return VT_F64;
     cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
 }
 
@@ -1285,7 +1450,7 @@ static void lower_function(VParser *p, uint32_t id) {
         if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
         p->return_label = label(p);
         p->resume_slot = slot(p);
-        if (p->core->ret_type.base != VT_VOID) p->return_slot = slot(p);
+        if (p->core->ret_type.base != VT_VOID) p->return_slot = typed_slot(p, p->core->ret_type.base);
         p->function_defer_base = p->core->num_locals;
         VValue zero = constant(p, VT_INT, 0);
         for (unsigned i = 0; i < function_defers; i++) write_slot(p, slot(p), zero);

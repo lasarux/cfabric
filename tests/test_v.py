@@ -151,12 +151,54 @@ def test_modules():
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
 
 
+def test_floats():
+    source = """
+module main
+import math as m
+
+fn affine(gain f32, steps int, bias f64) f64 {
+    mut result := bias
+    result += gain * steps
+    defer { result = 0.0 }
+    return result
+}
+
+fn square_root(value f32) f32 {
+    if value >= 0 {
+        defer(fn) { assert value >= 0 }
+    }
+    return m.sqrtf(value)
+}
+
+fn main() {
+    assert affine(1.5, 3, 0.25) == 4.75
+    assert square_root(25) == 5
+    assert m.is_finite(m.max(f32(-1.25), m.abs(f32(-0.5))))
+    assert m.min(f32(0.25), f32(0.5)) == 0.25
+    assert f64(f32(1.5)) == 1.5 && int(4.875) == 4
+    assert .5 == 5e-1
+    nan := m.sqrt(-1.0)
+    assert nan != nan && !(nan < 2) && !(nan == nan)
+    assert !m.is_finite(nan)
+}
+"""
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, "--lang=v", "-e", source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "floats.v"
+        path.write_text(source)
+        exe = Path(tmp) / "floats"
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vroot", type=Path, help="run selected upstream tests from this V checkout")
     args = parser.parse_args()
     test_examples()
     test_modules()
+    test_floats()
     if args.vroot:
         tests = args.vroot / "vlib/v/tests"
         for name, expected in UPSTREAM.items():

@@ -43,7 +43,7 @@ Assertions stop a failing run with exit status 1.
   `test` flag, and boolean operators. Compiler-specific and custom flags
   are future work.
 
-The frontend supports functions with `int`, `bool`, and
+The frontend supports functions with `int`, `bool`, `f32`, `f64`, and
 literal-backed `string` values, plus local read-only int arrays. Strings
 use a C-compatible representation within this subset. String `println`
 calls libc's `puts` through the C ABI.
@@ -52,6 +52,8 @@ Pass an application directory to compile its V files together. Local
 imports resolve from the nearest directory containing `v.mod`. Qualified
 calls respect module visibility, and `alias.v` can redirect an import
 through `@VMODROOT`, including for nested modules.
+An unresolved local `math` import can use the native implementations of
+`sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 
 ## Upstream tests
 

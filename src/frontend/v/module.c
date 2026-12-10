@@ -179,6 +179,7 @@ static void load_directory(VProgram *program, uint16_t id);
 static uint16_t load_import(VProgram *program, const char *name, int line) {
     char full[PATH_MAX], canonical[PATH_MAX];
     resolve_module(program, name, full);
+    if (!directory(full) && !strcmp(name, "math")) return V_MATH_MODULE;
     if (!directory(full) || !realpath(full, canonical)) cf_die(line, "V: cannot find local module '%s'", name);
     for (uint16_t i = 0; i < program->module_count; i++) {
         VModule *module = &program->modules[i];
