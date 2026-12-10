@@ -353,6 +353,29 @@ fn main() {
         assert failed.returncode and "duplicate function 'common_only'" in failed.stderr, failed
 
 
+def test_platform_conditions():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "main.v"
+        source.write_text("""
+fn main() {
+    $if dragonfly || termux || solaris || qnx || haiku || serenity || vinix || wasm32_emscripten {
+        println('other-platform')
+    } $else $if bsd {
+        println('bsd-platform')
+    } $else {
+        println('default-platform')
+    }
+}
+""")
+        for platform, expected in (("linux", b"default-platform"), ("freebsd", b"bsd-platform")):
+            obj = root / f"{platform}.o"
+            run(CFABRIC, f"--os={platform}", "-c", "-o", obj, source)
+            artifact = obj.read_bytes()
+            assert expected + b"\0" in artifact
+            assert b"other-platform\0" not in artifact
+
+
 def test_arch_source_overrides():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2492,6 +2515,7 @@ def main():
     test_modules()
     test_c_source_overrides()
     test_arch_source_overrides()
+    test_platform_conditions()
     test_manifest_literal()
     test_results()
     test_manifest_constants()

@@ -57,6 +57,8 @@ const char *v_host_platform(void) {
     return "openbsd";
 #elif defined(__NetBSD__)
     return "netbsd";
+#elif defined(__DragonFly__)
+    return "dragonfly";
 #else
     return "linux";
 #endif
@@ -67,6 +69,23 @@ const char *v_target_platform(void) {
     if (cf_target_windows()) return "windows";
     if (g_cf.target_os == HOST_OS) return v_host_platform();
     return g_cf.target_os == CF_OS_DARWIN ? "macos" : "linux";
+}
+
+static const char *const platform_names[] = {
+    "linux", "macos", "windows", "android", "termux", "ios", "freebsd", "openbsd",
+    "netbsd", "dragonfly", "solaris", "qnx", "haiku", "serenity", "vinix", "wasm32_emscripten",
+};
+
+int v_platform_match(CfStr name) {
+    for (size_t i = 0; i < sizeof(platform_names) / sizeof(*platform_names); i++)
+        if (cf_str_eq(name, cf_str_cstr(platform_names[i]))) return !strcmp(v_target_platform(), platform_names[i]);
+    return -1;
+}
+
+bool v_target_bsd(void) {
+    const char *target = v_target_platform();
+    return !strcmp(target, "macos") || !strcmp(target, "freebsd") || !strcmp(target, "openbsd") ||
+           !strcmp(target, "netbsd") || !strcmp(target, "dragonfly");
 }
 
 static CfStr source_stem(const char *name) {
@@ -126,18 +145,19 @@ static const char *define_marker(const char *name, bool *negated) {
     return marker ? marker : strstr(name, "_d_");
 }
 
-static const char *platform_suffix(CfStr stem) {
-    static const char *const platforms[] = {
-        "android_outside_termux", "linux", "macos", "darwin", "windows", "android", "termux",
-        "ios", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "qnx", "haiku",
-        "serenity", "vinix", "wasm32_emscripten", "nix", "bsd",
-    };
-    for (size_t i = 0; i < sizeof(platforms) / sizeof(*platforms); i++) {
+static const char *match_platform_suffix(CfStr stem, const char *const *platforms, size_t count) {
+    for (size_t i = 0; i < count; i++) {
         size_t length = strlen(platforms[i]);
         if (stem.len > length && stem.ptr[stem.len - length - 1] == '_' &&
             !memcmp(stem.ptr + stem.len - length, platforms[i], length)) return platforms[i];
     }
     return NULL;
+}
+
+static const char *platform_suffix(CfStr stem) {
+    static const char *const aliases[] = {"android_outside_termux", "darwin", "nix", "bsd"};
+    const char *alias = match_platform_suffix(stem, aliases, sizeof(aliases) / sizeof(*aliases));
+    return alias ? alias : match_platform_suffix(stem, platform_names, sizeof(platform_names) / sizeof(*platform_names));
 }
 
 static bool module_file(const char *name) {
@@ -163,9 +183,7 @@ static bool module_file(const char *name) {
     if (!required) return true;
     const char *target = v_target_platform();
     if (!strcmp(required, "nix")) return strcmp(target, "windows") != 0;
-    if (!strcmp(required, "bsd"))
-        return !strcmp(target, "macos") || !strcmp(target, "freebsd") || !strcmp(target, "openbsd") ||
-            !strcmp(target, "netbsd");
+    if (!strcmp(required, "bsd")) return v_target_bsd();
     if (!strcmp(required, "darwin")) required = "macos";
     if (!strcmp(required, "android_outside_termux")) required = "android";
     return !strcmp(required, target);

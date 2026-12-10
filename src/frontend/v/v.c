@@ -6526,11 +6526,10 @@ static bool comptime_flag(VParser *p, VToken name) {
     if (cf_str_eq(flag, CF_STR_LIT("amd64"))) return g_cf.target_arch == ARCH_X64;
     if (cf_str_eq(flag, CF_STR_LIT("arm64")) || cf_str_eq(flag, CF_STR_LIT("aarch64"))) return g_cf.target_arch == ARCH_ARM64;
     if (cf_str_eq(flag, CF_STR_LIT("darwin"))) return !strcmp(platform, "macos") || !strcmp(platform, "ios");
-    if (cf_str_eq(flag, CF_STR_LIT("bsd"))) return !strcmp(platform, "macos") || strstr(platform, "bsd");
+    if (cf_str_eq(flag, CF_STR_LIT("bsd"))) return v_target_bsd();
     if (cf_str_eq(flag, CF_STR_LIT("posix"))) return strcmp(platform, "windows") != 0;
-    static const char *const os_names[] = {"windows", "linux", "macos", "ios", "freebsd", "openbsd", "netbsd", "android"};
-    for (size_t i = 0; i < sizeof(os_names) / sizeof(*os_names); i++)
-        if (cf_str_eq(flag, cf_str_cstr(os_names[i]))) return !strcmp(platform, os_names[i]);
+    int selected = v_platform_match(flag);
+    if (selected >= 0) return selected;
     cf_die(name.line, "V: unsupported compile-time flag '%.*s'", CF_STR_FMT(flag));
 }
 

@@ -277,6 +277,9 @@ key is absent, and nested collections stored as values use the map's owner.
 Local mutable arrays can be reassigned to another array of the same type.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
+Platform conditions and C directives recognize the OS names used by module
+file selection, including `dragonfly`, `termux`, and `solaris`. Each
+condition evaluates against the compilation target.
 Function values can reference named functions or noncapturing function
 literals. Native callback signatures preserve `mut` parameters and require
 matching `mut` arguments at the call site. Function-valued fields can default

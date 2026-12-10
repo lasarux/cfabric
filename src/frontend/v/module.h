@@ -59,5 +59,7 @@ const char *v_library_root(VProgram *program);
 int v_builtin_source_file(VProgram *program, const char *name);
 const char *v_host_platform(void);
 const char *v_target_platform(void);
+int v_platform_match(CfStr name);
+bool v_target_bsd(void);
 
 #endif
