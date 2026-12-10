@@ -4,6 +4,7 @@
 #include "cbridge.h"
 #include "lexer.h"
 #include "module.h"
+#include "vlib.h"
 #include "pkgconfig/pkgconfig.h"
 
 #include <ctype.h>
@@ -357,6 +358,10 @@ char *const *v_source_cflags(size_t *count) {
 }
 
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
+static bool vlib_string_receiver(VType receiver, uint16_t module) {
+    return receiver == VT_STRING && module == V_BUILTIN_NAMESPACE;
+}
+
 static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_CHANNEL_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
@@ -3749,7 +3754,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
-    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("malloc_noscan")))
+    bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
+    if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("memdup_noscan")))
         return parse_memdup_noscan(p, name.line);
@@ -4215,7 +4221,7 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
-static int find_vlib_byte_predicate(VParser *p, VToken name);
+static int register_vlib_method(VParser *p, VType receiver, VToken name);
 #include "byte_lowering.inc"
 #include "string_lowering.inc"
 
@@ -4708,6 +4714,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             if (method < 0 && underlying(value.type) == VT_STRING) {
+                if (vlib_string_method_name(member.text)) {
+                    value = call_vlib_string_method(p, value, member);
+                    continue;
+                }
                 if (cf_str_eq(member.text, CF_STR_LIT("free"))) {
                     method = find_method(p, value, member, false);
                     if (method < 0) {
@@ -8400,6 +8410,11 @@ static void lower_function(VParser *p, uint32_t id) {
         }
     }
     if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
+    if (vlib_string_receiver(function.receiver, current_module(p))) {
+        uint16_t length = slot(p);
+        write_slot(p, length, normalize_register(p, read_slot(p, VT_INT, length)));
+        p->locals[0].string_size = length + 1;
+    }
     for (uint8_t i = 0; i < function.param_count; i++) {
         VType type = function.params[i];
         uint16_t index = i + hidden;

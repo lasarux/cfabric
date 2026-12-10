@@ -304,6 +304,10 @@ such as `arguments()[1..]` keep that backing and allocate no heap storage.
 Byte methods classify letters, digits, and whitespace independently of the
 host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.
+`vlib.string.c` selects individual methods from the installed builtin
+sources. `to_lower_ascii` and `to_upper_ascii` use the vlib bodies with
+CFabric's buffer allocator. Their private call convention carries the
+receiver's byte length so the conversions also process embedded NULs.
 `ascii_str` and `repeat` preserve raw byte values and their
 length, including NUL. `str`, `str_escaped`, `hex`, and `hex_full`
 produce the corresponding text representations.

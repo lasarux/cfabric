@@ -934,15 +934,45 @@ def test_string_search():
         builtin.mkdir()
         builtin_source = builtin / "string.v"
         builtin_source.write_text(
-            "module builtin\nimport unrelated\n"
-            "pub fn (value u8) is_space() bool { return value == 42 }\n"
-            "pub fn unrelated_function() { unsupported_statement() }\n"
+            """module builtin
+import unrelated
+pub fn (value u8) is_space() bool { return value == 42 }
+pub fn (value string) to_lower_ascii() string { return value }
+pub fn (value string) to_upper_ascii() string {
+    unsafe {
+        mut out := malloc_string_buffer(value.len + 1)
+        for i in 0 .. value.len {
+            out[i] = value.str[i]
+        }
+        out[value.len - 1] = 90
+        out[value.len] = 0
+        return tos(out, value.len)
+    }
+}
+pub fn unrelated_function() { unsupported_statement() }
+"""
         )
         env = {**os.environ, "VLIBROOT": tmp}
         program = "fn main() { assert u8(42).is_space() && !u8(32).is_space() && u8(49).is_digit() }"
         run(CFABRIC, "--lang=v", "-e", program, env=env)
         failed = run(CFABRIC, "--lang=v", "-o", builtin_source, "-e", program, env=env, check=False)
         assert failed.returncode and "is an input file" in failed.stderr, failed
+        cases = Path(tmp) / "vlib_case.v"
+        cases.write_text("""
+fn main() {
+    mut raw := [u8(97), 0, 98, 0]!
+    text := unsafe { tos(&raw[0], 3) }
+    lower := text.to_lower_ascii()
+    upper := text.to_upper_ascii()
+    assert lower.len == 3 && lower[2] == 98
+    assert upper.len == 3 && upper[0] == 97 && upper[1] == 0 && upper[2] == 90
+    assert unsafe { upper.str[3] } == 0
+}
+""")
+        for case_env in (env, {**env, "CF_NO_OPT": "1"}):
+            run(CFABRIC, cases, env=case_env)
+        run(CFABRIC, "-o", exe, cases, env=env)
+        run(exe)
     failed = run(CFABRIC, "--lang=v", "-e", "fn main() { text := 'a'\nprintln(text[..2]) }", check=False)
     assert failed.returncode and "slice out of range" in failed.stderr, failed
     cases = (

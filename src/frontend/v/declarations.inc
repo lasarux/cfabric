@@ -177,7 +177,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
         if (method_module(function.receiver) != module &&
-            !(module == V_BUILTIN_NAMESPACE && function.receiver == VT_BYTE))
+            !(module == V_BUILTIN_NAMESPACE && function.receiver == VT_BYTE) &&
+            !vlib_string_receiver(function.receiver, module))
             cf_die(line(p), "V: method receiver must be a local type");
         if (mutable) {
             check_mutable_parameter(function.receiver, line(p));
@@ -220,7 +221,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     }
     expect(p, ')', "')' in function signature");
     VType result = parse_return_type(p);
-    uint8_t num_params = native_parameter_count(result, count, name.line);
+    bool sized_receiver = vlib_string_receiver(function.receiver, module);
+    uint8_t num_params = native_parameter_count(result, count + sized_receiver, name.line);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
     if (operator && (count != 2 || function.variadic || result == VT_VOID))
@@ -255,6 +257,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     for (uint8_t i = 0; i < count; i++)
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(function.params[i]);
     if (owns) g_cf.param_types[core->param_offset + hidden + count] = abi_type(VT_POINTER);
+    if (sized_receiver) g_cf.param_types[core->param_offset + num_params - 1] = abi_type(VT_INT);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     if (is_main) g_cf.main_core_id = (int32_t)id;
     if (kind(p) != '{') cf_die(line(p), "V: expected a function body");
@@ -269,56 +272,25 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     return (uint16_t)id;
 }
 
-static bool matching_byte_predicate(VLexer lex, CfStr name) {
-    if (lex.token.kind != V_FN) return false;
-    v_advance(&lex);
-    if (lex.token.kind != '(') return false;
-    v_advance(&lex);
-    if (lex.token.kind != V_NAME) return false;
-    v_advance(&lex);
-    if (builtin_type(lex.token) != VT_BYTE) return false;
-    v_advance(&lex);
-    if (lex.token.kind != ')') return false;
-    v_advance(&lex);
-    if (!cf_str_eq(lex.token.text, name)) return false;
-    v_advance(&lex);
-    if (lex.token.kind != '(') return false;
-    v_advance(&lex);
-    if (lex.token.kind != ')') return false;
-    v_advance(&lex);
-    return builtin_type(lex.token) == VT_BOOL;
-}
-
-static int find_vlib_byte_predicate(VParser *p, VToken name) {
-    int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, VT_BYTE);
+static int register_vlib_method(VParser *p, VType receiver, VToken name) {
+    int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, receiver);
     if (function >= 0) return function;
-    const char *filename = cf_str_eq(name.text, CF_STR_LIT("is_capital")) ? "int.v" : "string.v";
-    int id = v_builtin_source_file(p->program, filename);
+    VLexer declaration;
+    int id = receiver == VT_STRING ? vlib_find_string_method(p->program, name.text, &declaration)
+                                   : vlib_find_byte_predicate(p->program, name.text, &declaration);
     if (id < 0) return -1;
-    const VFile *file = &p->program->files[id];
+    VLexer saved = p->lex;
+    uint16_t saved_file = p->file, saved_bindings = p->bindings;
     const char *saved_path = g_cf.diagnostic_file;
-    g_cf.diagnostic_file = file->path;
-    VLexer lex = file->declarations;
-    while (lex.token.kind) {
-        if (lex.token.kind == '{') {
-            if (!skip_group(&lex, '{', '}')) break;
-            continue;
-        }
-        bool public = lex.token.kind == V_PUB;
-        v_advance(&lex);
-        if (!public || !matching_byte_predicate(lex, name.text)) continue;
-        VLexer saved = p->lex;
-        uint16_t saved_file = p->file, saved_bindings = p->bindings;
-        p->lex = lex;
-        p->file = (uint16_t)id;
-        p->bindings = 0;
-        function = register_function(p, true, (VAttributes){.inline_hint = true}, 0);
-        queue_function(function, name.line);
-        p->lex = saved;
-        p->file = saved_file;
-        p->bindings = saved_bindings;
-        break;
-    }
+    g_cf.diagnostic_file = p->program->files[id].path;
+    p->lex = declaration;
+    p->file = (uint16_t)id;
+    p->bindings = 0;
+    function = register_function(p, true, (VAttributes){.inline_hint = true}, 0);
+    queue_function(function, name.line);
+    p->lex = saved;
+    p->file = saved_file;
+    p->bindings = saved_bindings;
     g_cf.diagnostic_file = saved_path;
     return function;
 }
