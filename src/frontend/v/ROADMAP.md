@@ -67,6 +67,10 @@ The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 `string` values, plus read-only arrays. Strings use a C-compatible
 representation. Indexing reads an array element or a string byte and checks
 its bounds. String `println` calls libc's `puts` through the C ABI.
+V functions accept `&string` references and can read their `.str` and
+`.len` members or dereference them. Taking a local string's address moves
+its pointer cell into application-owned storage. The existing bytes stay in
+place, and later assignments to the binding remain visible through the reference.
 Multiline strings can interpolate scalar values with `${expression}`.
 `bytestr()` copies byte arrays into string storage. The application or test
 owns these runtime strings until its entry point returns, so ordinary

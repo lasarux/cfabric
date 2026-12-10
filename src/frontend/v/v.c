@@ -48,6 +48,7 @@ enum {
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
     V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
+    V_STRING_MEMBER = UINT16_MAX,
 };
 typedef uint32_t VType;
 typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
@@ -65,7 +66,7 @@ typedef struct {
 
 typedef struct {
     VType type;
-    uint16_t wire;
+    uint16_t wire, string_binding;
     bool writable, terminates;
 } VValue;
 
@@ -73,6 +74,7 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
+    uint32_t string_offset;
     bool mutable, element_ref, borrowed_array;
 } VLocal;
 
@@ -433,6 +435,9 @@ static VType single_pointer_target(VType type) {
 static VType array_pointer_target(VType type) {
     VType target = single_pointer_target(type);
     return array_type(target) ? target : VT_VOID;
+}
+static bool string_reference(VType type) {
+    return underlying(single_pointer_target(type)) == VT_STRING;
 }
 static bool callback_type(VType type) {
     type = underlying(type);
@@ -1227,14 +1232,23 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
 
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
-    VValue value = local->element_ref
+    VValue value = local->element_ref || underlying(local->type) == VT_STRING
         ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
         : read_slot(p, local->type, index);
+    if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
     value.writable = local->mutable;
     return value;
 }
 
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
+
+static void init_string_local(VParser *p, uint16_t index, VValue value) {
+    uint32_t offset = reserve_stack(p, 8, 8);
+    p->locals[index].string_offset = offset;
+    VValue storage = stack_value(p, VT_POINTER, offset);
+    store_field(p, storage, &(VField){.type = value.type}, value);
+    write_slot(p, index, storage);
+}
 
 static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
@@ -1242,6 +1256,10 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
     uint16_t index = add_local(p, name, value.type, mutable);
+    if (underlying(value.type) == VT_STRING) {
+        init_string_local(p, index, value);
+        return;
+    }
     if (mutable && map_type(value.type)) {
         value = transfer_array_value(p, value, p->array_scope);
         p->array_scope_used = true;
@@ -1709,6 +1727,29 @@ static VValue allocate_string(VParser *p, VValue capacity, int at) {
     VValue result = allocate_application(p, capacity, "strings", at);
     result.type = VT_STRING;
     return result;
+}
+
+static VValue allocate_string_reference(VParser *p, VValue value, VType type, int at) {
+    VValue storage = allocate_application(p, constant(p, VT_USIZE, 8), "string references", at);
+    store_field(p, storage, &(VField){.type = value.type}, value);
+    storage.type = type;
+    return storage;
+}
+
+static VValue address_string_local(VParser *p, uint16_t index, int at) {
+    const VLocal *local = &p->locals[index];
+    if (local->element_ref) cf_die(at, "V: references to mutable string iteration elements are unsupported");
+    VType type = typed_pointer_tag(local->type, 1, at);
+    VValue storage = read_slot(p, VT_POINTER, index);
+    VValue initial = stack_value(p, VT_POINTER, local->string_offset);
+    /* A reference can outlive this frame. Move the string's pointer cell
+     * into application-owned storage the first time its address is taken. */
+    uint32_t ready = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_NE, storage, initial).wire, ready);
+    VValue current = load_field(p, storage, &(VField){.type = local->type});
+    write_slot(p, index, allocate_string_reference(p, current, type, at));
+    mark(p, ready);
+    return read_slot(p, type, index);
 }
 
 static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at) {
@@ -2936,7 +2977,26 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         if (marked_mutable != mutable)
             cf_die(at, mutable ? "V: mutable parameter requires a mut argument" :
                                  "V: mut argument requires a mutable parameter");
-        args[i] = coerce(p, type, typed_expression(p, 1, type), at, false);
+        bool reference = string_reference(type);
+        VToken argument = token(p);
+        int next = reference ? peek(p) : 0;
+        VValue value = typed_expression(p, 1, type);
+        if (reference && underlying(value.type) == VT_STRING) {
+            bool single = next == ',' || next == ')';
+            if (argument.kind == V_STRING && single)
+                cf_die(at, "V: a string literal cannot be passed by reference");
+            if (value.string_binding == V_STRING_MEMBER)
+                cf_die(at, "V: passing a string field or array element by reference is unsupported");
+            if (value.string_binding) {
+                value = address_string_local(p, value.string_binding - 1, at);
+            } else {
+                const VGlobal *global = argument.kind == V_NAME && single
+                    ? find_global(current_module(p), argument.text) : NULL;
+                value = global ? global_address(p, global) : allocate_string_reference(p, value, type, at);
+                value.type = type;
+            }
+        }
+        args[i] = coerce(p, type, value, at, false);
         if (mutable && !args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
     }
     if (variadic) {
@@ -3568,7 +3628,9 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
     if (take(p, V_RANGE)) return slice_array(p, collection, index, at);
     expect(p, ']', "']' after index");
     check_index_bounds(p, collection, index, at);
-    return load_element(p, collection, index);
+    VValue value = load_element(p, collection, index);
+    if (underlying(value.type) == VT_STRING) value.string_binding = V_STRING_MEMBER;
+    return value;
 }
 
 static VValue bytestr(VParser *p, VValue array, int at) {
@@ -3601,6 +3663,7 @@ static VValue variable_address(VParser *p, int at) {
     VToken name = expect(p, V_NAME, "a variable name");
     int local = find_local(p, name.text);
     if (local >= 0) {
+        if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
         VValue value = local_value(p, local);
         if (!p->unsafe || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
@@ -3620,6 +3683,11 @@ static VValue variable_address(VParser *p, int at) {
     }
     const VGlobal *global = find_global(current_module(p), name.text);
     if (global && global->c_initializer.kind) return global_address(p, global);
+    if (global && underlying(global->type) == VT_STRING) {
+        VValue address = global_address(p, global);
+        address.type = typed_pointer_tag(global->type, 1, at);
+        return address;
+    }
     if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
@@ -3759,9 +3827,17 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         v_advance(&p->lex);
         VToken member = expect_member_name(p, "a member name");
         VType target = single_pointer_target(value.type);
-        if (record_type(target)) {
+        if (underlying(target) == VT_STRING) {
+            value = load_field(p, value, &(VField){.type = target});
+        } else if (record_type(target)) {
             value.type = target;
             value.writable = false;
+        }
+        if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {
+            value.type = pointer_tag((VToken){CF_STR_LIT("u8"), V_NAME, member.line}, 1, false, VT_VOID);
+            value.string_binding = 0;
+            value.writable = false;
+            continue;
         }
         if (channel_type(value.type)) {
             value = channel_member(p, value, member);
@@ -3846,6 +3922,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 fputs("reading a union field requires unsafe\n", stderr);
             }
             value = load_field(p, value, &field);
+            if (underlying(value.type) == VT_STRING) value.string_binding = V_STRING_MEMBER;
         } else {
             if (!cf_str_eq(member.text, CF_STR_LIT("len"))) cf_die(member.line, "V: unsupported member");
             value = collection_length(p, value, member.line);
@@ -3871,6 +3948,11 @@ static VValue prefix(VParser *p) {
         return postfix(p, value, start, false);
     }
     if (take(p, '&')) return variable_address(p, tok.line);
+    if (take(p, '*')) {
+        VValue address = prefix(p);
+        if (!string_reference(address.type)) cf_die(tok.line, "V: dereferencing currently requires a string reference");
+        return load_field(p, address, &(VField){.type = single_pointer_target(address.type)});
+    }
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
             VToken number = expect(p, V_INTEGER, "an integer");
@@ -4135,7 +4217,7 @@ static void assignment(VParser *p, VAssignment context) {
                 if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
             }
             p->lex = after;
-        } else if (local->element_ref) {
+        } else if (local->element_ref || underlying(local->type) == VT_STRING) {
             storage.type = local->type;
             field = &storage;
             base = read_slot(p, VT_POINTER, index);
@@ -4487,7 +4569,8 @@ static bool match_sum(VParser *p, VJoin *join, VValue subject, VToken local) {
             uint16_t slot = typed_slot(p, value.type);
             p->locals[slot] = (VLocal){.name = local.text, .previous = locals, .type = value.type};
             p->local = slot;
-            write_slot(p, slot, value);
+            if (underlying(value.type) == VT_STRING) init_string_local(p, slot, value);
+            else write_slot(p, slot, value);
         }
         bool arm_terminates = block(p, join);
         p->local = locals;
@@ -5030,16 +5113,18 @@ static VType parse_pointer_type(VParser *p) {
         if (cf_str_eq(target.text, CF_STR_LIT("char")))
             return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false, VT_VOID);
         VType builtin = builtin_type(target);
-        if (builtin && builtin != VT_STRING) return pointer_tag(target, depth, false, VT_VOID);
+        if (builtin == VT_STRING) return typed_pointer_tag(builtin, depth, target.line);
+        if (builtin) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
-        if (record_type(bound) || array_type(bound)) return typed_pointer_tag(bound, depth, target.line);
+        if (record_type(bound) || array_type(bound) || underlying(bound) == VT_STRING)
+            return typed_pointer_tag(bound, depth, target.line);
     }
     int generic = module < 0 ? unqualified_generic_record(p, target.text)
                              : find_generic_record((uint16_t)module, target.text);
     if (generic >= 0)
         return typed_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
     VType alias = module < 0 ? unqualified_alias(p, target) : accessible_alias(p, (uint16_t)module, target);
-    if (array_type(alias)) return typed_pointer_tag(alias, depth, target.line);
+    if (array_type(alias) || underlying(alias) == VT_STRING) return typed_pointer_tag(alias, depth, target.line);
     VType record = record_name_type(p, module < 0 ? current_module(p) : (uint16_t)module, target);
     if (record) return typed_pointer_tag(record, depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
@@ -5191,6 +5276,8 @@ static bool c_abi_type(VType type) {
             if (!c_callback_component(signature->params[i])) return false;
         return true;
     }
+    if (pointer_type(type) &&
+        underlying(pointer_types.data[underlying(type) - VT_POINTER_BASE].target) == VT_STRING) return false;
     type = underlying(type);
     return c_abi_scalar(type) || (type != VT_NIL && c_pointer(type));
 }
@@ -8284,6 +8371,11 @@ static void lower_function(VParser *p, uint32_t id) {
         }
     }
     if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
+    for (uint8_t i = 0; i < function.param_count; i++) {
+        VType type = function.params[i];
+        uint16_t index = i + hidden;
+        if (underlying(type) == VT_STRING) init_string_local(p, index, read_slot(p, type, index));
+    }
     begin_array_scope(p);
     unsigned function_defers = function.inactive ? 0 : count_function_defers(p->lex);
     if (function_defers) {

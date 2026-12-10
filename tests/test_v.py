@@ -140,7 +140,8 @@ fn main() {
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
-                        "static_methods_test.v", "string_escapes_test.v", "sum_types_test.v", "unions_test.v"):
+                        "static_methods_test.v", "string_escapes_test.v", "string_references_test.v",
+                        "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"
         assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"

@@ -1,0 +1,51 @@
+fn C.strnlen(voidptr, uint) uint
+
+fn byte_count(data &u8, length int) int {
+	assert C.strnlen(voidptr(data), uint(length + 1)) == uint(length)
+	return length
+}
+
+fn count_string(data &string) int {
+	return byte_count(data.str, data.len)
+}
+
+fn keep_string(data &string) &string {
+	return data
+}
+
+fn make_reference(data string) &string {
+	return &data
+}
+
+fn get_text() string {
+	return 'temporary'
+}
+
+fn with_optional_borrow(borrow bool) string {
+	mut data := 'before'
+	if borrow {
+		assert count_string(data) == 6
+	}
+	data = 'after'
+	return data
+}
+
+fn test_string_reference_arguments() {
+	data := 'a café'
+	assert count_string(data) == 7
+	assert count_string(&data) == 7
+	assert count_string(get_text()) == 9
+	assert with_optional_borrow(true) == 'after'
+	assert with_optional_borrow(false) == 'after'
+}
+
+fn test_string_reference_lifetime() {
+	mut data := 'first'
+	reference := keep_string((data))
+	assert reference == &data
+	data = 'second'
+	assert *reference == 'second' && reference.len == 6
+	retained := make_reference(data)
+	data = 'third'
+	assert *retained == 'second' && *reference == 'third'
+}
