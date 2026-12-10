@@ -135,7 +135,7 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("channels_test.v", "constant_aliases_test.v", "constant_maps_test.v",
+        for fixture in ("channels_test.v", "collection_methods_test.v", "constant_aliases_test.v", "constant_maps_test.v",
                         "enums_test.v", "generics_test.v", "if_guards_test.v", "interfaces_test.v",
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "option_pointers_test.v", "owned_arrays_test.v", "packed_records_test.v",
@@ -232,6 +232,7 @@ def test_modules():
                 "const combined = g.answer_id + answer_id * 2\n"
                 "const origin = g.Pair.make(0)\n"
                 "const elapsed = g.Duration(250)\n"
+                "const by_name = {'first': Pair{value: 7}}\n"
                 "struct Bag {\n"
                 "    entries Digits = g.make_digits(42)\n"
                 "    empty Digits\n"
@@ -247,6 +248,9 @@ def test_modules():
                 "    assert combined == 126\n"
                 "    assert origin.value == 0 && Pair.make(3).value == 3\n"
                 "    assert g.Pair.make(4).value == 4\n"
+                "    pairs := [Pair{value: 5}]\n"
+                "    assert pairs.head() == 5\n"
+                "    assert by_name.head() == 7\n"
                 "    assert bounded[int](3) == 3\n"
                 "    assert i64(elapsed) == i64(250)\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
@@ -262,6 +266,8 @@ def test_modules():
             "lib/geom/value.v": (
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
                 "pub fn Pair.make(value int) Pair { return Pair{value: value} }\n"
+                "pub fn (pairs []Pair) head() int { return pairs[0].value }\n"
+                "pub fn (pairs map[string]Pair) head() int { return pairs['first'].value }\n"
                 "pub type Number = int | f64\n"
                 "pub type Duration = i64\n"
                 "pub fn numeric[T Number](value T) T { return value }\n"

@@ -168,6 +168,8 @@ Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar, array, and struct types support explicit conversions and methods.
+Dynamic arrays and maps also support methods declared in the module that
+defines their element or value type.
 Numeric alias casts can initialize compile-time constants.
 References to V structs support field reads and read-only method calls.
 Type-qualified static methods such as `Time.new(t)` take no receiver

@@ -2897,14 +2897,27 @@ static int specialize_function(VParser *p, uint16_t module, VToken name, VType r
     return specialize_qualified_function(p, module, name, receiver, (CfStr){0}, explicit_types);
 }
 
+static int method_module(VType type) {
+    if (!alias_type(type) && (array_type(type) || map_type(type))) {
+        if (array_type(type) && array_of(type).length) return -1;
+        do {
+            if (array_type(type)) type = array_of(type).element;
+            else if (map_type(type)) type = array_of(record_of(type)->fields[1].type).element;
+            else if (option_type(type)) type = record_of(type)->fields[0].type;
+            else break;
+            VType target = single_pointer_target(type);
+            if (target) type = target;
+        } while (!alias_type(type));
+    }
+    if (alias_type(type)) return alias_of(type)->module;
+    return record_type(type) ? record_of(type)->module : -1;
+}
+
 static int find_method(VParser *p, VValue receiver, VToken name, bool required) {
-    uint16_t module;
-    if (alias_type(receiver.type)) module = alias_of(receiver.type)->module;
-    else if (record_type(receiver.type)) module = record_of(receiver.type)->module;
-    else cf_die(name.line, "V: method receiver must be a struct or named type");
-    int id = find_function(p, module, name.text, receiver.type);
-    if (id < 0) id = specialize_function(p, module, name, receiver.type, false);
-    if (id < 0 && alias_type(receiver.type) && record_type(receiver.type)) {
+    int module = method_module(receiver.type);
+    int id = module < 0 ? -1 : find_function(p, (uint16_t)module, name.text, receiver.type);
+    if (id < 0 && module >= 0) id = specialize_function(p, (uint16_t)module, name, receiver.type, false);
+    if (id < 0 && alias_type(receiver.type) && (record_type(receiver.type) || array_type(receiver.type))) {
         receiver.type = underlying(receiver.type);
         return find_method(p, receiver, name, required);
     }
@@ -3885,10 +3898,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         }
         int method = -1;
         if (type_application_followed_by(p->lex, '(')) {
-            if (record_type(value.type))
-                method = specialize_function(p, record_of(value.type)->module, member, value.type, true);
-            else if (alias_type(value.type))
-                method = specialize_function(p, alias_of(value.type)->module, member, value.type, true);
+            int module = method_module(value.type);
+            if (module >= 0) method = specialize_function(p, (uint16_t)module, member, value.type, true);
         }
         if (take(p, '(')) {
             if (interface_type(value.type)) {
@@ -3897,7 +3908,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             }
             if (method < 0 && (array_type(value.type) || map_type(value.type)) &&
                 cf_str_eq(member.text, CF_STR_LIT("clone"))) {
-                if (alias_type(value.type)) method = find_method(p, value, member, false);
+                method = find_method(p, value, member, false);
                 if (method < 0) {
                     expect(p, ')', "')' after clone");
                     value = transfer_array_value(p, value, p->array_scope);
@@ -7099,6 +7110,7 @@ typedef struct {
 
 typedef struct {
     CfStr name, receiver, owner;
+    VType collection_receiver;
     VLexer declaration;
     VTypeParams type_params;
     VAttributes attrs;
@@ -7265,14 +7277,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         function.receiver = parse_type(p);
         if (function.borrow_receiver && !record_type(function.receiver) && !array_type(function.receiver))
             cf_die(line(p), "V: a borrowed receiver must be a struct or an array");
-        if (alias_type(function.receiver)) {
-            if (alias_of(function.receiver)->module != module) cf_die(line(p), "V: method receiver must be a local type");
-        } else if (record_type(function.receiver)) {
-            if (record_of(function.receiver)->module != module)
-                cf_die(line(p), "V: method receiver must be a local type");
-        } else {
+        if (method_module(function.receiver) != module)
             cf_die(line(p), "V: method receiver must be a local type");
-        }
         if (mutable) {
             check_mutable_parameter(function.receiver, line(p));
             set_parameter_mutable(&function.mutable_params, 0);
@@ -7373,6 +7379,13 @@ static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
     take(p, V_MUT);
     expect(p, V_NAME, "a method receiver name");
     take(p, '&');
+    if (kind(p) == '[' || (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("map")) && peek(p) == '[')) {
+        generic->collection_receiver = parse_type(p);
+        if (method_module(generic->collection_receiver) != generic->module)
+            cf_die(line(p), "V: method receiver must be a local type");
+        expect(p, ')', "')' after method receiver");
+        return;
+    }
     generic->receiver = expect(p, V_NAME, "a method receiver type").text;
     if (take(p, '[')) {
         unsigned bracket_depth = 1, slot = 0;
@@ -7406,12 +7419,13 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     VGenericFunction generic = {.declaration = p->lex, .attrs = attrs, .file = p->file,
                                 .module = current_module(p), .public = public};
     expect(p, V_FN, "a function declaration");
-    if (take(p, '(')) read_generic_receiver(p, &generic);
+    bool has_receiver = take(p, '(');
+    if (has_receiver) read_generic_receiver(p, &generic);
     VToken name = token(p);
-    if (generic.receiver.len && operator_method_name(name.kind)) v_advance(&p->lex);
-    else if (generic.receiver.len) name = expect_member_name(p, "a method name");
+    if (has_receiver && operator_method_name(name.kind)) v_advance(&p->lex);
+    else if (has_receiver) name = expect_member_name(p, "a method name");
     else name = expect(p, V_NAME, "a function or method name");
-    generic.owner = static_method_owner(p, generic.receiver.len != 0, &name);
+    generic.owner = static_method_owner(p, has_receiver, &name);
     generic.name = name.text;
     if (take(p, '[')) {
         VTypeParams explicit = type_parameter_names(p);
@@ -7430,13 +7444,14 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         p->lex = generic.declaration;
         return false;
     }
-    if (attrs.export_name.len || (!generic.receiver.len && !generic.owner.len &&
+    if (attrs.export_name.len || (!has_receiver && !generic.owner.len &&
         (cf_str_eq(name.text, CF_STR_LIT("main")) || cf_str_eq(name.text, CF_STR_LIT("init")))))
         cf_die(name.line, "V: entry points and C exports cannot be generic");
     size_t i = 0;
     for (; i < generic_functions.count; i++) {
         const VGenericFunction *other = &generic_functions.data[i];
         if (other->module == generic.module && cf_str_eq(other->name, generic.name) &&
+            other->collection_receiver == generic.collection_receiver &&
             cf_str_eq(other->receiver, generic.receiver) && cf_str_eq(other->owner, generic.owner)) {
             if (!v_source_override(p->program->files[other->file].path, p->program->files[p->file].path))
                 cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
@@ -7462,13 +7477,16 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
                                          CfStr owner, bool explicit_types) {
     CfStr receiver_name = {0};
     const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
-    if (record) receiver_name = record->generic
+    VType collection = VT_VOID;
+    if (alias_type(receiver)) receiver_name = cf_str_cstr(alias_of(receiver)->name);
+    else if (array_type(receiver) || map_type(receiver)) collection = receiver;
+    else if (record) receiver_name = record->generic
         ? generic_records.data[record->generic - 1].name : cf_str_cstr(record->name);
-    else if (alias_type(receiver)) receiver_name = cf_str_cstr(alias_of(receiver)->name);
     size_t index = 0;
     for (; index < generic_functions.count; index++) {
         const VGenericFunction *candidate = &generic_functions.data[index];
         if (candidate->module == module && cf_str_eq(candidate->name, name.text) &&
+            candidate->collection_receiver == collection &&
             cf_str_eq(candidate->receiver, receiver_name) && cf_str_eq(candidate->owner, owner)) break;
     }
     if (index == generic_functions.count) return -1;
