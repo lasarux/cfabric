@@ -65,7 +65,8 @@ When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar and read-only array fields, including nested arrays
 such as `[][]string`. Arrays can be passed to functions and stored in local
-structs. The current representation borrows elements from the creating
+structs. Array slices borrow the original elements. The current
+representation borrows elements from the creating
 frame, so array-bearing values are immutable and cannot be returned.
 Scalar-only structs support value returns into caller-owned storage.
 

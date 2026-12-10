@@ -36,3 +36,14 @@ fn test_array_branch_values() {
     b := [[true, false], [false, true]]
     assert b[0][0] && !b[0][1] && b[1][1]
 }
+
+fn test_array_slices() {
+    args := ['desktop', 'help', 'version']
+    flags := args[1..]
+    assert flags.len == 2 && flags[0] == 'help'
+    assert args[..1][0] == 'desktop'
+    assert args[1..2].len == 1
+    assert args[3..].len == 0
+    assert args[..].len == args.len
+    assert ([]string{})[..].len == 0
+}

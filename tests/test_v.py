@@ -384,6 +384,11 @@ def test_array_fields():
         check=False,
     )
     assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
+    for bounds in ("-1..1", "2..1", "1..4"):
+        failed = run(
+            CFABRIC, "--lang=v", "-e", f"fn main() {{ println([1, 2, 3][{bounds}].len) }}", check=False
+        )
+        assert failed.returncode == 1 and "slice out of range" in failed.stderr, failed
 
 
 def test_c_imports():

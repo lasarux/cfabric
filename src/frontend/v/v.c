@@ -1060,23 +1060,44 @@ static VValue collection_length(VParser *p, VValue value, int at) {
     cf_die(at, "V: expected an array or a string");
 }
 
+static void check_collection_bounds(VParser *p, uint16_t valid, const char *message) {
+    uint32_t ok = label(p);
+    branch(p, OP_BRNZ, valid, ok);
+    failure_exit(p, "V panic: ", string_constant(p, message));
+    emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    mark(p, ok);
+}
+
+static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
+    if (!array_type(array.type)) cf_die(at, "V: slicing requires an array");
+    VValue length = array_length(p, array);
+    VValue end = kind(p) == ']' ? length : expression(p, 1);
+    require_type(at, VT_INT, end);
+    expect(p, ']', "']' after slice bounds");
+    uint16_t nonnegative = compare(p, CC_GE, start, constant(p, VT_INT, 0)).wire;
+    uint16_t ordered = compare(p, CC_LE, start, end).wire;
+    uint16_t in_range = compare(p, CC_LE, end, length).wire;
+    check_collection_bounds(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)),
+                            "slice out of range");
+    uint16_t data = offset_elements(p, array_data(p, array), start);
+    VValue result = stack_value(p, array.type, reserve_stack(p, V_ARRAY_HEADER, 8));
+    init_array(p, result, data, int_op(p, OP_SUB, end, start));
+    return result;
+}
+
 static VValue indexed_value(VParser *p, VValue collection, int at) {
     if (!array_type(collection.type) && collection.type != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
+    if (take(p, V_RANGE)) return slice_array(p, collection, constant(p, VT_INT, 0), at);
     VValue index = expression(p, 1);
     require_type(at, VT_INT, index);
+    if (take(p, V_RANGE)) return slice_array(p, collection, index, at);
     expect(p, ']', "']' after index");
     if (!array_type(collection.type) || !p->direct_array_access) {
         VValue length = collection_length(p, collection, at);
         VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
         VValue in_range = compare(p, CC_LT, index, length);
-        uint32_t fail = label(p), ok = label(p);
-        branch(p, OP_BRZ, nonnegative.wire, fail);
-        branch(p, OP_BRNZ, in_range.wire, ok);
-        mark(p, fail);
-        failure_exit(p, "V panic: ", string_constant(p, "index out of range"));
-        emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
-        mark(p, ok);
+        check_collection_bounds(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
     }
     return load_element(p, collection, index);
 }
