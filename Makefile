@@ -60,6 +60,8 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/m6502_enc.c \
              src/arch/bitstream_68k.c \
              src/arch/m68k_enc.c \
+             src/arch/bitstream_8086.c \
+             src/arch/i8086_enc.c \
              src/arch/bitstream_wasm.c \
              src/arch/object.c \
              src/arch/coff_x64.c \
@@ -76,6 +78,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bm_z80.c \
              src/arch/bm_6502.c \
              src/arch/bm_68k.c \
+             src/arch/bm_8086.c \
              src/fpga/verilog.c \
              src/ir/netlist_dump.c \
              src/binopt/arm64_dec.c \
@@ -112,7 +115,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-v test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
-        test-windows test-sqlite \
+        test-windows test-sqlite test-8086-emu test-8086-dosbox \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -308,6 +311,23 @@ test-68k-enc:
 test-68k-emu: $(TARGET)
 	@python3 tests/test_68k_emu.py
 
+# Intel 8086 / MS-DOS real-mode .COM images, executed in QEMU's real mode via
+# a boot shim with a minimal INT 21h.  Needs nasm + qemu-system-i386; skips
+# (77) without them.
+test-8086-emu: $(TARGET)
+	@python3 tests/test_8086_emu.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+# The same .COM images under DOSBox with real MS-DOS INT 21h.  Skips (77)
+# when dosbox is not installed.
+test-8086-dosbox: $(TARGET)
+	@python3 tests/test_8086_dosbox.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+8086-example: $(TARGET)
+	@mkdir -p build/8086
+	./$(TARGET) --arch=8086 -o build/8086/hello.com examples/hello_8086.c
+
 68k-mandelbrot: $(TARGET)
 	@mkdir -p build/68k
 	./$(TARGET) --arch=68000 -o build/68k/mandel_atari.tos examples/mandelbrot_68k_atari.c
@@ -341,7 +361,8 @@ test-rv64-enc:
 test-oracles: all
 	@rc=0; \
 	for t in tests/test_xtensa_enc.py tests/test_rv64_enc.py \
-	         tests/test_rv64_qemu.py tests/test_xtensa_qemu.py; do \
+	         tests/test_rv64_qemu.py tests/test_xtensa_qemu.py \
+	         tests/test_8086_emu.py; do \
 	    python3 $$t; r=$$?; \
 	    if [ $$r -ne 0 ] && [ $$r -ne 77 ]; then rc=$$r; break; fi; \
 	done; \

@@ -102,6 +102,17 @@ static bool lookup_typedef(CfStr name, CType *type) {
                     base = TY_I32;
                 else if (cf_str_eq(name, CF_STR_LIT("wchar_t")))
                     base = TY_I16;
+            } else if (cf_target_8086()) {
+                /* 16-bit MS-DOS: size_t and pointers are 16 bits wide. */
+                if (cf_str_eq(name, CF_STR_LIT("size_t")) ||
+                    cf_str_eq(name, CF_STR_LIT("uintptr_t")))
+                    base = TY_U16;
+                else if (cf_str_eq(name, CF_STR_LIT("ssize_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("intptr_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("ptrdiff_t")))
+                    base = TY_I16;
+                else if (cf_str_eq(name, CF_STR_LIT("wchar_t")))
+                    base = TY_U16;
             }
             *type = make_type(base);
             return true;

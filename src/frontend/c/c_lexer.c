@@ -2274,6 +2274,12 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__PTRDIFF_TYPE__", "long long");
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long long");
         DEFINE_MACRO("__INTPTR_TYPE__", "long long");
+    } else if (cf_target_8086()) {
+        /* MS-DOS 16-bit: 16-bit pointers and size_t. */
+        DEFINE_MACRO("__SIZE_TYPE__", "unsigned short");
+        DEFINE_MACRO("__PTRDIFF_TYPE__", "short");
+        DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned short");
+        DEFINE_MACRO("__INTPTR_TYPE__", "short");
     } else {
         /* Every other CFabric target is LP64. */
         DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
@@ -2381,6 +2387,26 @@ static void preprocess_source(const char *src, bool use_cli_defines) {
         DEFINE_MACRO("__SIZEOF_POINTER__", "4");
         DEFINE_MACRO("__SIZEOF_SIZE_T__", "4");
         DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
+    } else if (g_cf.target_arch == ARCH_I8086) {
+        /* Intel 8086 / MS-DOS real mode: little-endian, 16-bit pointers,
+         * ILP16 .COM image.  `int` remains the frontend's 32-bit type but
+         * arithmetic is carried in 16-bit registers. */
+        DEFINE_MACRO("__i8086__", "1");
+        DEFINE_MACRO("__i8086", "1");
+        DEFINE_MACRO("__8086__", "1");
+        DEFINE_MACRO("__MSDOS__", "1");
+        DEFINE_MACRO("__DOS__", "1");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "2");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "2");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "2");
         DEFINE_MACRO("__SIZEOF_SHORT__", "2");
         DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
         DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");

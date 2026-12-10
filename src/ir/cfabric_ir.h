@@ -168,6 +168,7 @@
 #define ARCH_6502         9   /* MOS 6502: 8-bit CPU, 16-bit addressing */
 #define ARCH_M68K         10  /* Motorola 68000: 32-bit big-endian ILP32 */
 #define ARCH_X86          11  /* Intel IA-32: 32-bit little-endian ILP32 */
+#define ARCH_I8086        12  /* Intel 8086: 16-bit real-mode MS-DOS .COM */
 
 /* IA-32 instruction-set level.  i386 is the architectural baseline; i686 is
  * the P6 (Pentium Pro) level, which adds cmov, bswap and fcmov.  The level is
@@ -947,6 +948,7 @@ typedef struct {
     uint8_t   m6502_target;    /* 0=raw, 1=c64(.prg), 2=apple2(.a2), 3=apple1(.a1/.mon) */
     uint32_t  m68k_code_base;
     uint8_t   m68k_target;     /* 0=raw(.bin), 1=atari_st(.prg/.tos), 2=amiga(.adf) */
+    uint16_t  i8086_code_base; /* MS-DOS .COM: first byte of compiled code */
     uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
                                 * a larger shared slab was planned for --link) */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
@@ -1059,7 +1061,11 @@ extern CFState g_cf;
  * `size_t`) while the POSIX 64-bit targets are LP64.  Keep those decisions in
  * one place so the type system, struct layout and ABI cannot disagree. */
 static inline bool cf_target_ilp16(void) {
-    return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502;
+    return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502 ||
+           g_cf.target_arch == ARCH_I8086;
+}
+static inline bool cf_target_8086(void) {
+    return g_cf.target_arch == ARCH_I8086;
 }
 static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA || g_cf.target_arch == ARCH_M68K ||
@@ -1084,7 +1090,7 @@ static inline bool cf_target_llp64(void) {
 }
 static inline uint32_t cf_ptr_size(void) { return cf_target_ilp16() ? 2u : (cf_target_ilp32() ? 4u : 8u); }
 static inline uint32_t cf_long_size(void) {
-    return (cf_target_ilp32() || cf_target_llp64()) ? 4u : 8u;
+    return (cf_target_ilp32() || cf_target_llp64() || cf_target_8086()) ? 4u : 8u;
 }
 /* As the platform's C ABI has them: Windows has a 16-bit unsigned wchar_t
  * and wint_t; AAPCS64 makes char, wchar_t and wint_t unsigned, except on
@@ -1094,12 +1100,12 @@ static inline bool cf_target_aapcs64_unsigned(void) {
     return g_cf.target_arch == ARCH_ARM64 && g_cf.target_os == CF_OS_LINUX;
 }
 static inline uint32_t cf_wchar_size(void) {
-    if (cf_target_windows() || cf_target_ilp32()) return 2u;
+    if (cf_target_windows() || cf_target_ilp32() || cf_target_8086()) return 2u;
     return 4u;
 }
 static inline bool cf_wchar_is_unsigned(void) {
     if (cf_target_ilp32()) return (wchar_t)-1 > 0;
-    return cf_target_windows() || cf_target_aapcs64_unsigned();
+    return cf_target_windows() || cf_target_8086() || cf_target_aapcs64_unsigned();
 }
 static inline bool cf_wint_is_unsigned(void) {
     return g_cf.target_os != CF_OS_DARWIN;
@@ -1549,6 +1555,7 @@ void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_z80(void);
 void     cf_bitstream_emit_6502(void);
 void     cf_bitstream_emit_68k(void);
+void     cf_bitstream_emit_8086(void);
 void     cf_bitstream_emit_wasm(void);
 /* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
 /* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
@@ -1635,6 +1642,15 @@ void     cf_bm_6502_write(const char *out_path, const uint8_t *code, uint32_t co
 void     cf_bm_68k_write(const char *out_path, const uint8_t *code, uint32_t code_len,
                          uint32_t entry_off, uint32_t init_off, bool has_init,
                          const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_i8086_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
+                               uint32_t entry_off, uint32_t init_off, bool has_init,
+                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+/* The .COM writer patches string/global absolute references once the final
+ * code size fixes their bases. */
+void     cf_i8086_patch_data(uint8_t *buf, uint16_t str_base, uint16_t data_base);
+uint32_t cf_i8086_fixup_count(void);
+void     cf_i8086_fixup_get(uint32_t index, uint32_t *off, uint32_t *kind, uint32_t *target);
+uint32_t cf_i8086_code_base(void);
 void     cf_verilog_emit(int out_fd);
 void     cf_verilog_emit_tb(int out_fd);
 

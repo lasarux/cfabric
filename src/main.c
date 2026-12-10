@@ -14,6 +14,7 @@
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
 #include "arch/object.h"
+#include "arch/i8086_enc.h"
 #if CF_FRONTEND_VALA
 #include "frontend/vala/cli.h"
 #endif
@@ -63,6 +64,7 @@ static const char *arch_label(int arch) {
     if (arch == ARCH_Z80)    return "Z80";
     if (arch == ARCH_6502)   return "6502";
     if (arch == ARCH_M68K)   return "68000";
+    if (arch == ARCH_I8086)  return "8086/MS-DOS";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
     if (arch == ARCH_METAL) return "Metal/MSL";
@@ -129,6 +131,7 @@ static void print_usage(void) {
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
         "  --arch=z80              Zilog Z80 (CP/M .COM, ZX Spectrum .SNA, MSX1 .ROM)\n"
         "  --arch=6502             MOS 6502 (C64 .prg, Apple II .a2, Apple I .a1/.mon)\n"
+        "  --arch=8086             Intel 8086 MS-DOS real-mode .COM (run in DOSBox)\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
         "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
@@ -1822,6 +1825,13 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--arch=8086") == 0 || strcmp(a, "--arch=i8086") == 0 ||
+            strcmp(a, "--arch=msdos") == 0 || strcmp(a, "--arch=dos16") == 0 ||
+            strcmp(a, "--target=i8086-msdos") == 0 || strcmp(a, "--target=msdos") == 0) {
+            g_cf.target_arch = ARCH_I8086;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
@@ -2005,6 +2015,11 @@ int main(int argc, char **argv) {
     if (g_cf.target_arch == ARCH_X86 && !cf_linker &&
         !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_HOSTED_OBJ)))
         cf_die(0, "IA-32 requires --bare-metal -o <output.elf> or -c -o <output.o>");
+    /* 8086 is a real-mode MS-DOS .COM target; there is no hosted path. */
+    if (g_cf.target_arch == ARCH_I8086 && !(g_cf.cli_flags & CLI_BARE_METAL))
+        cf_die(0, "8086 requires -o <output.com> (MS-DOS real-mode image)");
+    if (g_cf.target_arch == ARCH_I8086 && g_cf.par_threads > 0)
+        cf_die(0, "--parallel is not available for the 8086 target");
     if (g_cf.target_arch == ARCH_Z80) {
         g_cf.z80_code_base = 0x010Cu;
         if (out_path) {
@@ -2055,6 +2070,8 @@ int main(int argc, char **argv) {
             }
         }
     }
+    if (g_cf.target_arch == ARCH_I8086)
+        g_cf.i8086_code_base = I8086_COM_CODE_ORG;
 #if CF_FRONTEND_VALA
     bool vala_source = (input_arg && input_language(input_arg) == CF_LANG_VALA) ||
         ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
@@ -2423,6 +2440,13 @@ int main(int argc, char **argv) {
                             g_cf.cores[g_cf.main_core_id].jit_offset,
                             init_off, g_cf.init_core_id >= 0,
                             (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_I8086) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=8086 requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_i8086_write_com(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                  g_cf.cores[g_cf.main_core_id].jit_offset,
+                                  init_off, g_cf.init_core_id >= 0,
+                                  (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else if (g_cf.target_arch == ARCH_X86) {
             if (g_cf.main_core_id < 0) cf_die(0, "--arch=i686 requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
