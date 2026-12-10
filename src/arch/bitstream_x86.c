@@ -220,7 +220,9 @@ static int32_t extra_disp(uint32_t slot) {
     return -(int32_t)(s_extra_base + slot * 8u);
 }
 static int32_t spill_disp(uint32_t slot) {
-    return -(int32_t)(s_spill_base + slot * 4u);
+    /* One 8-byte slot per spilled wire: x87 values are up to 8 bytes and the
+     * frame accounts for num_spills * 8. */
+    return -(int32_t)(s_spill_base + slot * 8u);
 }
 /* Local objects are laid out upward from the low end of the local region, so
  * the object at `off` starts at [ebp - local_top + off].  Addressing them from
@@ -306,7 +308,7 @@ static int32_t x86_arg_bytes(CType t) {
 static void emit_prologue(IPCore *core) {
     /* [ebp-4..-12] hold ebx/esi/edi, so frame slots start below them. */
     uint32_t raw = 16u + (uint32_t)core->num_extra_flops * 8u +
-                   (uint32_t)core->num_spills * 4u + core->local_mem_bytes;
+                   (uint32_t)core->num_spills * 8u + core->local_mem_bytes;
     /* After `push ebp` esp is 8 mod 16.  A frame of 8 mod 16 bytes leaves
      * esp 16-byte aligned in the body, which is what call sites need. */
     s_frame = (int32_t)((raw + 8u + 15u) & ~15u);
@@ -321,7 +323,7 @@ static void emit_prologue(IPCore *core) {
 
     s_extra_base = 16u;
     s_spill_base = s_extra_base + (uint32_t)core->num_extra_flops * 8u;
-    s_local_base = s_spill_base + (uint32_t)core->num_spills * 4u;
+    s_local_base = s_spill_base + (uint32_t)core->num_spills * 8u;
     s_local_top  = s_local_base + core->local_mem_bytes;
 
     if (getenv("CF_PNR_CHECK") != NULL &&
@@ -391,13 +393,13 @@ static void byte_store(int base, int index, int scale, int32_t disp, uint8_t val
  * never relied on across IR nodes.
  */
 static int32_t fp_disp(const Node *m) {
-    if (m->reg == REG_SPILLED) return extra_disp(m->next);
+    if (m->reg == REG_SPILLED) return spill_disp(m->next);
     cf_die(0, "IA-32: floating-point value is not in a spill slot (reg=%u)", m->reg);
     return 0;
 }
 
 static int32_t dst_fp_disp(const Node *n) {
-    if (n->reg == REG_SPILLED) return extra_disp(n->next);
+    if (n->reg == REG_SPILLED) return spill_disp(n->next);
     if (n->reg == REG_NONE) return INT32_MIN;
     cf_die(0, "IA-32: floating-point result is not in a spill slot (reg=%u)", n->reg);
     return INT32_MIN;
@@ -1143,7 +1145,7 @@ static void emit_core_code(IPCore *core) {
             } else if (n->flags & FLAG_FLOAT) {
                 /* Floating-point results come back in st(0); park them in the
                  * wire's spill home (float/double only exist as spilled). */
-                if (n->reg == REG_SPILLED) fp_store(extra_disp(n->next), (n->flags & FLAG_F32) != 0);
+                if (n->reg == REG_SPILLED) fp_store(spill_disp(n->next), (n->flags & FLAG_F32) != 0);
                 else { eb(0xDD); eb(0xD8); } /* fstp st(0) */
             } else if (op != OP_CORE_TAIL && n->reg != REG_NONE) {
                 /* Direct, indirect and external calls all return in eax. */
