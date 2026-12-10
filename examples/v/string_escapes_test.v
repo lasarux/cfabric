@@ -17,3 +17,35 @@ fn test_octal_rune_escapes() {
 	assert `\1` == 1 && `\7` == 7
 	assert `\012` == 10 && `\141` == `a`
 }
+
+fn matched_quote(text string) rune {
+	mut found := `\0`
+	for i := 0; i < text.len; i++ {
+		character := rune(text[i])
+		match character {
+			`"`, `'` {
+				found = character
+			}
+			else {}
+		}
+	}
+	return found
+}
+
+fn test_runes_in_match() {
+	assert matched_quote('abc') == `\0`
+	assert matched_quote('a"b') == `"`
+	assert matched_quote("a'b") == `'`
+}
+
+fn is_arg_space(byte u8) bool {
+	return byte in [` `, `\t`, `\r`, `\n`]
+}
+
+fn test_bytes_and_runes() {
+	text := 'a\t '
+	assert !is_arg_space(text[0])
+	assert is_arg_space(text[1]) && is_arg_space(text[2])
+	assert text[1] == `\t` && ` ` == text[2]
+	assert is_arg_space(`\n`)
+}

@@ -296,7 +296,9 @@ original string for a one-element array.
 `string.runes()` decodes Unicode code points and yields U+FFFD for each
 malformed byte, using the same UTF-8 validation as `split('')`.
 Rune literals accept single-digit octal escapes such as `\0` and three-digit
-byte escapes such as `\000`.
+byte escapes such as `\000`. They retain their rune type in local variables
+and match arms. Bytes can be compared with runes and tested for membership
+in rune arrays.
 `[]rune.string()` encodes to one application-owned UTF-8 buffer and replaces
 invalid scalar values with U+FFFD.
 `utf32_decode_to_buffer` encodes into a caller-provided byte buffer.

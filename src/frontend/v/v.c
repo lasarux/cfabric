@@ -914,16 +914,23 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (type == VT_RUNE &&
         (value.type == VT_INT || narrow_integer(value.type) || (explicit && value.type == VT_I64))) {
         const Node *node = &g_cf.nodes[value.wire];
-        if (explicit || (node->op == OP_CONST && g_cf.consts[node->imm] >= 0))
+        if (explicit || unsigned_integer(value.type) || (node->op == OP_CONST && g_cf.consts[node->imm] >= 0))
             return (VValue){.type = VT_RUNE, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
+    }
+    if (type == VT_INT && value.type == VT_RUNE) {
+        const Node *node = &g_cf.nodes[value.wire];
+        if (node->op == OP_CONST && g_cf.consts[node->imm] <= INT32_MAX) {
+            value.type = VT_INT;
+            return value;
+        }
     }
     if (type == VT_INT && explicit &&
         (value.type == VT_RUNE || value.type == VT_I64 || value.type == VT_USIZE))
         return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
-    if (narrow_integer(type) && (value.type == VT_INT || (explicit && (narrow_integer(value.type) ||
-        value.type == VT_RUNE || value.type == VT_USIZE || value.type == VT_I64)))) {
+    if (narrow_integer(type) && (value.type == VT_INT || value.type == VT_RUNE ||
+        (explicit && (narrow_integer(value.type) || value.type == VT_USIZE || value.type == VT_I64)))) {
         const Node *node = &g_cf.nodes[value.wire];
-        if (value.type == VT_INT && node->op == OP_CONST) {
+        if ((value.type == VT_INT || (value.type == VT_RUNE && !explicit)) && node->op == OP_CONST) {
             int64_t n = g_cf.consts[node->imm];
             if (!fits_narrow_integer(type, n, explicit))
                 cf_die(at, "V: integer literal overflows %s", type_name(type));
@@ -3946,7 +3953,7 @@ static VValue operand(VParser *p) {
     }
     if (kind(p) == '[') return array_literal(p, VT_VOID);
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
-    if (take(p, V_RUNE)) return constant(p, VT_INT, v_rune_value(tok));
+    if (take(p, V_RUNE)) return constant(p, VT_RUNE, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
@@ -5597,9 +5604,9 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = coerce(p, VT_INT, lhs, tok.line, false);
             if (lhs.type == VT_INT && narrow_integer(rhs.type))
                 rhs = coerce(p, VT_INT, rhs, tok.line, false);
-            if (lhs.type == VT_RUNE && rhs.type == VT_INT)
+            if (lhs.type == VT_RUNE && (rhs.type == VT_INT || rhs.type == VT_BYTE || rhs.type == VT_U16))
                 rhs = coerce(p, VT_RUNE, rhs, tok.line, false);
-            if (lhs.type == VT_INT && rhs.type == VT_RUNE)
+            if ((lhs.type == VT_INT || lhs.type == VT_BYTE || lhs.type == VT_U16) && rhs.type == VT_RUNE)
                 lhs = coerce(p, VT_RUNE, lhs, tok.line, false);
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || array_type(lhs.type) || record_type(lhs.type) ||
