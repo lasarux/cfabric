@@ -18,6 +18,14 @@ fn forward(link &Link) &Link {
 	return link
 }
 
+fn (link &Link) tail() &Link {
+	return link.next
+}
+
+fn (link Link) terminal() bool {
+	return link.next == unsafe { nil }
+}
+
 fn make_link[T](value T) LinkOf[T] {
 	return LinkOf[T]{ value: value }
 }
@@ -38,5 +46,12 @@ fn test_global_optional_pointer() {
 	saved := active_link
 	active_link = none
 	assert (saved or { panic('missing link') }) == reference
+	if current := saved {
+		assert current.tail() == unsafe { nil }
+		assert current.terminal()
+		assert current.next == unsafe { nil }
+	} else {
+		assert false
+	}
 	assert active_link == none
 }

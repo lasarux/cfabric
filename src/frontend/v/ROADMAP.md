@@ -163,6 +163,7 @@ struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar, array, and struct types support explicit conversions and methods.
 Numeric alias casts can initialize compile-time constants.
+References to V structs support field reads and read-only method calls.
 Type-qualified static methods such as `Time.new(t)` take no receiver
 argument. Calls can use the declaring module qualifier or a selective type
 import. Generic static methods accept explicit type arguments.

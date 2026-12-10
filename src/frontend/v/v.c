@@ -403,10 +403,14 @@ static bool pointer_type(VType type) {
     type = underlying(type);
     return type >= VT_POINTER_BASE && type < VT_CALLBACK_BASE;
 }
-static VType array_pointer_target(VType type) {
+static VType single_pointer_target(VType type) {
     if (!pointer_type(type)) return VT_VOID;
     const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
-    return pointer->depth == 1 && array_type(pointer->target) ? pointer->target : VT_VOID;
+    return pointer->depth == 1 ? pointer->target : VT_VOID;
+}
+static VType array_pointer_target(VType type) {
+    VType target = single_pointer_target(type);
+    return array_type(target) ? target : VT_VOID;
 }
 static bool callback_type(VType type) {
     type = underlying(type);
@@ -3724,6 +3728,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         }
         v_advance(&p->lex);
         VToken member = expect_member_name(p, "a member name");
+        VType target = single_pointer_target(value.type);
+        if (record_type(target)) {
+            value.type = target;
+            value.writable = false;
+        }
         if (channel_type(value.type)) {
             value = channel_member(p, value, member);
             continue;
