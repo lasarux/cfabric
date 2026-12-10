@@ -141,6 +141,8 @@ typedef struct {
 
 typedef struct {
     char name[CF_IDENT_SIZE + 4];
+    VType record;
+    uint8_t depth;
 } VPointerType;
 
 typedef struct {
@@ -559,20 +561,29 @@ static VType result_tag(VType payload, int at) {
     return (VType)(VT_RESULT_BASE + results.count++);
 }
 
-static VType pointer_tag(VToken target, unsigned depth, bool opaque) {
+static VType pointer_tag(VToken target, unsigned depth, bool opaque, VType record) {
     char name[sizeof(pointer_types.data[0].name)];
     int n = snprintf(name, sizeof(name), "%s%s%.*s", depth == 2 ? "&&" : "&", opaque ? "C." : "",
                      CF_STR_FMT(target.text));
     if (n < 0 || (size_t)n >= sizeof(name)) cf_die(target.line, "V: pointer type name is too long");
-    for (size_t i = 0; i < pointer_types.count; i++)
-        if (!strcmp(pointer_types.data[i].name, name)) return (VType)(VT_POINTER_BASE + i);
+    for (size_t i = 0; i < pointer_types.count; i++) {
+        const VPointerType *type = &pointer_types.data[i];
+        if (type->record == record && type->depth == depth && !strcmp(type->name, name))
+            return (VType)(VT_POINTER_BASE + i);
+    }
     if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(target.line, "V: too many pointer types");
     VPointerType *data = cf_vec_reserve(pointer_types.data, &pointer_types.capacity, pointer_types.count + 1,
                                        sizeof(*data));
     if (!data) cf_die(target.line, "V: cannot allocate pointer types");
     pointer_types.data = data;
+    data[pointer_types.count] = (VPointerType){.record = record, .depth = (uint8_t)depth};
     strcpy(data[pointer_types.count].name, name);
     return (VType)(VT_POINTER_BASE + pointer_types.count++);
+}
+
+static VType record_pointer_tag(VType record, unsigned depth, int at) {
+    VToken target = {cf_str_cstr(record_of(record)->name), V_NAME, at};
+    return pointer_tag(target, depth, false, record);
 }
 
 static VType array_tag(VType element, uint32_t length, int at) {
@@ -1652,7 +1663,7 @@ static bool type_application_followed_by(VLexer lex, int suffix) {
 
 static void layout_record(VParser *p, VRecord *record);
 
-static VRecord *specialize_record(VParser *p, int id, VToken name) {
+static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) {
     const VGenericRecord *generic = &generic_records.data[id];
     if (!generic->public && generic->module != current_module(p))
         cf_die(name.line, "V: struct '%.*s' is private", CF_STR_FMT(name.text));
@@ -1664,7 +1675,7 @@ static VRecord *specialize_record(VParser *p, int id, VToken name) {
         if (record->generic == id + 1 &&
             !memcmp(type_bindings.data[record->bindings - 1].types, bindings.types,
                     bindings.params.count * sizeof(*bindings.types))) {
-            layout_record(p, record);
+            if (layout) layout_record(p, record);
             return record;
         }
     }
@@ -1684,7 +1695,7 @@ static VRecord *specialize_record(VParser *p, int id, VToken name) {
         length += (size_t)n;
     }
     memcpy(record->name + length, "]", 2);
-    layout_record(p, record);
+    if (layout) layout_record(p, record);
     return record;
 }
 
@@ -2227,7 +2238,7 @@ static VValue operand(VParser *p) {
         if (index < 0 && kind(p) == '[') {
             int generic = unqualified_generic_record(p, tok.text);
             if (generic >= 0) {
-                VRecord *record = specialize_record(p, generic, tok);
+                VRecord *record = specialize_record(p, generic, tok, true);
                 expect(p, '{', "'{' after generic struct type");
                 return record_init(p, record, '}', tok.line);
             }
@@ -2267,7 +2278,7 @@ static VValue operand(VParser *p) {
                 if (kind(p) == '[') {
                     int generic = find_generic_record((uint16_t)module, member.text);
                     if (generic >= 0) {
-                        VRecord *record = specialize_record(p, generic, member);
+                        VRecord *record = specialize_record(p, generic, member, true);
                         expect(p, '{', "'{' after generic struct type");
                         return record_init(p, record, '}', member.line);
                     }
@@ -2397,7 +2408,7 @@ static VValue global_element_pointer(VParser *p, int at) {
     guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
     uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
     const char *target = type->element == VT_USIZE ? "u64" : type_name(type->element);
-    VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false);
+    VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
     return (VValue){.type = pointer, .wire = offset_elements(p, data, index)};
 }
 
@@ -3445,18 +3456,27 @@ static VType parse_pointer_type(VParser *p) {
     unsigned depth = take(p, V_AND) ? 2 : 1;
     if (depth == 1) expect(p, '&', "'&' in pointer type");
     VToken target = expect(p, V_NAME, "a pointer target type");
-    if (cf_str_eq(target.text, CF_STR_LIT("C")) && take(p, '.'))
-        return pointer_tag(expect(p, V_NAME, "a C struct name"), depth, true);
-    if (cf_str_eq(target.text, CF_STR_LIT("char")))
-        return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false);
-    static const CfStr integers[] = {
-        CF_STR_INIT("i8"), CF_STR_INIT("i16"), CF_STR_INIT("i64"), CF_STR_INIT("isize"),
-        CF_STR_INIT("u16"), CF_STR_INIT("u64"),
-    };
-    VType builtin = builtin_type(target);
-    if (builtin && builtin != VT_STRING) return pointer_tag(target, depth, false);
-    for (size_t i = 0; i < sizeof(integers) / sizeof(*integers); i++)
-        if (cf_str_eq(integers[i], target.text)) return pointer_tag(target, depth, false);
+    int module = -1;
+    if (take(p, '.')) {
+        if (cf_str_eq(target.text, CF_STR_LIT("C")))
+            return pointer_tag(expect(p, V_NAME, "a C struct name"), depth, true, VT_VOID);
+        module = v_find_import(&p->program->files[p->file], target.text, false);
+        if (module < 0) cf_die(target.line, "V: unknown module '%.*s'", CF_STR_FMT(target.text));
+        target = expect(p, V_NAME, "a qualified pointer target type");
+    } else {
+        if (cf_str_eq(target.text, CF_STR_LIT("char")))
+            return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false, VT_VOID);
+        VType builtin = builtin_type(target);
+        if (builtin && builtin != VT_STRING) return pointer_tag(target, depth, false, VT_VOID);
+        VType bound = bound_type(p, target.text);
+        if (record_type(bound)) return record_pointer_tag(bound, depth, target.line);
+    }
+    int generic = module < 0 ? unqualified_generic_record(p, target.text)
+                             : find_generic_record((uint16_t)module, target.text);
+    if (generic >= 0)
+        return record_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
+    VRecord *record = module < 0 ? unqualified_record(p, target) : accessible_record(p, (uint16_t)module, target);
+    if (record) return record_pointer_tag(record_tag(record), depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
 }
 
@@ -3501,13 +3521,13 @@ static VType parse_type(VParser *p) {
         VType alias = accessible_alias(p, (uint16_t)imported, name);
         if (alias) return alias;
         int generic = find_generic_record((uint16_t)imported, name.text);
-        if (generic >= 0) return record_tag(specialize_record(p, generic, name));
+        if (generic >= 0) return record_tag(specialize_record(p, generic, name, true));
         record = accessible_record(p, (uint16_t)imported, name);
     } else {
         VType alias = unqualified_alias(p, name);
         if (alias) return alias;
         int generic = unqualified_generic_record(p, name.text);
-        if (generic >= 0) return record_tag(specialize_record(p, generic, name));
+        if (generic >= 0) return record_tag(specialize_record(p, generic, name, true));
         record = unqualified_record(p, name);
     }
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
@@ -3696,7 +3716,13 @@ static void register_field_default(VParser *p, VField *field) {
     bool positive = !negative && take(p, '+');
     VToken value = token(p);
     VType type = underlying(field->type);
-    if (type == VT_RUNE && !negative && !positive && take(p, V_RUNE)) {
+    if (!negative && !positive && (c_pointer(type) || callback_type(type)) && take(p, V_UNSAFE)) {
+        expect(p, '{', "'{' before nil");
+        VToken nil = expect(p, V_NAME, "nil");
+        if (!cf_str_eq(nil.text, CF_STR_LIT("nil"))) cf_die(nil.line, "V: expected nil as a pointer default");
+        expect(p, '}', "'}' after nil");
+        field->initial.integer = 0;
+    } else if (type == VT_RUNE && !negative && !positive && take(p, V_RUNE)) {
         field->initial.integer = v_rune_value(value);
     } else if ((type == VT_INT || type == VT_I64 || type == VT_USIZE ||
                narrow_integer(type) || type == VT_RUNE || floating(type)) &&
@@ -4187,6 +4213,7 @@ static void skip_alias_target(VParser *p) {
         take(p, V_INTEGER);
         expect(p, ']', "']' in array type");
     }
+    if (!take(p, '&')) take(p, V_AND);
     if (take(p, V_FN)) {
         enter(p);
         expect(p, '(', "'(' in callback type");
@@ -4206,8 +4233,6 @@ static void skip_alias_target(VParser *p) {
         }
         if (depth) cf_die(line(p), "V: unterminated callback type");
         p->depth--;
-    } else if (kind(p) == '&' || kind(p) == V_AND) {
-        parse_pointer_type(p);
     } else {
         expect(p, V_NAME, "an alias target type");
         if (take(p, '.')) expect(p, V_NAME, "a qualified target type");

@@ -18,6 +18,7 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/control_flow_test.v
 ./cfabric examples/v/fixed_arrays_test.v
 ./cfabric examples/v/interpolation_test.v
+./cfabric examples/v/record_pointers_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
 ./cfabric examples/v/sum_types_test.v
@@ -105,6 +106,9 @@ Named unions support scalar and pointer fields that share storage.
 Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
+Struct pointer types work in globals, function signatures, and struct fields,
+including pointers to the containing type. Pointer field defaults can use
+`unsafe { nil }`.
 Mutable parameters and receivers borrow structs without array fields from callers.
 Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
@@ -264,8 +268,9 @@ of the constant tables in `vlib/math/bits/bits.v`. The lexer scans multiline
 interpolation in `vlib/time/parse.c.v`, and the frontend accepts the C type
 alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
 `C.mach_absolute_time()` in a constant initializer in
-`vlib/time/time_darwin.c.v`. The next diagnostic is the unsupported
-`&ZoneinfoLoaderNode` global pointer type in `vlib/time/zoneinfo.c.v`.
+`vlib/time/time_darwin.c.v`. It accepts the `&ZoneinfoLoaderNode` global
+pointer type in `vlib/time/zoneinfo.c.v`. The next diagnostic is the
+`zoneinfo_vroot_zip` initializer in `vlib/time/zoneinfo_files_nix.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
