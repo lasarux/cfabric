@@ -13,7 +13,7 @@
  * descriptors over immutable elements stored in the creating frame. */
 enum {
     VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8,
-    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8,
+    VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_RECORD_BASE = 32, VT_ARRAY_BASE = 160, VT_ALIAS_BASE = 256,
 };
 enum {
@@ -307,6 +307,7 @@ static const char *type_name(VType type) {
     case VT_F64: return "f64";
     case VT_USIZE: return "usize";
     case VT_BYTE: return "u8";
+    case VT_RUNE: return "rune";
     case VT_C_STRING: return "&char";
     case VT_POINTER: return "voidptr";
     case VT_NIL: return "nil";
@@ -345,6 +346,13 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = VT_INT;
         return value;
     }
+    if (type == VT_RUNE && value.type == VT_INT) {
+        const Node *node = &g_cf.nodes[value.wire];
+        if (explicit || (node->op == OP_CONST && g_cf.consts[node->imm] >= 0))
+            return (VValue){.type = VT_RUNE, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
+    }
+    if (type == VT_INT && value.type == VT_RUNE && explicit)
+        return (VValue){.type = VT_INT, .wire = op(p, OP_SXTW, value.wire, WIRE_NONE)};
     if (type == VT_BYTE && value.type == VT_INT) {
         const Node *node = &g_cf.nodes[value.wire];
         if (node->op == OP_CONST) {
@@ -395,6 +403,7 @@ static CType abi_type(VType type) {
 static VValue normalize_register(VParser *p, VValue value) {
     VType type = underlying(value.type);
     if (type == VT_INT) value.wire = op(p, OP_SXTW, value.wire, WIRE_NONE);
+    if (type == VT_RUNE) value.wire = op(p, OP_UXTW, value.wire, WIRE_NONE);
     if (type == VT_BOOL || type == VT_BYTE) {
         unsigned mask = type == VT_BOOL ? 1 : UINT8_MAX;
         value.wire = emit(p, OP_AND_IMM, FLAG_PURE | flags(type), 0,
@@ -425,6 +434,7 @@ static uint8_t field_memory(VType type) {
     case VT_F32: return MEM_F32;
     case VT_F64: return MEM_F64;
     case VT_INT: return MEM_I32;
+    case VT_RUNE: return MEM_U32;
     case VT_BOOL: case VT_BYTE: return MEM_U8;
     default: return MEM_I64; /* Word-sized values and borrowed pointers. */
     }
@@ -1039,7 +1049,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
     bool local = module == current_module(p);
     VType cast = local ? builtin_type(name) : VT_VOID;
-    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_USIZE || floating(cast);
+    bool builtin_cast = cast == VT_INT || cast == VT_BYTE || cast == VT_RUNE || cast == VT_USIZE || floating(cast);
     if (!builtin_cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (builtin_cast || alias_type(cast)) {
@@ -2019,7 +2029,8 @@ static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING},
-        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("f32"), VT_F32},
+        {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
+        {CF_STR_INIT("f32"), VT_F32},
         {CF_STR_INIT("f64"), VT_F64}, {CF_STR_INIT("uint"), VT_USIZE},
         {CF_STR_INIT("usize"), VT_USIZE}, {CF_STR_INIT("voidptr"), VT_POINTER},
     };
@@ -2146,9 +2157,13 @@ static void register_field_default(VParser *p, VField *field) {
     bool positive = !negative && take(p, '+');
     VToken value = token(p);
     VType type = underlying(field->type);
-    if ((type == VT_INT || type == VT_USIZE || type == VT_BYTE || floating(type)) && take(p, V_INTEGER)) {
+    if (type == VT_RUNE && !negative && !positive && take(p, V_RUNE)) {
+        field->initial.integer = v_rune_value(value);
+    } else if ((type == VT_INT || type == VT_USIZE || type == VT_BYTE || type == VT_RUNE || floating(type)) &&
+               take(p, V_INTEGER)) {
         int64_t integer = integer_literal(value, negative);
         if (type == VT_USIZE && integer < 0) cf_die(value.line, "V: negative usize default");
+        if (type == VT_RUNE && integer < 0) cf_die(value.line, "V: negative rune default");
         if (type == VT_BYTE && (integer < 0 || integer > UINT8_MAX))
             cf_die(value.line, "V: integer default overflows u8");
         if (floating(type)) field->initial.real = (double)integer;
@@ -2311,7 +2326,7 @@ static void layout_record(VParser *p, VRecord *record) {
 
 typedef struct {
     CfStr export_name;
-    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params;
+    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap;
 } VAttributes;
 
 static VAttributes declaration_attributes(VParser *p) {
@@ -2335,6 +2350,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.manualfree = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("params"))) {
                 attrs.params = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
+                attrs.heap = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("export"))) {
                 if (attrs.export_name.len) cf_die(attribute.line, "V: duplicate export attribute");
                 expect(p, ':', "':' in export attribute");
@@ -2451,6 +2468,10 @@ static void register_declarations(VParser *p) {
         bool foreign = foreign_declaration(p->lex);
         if (attrs.params && kind(p) != V_STRUCT)
             cf_die(line(p), "V: params attribute requires a struct");
+        /* Our supported by-value structs never expose their backing address,
+         * so their @heap allocation can be elided. */
+        if (attrs.heap && kind(p) != V_STRUCT)
+            cf_die(line(p), "V: heap attribute requires a struct");
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree))
@@ -2526,7 +2547,7 @@ static void lower_function(VParser *p, uint32_t id) {
         VType type = function.params[i];
         add_local(p, (VToken){name, V_NAME, line(p)}, type, false);
         VType base = underlying(type);
-        if (base == VT_INT || base == VT_BOOL || base == VT_BYTE) {
+        if (base == VT_INT || base == VT_BOOL || base == VT_BYTE || base == VT_RUNE) {
             write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
         } else if (record_type(type)) {
             write_slot(p, index, snapshot_record(p, read_slot(p, type, index)));

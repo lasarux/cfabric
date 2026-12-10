@@ -134,7 +134,7 @@ generic presenter functions.
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies. On macOS ARM64, compilation reaches the
-`@[heap]` struct declaration in `vlib/os/fifo.v`. The app entry point also
+module constants in `vlib/os/filepath.v`. The app entry point also
 needs argument slices through `os.args`, mutable calls, and a function literal.
 VTK's terminal backend uses C types and constants from system headers.
 

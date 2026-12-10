@@ -343,6 +343,11 @@ struct Settings {
     label string = 'default'
 }
 
+@[heap]
+struct Letter {
+    mark rune = `★`
+}
+
 fn configured(base int, settings Settings) int {
     return base + settings.count
 }
@@ -362,6 +367,7 @@ fn moved(a Point, dx f32) Point {
 }
 
 fn main() {
+    assert int(Letter{}.mark) == 9733
     assert configured(3) == 11
     assert configured(3, count: 4, enabled: false) == 7
     assert configured(3, Settings{count: 9}) == 12
