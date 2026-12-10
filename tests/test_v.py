@@ -430,6 +430,7 @@ def test_constant_initialization():
     source = """
 const saved = capture()
 const dependency = prepare()
+const chunk = (128 * (1024 + 1)) - (1 << 7)
 
 fn prepare() int {
     print('prepare ')
@@ -446,7 +447,7 @@ fn init() {
 }
 
 fn main() {
-    assert saved == 42 && dependency == 40
+    assert saved == 42 && dependency == 40 && chunk == 131072
     println(saved)
 }
 """

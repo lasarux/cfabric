@@ -2235,6 +2235,51 @@ static void register_field_default(VParser *p, VField *field) {
     field->has_default = true;
 }
 
+static int32_t constant_integer_tail(VParser *p, int32_t left, int min_prec);
+
+static int32_t constant_integer_factor(VParser *p) {
+    bool negative = take(p, '-');
+    if (!negative) take(p, '+');
+    if (take(p, '(')) {
+        enter(p);
+        int32_t value = constant_integer_tail(p, constant_integer_factor(p), 1);
+        expect(p, ')', "')' after constant expression");
+        p->depth--;
+        return negative ? (int32_t)(0u - (uint32_t)value) : value;
+    }
+    return (int32_t)integer_literal(expect(p, V_INTEGER, "an integer constant operand"), negative);
+}
+
+static int32_t constant_integer_tail(VParser *p, int32_t left, int min_prec) {
+    for (int prec; (prec = precedence(kind(p))) >= min_prec && arith_op(kind(p));) {
+        VToken oper = token(p);
+        v_advance(&p->lex);
+        enter(p);
+        int32_t right = constant_integer_tail(p, constant_integer_factor(p), prec + 1);
+        p->depth--;
+        uint32_t a = (uint32_t)left, b = (uint32_t)right;
+        switch (oper.kind) {
+        case '+': left = (int32_t)(a + b); break;
+        case '-': left = (int32_t)(a - b); break;
+        case '*': left = (int32_t)(a * b); break;
+        case '/': case '%':
+            if (!right) cf_die(oper.line, "V: division by zero in constant expression");
+            left = (int32_t)(oper.kind == '/' ? (int64_t)left / right : (int64_t)left % right);
+            break;
+        case '&': left = (int32_t)(a & b); break;
+        case '|': left = (int32_t)(a | b); break;
+        case '^': left = (int32_t)(a ^ b); break;
+        case V_SHL: case V_SHR: case V_USHR:
+            if (b >= 32) cf_die(oper.line, "V: shift count out of range in constant expression");
+            if (oper.kind == V_SHL) left = (int32_t)(a << b);
+            else if (oper.kind == V_SHR) left >>= b;
+            else left = (int32_t)(a >> b);
+            break;
+        }
+    }
+    return left;
+}
+
 static void register_constant(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "a constant name");
     expect(p, '=', "'=' in constant declaration");
@@ -2245,7 +2290,13 @@ static void register_constant(VParser *p, bool public) {
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public};
     if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
-        entry.value.integer = integer_literal(literal_token, negative);
+        int32_t value = (int32_t)integer_literal(literal_token, negative);
+        entry.value.integer = constant_integer_tail(p, value, 1);
+    } else if (kind(p) == '(') {
+        entry.type = VT_INT;
+        int32_t value = constant_integer_factor(p);
+        if (negative) value = (int32_t)(0u - (uint32_t)value);
+        entry.value.integer = constant_integer_tail(p, value, 1);
     } else if (take(p, V_FLOAT)) {
         entry.type = VT_F64;
         double value = float_literal(literal_token);
