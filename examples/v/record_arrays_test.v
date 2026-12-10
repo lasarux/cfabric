@@ -18,6 +18,13 @@ struct FixedTrack {
 	frames [2]Keyframe
 }
 
+const keyframes = [
+	Keyframe{time: 1, position: Position{2, 3}, valid: true},
+	Keyframe{time: last_time},
+]
+
+const last_time = f64(5)
+
 fn second_frame(frames []Keyframe) Keyframe {
 	return frames[1]
 }
@@ -42,4 +49,6 @@ fn test_record_array_elements() {
 	assert FixedTrack{}.frames[1].position.x == 0
 	fixed := [Keyframe{time: 2}, Keyframe{time: 7}]!
 	assert fixed[1].time == 7
+	assert keyframes[0].valid && keyframes[0].position.y == 3
+	assert second_frame(keyframes).time == 5 && !keyframes[1].valid
 }

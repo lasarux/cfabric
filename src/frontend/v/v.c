@@ -1152,6 +1152,7 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 
 static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
+static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized);
 
 static bool runtime_constant(const VConstant *value) {
     return value->initializer.kind || value->expression.token.kind;
@@ -1516,6 +1517,19 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
             store_field(p, map, field, array);
         }
         return map;
+    }
+    if (record_type(value.type)) {
+        const VRecord *record = record_of(value.type);
+        VValue result = new_record(p, value.type);
+        bool initialized[V_MAX_FIELDS] = {0};
+        for (uint8_t i = 0; i < record->field_count; i++) {
+            VStaticValue field = array_constants.data[value.first + i];
+            if (!field.type) continue;
+            initialized[i] = true;
+            store_field(p, result, &record->fields[i], lower_static_value(p, field));
+        }
+        initialize_fields(p, record, result, initialized);
+        return result;
     }
     if (!array_type(value.type)) return scalar_value(p, value.type, value.value);
     if (!value.count) return empty_array(p, value.type);
@@ -4333,6 +4347,66 @@ static VStaticValue parse_static_map(VParser *p, CfStr name) {
     return (VStaticValue){.type = map_tag(key, value, at), .first = first, .count = count};
 }
 
+static bool static_record_literal(VLexer lex, VLexer *body) {
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    if (lex.token.kind == '.') {
+        v_advance(&lex);
+        if (lex.token.kind != V_NAME) return false;
+        v_advance(&lex);
+    }
+    if (lex.token.kind != '{') return false;
+    *body = lex;
+    return true;
+}
+
+static VStaticValue parse_static_record(VParser *p, CfStr constant_name, VLexer body) {
+    if (p->scanning_static) {
+        p->lex = body;
+        skip_block(&p->lex);
+        return (VStaticValue){0};
+    }
+    int at = line(p);
+    VType type = parse_type(p);
+    if (!record_type(type) || record_of(type)->is_sum || record_of(type)->is_union ||
+        record_of(type)->is_interface || record_of(type)->is_map)
+        cf_die(at, "V: expected a struct type in constant literal");
+    VRecord *record = record_of(type);
+    layout_record(p, record);
+    if (record->noinit && record->module != current_module(p))
+        cf_die(at, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
+    expect(p, '{', "'{' in constant struct literal");
+    VStaticValue fields[V_MAX_FIELDS] = {0};
+    bool named = kind(p) == V_NAME && peek(p) == ':';
+    uint8_t position = 0;
+    enter(p);
+    while (!take(p, '}')) {
+        int field_at = line(p), index;
+        if (named) {
+            VToken name = expect(p, V_NAME, "a field name");
+            expect(p, ':', "':' after field name");
+            index = field_index(record, name.text);
+            if (index < 0) cf_die(name.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(name.text), record->name);
+        } else {
+            if (position == record->field_count) cf_die(field_at, "V: too many fields in '%s' literal", record->name);
+            index = position++;
+        }
+        const VField *field = &record->fields[index];
+        check_field_access(p, record, field, field_at);
+        if (fields[index].type) cf_die(field_at, "V: duplicate field in '%s' literal", record->name);
+        fields[index] = coerce_static_element(parse_static_value(p, constant_name), field->type, field_at);
+        if (!take(p, ',') && kind(p) != '}' && (!named || line(p) == field_at))
+            cf_die(line(p), "V: expected ',' or '}' after field value");
+    }
+    p->depth--;
+    if (position && position != record->field_count)
+        cf_die(at, "V: positional '%s' literal requires all fields", record->name);
+    size_t base = static_array_items.count;
+    if (record->field_count) collect_static_items(fields, record->field_count, at);
+    uint32_t first = finish_static_items(base, true, at);
+    return (VStaticValue){.type = type, .first = first, .count = record->field_count};
+}
+
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at) {
     bool integer = integer_width(value.type) != 0;
     if (!integer && !floating(value.type)) cf_die(at, "V: constant cast requires a number");
@@ -4397,6 +4471,7 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken literal_token = token(p);
+    VLexer body;
     VStaticValue entry = {0};
     if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
@@ -4432,6 +4507,8 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         return parse_static_array(p, name);
     } else if (!negative && !positive && kind(p) == '{') {
         return parse_static_map(p, name);
+    } else if (!negative && !positive && static_record_literal(p->lex, &body)) {
+        return parse_static_record(p, name, body);
     } else if (kind(p) == V_NAME &&
                cf_str_eq(literal_token.text, CF_STR_LIT("C")) && peek(p) == '.') {
         v_advance(&p->lex);
