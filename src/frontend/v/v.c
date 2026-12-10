@@ -5549,9 +5549,14 @@ static VValue map_allocation_owner(VParser *p, VValue map) {
 
 static VValue array_binding_owner(VParser *p, VValue binding) {
     VValue owner = load_field(p, binding, &array_field_owner);
-    guard_or_panic(p, owner.wire, "cannot grow array storage without an allocation owner");
+    guard_or_panic(p, owner.wire, "array mutation requires an allocation owner");
     owner.shared_owner = true;
     return owner;
+}
+
+static void replace_array_binding(VParser *p, VValue binding, VValue value) {
+    VValue owner = array_binding_owner(p, binding);
+    store_array_binding(p, binding, transfer_array_value(p, value, owner), owner);
 }
 
 static VValue push_array_items(VParser *p, VValue array, int at) {
@@ -5848,14 +5853,15 @@ static void assignment(VParser *p, VAssignment context) {
         VType target = field ? field->type : local->type;
         if (field && field->array_binding && oper.kind == '=') {
             VValue binding = record_at(p, base, field->type, field->offset);
-            VValue owner = array_binding_owner(p, binding);
-            value = coerce(p, target, value, oper.line, false);
-            store_array_binding(p, binding, transfer_array_value(p, value, owner), owner);
+            replace_array_binding(p, binding, coerce(p, target, value, oper.line, false));
             continue;
         }
-        if (!field && local->array_binding && oper.kind == '=') {
+        if (!field && oper.kind == '=' &&
+            (local->array_binding || (local->borrowed_array && !array_of(target).length))) {
+            VValue binding = read_slot(p, target, index);
             value = coerce(p, target, value, oper.line, false);
-            store_array_binding(p, read_slot(p, target, index), value, p->array_scope);
+            if (local->borrowed_array) replace_array_binding(p, binding, value);
+            else store_array_binding(p, binding, value, p->array_scope);
             continue;
         }
         VType stored = field && field->inline_array ? array_of(target).element : target;

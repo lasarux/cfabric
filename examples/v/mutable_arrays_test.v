@@ -88,6 +88,23 @@ fn (mut bytes Bytes) append_bytes(mut other Bytes) {
 	bytes << *other
 }
 
+fn (mut bytes Bytes) drain_bytes(mut other Bytes, capacity int) {
+	bytes << *other
+	other = Bytes([]u8{cap: capacity})
+}
+
+fn test_array_replacement_through_receiver() {
+	mut bytes := Bytes([u8(1), 2])
+	mut other := Bytes([u8(3), 4, 5])
+	previous := unsafe { other[..] }
+	bytes.drain_bytes(mut other, 64)
+	assert bytes.len == 5 && bytes[4] == 5
+	assert other.len == 0 && other.cap == 64
+	assert previous.len == 3 && previous[2] == 5
+	other.write_byte(u8(6))
+	assert other.len == 1 && other[0] == 6 && other.cap == 64
+}
+
 fn test_array_append_ranges() {
 	mut bytes := Bytes([u8(1), 2])
 	mut other := Bytes([u8(3), 4, 5])
@@ -357,6 +374,21 @@ fn test_append_through_mutable_parameter() {
 	assert rows[1][0] == 'borrowed' && rows[1][1] == 'append'
 	append_rows(mut rows)
 	assert rows.len == 4 && rows[2][0] == 'one' && rows[3][1] == 'three'
+}
+
+fn replace_rows(mut rows [][]string) {
+	mut replacement := [][]string{cap: 8}
+	replacement << ['caller', 'storage']
+	unsafe { rows = replacement }
+}
+
+fn test_array_replacement_through_parameter() {
+	mut collector := RowCollector{rows: [['before']]}
+	before := unsafe { collector.rows[..] }
+	replace_rows(mut collector.rows)
+	assert collector.rows.len == 1 && collector.rows.cap >= 8
+	assert collector.rows[0][0] == 'caller' && collector.rows[0][1] == 'storage'
+	assert before[0][0] == 'before'
 }
 
 fn make_collector() RowCollector {

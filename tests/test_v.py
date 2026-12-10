@@ -957,12 +957,11 @@ fn append_row(mut table Table) { table.rows << 1 }
 fn main() {}
 """, check=False)
     assert failed.returncode and "field 'rows' is immutable" in failed.stderr, failed
-    failed = run(
+    run(
         CFABRIC, "--lang=v", "-e",
-        "fn replace(mut values []int) { values = [1] }\nfn main() {}",
-        check=False,
+        "fn replace(mut values []int) { values = [1] }\n"
+        "fn main() { mut values := [0, 0]\nreplace(mut values)\nassert values == [1] }",
     )
-    assert failed.returncode and "cannot replace borrowed array storage" in failed.stderr, failed
     run(CFABRIC, "--lang=v", "-e", """
 fn main() {
     mut first := []int{}
