@@ -5968,9 +5968,6 @@ static void layout_fields(VParser *p, VRecord *record) {
         if (field_index(record, field.text) >= 0)
             cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
         if (nested) layout_record(p, nested);
-        if (record->is_union && !c_abi_scalar(underlying(type)) && !c_pointer(type) &&
-            (!nested || nested->is_sum || nested->is_interface || borrows_array(type)))
-            cf_die(field.line, "V: union fields require a scalar, pointer, or struct without borrowed arrays");
         CType abi = abi_type(type);
         uint32_t alignment = nested ? nested->alignment : cf_type_align(abi);
         uint32_t size = nested ? nested->size : cf_type_size(abi);
@@ -5987,7 +5984,11 @@ static void layout_fields(VParser *p, VRecord *record) {
             size = (uint32_t)bytes;
             alignment = element_record ? element_record->alignment : cf_type_align(abi_type(element));
         }
-        record->has_array |= borrows_array(inline_array ? array->element : type);
+        bool borrowed = borrows_array(inline_array ? array->element : type);
+        if (record->is_union && (borrowed || (!inline_array && !c_abi_scalar(underlying(type)) && !c_pointer(type) &&
+            (!nested || nested->is_sum || nested->is_interface))))
+            cf_die(field.line, "V: union fields require scalar, pointer, struct, or inline fixed-array storage without borrowed arrays");
+        record->has_array |= borrowed;
         if (record->pack && alignment > record->pack) alignment = record->pack;
         uint64_t offset = record->is_union ? 0 : ((uint64_t)record->size + alignment - 1) & ~(uint64_t)(alignment - 1);
         uint32_t record_alignment = alignment > record->alignment ? alignment : record->alignment;

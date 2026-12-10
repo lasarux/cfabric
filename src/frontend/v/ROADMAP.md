@@ -126,7 +126,8 @@ function initializers run after constants and before module `init()` calls.
 Globals with option types can start at `none`, including a typed initializer
 such as `?&Driver(none)`.
 Scalar-only structs support value returns into caller-owned storage.
-Named unions support scalar, pointer, and non-borrowing struct fields that share storage.
+Named unions support scalar, pointer, non-borrowing struct, and inline fixed-array
+fields that share storage.
 Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
 Packed structs use the declared alignment cap. Fixed array fields with scalar
@@ -359,6 +360,8 @@ in `vlib/strings/cut.v`. It reaches the mutable string builder.
 The frontend accepts the `chan Time` and `chan bool` fields in `time.Ticker`.
 The host layout accepts `sync.Mutex` and the atomic fields in `sync.Channel`.
 It also accepts `sync.Channel.close_err` with an `IError` default of `none`.
+The fixed byte arrays in the Base64 datablock unions share storage with the
+corresponding integer fields.
 The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
