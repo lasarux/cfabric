@@ -1439,6 +1439,77 @@ def test_owned_slice_threads():
             run(program=binary)
 
 
+def test_owned_slice_tasks():
+    worker = """
+        task-word : fill_task ( owned-slice -- owned-slice )
+            1 slice-new >r 20 task-yield
+            r> drop 22 + 0 swap slice! task-yield
+        ;
+    """
+    body = """
+        1 slice-new task-start fill_task
+        task-resume if drop 1 else
+            task-resume if drop 2 else
+                task-resume if 0 slice@ swap drop else task-cancel 3 then
+            then
+        then
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        words, caller = root / "tasks.tforth", root / "allocator.c"
+        words.write_text(worker + f": run_task ( -- i64 ) {body} ;" + """
+            : cancel_initial ( -- i64 ) 1 slice-new task-start fill_task task-cancel 17 ;
+            : cancel_pending ( -- i64 )
+                1 slice-new task-start fill_task
+                task-resume if drop 1 else task-cancel 17 then
+            ;
+        """)
+        caller.write_text("""
+            static long long blocks[8][16];
+            static int created, freed, invalid, released[8];
+            void *calloc(unsigned long long count, unsigned long long size) {
+                if (created >= 8 || count * size > sizeof(blocks[0])) { invalid = 1; return 0; }
+                return blocks[created++];
+            }
+            void free(void *ptr) {
+                if (!ptr) return;
+                for (int i = 0; i < created; i++) {
+                    if (ptr != blocks[i]) continue;
+                    if (released[i]) invalid = 1;
+                    released[i] = 1;
+                    freed++;
+                    return;
+                }
+                invalid = 1;
+            }
+            extern long long run_task(void);
+            extern long long cancel_initial(void);
+            extern long long cancel_pending(void);
+            int main(void) {
+                if (cancel_initial() != 17 || freed != 2) return 1;
+                if (cancel_pending() != 17 || freed != 5) return 2;
+                if (run_task() != 42 || freed != 8) return 3;
+                return invalid || created != freed;
+            }
+        """)
+        for no_opt in (False, True):
+            run("--lang=tforth", "-e", worker + f": main ( -- i64 ) {body} ;", expected=42, no_opt=no_opt)
+            run("--link", caller, words, no_opt=no_opt)
+
+    for source, error in (
+        (worker + ": main ( -- i64 ) 1 slice-new task-start fill_task dup task-cancel task-cancel 0 ;",
+         "cannot copy a task handle"),
+        (worker + ": main ( -- i64 ) 1 slice-new task-start fill_task drop 0 ;",
+         "a task handle must finish or be cancelled"),
+        (worker + ": main ( -- i64 ) 1 slice-new borrow >r task-start fill_task task-cancel r> drop 0 ;",
+         "with a live borrow"),
+        (worker.replace("20 task-yield", "borrow task-yield drop 20"), "'slice' cannot cross task-yield"),
+        (worker.replace("20 task-yield", "borrow-mut >r task-yield r> drop 20"),
+         "'mut-slice' cannot cross task-yield"),
+    ):
+        run("--lang=tforth", "-e", source, expected=1, error=error)
+
+
 def test_native_slice_safety_parity():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1510,5 +1581,6 @@ if __name__ == "__main__":
     test_borrowed_slice_result()
     test_split_mut()
     test_owned_slice_threads()
+    test_owned_slice_tasks()
     test_native_slice_safety_parity()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

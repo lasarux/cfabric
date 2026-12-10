@@ -1349,7 +1349,7 @@ before a suspension that can run other tasks.
 | Frontend | First suspension surface | Acceptance target |
 | --- | --- | --- |
 | Vala | Checked `async` admits scalar signatures and local owned integer arrays. An idle pair schedules on the task's acquired main context, and a checked async call awaits its GIO completion. Live unowned views across suspension or propagated error paths are rejected. | Extend owned captures, check cancellation acknowledgements and callback teardown, and qualify thread-affine values. |
-| TForth | Add a typed resumable word with explicit suspension. Verify the data and return stacks at each suspension edge, spilling only the values and cleanup obligations needed after resume. Keep the first subset within one resumable word and one executor. | Resume after two yields with an owned slice, then consume or transfer it once. Reject a view live on either stack, a duplicated handle, and an incompatible resume stack effect. Both native paths use the same verified frame layout when qualified. |
+| TForth | Hosted generated C supports a single `task-word` taking and returning an owned slice. At `task-yield`, both stacks may contain only scalars and owners. The caller resumes or cancels an exclusive handle. | Qualify direct lowering, additional frame value types, and loans whose lifetime includes suspension. Current fixtures cover states before first resume, after two yields, and on cancellation. |
 | C | Define an opt-in checked start and resume interface with an opaque typed frame. Lower explicit suspension to a state machine. Reject addresses into caller-local storage and nonlocal jumps that bypass frame cleanup. | Preserve an owned slice across suspension, complete or cancel once, and reject a captured address of a caller local and a nonlocal exit that skips frame cleanup. |
 
 Represent TForth's logical stacks as checked values. Synchronous words
@@ -1418,9 +1418,9 @@ separate from runtime or RTL simulation evidence.
    a failed spawn and two simultaneous shared workers. The TForth owned handoff is available through generated C. Add a checked
    Vala worker adapter and qualify TForth direct lowering.
 4. Implement the first serialized, owned coroutine frame under
-   [SAF-026](#saf-026). Use Vala's existing `yield` and GIO lowering to
-   qualify resume, error cleanup, and acknowledgement of cancellation.
-   Reuse the verified frame rules for hosted TForth and checked C.
+   [SAF-026](#saf-026). Vala verifies resume and error cleanup through GIO. TForth verifies
+   explicit resume and cancellation through generated C. Add cancellation
+   acknowledgement for GIO and the checked C start/resume adapter.
 5. Extend captured loans to reborrows, disjoint slices, and richer origins.
    Qualify guarded shared mutation under [SAF-013](#saf-013) and
    [SAF-014](#saf-014). Require per-target evidence before admitting task

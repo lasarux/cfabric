@@ -475,10 +475,11 @@ before it can expose mutable state across threads.
   Verify both stacks and every normal exit.
 - [ ] Qualify direct lowering and admit scoped shared worker loans.
   [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
-- [ ] Add serialized, stackless suspension for a typed word. Spill the live
-  values and cleanup obligations of both stacks into a checked frame. Start
-  with eligible owners and scalars. Qualify resume and frame cleanup before
-  borrowing across suspension.
+- [x] Add serialized stackless suspension through generated C. Save both
+  stacks in a typed task frame and consume the handle on completion or
+  cancellation.
+- [ ] Qualify direct lowering, more frame value types, and loans across
+  suspension.
   [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
 
 ## Acceptance tests

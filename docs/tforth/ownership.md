@@ -149,6 +149,40 @@ the worker subset.
 This surface is available on hosted ARM64 through generated C and the
 POSIX thread runtime. See the [thread safety RFC](../rfc/safetyplan.md#saf-014).
 
+## Suspend and resume an owned slice
+
+```forth
+task-word : fill_task ( owned-slice -- owned-slice )
+  task-yield
+  0 42 slice!
+;
+
+: main ( -- i64 )
+  1 slice-new task-start fill_task
+  task-resume if
+    drop 1
+  else
+    task-resume if
+      0 slice@ swap drop
+    else
+      task-cancel 2
+    then
+  then
+;
+```
+
+`task-start` moves the input owner into a noncopyable task handle.
+`task-resume IF` selects the completed or pending branch. The completed branch
+receives the returned owner, and the pending branch receives the same
+handle. `task-cancel` consumes a pending handle and releases its saved
+owners, starting from the top of the return stack and then the data stack.
+
+Only scalars and owned slices can remain on either stack at `task-yield`.
+A task runs only during an explicit resume. The compiler stores the two
+logical stacks in a typed frame at each yield. The first implementation
+uses generated C on hosted native targets.
+[Coroutine safety RFC](../rfc/safetyplan.md#saf-026)
+
 ## What the checks cover
 
 | Check | When it happens |

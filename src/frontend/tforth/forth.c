@@ -56,6 +56,7 @@ typedef enum {
     FORTH_FILE,
     FORTH_FILE_MODE,
     FORTH_THREAD,
+    FORTH_TASK,
     FORTH_BASE_CELL,
     FORTH_CELL_I32,
     FORTH_CELL_I64,
@@ -84,7 +85,7 @@ typedef struct {
     unsigned input_count, result_source;
     ForthType result;
     ForthWordKind kind;
-    bool unsafe, worker;
+    bool unsafe, worker, task;
     uint16_t core;
     int64_t literal;
 } ForthWord;
@@ -129,6 +130,7 @@ typedef struct {
     ForthDoLoop *do_loop;
     unsigned next_value, locals, next_label;
     unsigned next_declaration, result_origin;
+    unsigned resume_labels[MAX_LOCALS], resume_count, frame_slots;
     unsigned loop_depth;
     ForthStack stack;
     ForthStack returns;
@@ -164,7 +166,7 @@ typedef enum {
     FORTH_REPOSITION_FILE, FORTH_RESIZE_FILE, FORTH_FILE_STATUS, FORTH_DELETE_FILE, FORTH_RENAME_FILE,
     FORTH_DECIMAL, FORTH_HEX, FORTH_PICTURE_START, FORTH_PICTURE_DIGIT, FORTH_PICTURE_DIGITS,
     FORTH_PICTURE_END, FORTH_HOLD, FORTH_SIGN,
-    FORTH_INVERT, FORTH_RECURSE, FORTH_TO, FORTH_JOIN_THREAD,
+    FORTH_INVERT, FORTH_RECURSE, FORTH_TO, FORTH_JOIN_THREAD, FORTH_TASK_START, FORTH_TASK_CANCEL, FORTH_TASK_YIELD,
     FORTH_USER_WORD
 } ForthPrimitive;
 
@@ -214,7 +216,8 @@ static const char *const primitive_names[] = {
     [FORTH_PICTURE_DIGIT] = "#", [FORTH_PICTURE_DIGITS] = "#s", [FORTH_PICTURE_END] = "#>",
     [FORTH_HOLD] = "hold", [FORTH_SIGN] = "sign",
     [FORTH_INVERT] = "invert", [FORTH_RECURSE] = "recurse", [FORTH_TO] = "to",
-    [FORTH_JOIN_THREAD] = "join-thread",
+    [FORTH_JOIN_THREAD] = "join-thread", [FORTH_TASK_START] = "task-start",
+    [FORTH_TASK_CANCEL] = "task-cancel", [FORTH_TASK_YIELD] = "task-yield",
 };
 
 static const char *const type_names[] = {
@@ -225,7 +228,7 @@ static const char *const type_names[] = {
     [FORTH_MUT_SLICE] = "mut-slice",
     [FORTH_STR] = "str", [FORTH_STRING] = "string",
     [FORTH_FILE] = "file", [FORTH_FILE_MODE] = "file mode",
-    [FORTH_BASE_CELL] = "base cell", [FORTH_THREAD] = "thread handle",
+    [FORTH_BASE_CELL] = "base cell", [FORTH_THREAD] = "thread handle", [FORTH_TASK] = "task handle",
     [FORTH_CELL_I32] = "i32 cell", [FORTH_CELL_I64] = "i64 cell", [FORTH_CELL_BOOL] = "bool cell",
     [FORTH_CELL_PAIR_I32] = "i32 cell pair", [FORTH_CELL_PAIR_I64] = "i64 cell pair",
     [FORTH_CELL_PAIR_BOOL] = "bool cell pair",
@@ -241,7 +244,7 @@ static ForthSource *forth_sources;
 static bool forth_utf8_used, forth_byte_compare_used, forth_byte_copy_used;
 static bool forth_input_used, forth_file_used, forth_file_management_used;
 static bool forth_base_used, forth_picture_used;
-static bool forth_print_used, forth_threads_used;
+static bool forth_print_used, forth_threads_used, forth_tasks_used;
 
 static void emit(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void emit(const char *format, ...) {
@@ -386,6 +389,7 @@ static bool name_is_reserved(ForthToken token) {
         "do", "?do", "loop", "+loop", "leave", "unloop", "case", "of", "endof", "endcase",
         "constant", "variable", "2variable", "owned-bytes", "mut-c-addr", "mut-slice", "str", "string",
         "include", "included", "require", "required", "unsafe", "spawn-thread", "thread-worker",
+        "task-word", "task-resume",
         /* Names bound to the host by generated runtime code. */
         "getchar", "access", "unlink", "rename", "fopen", "fclose", "fflush", "ferror",
         "fgetc", "ungetc", "fputc", "open", "close", "fdopen", "fseek", "ftell", "fread",
@@ -653,8 +657,9 @@ static bool read_words(ForthLexer lexer) {
             continue;
         }
         bool unsafe = is_token(token, "unsafe"), worker = is_token(token, "thread-worker");
-        if (unsafe || worker) expect_token(&lexer, ":");
-        ForthWordKind kind = unsafe || worker ? FORTH_DEFINITION : declaration_kind(token, &lexer);
+        bool task = is_token(token, "task-word");
+        if (unsafe || worker || task) expect_token(&lexer, ":");
+        ForthWordKind kind = unsafe || worker || task ? FORTH_DEFINITION : declaration_kind(token, &lexer);
         if (kind == FORTH_EXTERNAL && !(g_cf.cli_flags & CLI_TFORTH_UNSAFE))
             cf_die(token.line, "tforth: raw extern declarations require --tforth-unsafe");
         if (unsafe && !(g_cf.cli_flags & CLI_TFORTH_UNSAFE))
@@ -673,7 +678,7 @@ static bool read_words(ForthLexer lexer) {
         ForthWord *word = &forth_words[forth_word_count++];
         *word = (ForthWord){.name = name, .kind = kind, .declaration_start = token.text.ptr,
                             .body.source = lexer.source,
-                            .unsafe = unsafe || kind == FORTH_EXTERNAL, .worker = worker};
+                            .unsafe = unsafe || kind == FORTH_EXTERNAL, .worker = worker, .task = task};
         if (kind == FORTH_CONSTANT || kind == FORTH_VARIABLE || kind == FORTH_PAIR_VARIABLE) {
             read_storage(word, token, &lexer);
             word->after_declaration = lexer;
@@ -729,10 +734,12 @@ static bool read_words(ForthLexer lexer) {
             }
             expect_token(&lexer, ")");
         }
-        if (worker) {
+        if (worker || task) {
             if (word->input_count != 1 || word->inputs[0] != FORTH_OWNED_SLICE || word->result != FORTH_OWNED_SLICE)
-                cf_die(name.line, "tforth: a thread worker requires stack effect ( owned-slice -- owned-slice )");
-            forth_threads_used = true;
+                cf_die(name.line, "tforth: a %s requires stack effect ( owned-slice -- owned-slice )",
+                       worker ? "thread worker" : "task word");
+            forth_threads_used |= worker;
+            forth_tasks_used |= task;
         }
         if (is_token(name, "main") && (is_extern || word->input_count || word->result != FORTH_I64))
             cf_die(name.line, "tforth: main requires a definition with stack effect ( -- i64 )");
@@ -774,6 +781,7 @@ static const char *value_ctype(ForthType type) {
         [FORTH_MUT_SLICE] = "long long *",
         [FORTH_STR] = "const char *", [FORTH_STRING] = "char *",
         [FORTH_FILE] = "void *", [FORTH_FILE_MODE] = "int", [FORTH_THREAD] = "struct __tf_thread *",
+        [FORTH_TASK] = "struct __tf_task *",
         [FORTH_CELL_I32] = "int *", [FORTH_CELL_I64] = "long long *", [FORTH_CELL_BOOL] = "_Bool *",
         [FORTH_CELL_PAIR_I32] = "int *", [FORTH_CELL_PAIR_I64] = "long long *",
         [FORTH_CELL_PAIR_BOOL] = "_Bool *",
@@ -845,7 +853,7 @@ static ForthValue new_value(ForthBody *body, ForthType type, ForthToken token) {
     if (body->locals > MAX_LOCALS) cf_die(token.line, "tforth: too many locals in word");
     ForthValue value = {.type = type, .id = body->next_value++};
     if (body->direct && has_extent(type)) value.extent = body->next_value++;
-    if (is_owner(type) || type == FORTH_THREAD) value.owner = value.id + 1;
+    if (is_owner(type) || type == FORTH_THREAD || type == FORTH_TASK) value.owner = value.id + 1;
     if (type == FORTH_SLICE) cf_tf_loans_define(value.id, token.line);
     return value;
 }
@@ -922,7 +930,8 @@ static void check_owner_access(const ForthBody *body, ForthValue owner, ForthTok
 }
 
 static void check_copy(ForthValue value, ForthToken token) {
-    if (is_owner(value.type) || is_exclusive_view(value.type) || value.type == FORTH_THREAD)
+    if (is_owner(value.type) || is_exclusive_view(value.type) ||
+        value.type == FORTH_THREAD || value.type == FORTH_TASK)
         cf_die(token.line, "tforth: cannot copy %s %s with '%.*s'",
                is_owner(value.type) && value.type != FORTH_STRING && value.type != FORTH_FILE ? "an" : "a",
                type_names[value.type], CF_STR_FMT(token.text));
@@ -943,6 +952,7 @@ static void require_hosted(ForthToken token) {
 static void discard(ForthBody *body, ForthToken token) {
     ForthValue value = pop(&body->stack, token);
     if (value.type == FORTH_THREAD) cf_die(token.line, "tforth: a thread handle must be joined");
+    if (value.type == FORTH_TASK) cf_die(token.line, "tforth: a task handle must finish or be cancelled");
     if (is_owner(value.type)) {
         require_hosted(token);
         check_owner_access(body, value, token, OWNER_EXCLUSIVE);
@@ -965,6 +975,9 @@ static void require_checked_arithmetic(ForthToken token) {
 static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) {
     if (is_token(word->name, "main"))
         cf_die(token.line, "tforth: main is an entry word and cannot be called");
+    if (word->task) cf_die(token.line, "tforth: a task word must be started with task-start");
+    if (body->word && body->word->task && !word->worker)
+        cf_die(token.line, "tforth: a task word can call only verified thread workers");
     if (body->word && body->word->worker && !word->worker)
         cf_die(token.line, "tforth: a thread worker can call only verified thread workers");
     if (word->unsafe && (!body->word || !body->word->unsafe))
@@ -2115,11 +2128,50 @@ static bool direct_primitive(ForthPrimitive primitive) {
            primitive == FORTH_SPLIT_MUT || primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }
 
+static void task_stack_slots(const ForthStack *stack, unsigned first, ForthToken token, bool save) {
+    for (unsigned i = 0; i < stack->count; i++) {
+        ForthValue value = stack->values[i];
+        unsigned slot = first + i;
+        if (value.type == FORTH_OWNED_SLICE) {
+            if (save)
+                emit("__tf_slots[%u].data = __tf_p%u; __tf_slots[%u].value = __tf_n%u;\n",
+                     slot, value.id, slot, value.id);
+            else
+                emit("__tf_p%u = __tf_slots[%u].data; __tf_n%u = __tf_slots[%u].value;\n",
+                     value.id, slot, value.id, slot);
+        } else if (value.type == FORTH_I64 || value.type == FORTH_I32 || value.type == FORTH_BOOL) {
+            if (save)
+                emit("__tf_slots[%u].data = 0; __tf_slots[%u].value = __tf_v%u;\n", slot, slot, value.id);
+            else
+                emit("__tf_v%u = __tf_slots[%u].value;\n", value.id, slot);
+        } else {
+            cf_die(token.line, "tforth: '%s' cannot cross task-yield", type_names[value.type]);
+        }
+    }
+}
+
+static void emit_task_yield(ForthBody *body, ForthToken token) {
+    if (!body->word || !body->word->task)
+        cf_die(token.line, "tforth: task-yield requires a task word");
+    if (body->resume_count == MAX_LOCALS)
+        cf_die(token.line, "tforth: too many suspension points in task word");
+    unsigned slots = body->stack.count + body->returns.count;
+    if (slots > body->frame_slots) body->frame_slots = slots;
+    unsigned resume = body->next_label++;
+    body->resume_labels[body->resume_count++] = resume;
+    task_stack_slots(&body->stack, 0, token, true);
+    task_stack_slots(&body->returns, body->stack.count, token, true);
+    emit("__tf_frame->count = %u; __tf_frame->state = %u; return;\n__tf_l%u:;\n",
+         slots, body->resume_count + 1, resume);
+    task_stack_slots(&body->stack, 0, token, false);
+    task_stack_slots(&body->returns, body->stack.count, token, false);
+}
+
 static void emit_atom(ForthBody *body, ForthToken token) {
     ForthStack *stack = &body->stack;
-    bool worker = body->word && body->word->worker;
-    if (worker && (token.quoted.ptr || *token.text.ptr == '"'))
-        cf_die(token.line, "tforth: a thread worker supports only scalar and owned slice operations");
+    bool worker = body->word && body->word->worker, task = body->word && body->word->task;
+    if ((worker || task) && (token.quoted.ptr || *token.text.ptr == '"'))
+        cf_die(token.line, "tforth: workers and tasks support only scalar and owned slice operations");
     if (token.quoted.ptr) {
         if (body->direct) direct_unsupported(token);
         emit_quoted(body, token);
@@ -2147,8 +2199,9 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     ForthPrimitive primitive = find_primitive(token);
     if (primitive == FORTH_ABS && find_word(token)) primitive = FORTH_USER_WORD;
     if (body->direct && !direct_primitive(primitive)) direct_unsupported(token);
-    if (worker && !direct_primitive(primitive))
-        cf_die(token.line, "tforth: '%.*s' is outside the checked thread worker subset", CF_STR_FMT(token.text));
+    if ((worker || task) && !direct_primitive(primitive) && !(task && primitive == FORTH_TASK_YIELD))
+        cf_die(token.line, "tforth: '%.*s' is outside the %s subset", CF_STR_FMT(token.text),
+               worker ? "checked thread worker" : "checked task");
     switch (primitive) {
     case FORTH_DUP:
     case FORTH_OVER:
@@ -2396,6 +2449,27 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_SPLIT_MUT:
         emit_buffer_op(body, token, primitive);
         break;
+    case FORTH_TASK_START: {
+        ForthToken name = next_code_token(&body->lexer);
+        const ForthWord *word = find_word(name);
+        if (!word || !word->task)
+            cf_die(name.line, "tforth: task-start requires a declared task word");
+        ForthValue owner = pop_type(stack, FORTH_OWNED_SLICE, token);
+        check_owner_access(body, owner, token, OWNER_EXCLUSIVE);
+        ForthValue handle = new_value(body, FORTH_TASK, token);
+        emit("struct __tf_task *__tf_v%u = __tf_start_task_%u(__tf_p%u, __tf_n%u);\n",
+             handle.id, (unsigned)(word - forth_words), owner.id, owner.id);
+        push(stack, handle, token);
+        break;
+    }
+    case FORTH_TASK_YIELD:
+        emit_task_yield(body, token);
+        break;
+    case FORTH_TASK_CANCEL: {
+        ForthValue handle = pop_type(stack, FORTH_TASK, token);
+        emit("__tf_cancel_task(__tf_v%u);\n", handle.id);
+        break;
+    }
     case FORTH_JOIN_THREAD: {
         ForthValue handle = pop_type(stack, FORTH_THREAD, token);
         ForthValue owner = new_value(body, FORTH_OWNED_SLICE, token);
@@ -2407,9 +2481,9 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_USER_WORD: {
         const ForthWord *word = find_word(token);
         int64_t literal;
-        if (worker && (is_token(token, "base") ||
-                      (word && (word->kind == FORTH_VARIABLE || word->kind == FORTH_PAIR_VARIABLE))))
-            cf_die(token.line, "tforth: a thread worker cannot access shared mutable state");
+        if ((worker || task) && (is_token(token, "base") ||
+                               (word && (word->kind == FORTH_VARIABLE || word->kind == FORTH_PAIR_VARIABLE))))
+            cf_die(token.line, "tforth: a %s cannot access shared mutable state", worker ? "thread worker" : "task word");
         if (word) emit_word_use(body, word, token);
         else if (body->direct && (is_token(token, "i") || is_token(token, "j") ||
                                   is_token(token, "count") || is_token(token, "base"))) direct_unsupported(token);
@@ -2631,7 +2705,10 @@ static void emit_return(ForthBody *body, ForthToken token) {
                 cf_die(token.line, "tforth: borrowed slice result must come from its declared input");
             cf_tf_loans_use(result.id, token.line);
         }
-        if (body->direct) {
+        if (word->task) {
+            emit("__tf_slots[0].data = __tf_p%u; __tf_slots[0].value = __tf_n%u;\n"
+                 "__tf_frame->state = 0; return;\n", result.id, result.id);
+        } else if (body->direct) {
             if (is_token(word->name, "main")) {
                 ForthValue status = new_value(body, FORTH_I32, token);
                 direct_value(status, OP_SXTW, 0, result.id, WIRE_NONE, 0, true, token);
@@ -2715,8 +2792,8 @@ static void emit_spawn_if(ForthBody *body, ForthToken token, unsigned depth) {
         const ForthWord *worker = find_word(name);
         if (!worker || !worker->worker)
             cf_die(name.line, "tforth: spawn-thread requires a declared thread worker");
-        if (body->word && body->word->worker)
-            cf_die(token.line, "tforth: a thread worker cannot spawn another worker");
+        if (body->word && (body->word->worker || body->word->task))
+            cf_die(token.line, "tforth: workers and tasks cannot spawn another worker");
         owner = pop_type(&body->stack, FORTH_OWNED_SLICE, token);
         check_owner_access(body, owner, token, OWNER_EXCLUSIVE);
         handle = new_value(body, FORTH_THREAD, token);
@@ -2727,6 +2804,25 @@ static void emit_spawn_if(ForthBody *body, ForthToken token, unsigned depth) {
         push(&body->stack, started, token);
     }
     emit_if(body, condition, depth, handle, owner);
+}
+
+static void emit_resume_if(ForthBody *body, ForthToken token, unsigned depth) {
+    ForthToken condition = next_code_token(&body->lexer);
+    if (!is_token(condition, "if"))
+        cf_die(condition.line, "tforth: task-resume must be followed by IF");
+    ForthValue handle = {0}, owner = {0};
+    if (body->reachable) {
+        if (body->word && (body->word->worker || body->word->task))
+            cf_die(token.line, "tforth: workers and tasks cannot resume another task");
+        handle = pop_type(&body->stack, FORTH_TASK, token);
+        owner = new_value(body, FORTH_OWNED_SLICE, token);
+        ForthValue complete = new_value(body, FORTH_BOOL, token);
+        declare_value(owner);
+        emit("_Bool __tf_v%u = __tf_resume_task(__tf_v%u, &__tf_p%u, &__tf_n%u);\n",
+             complete.id, handle.id, owner.id, owner.id);
+        push(&body->stack, complete, token);
+    }
+    emit_if(body, condition, depth, owner, handle);
 }
 
 static void emit_begin(ForthBody *body, ForthToken token, unsigned depth) {
@@ -2906,14 +3002,17 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
             at_script_declaration(body, token))
             return token;
         bool branch = is_token(token, "if"), begin = is_token(token, "begin");
-        bool spawn = is_token(token, "spawn-thread");
+        bool spawn = is_token(token, "spawn-thread"), resume = is_token(token, "task-resume");
         bool do_loop = is_token(token, "do"), conditional_do = is_token(token, "?do");
-        if (branch || begin || spawn || do_loop || conditional_do || is_token(token, "case")) {
+        if (branch || begin || spawn || resume || do_loop || conditional_do || is_token(token, "case")) {
+            if (body->word && body->word->task && (do_loop || conditional_do || is_token(token, "case")))
+                cf_die(token.line, "tforth: task words support IF and BEGIN control flow");
             if (body->direct && !branch && !begin) direct_unsupported(token);
             if (depth == FORTH_MAX_NESTING)
                 cf_die(token.line, "tforth: control-flow nesting limit exceeded");
             if (branch) emit_if(body, token, depth, (ForthValue){0}, (ForthValue){0});
             else if (spawn) emit_spawn_if(body, token, depth);
+            else if (resume) emit_resume_if(body, token, depth);
             else if (begin) emit_begin(body, token, depth);
             else if (do_loop || conditional_do) emit_do(body, token, depth, conditional_do);
             else emit_case(body, token, depth);
@@ -2970,7 +3069,7 @@ static void emit_word(const ForthWord *word, bool direct) {
     cf_tf_loans_start();
     ForthBody body = {
         .lexer = word->body, .word = word, .next_value = direct ? 0 : word->input_count,
-        .reachable = true, .direct = direct,
+        .reachable = true, .direct = direct, .frame_slots = 1,
     };
     if (is_slice(word->result)) {
         require_hosted(word->name);
@@ -2994,6 +3093,12 @@ static void emit_word(const ForthWord *word, bool direct) {
     }
     if (direct) {
         cf_tf_start(&g_cf.cores[word->core]);
+    } else if (word->task) {
+        emit("static void __tf_step_task_%u(struct __tf_task *__tf_frame) {\n"
+             "struct __tf_task_slot *__tf_slots = __tf_task_slots(__tf_frame);\n"
+             "goto __tf_dispatch;\n__tf_entry:;\n"
+             "long long *__tf_p0 = __tf_slots[0].data;\nlong long __tf_n0 = __tf_slots[0].value;\n",
+             (unsigned)(word - forth_words));
     } else {
         signature(word);
         emit(" {\n");
@@ -3006,7 +3111,16 @@ static void emit_word(const ForthWord *word, bool direct) {
     if (body.reachable) emit_return(&body, end);
     cf_tf_loans_verify();
     if (direct) cf_tf_lower();
-    else emit("}\n");
+    else if (word->task) {
+        unsigned index = (unsigned)(word - forth_words);
+        emit("__tf_dispatch:;\nswitch (__tf_frame->state) {\ncase 1: goto __tf_entry;\n");
+        for (unsigned i = 0; i < body.resume_count; i++)
+            emit("case %u: goto __tf_l%u;\n", i + 2, body.resume_labels[i]);
+        emit("default: abort();\n}\n}\n"
+             "static struct __tf_task *__tf_start_task_%u(long long *data, long long length) {\n"
+             "return __tf_new_task(__tf_step_task_%u, %u, data, length);\n}\n",
+             index, index, body.frame_slots);
+    } else emit("}\n");
 }
 
 static void emit_script(ForthLexer lexer) {
@@ -3189,6 +3303,29 @@ static void emit_thread_runtime(void) {
     }
 }
 
+static void emit_task_runtime(void) {
+    emit("struct __tf_task { void (*step)(struct __tf_task *); unsigned state, count; };\n"
+         "struct __tf_task_slot { long long *data; long long value; };\n"
+         "static struct __tf_task_slot *__tf_task_slots(struct __tf_task *task) {\n"
+         "return (struct __tf_task_slot *)(task + 1);\n}\n"
+         "static struct __tf_task *__tf_new_task(void (*step)(struct __tf_task *), unsigned slots, "
+         "long long *data, long long length) {\n"
+         "struct __tf_task *task = calloc(1, sizeof(struct __tf_task) + slots * sizeof(struct __tf_task_slot));\n"
+         "if (!task) abort();\ntask->step = step; task->state = 1; task->count = 1;\n"
+         "struct __tf_task_slot *values = __tf_task_slots(task);\n"
+         "values[0].data = data; values[0].value = length; return task;\n}\n"
+         "static _Bool __tf_resume_task(struct __tf_task *task, long long **data, long long *length) {\n"
+         "task->step(task); if (task->state) return 0;\n"
+         "struct __tf_task_slot *values = __tf_task_slots(task);\n"
+         "*data = values[0].data; *length = values[0].value; free(task); return 1;\n}\n"
+         "static void __tf_cancel_task(struct __tf_task *task) {\n"
+         "struct __tf_task_slot *values = __tf_task_slots(task);\n"
+         "for (unsigned i = task->count; i; i--) free(values[i - 1].data);\nfree(task);\n}\n");
+    for (unsigned i = 0; i < forth_word_count; i++)
+        if (forth_words[i].task)
+            emit("static struct __tf_task *__tf_start_task_%u(long long *, long long);\n", i);
+}
+
 static void emit_direct_words(void) {
     cf_reset_ir();
     g_cf.str_used = 0;
@@ -3250,7 +3387,7 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     forth_word_count = 0;
     forth_utf8_used = forth_byte_compare_used = forth_byte_copy_used = false;
     forth_input_used = forth_file_used = forth_file_management_used = false;
-    forth_base_used = forth_picture_used = forth_print_used = forth_threads_used = false;
+    forth_base_used = forth_picture_used = forth_print_used = forth_threads_used = forth_tasks_used = false;
     char canonical[PATH_MAX];
     ForthSource *root = save_source(source, path && realpath(path, canonical) ? canonical : path,
                                     (ForthLexer){0}, 0);
@@ -3260,6 +3397,8 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
     if (forth_threads_used && (g_cf.target_arch != ARCH_ARM64 || g_cf.target_os == CF_OS_WINDOWS ||
                                (g_cf.cli_flags & (CLI_TFORTH_DIRECT | CLI_BARE_METAL | CLI_VERILOG))))
         cf_die(0, "tforth: checked threads require hosted ARM64 with generated C lowering");
+    if (forth_tasks_used && (g_cf.cli_flags & (CLI_TFORTH_DIRECT | CLI_BARE_METAL | CLI_VERILOG)))
+        cf_die(0, "tforth: tasks require hosted targets with generated C lowering");
     if (g_cf.cli_flags & CLI_TFORTH_DIRECT) {
         if (!cf_target_checks_overflow() || (g_cf.cli_flags & CLI_BARE_METAL))
             cf_die(0, "tforth: --tforth-direct requires a hosted native or WebAssembly target");
@@ -3299,8 +3438,10 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
          "static long long __tf_read_line(void *, unsigned char *, long long, long long *, _Bool *);\n"
          "static long long __tf_base, __tf_picture_at;\nstatic unsigned char __tf_picture[128];\n"
          "static void __tf_print_number(long long, int);\nstatic void __tf_hold(unsigned char);\n");
+    if (forth_tasks_used) emit_task_runtime();
     for (unsigned i = 0; i < forth_word_count; i++) {
         const ForthWord *word = &forth_words[i];
+        if (word->task) continue;
         if (word->kind == FORTH_VARIABLE || word->kind == FORTH_PAIR_VARIABLE) {
             emit("static %s __tf_storage%u%s;\n", value_ctype(word->result), i,
                  word->kind == FORTH_PAIR_VARIABLE ? "[2]" : "");
