@@ -154,7 +154,10 @@ not implemented.
 
 - `int` and pointers are 16 bits, `long` is 32 bits in the type system; the
   runtime arithmetic is 16-bit, so 32-bit `long` values beyond the 16-bit range
-  are not computed correctly. This is the same limitation as the 8086 backend.
+  are not computed correctly. The Z80, 6502 and 8086 targets share this
+  limitation. Making it real means generalising the frontend's wide-integer
+  lowering (today it splits 64-bit values into 32-bit limbs for IA-32) to
+  16-bit limbs, which is a frontend project rather than a backend one.
 - Target is the 11/34-and-later instruction set: `MUL`, `DIV`, `ASH`, `ASHC`,
   `XOR` and `SOB` (EIS) are used. The 11/04, 11/05 and 11/20 lack them.
 - No floating point, no MMU, no traps, no `argv` for `main`.

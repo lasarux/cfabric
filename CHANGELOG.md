@@ -22,6 +22,13 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **`long` is still 16-bit at run time on the PDP-11** (and on the Z80, 6502
+  and 8086): the type system says four bytes and storage/layout follow that,
+  but the IR carries values in 16-bit wires, so arithmetic above 65535 is not
+  computed correctly. Fixing it needs the wide-integer lowering to work with
+  16-bit limbs; the PDP-11 backend itself has all the pieces (`ADC`/`SBC`
+  chains, `MUL`'s 32-bit product, `ASHC`).
+
 - **Signed division by a constant on 16-bit targets**: the Granlund-Montgomery
   strength reduction picked the 64-bit magic unless the target was ILP32, so
   `x / 100` on the 8086 and PDP-11 divided by a 64-bit magic through a 16-bit
