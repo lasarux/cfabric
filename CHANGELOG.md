@@ -54,7 +54,8 @@ All notable changes to CFabric are recorded here. The format follows
   `.TTYOUT`. New opt-in `make test-pdp11` (60/60 encoder vectors, 35 programs
   at `-O2` and `-O0`, the same 35 as RT-11 images with EMT calls, and the same
   35 on SIMH's independent `pdp11`, which caught the `MOV`, `CMP` and `RTS`
-  semantics during development).
+  semantics during development). `make pdp11-mandelbrot` renders the set on a
+  VT52-class terminal in 6.6 fixed point.
 
 - **SQLite 3.55 amalgamation builds unmodified**
   (`tests/test_sqlite.py`, `tests/sqlite/smoke.c`, `docs/sqlite.md`). The

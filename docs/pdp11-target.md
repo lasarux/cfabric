@@ -204,6 +204,17 @@ including signed division, shifts, loops, recursion, multi-argument calls,
 function pointers, globals and initializers, string pointers, structs, local
 arrays, `switch` and `putchar`.
 
+## Demo
+
+```sh
+make pdp11-mandelbrot
+tests/pdp11_run build/pdp11/mandel.bin
+```
+
+`examples/mandelbrot_pdp11.c` renders the set on a VT52-class 80x24 terminal
+using 6.6 fixed point (no floating point and no 32-bit integers), and runs
+identically under SIMH.
+
 ## See also
 
 The Z80, 6502, 68000 and 8086 backends follow the same design: a small

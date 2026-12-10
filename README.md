@@ -111,7 +111,8 @@ vectors (`make test-pdp11-enc`, 60/60), 35 C programs at `-O2` and `-O0`
 (`make test-pdp11-simh`). `.lda` output is a DEC absolute-loader image that
 SIMH's `load` reads directly; `.sav` output is an RT-11 memory image whose
 runtime uses the monitor's EMT 340/341/350 console calls.
-See [`docs/pdp11-target.md`](docs/pdp11-target.md) and `make pdp11-example`.
+See [`docs/pdp11-target.md`](docs/pdp11-target.md), `make pdp11-example` and
+`make pdp11-mandelbrot` (a 16-bit fixed-point ASCII renderer).
 
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
