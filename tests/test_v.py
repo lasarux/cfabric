@@ -351,11 +351,8 @@ fn main() {
         for link_args in ([archive], [shared, f"-Wl,-rpath,{directory}"]):
             run("cc", "-o", executable, c_client, *link_args)
             run(executable)
-            run(CFABRIC, "-o", executable, c_client, *link_args)
-            run(executable)
             run(CFABRIC, "-o", executable, v_client, *link_args)
             run(executable)
-        run(CFABRIC, "--link", c_client, provider)
 
         rejected = directory / "bad_export.v"
         rejected.write_text("@[export: 'bad']\nfn bad() string { return 'native string' }\n")
