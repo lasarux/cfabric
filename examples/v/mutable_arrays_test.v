@@ -3,7 +3,23 @@ mut:
 	read(mut buffer []u8) !int
 }
 
+interface Writer {
+mut:
+	write(buffer []u8) !int
+}
+
+interface StreamReader {
+	Reader
+}
+
+interface ReaderWriter {
+	Writer
+	Reader
+	StreamReader
+}
+
 struct ByteReader {
+mut:
 	value u8
 }
 
@@ -15,14 +31,47 @@ fn (mut reader ByteReader) read(mut buffer []u8) !int {
 	return 1
 }
 
-type Writer = fn (mut []u8)
+fn (mut reader ByteReader) write(buffer []u8) !int {
+	if buffer.len == 0 {
+		return error('empty buffer')
+	}
+	reader.value = buffer[0]
+	return 1
+}
+
+fn as_reader(stream ReaderWriter) Reader {
+	return stream
+}
+
+fn read_into(mut reader Reader, mut bytes []u8) !int {
+	return reader.read(mut bytes)
+}
+
+type BufferEdit = fn (mut []u8)
 
 fn increment_first(mut buffer []u8) {
 	buffer[0] += 1
 }
 
-fn write_slice(writer Writer, mut buffer []u8) {
+fn write_slice(writer BufferEdit, mut buffer []u8) {
 	writer(mut buffer[1..])
+}
+
+fn test_embedded_interfaces() {
+	mut bytes := [u8(0)]
+	mut storage := ByteReader{value: 7}
+	address := unsafe { &storage }
+	mut stream := ReaderWriter(address)
+	assert (stream.read(mut bytes) or { 0 }) == 1
+	assert bytes[0] == 7
+
+	mut writer := Writer(stream)
+	assert (writer.write([u8(42)]) or { 0 }) == 1
+	assert (read_into(mut stream, mut bytes) or { 0 }) == 1
+	assert bytes[0] == 42
+	mut reader := as_reader(stream)
+	assert (reader.read(mut bytes) or { 0 }) == 1
+	assert bytes[0] == 42 && storage.value == 42
 }
 
 type Bytes = []u8

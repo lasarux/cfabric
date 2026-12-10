@@ -153,6 +153,8 @@ Empty interfaces store a concrete type tag and an inline scalar or existing
 pointer. They work in parameter, return, and option types, and support `is`,
 `!is`, and checked `as` expressions. Interfaces with methods accept pointers to
 structs with matching signatures and dispatch through native function pointers.
+Interfaces can embed other interfaces and convert to interfaces whose
+methods they provide. Converted values keep the concrete receiver.
 Mutable methods require a mutable interface receiver. Passing a struct by
 value, implicit smart casts, and interface fields still need support.
 Sum types store a tag and the active variant inline. A variant converts to

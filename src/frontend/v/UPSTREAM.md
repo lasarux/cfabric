@@ -1,5 +1,24 @@
 # Reference V compatibility notes
 
+## Embedded interfaces can silently discard a conflicting method
+
+Reference V 0.5.3 (`3845720`) accepts these declarations on macOS ARM64.
+
+```v
+interface IntReader { read() int }
+interface TextReader { read() string }
+
+interface Reader {
+	IntReader
+	TextReader
+}
+```
+
+A struct whose `read() int` method implements only `IntReader` can be
+converted to `Reader`. Passing that `Reader` to a function expecting
+`TextReader` fails because its `read` method has the wrong signature.
+CFabric reports the conflicting signatures at the embedding declaration.
+
 ## Implicit integer overflow checks differ for scalars and arrays
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts this program with

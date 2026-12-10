@@ -743,6 +743,7 @@ static void require_type(int at, VType expected, VValue value) {
 static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver);
+static int field_index(const VRecord *record, CfStr name);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at);
@@ -994,6 +995,7 @@ static void copy_record(VParser *p, VValue to, VValue from) {
 }
 
 static const VField sum_tag_field = {.type = VT_INT};
+static const VField interface_data_field = {.type = VT_POINTER, .offset = 8};
 
 static VType interface_tag(VType type) {
     if (pointer_type(type)) {
@@ -1007,11 +1009,31 @@ static VValue interface_value(VParser *p, VType type, VType tag, VValue payload)
     VValue value = new_record(p, type);
     store_field(p, value, &sum_tag_field, constant(p, VT_INT, tag));
     VField field = {.type = payload.type, .offset = 8};
+    if (cf_type_size(abi_type(payload.type)) < 8)
+        store_field(p, value, &interface_data_field, constant(p, VT_POINTER, 0));
     store_field(p, value, &field, payload);
     return value;
 }
 
+static VValue project_interface(VParser *p, VType type, VValue source, int at) {
+    const VRecord *target = record_of(type), *original = record_of(source.type);
+    VValue value = new_record(p, type);
+    store_field(p, value, &sum_tag_field, load_field(p, source, &sum_tag_field));
+    store_field(p, value, &interface_data_field, load_field(p, source, &interface_data_field));
+    for (uint32_t i = 0; i < target->field_count; i++) {
+        const VField *method = &target->fields[i];
+        int index = field_index(original, method->name);
+        const VField *match = index < 0 ? NULL : &original->fields[index];
+        if (!match || match->type != method->type || match->mutable != method->mutable)
+            cf_die(at, "V: '%s' does not implement %s.%.*s", original->name, target->name, CF_STR_FMT(method->name));
+        store_field(p, value, method, load_field(p, source, match));
+    }
+    value.writable = source.writable;
+    return value;
+}
+
 static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
+    if (interface_type(payload.type)) return project_interface(p, type, payload, at);
     if (record_type(payload.type) || array_type(payload.type) || result_type(payload.type) ||
         payload.type == VT_VOID || payload.type == VT_NIL || payload.type == VT_NONE)
         cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
@@ -2156,7 +2178,11 @@ static void zero_record(VParser *p, const VRecord *record, VValue value) {
 static VValue default_value(VParser *p, VType type) {
     if (option_type(type)) return pack_option(p, type, (VValue){.type = VT_NONE}, line(p));
     if (channel_type(type)) return new_channel(p, type, constant(p, VT_INT, 0), line(p));
-    if (interface_type(type)) return interface_value(p, type, VT_VOID, constant(p, VT_POINTER, 0));
+    if (interface_type(type)) {
+        VValue value = new_record(p, type);
+        zero_record(p, record_of(type), value);
+        return value;
+    }
     if (record_type(type)) {
         const VRecord *record = record_of(type);
         if (record->is_sum)
@@ -2613,7 +2639,7 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
     if (method->mutable && !receiver.writable) cf_die(name.line, "V: method requires a mutable receiver");
     VCallback signature = *callback_of(method->type);
     VValue args[V_MAX_PARAMS];
-    args[0] = load_field(p, receiver, &(VField){.type = VT_POINTER, .offset = 8});
+    args[0] = load_field(p, receiver, &interface_data_field);
     parse_args(p, signature.params, 1, signature.count, signature.mutable_params, args);
     VValue tag = load_field(p, receiver, &sum_tag_field);
     guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
@@ -6066,6 +6092,23 @@ static void layout_sum(VParser *p, VRecord *sum) {
     } while (take(p, '|'));
 }
 
+static void add_interface_method(VRecord *record, VField method, int at) {
+    int index = field_index(record, method.name);
+    if (index >= 0) {
+        VField *previous = &record->fields[index];
+        if (!previous->embedded && !method.embedded)
+            cf_die(at, "V: duplicate interface method '%.*s'", CF_STR_FMT(method.name));
+        if (previous->type != method.type || previous->mutable != method.mutable)
+            cf_die(at, "V: conflicting signatures for interface method '%.*s'", CF_STR_FMT(method.name));
+        previous->embedded &= method.embedded;
+        return;
+    }
+    if (record->size > INT32_MAX - 8u) cf_die(at, "V: interface layout is too large");
+    method.offset = record->size;
+    add_field(record, method, at);
+    record->size += 8;
+}
+
 static void layout_interface(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after interface name");
     record->size = 16;
@@ -6077,19 +6120,29 @@ static void layout_interface(VParser *p, VRecord *record) {
             mutable = true;
             continue;
         }
-        VToken name = expect(p, V_NAME, "an interface method name");
-        if (kind(p) != '(') cf_die(name.line, "V: interface fields and embedding are unsupported");
-        if (field_index(record, name.text) >= 0)
-            cf_die(name.line, "V: duplicate interface method '%.*s'", CF_STR_FMT(name.text));
-        if (record->size > INT32_MAX - 8u) cf_die(name.line, "V: interface layout is too large");
-        VCallback sig = parse_callback_signature(p, NULL);
-        if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
-        memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
-        sig.params[0] = VT_POINTER;
-        VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1, name.line);
-        add_field(record, (VField){.name = name.text, .offset = record->size,
-                                   .type = callback, .mutable = mutable}, name.line);
-        record->size += 8;
+        VLexer start = p->lex;
+        VToken name = expect(p, V_NAME, "an interface method or embedded type name");
+        if (kind(p) == '(') {
+            VCallback sig = parse_callback_signature(p, NULL);
+            if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
+            memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
+            sig.params[0] = VT_POINTER;
+            VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1, name.line);
+            add_interface_method(record, (VField){.name = name.text, .type = callback, .mutable = mutable}, name.line);
+        } else {
+            if (kind(p) != '.' && !isupper((unsigned char)name.text.ptr[0]))
+                cf_die(name.line, "V: interface fields are unsupported");
+            p->lex = start;
+            VType parent = parse_type(p);
+            if (!interface_type(parent)) cf_die(name.line, "V: an embedded interface must name an interface type");
+            VRecord *embedded = record_of(parent);
+            layout_record(p, embedded);
+            for (uint32_t i = 0; i < embedded->field_count; i++) {
+                VField method = embedded->fields[i];
+                method.embedded = true;
+                add_interface_method(record, method, name.line);
+            }
+        }
         take(p, ';');
     }
 }

@@ -799,6 +799,15 @@ fn main() {}
     )
     assert failed.returncode and "index out of range" in failed.stderr, failed
     failed = run(
+        CFABRIC, "--lang=v", "-e", """
+interface IntReader { read() int }
+interface TextReader { read() string }
+interface Conflicting { IntReader; TextReader }
+fn main() {}
+""", check=False,
+    )
+    assert failed.returncode and "conflicting signatures for interface method 'read'" in failed.stderr, failed
+    failed = run(
         CFABRIC, "--lang=v", "-e",
         "fn accept(values [2]int) {}\nfn main() { accept([1, 2, 3]!) }",
         check=False,
