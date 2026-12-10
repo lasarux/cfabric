@@ -163,6 +163,10 @@ the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
 pointer with `+`, `-`, `+=`, `-=`, `++`, or `--` and call `vmemmove`,
 `vmemcpy`, or `vmemset` through the native C ABI.
+Unsafe `vbytes(len)` wraps a `voidptr` or `&u8` in a byte array without
+copying. The caller manages the backing memory. Returning the view or
+storing it in a struct preserves the backing pointer. `clone()` copies its
+elements into owned storage.
 Array `.offset` reports the byte distance from the backing buffer's start.
 Nested slices accumulate the offset, and a copy into fresh storage resets it.
 `clear()` keeps the capacity of an unshared array. It detaches a slice or

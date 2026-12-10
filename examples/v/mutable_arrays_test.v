@@ -527,6 +527,34 @@ fn test_push_many() {
 	assert buffer.bytes == [u8(1), 11, 12, 13, 11, 12, 13]
 }
 
+fn bytes_from_pointer(address voidptr, length int) []u8 {
+	return unsafe { address.vbytes(length) }
+}
+
+fn buffer_from_pointer(address &u8, length int) &Buffer {
+	return &Buffer{bytes: unsafe { address.vbytes(length) }}
+}
+
+fn test_vbytes_borrows_backing_storage() {
+	mut raw := [u8(10), 20, 30, 40]!
+	address := unsafe { &raw[0] }
+	mut bytes := bytes_from_pointer(voidptr(address), 4)
+	assert bytes.len == 4 && bytes.cap == 4 && bytes.data == voidptr(address)
+	bytes[1] = 21
+	assert raw[1] == 21
+
+	buffer := buffer_from_pointer(address, 4)
+	assert buffer.bytes.data == voidptr(address)
+	copy := buffer.bytes.clone()
+	view := unsafe { buffer.bytes[1..3] }
+	raw[1] = 22
+	assert bytes[1] == 22 && view[0] == 22
+	assert copy == [u8(10), 21, 30, 40]
+
+	empty := unsafe { voidptr(nil).vbytes(0) }
+	assert empty.len == 0 && empty.cap == 0
+}
+
 fn test_array_flags() {
 	mut bytes := Bytes([]u8{cap: 2})
 	bytes.flags.set(.noslices)

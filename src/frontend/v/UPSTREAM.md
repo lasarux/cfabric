@@ -489,3 +489,20 @@ fn main() {
 The C backend evaluates the callback expression before the loop that binds
 `it`. Passing `factory(1)` works. CFabric diagnoses the scope error during
 frontend lowering.
+
+## `vbytes()` accepts a negative length and produces an invalid header
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `-1` for both
+fields with `v -cc clang -gc none run main.v`.
+
+```v
+fn main() {
+	view := unsafe { voidptr(nil).vbytes(-1) }
+	println(view.len)
+	println(view.cap)
+}
+```
+
+The unsafe constructor in `vlib/builtin/array.v` copies the length into
+the header without checking that it is nonnegative. CFabric checks it
+before constructing the view.
