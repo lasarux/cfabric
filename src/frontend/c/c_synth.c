@@ -1374,7 +1374,7 @@ static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_
     uint16_t value = emit_atomic(OP_ATOMIC_ADD, type, lval_address(lv), step, ATOMIC_SEQ_CST);
     if (return_new) {
         value = emit_node(OP_ADD, FLAG_PURE, 0, value, step, WIRE_NONE, 0);
-        value = coerce_wire(value, make_type(TY_I64), type);
+        value = coerce_wire(value, word_int_type(false), type);
     }
     return (ExprVal){value, type};
 }
@@ -6168,7 +6168,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
         uint16_t ivk  = (k == 0) ? base
                                  : emit_node(OP_ADD, FLAG_PURE, 0, base,
                                              emit_const_int((int64_t)k * step_c), WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(ivk, make_type(TY_I64), iv_loc->type));
+        write_flop(iv_slot, coerce_wire(ivk, word_int_type(false), iv_loc->type));
         cf_token_pos = body_pos;
         synth_stmt();
 
@@ -6190,7 +6190,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
     {
         uint16_t cur = read_flop(iv_slot);
         uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, emit_const_int(step_c), WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(nxt, make_type(TY_I64), iv_loc->type));
+        write_flop(iv_slot, coerce_wire(nxt, word_int_type(false), iv_loc->type));
 
         uint16_t hi = emit_node(OP_ADD, FLAG_PURE, 0, read_flop(iv_slot),
                                 emit_const_int(span), WIRE_NONE, 0);
@@ -6223,7 +6223,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
     {
         uint16_t cur = read_flop(iv_slot);
         uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, emit_const_int(step_c), WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(nxt, make_type(TY_I64), iv_loc->type));
+        write_flop(iv_slot, coerce_wire(nxt, word_int_type(false), iv_loc->type));
         flush_dirty_flops();
         emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_tail);
     }
@@ -6325,7 +6325,7 @@ static void synth_parallel_sites(void) {
         uint16_t ch = read_flop(0);
         uint16_t m  = emit_node(OP_MUL, FLAG_PURE, 0, ch, emit_const_int(ps->step_c), WIRE_NONE, 0);
         uint16_t i0 = emit_node(OP_ADD, FLAG_PURE, 0, m, emit_const_int(ps->init_c), WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(i0, make_type(TY_I64), ps->iv_type));
+        write_flop(iv_slot, coerce_wire(i0, word_int_type(false), ps->iv_type));
         flush_and_invalidate_flops();
 
         /* bound wire: constant, or the captured local */
@@ -6368,7 +6368,7 @@ static void synth_parallel_sites(void) {
         uint16_t nch = read_flop(1);
         uint16_t str = emit_node(OP_MUL, FLAG_PURE, 0, nch, emit_const_int(ps->step_c), WIRE_NONE, 0);
         uint16_t ivn = emit_node(OP_ADD, FLAG_PURE, 0, ivc, str, WIRE_NONE, 0);
-        write_flop(iv_slot, coerce_wire(ivn, make_type(TY_I64), ps->iv_type));
+        write_flop(iv_slot, coerce_wire(ivn, word_int_type(false), ps->iv_type));
         flush_dirty_flops();
         /* if (i < bound) goto top */
         uint16_t ivc2 = read_flop(iv_slot);
@@ -7863,13 +7863,13 @@ static int switch_case_cmp(const void *a, const void *b) {
 static void emit_switch_tree_leaf(const SwitchCase *c, uint16_t value, CType type,
                                   bool is_unsigned, uint32_t default_label) {
     uint16_t lo = coerce_wire(emit_const_int(switch_case_plain(c->lo, is_unsigned)),
-                              make_type(TY_I64), type);
+                              word_int_type(false), type);
     uint16_t cmp;
     if (c->lo == c->hi) {
         cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, lo, WIRE_NONE, 0);
     } else {
         uint16_t hi = coerce_wire(emit_const_int(switch_case_plain(c->hi, is_unsigned)),
-                                  make_type(TY_I64), type);
+                                  word_int_type(false), type);
         cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_HS : CC_GE, value, lo, WIRE_NONE, 0);
         uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_LS : CC_LE,
                                    value, hi, WIRE_NONE, 0);
@@ -7891,7 +7891,7 @@ static void emit_switch_tree(uint32_t lo, uint32_t hi, uint16_t value, CType typ
     }
     uint32_t m = lo + (hi - lo + 1) / 2;
     uint16_t split = coerce_wire(emit_const_int(switch_case_plain(s_switch_sorted[m].lo, is_unsigned)),
-                                 make_type(TY_I64), type);
+                                 word_int_type(false), type);
     uint16_t ge = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_HS : CC_GE,
                             value, split, WIRE_NONE, 0);
     uint32_t left_lbl = alloc_label();
@@ -9502,7 +9502,7 @@ static void synth_stmt_value(ExprVal *value) {
                     cf_token_pos = p + 1;
                     if (tk == TOK_KW_CASE) {
                         uint16_t constant = emit_const_int(cf_parse_const_expr());
-                        constant = coerce_wire(constant, make_type(TY_I64), type);
+                        constant = coerce_wire(constant, word_int_type(false), type);
                         bool range = peek_kind() == TOK_ELLIPSIS;
                         uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
                         uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc,
@@ -9510,7 +9510,7 @@ static void synth_stmt_value(ExprVal *value) {
                         if (range) {
                             cf_token_pos++;
                             uint16_t end = emit_const_int(cf_parse_const_expr());
-                            end = coerce_wire(end, make_type(TY_I64), type);
+                            end = coerce_wire(end, word_int_type(false), type);
                             uint8_t upper_cc = is_unsigned ? CC_LS : CC_LE;
                             uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL,
                                                        upper_cc, value, end, WIRE_NONE, 0);

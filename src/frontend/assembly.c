@@ -385,7 +385,13 @@ bool cf_x86_asm_encode(CfStr mnemonic, const X86AsmArg *args, unsigned nargs, X8
             const X86AsmArg *gp = a0->cr ? a1 : a0;
             if (gp->kind != X86A_REG) return false;
             x86_emit(out, 0x0F);
-            x86_emit(out, (uint8_t)(a0->cr ? 0x22 : 0x20)); /* to cr / from cr */
+            /* 0F 20 /r = MOV r32, CRn (read), 0F 22 /r = MOV CRn, r32
+             * (write): the direction follows which side holds the CR
+             * operand.  These were swapped, so `mov %%cr0, %0` wrote a
+             * garbage value into CR0 and `mov %0, %%cr3` read CR3 --
+             * paging_init then left CR0.PG clear and the first `invlpg`
+             * raised #UD. */
+            x86_emit(out, (uint8_t)(a0->cr ? 0x20u : 0x22u)); /* from cr / to cr */
             x86_emit_modrm(out, cr->crno, gp->reg);
             return true;
         }

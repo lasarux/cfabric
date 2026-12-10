@@ -7706,6 +7706,27 @@ static bool pass_sroa(IPCore *core) {
         bases[j + 1] = v;
     }
 
+    /* OP_X86_ASM_STORE writes an inline-asm operand home straight to the
+     * frame: it carries the offset in `imm` instead of taking a STACK_ADDR
+     * operand, so the scan above never sees that store.  Taint any base
+     * whose range covers such an offset - promoting it would leave the asm
+     * store on the stack while the load reads an uninitialized flop
+     * (irq_save()'s saved EFLAGS came back as garbage and klog_capture()
+     * restored a corrupt EFLAGS). */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_X86_ASM_STORE || n->imm < 0) continue;
+        for (int b = 0; b < n_bases; b++) {
+            int64_t lo = bases[b];
+            int64_t hi = (b + 1 < n_bases) ? (int64_t)bases[b + 1]
+                                           : (int64_t)core->local_mem_bytes;
+            if ((int64_t)n->imm >= lo && (int64_t)n->imm < hi) {
+                base_tainted[b] = 1;
+                break;
+            }
+        }
+    }
+
     /* Any non-direct use of an OP_STACK_ADDR taints that stack base offset. */
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];

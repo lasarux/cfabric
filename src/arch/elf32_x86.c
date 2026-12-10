@@ -280,6 +280,13 @@ bool cf_elf32_x86_write(FILE *out) {
     for (uint32_t i = 0; i < global_count; i++) s_global_sym[i] = -1;
     for (uint32_t i = 0; i < extern_count; i++) s_extern_sym[i] = -1;
 
+    /* Symbol index 0 is reserved by the ELF spec and must be the null
+     * symbol.  Without this stub the section symbols start at index 0, and
+     * GNU ld resolves any relocation against index 0 to the null symbol:
+     * --gc-sections then sees no reference at all, collects .rodata, and
+     * every string literal resolves to address 0. */
+    sym_add(0, 0, 0, 0, STB_LOCAL_, 0, 0);
+
     /* 0. Section indices are assigned before anything refers to them: one
      * executable section per function, then .data, .bss and .rodata. */
     {

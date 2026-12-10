@@ -111,6 +111,14 @@ static uint32_t pick_scratch(uint32_t a, uint32_t b, uint32_t c) {
     return X_EAX;
 }
 
+
+/* ebx/esi/edi are the only allocatable variable homes on IA-32; eax/ecx/edx
+ * are emitter scratch.  A value living in a home register may be read again
+ * later, so a lowering that wants to reuse its register as a result must not. */
+static bool x86_reg_is_home(uint32_t r) {
+    return r == X_EBX || r == X_ESI || r == X_EDI;
+}
+
 /* --- ModRM / SIB ------------------------------------------------------------ */
 static void modrm_rr(uint8_t reg, uint8_t rm) {
     eb((uint8_t)(0xC0u | ((reg & 7u) << 3) | (rm & 7u)));
@@ -761,18 +769,21 @@ static void emit_core_code(IPCore *core) {
             uint32_t t = load_int_op(n->in0, X_EAX);   /* true  */
             uint32_t u = load_int_op(n->in1, pick_scratch(t, 8, 8)); /* false */
             uint32_t c = load_int_op(n->in2, pick_scratch(t, u, 8));
-            /* The condition is dead after the test, so its register becomes
-             * the result: no fourth scratch is needed. */
+            /* A conditional chain shares one condition wire across several
+             * selects, and that wire may live in a home register: computing
+             * the select in place would destroy it for the next select.
+             * Only reuse the condition's register when it is emitter scratch. */
+            uint32_t r = x86_reg_is_home(c) ? pick_scratch(t, u, c) : c;
             test_rr((uint8_t)c, (uint8_t)c);
-            mov_rr((uint8_t)c, (uint8_t)u);
+            mov_rr((uint8_t)r, (uint8_t)u);
             if (cf_x86_686()) {
-                eb(0x0F); eb(0x45); modrm_rr((uint8_t)c, (uint8_t)t); /* cmovnz */
+                eb(0x0F); eb(0x45); modrm_rr((uint8_t)r, (uint8_t)t); /* cmovnz */
             } else {
                 uint32_t at = short_jcc(0x4); /* jz done */
-                mov_rr((uint8_t)c, (uint8_t)t);
+                mov_rr((uint8_t)r, (uint8_t)t);
                 patch_short(at);
             }
-            store_int_dst(n, c);
+            store_int_dst(n, r);
             break;
         }
         case OP_FNEG: case OP_FABS: case OP_FSQRT: {
@@ -1163,15 +1174,18 @@ static void emit_core_code(IPCore *core) {
             uint32_t u = load_int_op(n->in1, pick_scratch(t, 8, 8));
             uint32_t c = load_int_op(n->in2, pick_scratch(t, u, 8));
             alu_ri(7, (uint8_t)c, n->imm); /* cmp c, imm */
-            mov_rr((uint8_t)c, (uint8_t)u);
+            /* See OP_MUX: never select into a home register that still holds
+             * the condition, it is read again by the next select. */
+            uint32_t r = x86_reg_is_home(c) ? pick_scratch(t, u, c) : c;
+            mov_rr((uint8_t)r, (uint8_t)u);
             if (cf_x86_686()) {
-                eb(0x0F); eb((uint8_t)(0x40u + x86_cc(n->aux))); modrm_rr((uint8_t)c, (uint8_t)t);
+                eb(0x0F); eb((uint8_t)(0x40u + x86_cc(n->aux))); modrm_rr((uint8_t)r, (uint8_t)t);
             } else {
                 uint32_t at = short_jcc((uint8_t)(x86_cc(n->aux) ^ 1u));
-                mov_rr((uint8_t)c, (uint8_t)t);
+                mov_rr((uint8_t)r, (uint8_t)t);
                 patch_short(at);
             }
-            store_int_dst(n, c);
+            store_int_dst(n, r);
             break;
         }
         case OP_MUX_TST1: {
@@ -1179,16 +1193,19 @@ static void emit_core_code(IPCore *core) {
             uint32_t u = load_int_op(n->in1, pick_scratch(t, 8, 8));
             uint32_t c = load_int_op(n->in2, pick_scratch(t, u, 8));
             eb(0xF7); modrm_rr(0, (uint8_t)c); e32(1); /* test c, 1 */
-            mov_rr((uint8_t)c, (uint8_t)u);
-            if (n->aux) alu_ri(0, (uint8_t)c, (int32_t)n->aux);
+            /* See OP_MUX: never select into a home register that still holds
+             * the condition. */
+            uint32_t r = x86_reg_is_home(c) ? pick_scratch(t, u, c) : c;
+            mov_rr((uint8_t)r, (uint8_t)u);
+            if (n->aux) alu_ri(0, (uint8_t)r, (int32_t)n->aux);
             if (cf_x86_686()) {
-                eb(0x0F); eb(0x44); modrm_rr((uint8_t)c, (uint8_t)t); /* cmovz */
+                eb(0x0F); eb(0x44); modrm_rr((uint8_t)r, (uint8_t)t); /* cmovz */
             } else {
                 uint32_t at = short_jcc(0x5); /* jnz done */
-                mov_rr((uint8_t)c, (uint8_t)t);
+                mov_rr((uint8_t)r, (uint8_t)t);
                 patch_short(at);
             }
-            store_int_dst(n, c);
+            store_int_dst(n, r);
             break;
         }
 

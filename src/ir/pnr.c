@@ -1500,7 +1500,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             uint16_t sp_slot = 0;
             bool reused = false;
             for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
-                if (spill_free_at[sp] > (int32_t)i) continue;
+                /* `>= i`, not `> i`: at i == free_at the previous occupant is
+                 * still live inside this node's operand list, so reusing the
+                 * slot would overwrite it while its last consumer still needs
+                 * it (a MEM_LD feeding SXTW/ADD in the same node). */
+                if (spill_free_at[sp] >= (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
                     bool clash = false;
@@ -1525,7 +1529,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 num_spills = (uint16_t)(num_spills + sp_need);
             }
             if (sp_slot < 256u) {
-                spill_free_at[sp_slot] = (int32_t)end_use;
+                if ((int32_t)end_use > spill_free_at[sp_slot])
+                    spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
             }
             n->reg  = REG_SPILLED;
@@ -1700,7 +1705,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             uint16_t sp_slot = 0;
             bool reused = false;
             for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
-                if (spill_free_at[sp] > (int32_t)i) continue;
+                /* `>= i`, not `> i`: at i == free_at the previous occupant is
+                 * still live inside this node's operand list, so reusing the
+                 * slot would overwrite it while its last consumer still needs
+                 * it (a MEM_LD feeding SXTW/ADD in the same node). */
+                if (spill_free_at[sp] >= (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
                     bool clash = false;
@@ -1725,7 +1734,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 num_spills = (uint16_t)(num_spills + sp_need);
             }
             if (sp_slot < 256u) {
-                spill_free_at[sp_slot] = (int32_t)end_use;
+                if ((int32_t)end_use > spill_free_at[sp_slot])
+                    spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
             }
             n->reg  = REG_SPILLED;
