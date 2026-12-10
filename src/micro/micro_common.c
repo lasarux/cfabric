@@ -128,7 +128,6 @@ void micro_compile(CfLanguage lang, const char *src) {
         case CF_LANG_D:       micro_d_to_c(src, &out); break;
         case CF_LANG_ADA:     micro_ada_to_c(src, &out); break;
         case CF_LANG_MOJO:    micro_mojo_to_c(src, &out); break;
-        case CF_LANG_V:       micro_v_to_c(src, &out); break;
         default:
             mb_free(&out);
             cf_die(0, "no legacy frontend for %s", cf_frontend_name(lang));

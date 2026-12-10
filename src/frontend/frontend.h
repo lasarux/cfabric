@@ -58,6 +58,9 @@ void vala_compile_files(const char *const *paths, int count);
 void vala_clear_inputs(void);
 void vala_prepare_bindings(bool posix);
 #endif
+#if CF_FRONTEND_V
+void v_compile_pipeline(const char *source, const char *path);
+#endif
 #if CF_FRONTEND_TS
 void ts_compile_pipeline(const char *source, const char *path);
 #endif

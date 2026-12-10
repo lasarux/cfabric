@@ -150,16 +150,6 @@ KERNELS = [
      "package main\nimport \"core:fmt\"\nmain :: proc() {\n    a := [10]int{2, 5, 8, 12, 16, 23, 38, 56, 72, 91}\n    lo := 0\n    hi := 9\n    res := -1\n    for lo <= hi {\n        mid := (lo + hi) / 2\n        if a[mid] == 23 {\n            res = mid\n            break\n        } else if a[mid] < 23 {\n            lo = mid + 1\n        } else {\n            hi = mid - 1\n        }\n    }\n    fmt.println(res)\n}\n"),
     ("d_bsearch", ".d", "5",
      "import std.stdio;\nvoid main() {\n    int[10] a = [2, 5, 8, 12, 16, 23, 38, 56, 72, 91];\n    long lo = 0, hi = 9, res = -1;\n    while (lo <= hi) {\n        long mid = (lo + hi) / 2;\n        if (a[mid] == 23) { res = mid; break; }\n        else if (a[mid] < 23) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    writeln(res);\n}\n"),
-    ("v_sum_sq", ".v", "385",
-     "fn sum_sq(n int) int {\n    mut acc := 0\n    for i in 1..n + 1 {\n        acc += i * i\n    }\n    return acc\n}\nfn main() {\n    println(sum_sq(10))\n}\n"),
-    ("v_fib", ".v", "610",
-     "fn fib(n int) int {\n    if n <= 1 {\n        return n\n    }\n    mut a := 0\n    mut b := 1\n    for i in 2..n + 1 {\n        c := a + b\n        a = b\n        b = c\n    }\n    return b\n}\nfn main() {\n    println(fib(15))\n}\n"),
-    ("v_gcd", ".v", "6",
-     "fn gcd(a int, b int) int {\n    mut x := a\n    mut y := b\n    for y != 0 {\n        t := x % y\n        x = y\n        y = t\n    }\n    return x\n}\nfn main() {\n    println(gcd(48, 18))\n}\n"),
-    ("v_popcount", ".v", "16",
-     "fn popcount(x int) int {\n    mut v := x\n    mut c := 0\n    for v != 0 {\n        c += v & 1\n        v >>= 1\n    }\n    return c\n}\nfn main() {\n    println(popcount(0x55555555))\n}\n"),
-    ("v_bsearch", ".v", "5",
-     "fn main() {\n    a := [2, 5, 8, 12, 16, 23, 38, 56, 72, 91]\n    mut lo := 0\n    mut hi := 9\n    mut res := -1\n    for lo <= hi {\n        mid := (lo + hi) / 2\n        if a[mid] == 23 {\n            res = mid\n            break\n        } else if a[mid] < 23 {\n            lo = mid + 1\n        } else {\n            hi = mid - 1\n        }\n    }\n    println(res)\n}\n"),
 ]
 
 
