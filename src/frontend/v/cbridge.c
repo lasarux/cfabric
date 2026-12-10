@@ -14,6 +14,7 @@ typedef struct {
 typedef struct {
     char name[CF_IDENT_SIZE];
     uint16_t external, file;
+    bool constant;
 } VBridge;
 
 static CF_VEC(VDirective) directives;
@@ -55,13 +56,14 @@ void v_add_bridge_define(uint16_t file, CfStr definition, int line) {
     add_directive(file, V_DEFINE, definition, line);
 }
 
-void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, int line) {
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, int line) {
     VBridge *data = cf_vec_reserve(bridges.data, &bridges.capacity, bridges.count + 1, sizeof(*data));
     if (!data) cf_die(line, "V: cannot allocate C header bridges");
     bridges.data = data;
     VBridge *bridge = &data[bridges.count++];
     bridge->external = external;
     bridge->file = file;
+    bridge->constant = constant;
     cf_str_terminate(bridge->name, name);
     if (!linked_files[file]) {
         units[unit_count++] = file;
@@ -124,6 +126,7 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     fputs(") {\n    ", out);
     if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
         fprintf(out, "return (%s)", result);
+    if (bridge->constant) return fprintf(out, "(%s);\n}\n", bridge->name) >= 0;
     fprintf(out, "%s(", bridge->name);
     for (uint8_t i = 0; i < external->num_params; i++) fprintf(out, "%sa%u", i ? ", " : "", i);
     return fputs(");\n}\n", out) != EOF;

@@ -148,7 +148,7 @@ typedef struct {
     uint32_t param_offset;
     int line;
     uint8_t count;
-    bool variadic, c_extern;
+    bool variadic, c_extern, constant;
 } VForeign;
 
 typedef union {
@@ -1748,6 +1748,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
 static VValue foreign_call(VParser *p, VToken symbol) {
     VForeign *function = find_foreign(symbol.text);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
+    if (function->constant) cf_die(symbol.line, "V: C constant '%.*s' is not callable", CF_STR_FMT(symbol.text));
     VValue args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
@@ -1888,6 +1889,9 @@ static VValue operand(VParser *p) {
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
             VToken symbol = expect(p, V_NAME, "a C symbol name");
             if (take(p, '(')) return foreign_call(p, symbol);
+            const VForeign *declaration = find_foreign(symbol.text);
+            if (declaration && declaration->constant)
+                return call(p, OP_EXTERN_CALL, declaration->id, declaration->result, NULL, 0, 0);
             VStaticValue value = c_integer_constant(symbol);
             return scalar_value(p, value.type, value.value);
         }
@@ -3124,6 +3128,60 @@ static VType foreign_type(VParser *p) {
     return type;
 }
 
+static void save_foreign(VParser *p, VForeign signature, const VType *params) {
+    VToken symbol = {signature.name, V_NAME, signature.line};
+    VForeign *previous = find_foreign(signature.name);
+    if (previous) {
+        if (previous->constant != signature.constant)
+            cf_die(symbol.line, "V: '%.*s' declared as both a C constant and a function", CF_STR_FMT(symbol.text));
+        const VType *previous_params = signature.count && previous->count
+            ? foreign_params.data + previous->param_offset : NULL;
+        bool matches = previous->count == signature.count && previous->variadic == signature.variadic &&
+                       same_abi_type(foreign_abi_type(previous->result, symbol.line),
+                                     foreign_abi_type(signature.result, symbol.line));
+        for (uint8_t i = 0; matches && i < signature.count; i++)
+            matches = same_abi_type(foreign_abi_type(previous_params[i], symbol.line),
+                                    foreign_abi_type(params[i], symbol.line));
+        if (!matches) cf_die(symbol.line, "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(symbol.text));
+        if (previous->result != signature.result ||
+            (signature.count && memcmp(previous_params, params, signature.count * sizeof(*params))))
+            cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
+        if (previous->c_extern) return;
+        signature.param_offset = previous->param_offset;
+    }
+    if ((p->bridge_context || signature.constant) && !signature.variadic && !signature.c_extern) {
+        if (previous && previous->header_file) return;
+        const VFile *file = &p->program->files[p->file];
+        char canonical[PATH_MAX];
+        const char *path = file->path ? file->path : p->program->root;
+        if (realpath(path, canonical)) path = canonical;
+        char bridge[CF_IDENT_SIZE];
+        snprintf(bridge, sizeof(bridge), "__cf_v_h_%08x_%08x",
+                 cf_str_hash(cf_str_cstr(path)), cf_str_hash(signature.name));
+        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, params,
+                                        signature.count, false);
+        signature.header_file = p->file + 1;
+    } else {
+        if (previous && !signature.c_extern) return;
+        signature.id = declare_external(p, signature.name, signature.result, params,
+                                        signature.count, signature.variadic);
+    }
+    if (previous) *previous = signature;
+    else {
+        if (foreign_count == MAX_EXTERNS) cf_die(symbol.line, "V: too many C declarations");
+        signature.param_offset = (uint32_t)foreign_params.count;
+        if (signature.count) {
+            size_t end = foreign_params.count + signature.count;
+            VType *data = cf_vec_reserve(foreign_params.data, &foreign_params.capacity, end, sizeof(*data));
+            if (!data) cf_die(symbol.line, "V: cannot allocate C function parameters");
+            foreign_params.data = data;
+            memcpy(data + foreign_params.count, params, signature.count * sizeof(*params));
+            foreign_params.count = end;
+        }
+        foreign_functions[foreign_count++] = signature;
+    }
+}
+
 static void register_foreign(VParser *p, bool c_extern) {
     expect(p, V_FN, "'fn'");
     expect(p, V_NAME, "'C'");
@@ -3150,55 +3208,17 @@ static void register_foreign(VParser *p, bool c_extern) {
     VToken close = expect(p, ')', "')' after C parameters");
     if (line(p) == close.line && type_starts(kind(p)))
         signature.result = foreign_type(p);
+    if (!p->declaring_records) save_foreign(p, signature, params);
+}
+
+static void register_foreign_constant(VParser *p) {
+    VToken symbol = expect(p, V_NAME, "a C constant name");
+    if (!c_symbol(symbol.text)) cf_die(symbol.line, "V: invalid C constant name");
+    VType type = foreign_type(p);
+    take(p, ';');
     if (p->declaring_records) return;
-    VForeign *previous = find_foreign(signature.name);
-    if (previous) {
-        const VType *previous_params = signature.count && previous->count
-            ? foreign_params.data + previous->param_offset : NULL;
-        bool matches = previous->count == signature.count && previous->variadic == signature.variadic &&
-                       same_abi_type(foreign_abi_type(previous->result, symbol.line),
-                                     foreign_abi_type(signature.result, symbol.line));
-        for (uint8_t i = 0; matches && i < signature.count; i++)
-            matches = same_abi_type(foreign_abi_type(previous_params[i], symbol.line),
-                                    foreign_abi_type(params[i], symbol.line));
-        if (!matches) cf_die(symbol.line, "V: conflicting C ABI signatures for '%.*s'", CF_STR_FMT(symbol.text));
-        if (previous->result != signature.result ||
-            (signature.count && memcmp(previous_params, params, signature.count * sizeof(*params))))
-            cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
-        if (previous->c_extern) return;
-        signature.param_offset = previous->param_offset;
-    }
-    if (p->bridge_context && !signature.variadic && !c_extern) {
-        if (previous && previous->header_file) return;
-        const VFile *file = &p->program->files[p->file];
-        char canonical[PATH_MAX];
-        const char *path = file->path ? file->path : p->program->root;
-        if (realpath(path, canonical)) path = canonical;
-        char bridge[CF_IDENT_SIZE];
-        snprintf(bridge, sizeof(bridge), "__cf_v_h_%08x_%08x",
-                 cf_str_hash(cf_str_cstr(path)), cf_str_hash(signature.name));
-        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, params,
-                                        signature.count, false);
-        signature.header_file = p->file + 1;
-    } else {
-        if (previous && !c_extern) return;
-        signature.id = declare_external(p, signature.name, signature.result, params,
-                                        signature.count, signature.variadic);
-    }
-    if (previous) *previous = signature;
-    else {
-        if (foreign_count == MAX_EXTERNS) cf_die(symbol.line, "V: too many C function declarations");
-        signature.param_offset = (uint32_t)foreign_params.count;
-        if (signature.count) {
-            size_t end = foreign_params.count + signature.count;
-            VType *data = cf_vec_reserve(foreign_params.data, &foreign_params.capacity, end, sizeof(*data));
-            if (!data) cf_die(symbol.line, "V: cannot allocate C function parameters");
-            foreign_params.data = data;
-            memcpy(data + foreign_params.count, params, signature.count * sizeof(*params));
-            foreign_params.count = end;
-        }
-        foreign_functions[foreign_count++] = signature;
-    }
+    if (callback_type(type)) cf_die(symbol.line, "V: C constants cannot have a callback type");
+    save_foreign(p, (VForeign){.name = symbol.text, .line = symbol.line, .result = type, .constant = true}, NULL);
 }
 
 static void collect_c_header_bridges(const VProgram *program) {
@@ -3216,7 +3236,7 @@ static void collect_c_header_bridges(const VProgram *program) {
             g_cf.diagnostic_file = program->files[file].path;
             cf_die(function->line, "V: C header bridges require hosted output for this host");
         }
-        v_use_header_bridge(file, function->id, function->name, function->line);
+        v_use_header_bridge(file, function->id, function->name, function->constant, function->line);
     }
 }
 
@@ -3522,6 +3542,10 @@ static void skip_constant_fallback(VParser *p) {
 
 static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
+    if (cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.')) {
+        register_foreign_constant(p);
+        return;
+    }
     expect(p, '=', "'=' in constant declaration");
     uint16_t module = current_module(p);
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};

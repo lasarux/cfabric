@@ -1081,6 +1081,8 @@ $if windows {
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
     fn C.header_wide(C.ptrdiff_t) C.ptrdiff_t
+    pub const C.HEADER_DELTA i16
+    pub const C.HEADER_OFFSET C.ptrdiff_t
 }
 
 @[export: 'poll_probe']
@@ -1099,12 +1101,14 @@ fn wide_probe(value i64) i64 {
 }
 """)
         (root / "poll helper.h").write_text("""
-static inline int16_t header_delta(int16_t input) { return input - 7; }
+enum { HEADER_DELTA = 7 };
+static inline int16_t header_delta(int16_t input) { return input - HEADER_DELTA; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
 """)
         (root / "pointer delta.h").write_text(
             "#include <stddef.h>\n"
-            "static inline ptrdiff_t header_wide(ptrdiff_t input) { return input - INT64_C(0x100000000); }"
+            "#define HEADER_OFFSET INT64_C(0x100000000)\n"
+            "static inline ptrdiff_t header_wide(ptrdiff_t input) { return input - HEADER_OFFSET; }"
         )
         (root / "macros.c.v").write_text(r"""
 module main
@@ -1128,6 +1132,8 @@ fn main() {
     assert mode_probe(u16(u32(0x10200))) == 33280
     assert u16(-1) == 65535
     assert wide_probe(1) == i64(-4_294_967_295)
+    assert poll_probe(C.HEADER_DELTA) == 0
+    assert wide_probe(C.HEADER_OFFSET) == 0
     assert macro_probe(41) == 42
     println(poll_probe(i16(9)))
 }

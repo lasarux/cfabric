@@ -131,7 +131,8 @@ Header wrappers preserve those callback signatures with C function pointer
 types. Callbacks involving V records, arrays, or strings use the private V
 calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
-opaque pointers.
+opaque pointers. Typed declarations such as `pub const C.memory_order_relaxed i32`
+read C macro or enum values through the host bridge when used in V expressions.
 `#flag` can select C compiler options, library search paths, linker options,
 and C source, object, archive, or shared library inputs for a hosted link.
 A missing `.o` can use its neighboring `.c` source. `#pkgconfig` uses the
@@ -209,9 +210,9 @@ initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
 its call-and-fallback form. Compilation also accepts the unsigned shift in
 `duration_parse_limit` in `vlib/time/duration_parse.v` and the generic
 `ConcurrentShard[K, V]` declaration in `vlib/sync/concurrent_map.v`.
-Compilation accepts `#insert` and the `C.ptrdiff_t` bindings in
-`vlib/sync/stdatomic/1.declarations.c.v`. The next diagnostic is the
-typed C constant declaration for `C.memory_order_relaxed` in the same file.
+Compilation accepts `#insert`, `C.ptrdiff_t` bindings, and typed C constant
+declarations in `vlib/sync/stdatomic/1.declarations.c.v`. The next diagnostic
+is the `union DataConversion` declaration in `vlib/sync/tls.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
