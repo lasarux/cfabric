@@ -61,6 +61,12 @@ drop
 `drop` ends the exclusive borrow. The owner can then read the updated value.
 Both compiler paths enforce the borrow and the bounds of each write.
 
+`split-mut` consumes a `mut-slice` and an element index, then leaves the
+two disjoint mutable views in left-to-right order. The split index may
+equal the input length. Either half can be split again. Each view retains
+the owner's origin, so the owner stays exclusively borrowed until all
+resulting views are discarded.
+
 ## Loans on the return stack
 
 ```forth
@@ -175,6 +181,7 @@ filesystem operations available to the process.
 | `slice-len` | `( S -- S i64 )` |
 | `slice@` | `( S i64 -- S i64 )` |
 | `slice-sub` | `( slice i64 i64 -- slice )` |
+| `split-mut` | `( mut-slice i64 -- mut-slice mut-slice )` |
 | `slice!` | `( W i64 i64 -- W )` |
 | `bytes-new` | `( i64 -- owned-bytes )` |
 | `borrow` | `( owned-bytes -- owned-bytes c-addr )` |

@@ -163,9 +163,10 @@ views are currently local to the borrowing word.
 
 - [x] Add noncopyable exclusive byte and slice views. Block
   conflicting owner and alias access while the view is live.
-- [ ] Support reborrowing and checked splitting into disjoint mutable views.
-  Track the parent loan and suspend conflicting parent access while its child
-  loans are active. [Borrow splitting](https://doc.rust-lang.org/nomicon/borrow-splitting.html)
+- [x] Consume a mutable slice view with `split-mut` and produce two disjoint
+  exclusive views. Keep the owner borrowed through both views.
+- [ ] Support reborrowing while retaining a suspended parent view.
+  [Borrow splitting](https://doc.rust-lang.org/nomicon/borrow-splitting.html)
 - [x] Infer last use of shared slices across stack copies, calls, and control
   flow before a write through the owner.
 - [ ] Extend last-use analysis to moves, releases, and other view types.

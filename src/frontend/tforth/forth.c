@@ -153,7 +153,7 @@ typedef enum {
     FORTH_FETCH, FORTH_STORE, FORTH_PAIR_FETCH, FORTH_PAIR_STORE,
     FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BYTES_NEW, FORTH_BORROW, FORTH_BORROW_MUT, FORTH_LEN, FORTH_BYTES_LEN,
-    FORTH_GET, FORTH_SET, FORTH_SLICE_SUB,
+    FORTH_GET, FORTH_SET, FORTH_SLICE_SUB, FORTH_SPLIT_MUT,
     FORTH_STRING_SKIP, FORTH_COMPARE, FORTH_SEARCH,
     FORTH_UTF8, FORTH_IS_UTF8, FORTH_STR_SLICE, FORTH_STR_LEN, FORTH_STR_BYTES,
     FORTH_STRING_NEW, FORTH_STRING_APPEND,
@@ -195,6 +195,7 @@ static const char *const primitive_names[] = {
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
     [FORTH_BYTES_NEW] = "bytes-new", [FORTH_BORROW_MUT] = "borrow-mut", [FORTH_BYTES_LEN] = "bytes-len",
     [FORTH_GET] = "slice@", [FORTH_SET] = "slice!", [FORTH_SLICE_SUB] = "slice-sub",
+    [FORTH_SPLIT_MUT] = "split-mut",
     [FORTH_STRING_SKIP] = "/string", [FORTH_COMPARE] = "compare", [FORTH_SEARCH] = "search",
     [FORTH_UTF8] = "utf8", [FORTH_IS_UTF8] = "utf8?", [FORTH_STR_SLICE] = "str-slice",
     [FORTH_STR_LEN] = "str-len", [FORTH_STR_BYTES] = "str>bytes",
@@ -1420,6 +1421,28 @@ static void emit_buffer_op(ForthBody *body, ForthToken token, ForthPrimitive pri
         push(stack, view, token);
         break;
     }
+    case FORTH_SPLIT_MUT: {
+        ForthValue middle = pop_type(stack, FORTH_I64, token);
+        ForthValue source = pop_type(stack, FORTH_MUT_SLICE, token);
+        ForthValue left = copy_value(body, source, token);
+        ForthValue right = copy_value(body, source, token);
+        if (body->direct) {
+            direct_value(left, TF_ALIAS, 0, source.id, WIRE_NONE, 0, false, token);
+            cf_tf_value(left.extent, TY_I64, TF_ALIAS, 0, middle.id, WIRE_NONE, 0, false, token.line);
+            cf_tf_value(right.extent, TY_I64, OP_SUB, 0, source.extent, middle.id, 0, false, token.line);
+            cf_tf_slice_sub(right.id, source.id, source.extent, middle.id, right.extent, token.line);
+        } else {
+            emit("if (__tf_v%u < 0 || __tf_v%u > __tf_n%u) abort();\n", middle.id, middle.id, source.id);
+            emit("long long *__tf_p%u = __tf_p%u;\nlong long __tf_n%u = __tf_v%u;\n",
+                 left.id, source.id, left.id, middle.id);
+            emit("long long *__tf_p%u = __tf_v%u ? __tf_p%u + __tf_v%u : __tf_p%u;\n"
+                 "long long __tf_n%u = __tf_n%u - __tf_v%u;\n",
+                 right.id, middle.id, source.id, middle.id, source.id, right.id, source.id, middle.id);
+        }
+        push(stack, left, token);
+        push(stack, right, token);
+        break;
+    }
     case FORTH_SET: {
         ForthValue value = pop_type(stack, FORTH_I64, token);
         ForthValue index = pop_type(stack, FORTH_I64, token);
@@ -2089,7 +2112,7 @@ static bool direct_primitive(ForthPrimitive primitive) {
            (primitive >= FORTH_DIVMOD && primitive <= FORTH_RSHIFT) ||
            primitive == FORTH_NEW || primitive == FORTH_BORROW || primitive == FORTH_BORROW_MUT ||
            primitive == FORTH_LEN || primitive == FORTH_GET || primitive == FORTH_SET || primitive == FORTH_SLICE_SUB ||
-           primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
+           primitive == FORTH_SPLIT_MUT || primitive == FORTH_RECURSE || primitive == FORTH_USER_WORD;
 }
 
 static void emit_atom(ForthBody *body, ForthToken token) {
@@ -2370,6 +2393,7 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_GET:
     case FORTH_SET:
     case FORTH_SLICE_SUB:
+    case FORTH_SPLIT_MUT:
         emit_buffer_op(body, token, primitive);
         break;
     case FORTH_JOIN_THREAD: {

@@ -1369,6 +1369,25 @@ def test_borrowed_slice_result():
         expected=1, error="extern declarations cannot return a borrowed slice")
 
 
+def test_split_mut():
+    cases = (
+        ("2 slice-new borrow-mut 1 split-mut 0 20 slice! swap 0 22 slice! 2drop "
+         "0 slice@ >r 1 slice@ swap drop r> +", 42, ""),
+        ("0 slice-new borrow-mut 0 split-mut 2drop slice-len swap drop", 0, ""),
+        ("2 slice-new borrow-mut 2 split-mut drop 1 42 slice! drop 1 slice@ swap drop", 42, ""),
+        ("2 slice-new borrow-mut 1 split-mut dup 2drop 2drop 0", 1, "cannot copy a mut-slice"),
+        ("2 slice-new borrow-mut 1 split-mut 2>r drop 2r> 2drop 0", 1, "with a live borrow"),
+        ("2 slice-new borrow 1 split-mut 2drop drop 0", 1, "expects mut-slice"),
+        ("2 slice-new borrow-mut -1 split-mut 2drop drop 0", -signal.SIGABRT, ""),
+        ("2 slice-new borrow-mut 3 split-mut 2drop drop 0", -signal.SIGABRT, ""),
+    )
+    for flags in ((), ("--tforth-direct",)):
+        for no_opt in (False, True):
+            for body, result, error in cases:
+                run(*flags, "--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
+                    expected=result, error=error, no_opt=no_opt)
+
+
 def test_owned_slice_threads():
     worker = "thread-worker : fill ( owned-slice -- owned-slice ) 0 42 slice! ;\n"
     body = "1 slice-new spawn-thread fill if >r r> join-thread else 0 17 slice! then 0 slice@ swap drop"
@@ -1489,6 +1508,7 @@ if __name__ == "__main__":
     test_direct_slice_writes()
     test_shared_slice_last_use()
     test_borrowed_slice_result()
+    test_split_mut()
     test_owned_slice_threads()
     test_native_slice_safety_parity()
     print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")
