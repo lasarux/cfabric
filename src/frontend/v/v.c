@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1077,7 +1078,7 @@ static VValue scalar_value(VParser *p, VType type, VScalar initial) {
 static VStaticValue c_integer_constant(VToken name) {
 #define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
     static const struct { CfStr name; int64_t value; } entries[] = {
-        V_C_INT(EACCES), V_C_INT(EAGAIN), V_C_INT(EBADF), V_C_INT(EEXIST), V_C_INT(EINTR),
+        V_C_INT(EACCES), V_C_INT(EAGAIN), V_C_INT(EBADF), V_C_INT(EEXIST), V_C_INT(EINPROGRESS), V_C_INT(EINTR),
         V_C_INT(EINVAL), V_C_INT(EIO), V_C_INT(ENOENT), V_C_INT(ENOMEM), V_C_INT(ENOSYS),
         V_C_INT(ENOTDIR), V_C_INT(EPERM), V_C_INT(EPIPE), V_C_INT(EWOULDBLOCK),
         V_C_INT(STDIN_FILENO), V_C_INT(STDOUT_FILENO), V_C_INT(STDERR_FILENO),
@@ -1089,6 +1090,18 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(POLLIN), V_C_INT(POLLOUT), V_C_INT(POLLERR), V_C_INT(POLLHUP),
         V_C_INT(SOCK_DGRAM), V_C_INT(SOCK_STREAM), V_C_INT(SOCK_SEQPACKET), V_C_INT(SOCK_RAW),
         V_C_INT(AF_UNIX), V_C_INT(AF_INET), V_C_INT(AF_INET6), V_C_INT(AF_UNSPEC),
+        V_C_INT(IPPROTO_ICMP), V_C_INT(IPPROTO_TCP), V_C_INT(IPPROTO_UDP), V_C_INT(IPPROTO_IPV6),
+        V_C_INT(IPPROTO_RAW), V_C_INT(IPPROTO_ICMPV6), V_C_INT(IPV6_V6ONLY),
+        V_C_INT(SO_BROADCAST), V_C_INT(SO_DEBUG), V_C_INT(SO_DONTROUTE), V_C_INT(SO_ERROR),
+        V_C_INT(SO_KEEPALIVE), V_C_INT(SO_LINGER), V_C_INT(SO_OOBINLINE), V_C_INT(SO_REUSEADDR),
+        V_C_INT(SO_RCVBUF), V_C_INT(SO_RCVLOWAT), V_C_INT(SO_RCVTIMEO), V_C_INT(SO_SNDBUF),
+        V_C_INT(SO_SNDLOWAT), V_C_INT(SO_SNDTIMEO), V_C_INT(SO_TYPE),
+#ifdef MSG_NOSIGNAL
+        V_C_INT(MSG_NOSIGNAL),
+#endif
+#ifdef MSG_DONTWAIT
+        V_C_INT(MSG_DONTWAIT),
+#endif
         V_C_INT(_IOFBF), V_C_INT(_IOLBF), V_C_INT(_IONBF),
 #ifdef _SC_PAGESIZE
         V_C_INT(_SC_PAGESIZE),
