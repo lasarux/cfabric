@@ -506,3 +506,27 @@ fn main() {
 The unsafe constructor in `vlib/builtin/array.v` copies the length into
 the header without checking that it is nonnegative. CFabric checks it
 before constructing the view.
+
+## Enum interpolation can change signedness when the backing type is implicit
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `kind=4294967293`
+with `v -cc clang -gc none run main.v`.
+
+```v
+enum Kind {
+	first
+	second
+}
+
+fn main() {
+	raw := -3
+	kind := unsafe { Kind(raw) }
+	println('kind=${kind}')
+}
+```
+
+Changing the declaration to `enum Kind as int` prints `kind=-3`. Giving
+`first` the value `-1` also prints `kind=-3` with implicit backing. This
+only affects the numeric fallback for values outside the declared members.
+CFabric formats the signed `int` backing value consistently with either
+spelling.

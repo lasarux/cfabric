@@ -3902,10 +3902,43 @@ typedef struct {
     uint8_t count;
 } VInterpolation;
 
+static VValue interpolate_enum(VParser *p, VValue value, int at) {
+    const VNamedType *enumeration = alias_of(value.type);
+    int method = find_function(p, enumeration->module, CF_STR_LIT("str"), value.type);
+    if (method >= 0) {
+        if (functions[method].param_count != 1 || functions[method].result != VT_STRING)
+            cf_die(at, "V: an enum str method must take no arguments and return string");
+        return invoke_function(p, method, &value, at);
+    }
+
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t end = label(p);
+    for (size_t i = 0; i < enumeration->enum_count; i++) {
+        const VEnumMember *member = &enum_members.data[enumeration->enum_first + i];
+        uint32_t next = label(p);
+        VValue matches = compare(p, CC_EQ, value, constant(p, value.type, member->value));
+        branch(p, OP_BRZ, matches.wire, next);
+        write_slot(p, result, literal(p, v_store_string_text(member->name, at)));
+        jump(p, end);
+        mark(p, next);
+    }
+
+    /* A 64-bit decimal needs at most 20 characters plus the terminator. */
+    VValue buffer = stack_value(p, VT_STRING, reserve_stack(p, 21, 1));
+    bool uns = unsigned_integer(enumeration->base);
+    value.type = uns ? VT_USIZE : VT_I64;
+    VValue args[] = {buffer, constant(p, VT_USIZE, 21),
+                     string_constant(p, uns ? "%" PRIu64 : "%" PRId64), value};
+    native_call(p, "snprintf", VT_INT, args, 4, 3);
+    write_slot(p, result, buffer);
+    mark(p, end);
+    return read_slot(p, VT_STRING, result);
+}
+
 static void interpolation_argument(VParser *p, VInterpolation *interpolation, VValue value, int at) {
     if (interpolation->count == MAX_CALL_ARGS)
         cf_die(at, "V: too many string interpolation parts for a native format call");
-    if (enum_type(value.type)) cf_die(at, "V: string interpolation of enum values is unsupported");
+    if (enum_type(value.type)) value = interpolate_enum(p, value, at);
     value.type = underlying(value.type);
     if (narrow_integer(value.type)) value.type = VT_INT;
     if (value.type == VT_BOOL) value = bool_string(p, value);

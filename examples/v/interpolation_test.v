@@ -22,3 +22,31 @@ fn test_multiline_interpolated_error() {
 	assert message == 'position 2, found "x"'
 	assert [u8(86), 33].bytestr() == 'V!'
 }
+
+enum TokenKind as int {
+	whitespace
+	keyword = 7
+}
+
+enum Severity {
+	warning
+	error
+}
+
+fn (severity Severity) str() string {
+	return match severity {
+		.warning { 'warning!' }
+		.error { 'error!' }
+	}
+}
+
+fn describe(kind TokenKind, severity Severity) string {
+	return 'token ${kind}: ${severity}'
+}
+
+fn test_enum_interpolation() {
+	assert describe(.keyword, .warning) == 'token keyword: warning!'
+	assert describe(.whitespace, .error) == 'token whitespace: error!'
+	unknown := -3
+	assert describe(unsafe { TokenKind(unknown) }, .error) == 'token -3: error!'
+}
