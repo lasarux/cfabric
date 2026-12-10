@@ -303,6 +303,20 @@ fn test_string_clone() {
 	assert unsafe { saved.str[1] } == 0
 }
 
+fn test_string_free() {
+	released := 'builder text'.clone()
+	pending := 'another string'.clone()
+	unsafe { released.free() }
+	assert released.len == 0 && pending == 'another string'
+
+	mut bytes := [5]u8{}
+	borrowed := unsafe { utf32_to_str_no_malloc(0, mut &bytes[0]) }
+	saved := borrowed.clone()
+	address := &saved
+	unsafe { address.free() }
+	assert saved.len == 0
+}
+
 fn test_utf32_buffer() {
 	mut bytes := []u8{}
 	append_encoded_rune(mut bytes, 0)

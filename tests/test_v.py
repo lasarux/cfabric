@@ -911,10 +911,31 @@ def test_string_search():
         ("_ = c'hello'.vstring_with_len(3)", "vstring_with_len requires unsafe"),
         ("_ = unsafe { c'hello'.vstring_with_len(-1) }", "negative V string length"),
         ("_ = unsafe { malloc_noscan(1).vstring_with_len(2) }", "V string length exceeds buffer size"),
+        ("text := 'hello'\ntext.free()", "string.free requires unsafe"),
     )
     for action, diagnostic in cases:
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {action} }}", check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    mut stack := [5]u8{}
+    borrowed := unsafe { utf32_to_str_no_malloc(65, mut &stack[0]) }
+    unsafe { borrowed.free() }
+    assert borrowed == 'A' && stack[0] == 65
+    literal := 'literal'
+    unsafe { literal.free() }
+    assert literal == 'literal'
+    mut raw := unsafe { malloc_noscan(2) }
+    adopted := unsafe {
+        raw[0] = 66
+        raw[1] = 0
+        raw.vstring_with_len(1)
+    }
+    assert adopted == 'B'
+    unsafe { adopted.free() }
+    assert adopted.len == 0
+}
+""")
 
 
 def test_array_fields():

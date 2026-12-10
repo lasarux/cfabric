@@ -423,9 +423,11 @@ scopes still needs a native ownership move. Keep descriptor pointers typed
 through the copy so CFabric can apply these rules. An untyped scratch header
 borrows its backing and is valid only while that backing is live.
 
-Explicit release and ownership moves still need a native design that preserves
-outstanding views. Compiler-tracked heap lifetimes and general autofree remain
-open work.
+Unsafe `string.free()` releases registered string buffers and empties the
+receiver's binding when it has storage. Literal and borrowed buffers remain
+with their original owners. Aliases of a released string must no longer be
+used. Explicit array release, ownership moves, and general autofree still
+need lifetime tracking that preserves outstanding views.
 
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
 allocator. C clients can release these buffers with `free`. Indexing an

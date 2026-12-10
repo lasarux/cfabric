@@ -419,3 +419,25 @@ fn main() {
 Changing the operand to `&bytes` builds and prints `1`. The original cast also
 works when `bytes` is a mutable method receiver. CFabric points both forms
 at the live array header.
+
+## Borrowed strings and owned clones share the same type
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 compiles this program with
+`v -cc clang -gc none`. It aborts when `free()` tries to release the stack
+buffer.
+
+```v
+fn main() {
+	mut buffer := [5]u8{}
+	text := unsafe { utf32_to_str_no_malloc(u32(`A`), mut &buffer[0]) }
+	unsafe { text.free() }
+}
+```
+
+The call violates the unsafe ownership contract. The `string` type gives
+the checker no distinction between this borrowed result and an owned clone.
+Cloning before freeing works. In `strings.Builder.write_string_borrowed`,
+the overlapping-buffer branch frees its clone after `write_string` has
+copied the bytes. A separate reference V probe confirmed that the builder
+retains the text after the clone is freed. CFabric checks its allocation
+registry before releasing string storage.

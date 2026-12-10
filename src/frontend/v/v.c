@@ -72,6 +72,7 @@ typedef struct {
     VType type;
     uint16_t wire, string_binding;
     uint16_t string_size; /* Byte-count wire plus one, or zero when absent. */
+    uint16_t string_address; /* Address of a string binding, plus one. */
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
@@ -129,7 +130,7 @@ typedef struct {
     VType exit_type;
     VValue array_scope;
     int startup_core;
-    uint32_t arguments_offset, allocations_offset, adopted_offset;
+    uint32_t arguments_offset, allocations_offset, strings_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used;
@@ -333,7 +334,7 @@ static CF_VEC(VResultType) results;
 static CF_VEC(VChannelType) channels;
 static CF_VEC(VPointerType) pointer_types;
 static CF_VEC(uint16_t) deferred_functions;
-static uint32_t empty_array_offset;
+static uint32_t empty_array_offset, empty_string_offset;
 static const char *output_path;
 static bool cli_input, cli_object;
 static CF_VEC(char *) link_artifacts;
@@ -1059,8 +1060,11 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
     }
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(field->type), field_memory(field->type),
                          base.wire, WIRE_NONE, WIRE_NONE, (int32_t)field->offset);
-    return (VValue){.type = field->type, .wire = wire,
+    VValue value = {.type = field->type, .wire = wire,
                     .writable = array_type(field->type) && base.writable && field->mutable};
+    if (underlying(field->type) == VT_STRING)
+        value.string_address = record_at(p, base, VT_POINTER, field->offset).wire + 1;
+    return value;
 }
 
 static void copy_record(VParser *p, VValue to, VValue from);
@@ -1305,8 +1309,7 @@ static VValue local_value(VParser *p, int index) {
     value.borrowed_array = local->borrowed_array;
     if (underlying(local->type) == VT_STRING) {
         value.string_binding = (uint16_t)index + 1;
-        value.string_size = local->string_size;
-        if (local->mutable && local->string_size)
+        if (local->string_size)
             value.string_size = read_slot(p, VT_INT, local->string_size - 1).wire + 1;
     }
     if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
@@ -1323,11 +1326,9 @@ static void init_string_local(VParser *p, uint16_t index, VValue value) {
     store_field(p, storage, &(VField){.type = value.type}, value);
     write_slot(p, index, storage);
     VLocal *local = &p->locals[index];
-    if (local->mutable) {
+    if (local->mutable || value.string_size) {
         local->string_size = typed_slot(p, VT_INT) + 1;
         write_string_size(p, local->string_size, value);
-    } else {
-        local->string_size = value.string_size;
     }
 }
 
@@ -1366,6 +1367,10 @@ static VValue literal(VParser *p, uint32_t offset) {
 }
 
 static VValue string_constant(VParser *p, const char *s) {
+    if (!*s) {
+        if (empty_string_offset == UINT32_MAX) empty_string_offset = cf_store_literal("", 1);
+        return literal(p, empty_string_offset);
+    }
     return literal(p, cf_store_literal(s, strlen(s) + 1));
 }
 
@@ -1795,9 +1800,13 @@ static VValue function_reference(VParser *p, int id, VToken name);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
+static void lock_word(VParser *p, VValue address);
+static void unlock_word(VParser *p, VValue address);
 
 static const VField allocation_link = {.type = VT_POINTER};
-static const VField adopted_buffer = {.type = VT_POINTER, .offset = 8};
+static const VField owned_string_buffer = {.type = VT_POINTER, .offset = 8};
+static const VField owned_string_external = {.type = VT_BOOL, .offset = 16};
+enum { V_OWNED_STRING_HEADER = 24 };
 static const VField raw_buffer_address = {.type = VT_POINTER};
 static const VField raw_buffer_capacity = {.type = VT_USIZE, .offset = 8};
 static const VField raw_buffer_adopted = {.type = VT_BOOL, .offset = 16};
@@ -1812,11 +1821,16 @@ static VValue application_allocations(VParser *p, int at) {
     return shared_allocation_list(p, &p->allocations_offset, at);
 }
 
-static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
-    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
+static VValue allocate_bytes(VParser *p, VValue size, const char *failure) {
     VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
     VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
     guard_or_panic(p, present.wire, failure);
+    return allocation;
+}
+
+static VValue allocate_linked(VParser *p, VValue head, VValue capacity, const char *failure) {
+    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
+    VValue allocation = allocate_bytes(p, size, failure);
     if (head.shared_owner) {
         /* Application storage can be allocated by callbacks on different threads. */
         VValue expected = stack_value(p, VT_POINTER, reserve_stack(p, 8, 8));
@@ -1842,18 +1856,36 @@ static VValue allocate_application(VParser *p, VValue capacity, const char *what
     return allocate_linked(p, application_allocations(p, at), capacity, "cannot allocate V application storage");
 }
 
+static VValue string_allocations(VParser *p, int at) {
+    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime strings require a V application or test entry point");
+    if (p->strings_offset == UINT32_MAX) p->strings_offset = reserve_global_storage(VT_POINTER, 16, at);
+    return shared_allocation_list(p, &p->strings_offset, at);
+}
+
+static VValue register_string_allocation(VParser *p, VValue capacity, VValue adopted, int at) {
+    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, V_OWNED_STRING_HEADER));
+    VValue allocation = allocate_bytes(p, size, "cannot allocate V string storage");
+    bool external = adopted.type != VT_VOID;
+    VValue buffer = external ? adopted : record_at(p, allocation, VT_POINTER, V_OWNED_STRING_HEADER);
+    store_field(p, allocation, &owned_string_buffer, buffer);
+    store_field(p, allocation, &owned_string_external, constant(p, VT_BOOL, external));
+    VValue head = string_allocations(p, at), lock = record_at(p, head, VT_POINTER, 8);
+    lock_word(p, lock);
+    store_field(p, allocation, &allocation_link, load_field(p, head, &allocation_link));
+    store_field(p, head, &allocation_link, allocation);
+    unlock_word(p, lock);
+    buffer.type = VT_STRING;
+    return buffer;
+}
+
 static VValue allocate_string(VParser *p, VValue capacity, int at) {
-    VValue result = allocate_application(p, capacity, "strings", at);
-    result.type = VT_STRING;
-    return result;
+    return register_string_allocation(p, capacity, (VValue){0}, at);
 }
 
 static void adopt_raw_buffer(VParser *p, VValue buffer, VValue storage, int at) {
     uint32_t done = label(p);
     branch(p, OP_BRNZ, load_field(p, storage, &raw_buffer_adopted).wire, done);
-    VValue list = shared_allocation_list(p, &p->adopted_offset, at);
-    VValue entry = allocate_linked(p, list, constant(p, VT_USIZE, 8), "cannot retain V byte buffer");
-    store_field(p, entry, &raw_buffer_address, buffer);
+    register_string_allocation(p, constant(p, VT_USIZE, 0), buffer, at);
     store_field(p, storage, &raw_buffer_adopted, constant(p, VT_BOOL, 1));
     mark(p, done);
 }
@@ -1897,7 +1929,7 @@ static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at)
     return value;
 }
 
-static void release_allocations(VParser *p, VValue head, bool adopted) {
+static void release_allocations(VParser *p, VValue head) {
     uint16_t current = typed_slot(p, VT_POINTER);
     write_slot(p, current, load_field(p, head, &allocation_link));
     store_field(p, head, &allocation_link, constant(p, VT_POINTER, 0));
@@ -1906,13 +1938,57 @@ static void release_allocations(VParser *p, VValue head, bool adopted) {
     VValue allocation = read_slot(p, VT_POINTER, current);
     branch(p, OP_BRZ, allocation.wire, done);
     write_slot(p, current, load_field(p, allocation, &allocation_link));
-    if (adopted) {
-        VValue buffer = load_field(p, allocation, &adopted_buffer);
-        native_call(p, "free", VT_VOID, &buffer, 1, 1);
-    }
     native_call(p, "free", VT_VOID, &allocation, 1, 1);
     jump(p, loop);
     mark(p, done);
+}
+
+static void release_string_allocation(VParser *p, VValue allocation) {
+    uint32_t inline_buffer = label(p);
+    branch(p, OP_BRZ, load_field(p, allocation, &owned_string_external).wire, inline_buffer);
+    VValue buffer = load_field(p, allocation, &owned_string_buffer);
+    native_call(p, "free", VT_VOID, &buffer, 1, 1);
+    mark(p, inline_buffer);
+    native_call(p, "free", VT_VOID, &allocation, 1, 1);
+}
+
+static void release_owned_strings(VParser *p) {
+    VValue head = string_allocations(p, 0), lock = record_at(p, head, VT_POINTER, 8);
+    uint16_t current = typed_slot(p, VT_POINTER);
+    lock_word(p, lock);
+    write_slot(p, current, load_field(p, head, &allocation_link));
+    store_field(p, head, &allocation_link, constant(p, VT_POINTER, 0));
+    unlock_word(p, lock);
+    uint32_t loop = label(p), done = label(p);
+    mark(p, loop);
+    VValue allocation = read_slot(p, VT_POINTER, current);
+    branch(p, OP_BRZ, allocation.wire, done);
+    write_slot(p, current, load_field(p, allocation, &allocation_link));
+    release_string_allocation(p, allocation);
+    jump(p, loop);
+    mark(p, done);
+}
+
+static VValue take_string_allocation(VParser *p, VValue text, int at) {
+    VValue head = string_allocations(p, at), lock = record_at(p, head, VT_POINTER, 8);
+    uint16_t link_slot = typed_slot(p, VT_POINTER);
+    lock_word(p, lock);
+    write_slot(p, link_slot, head);
+    uint32_t loop = label(p), found = label(p), unlock = label(p);
+    mark(p, loop);
+    VValue link = read_slot(p, VT_POINTER, link_slot);
+    VValue allocation = load_field(p, link, &allocation_link);
+    branch(p, OP_BRZ, allocation.wire, unlock);
+    VValue buffer = load_field(p, allocation, &owned_string_buffer);
+    text.type = VT_POINTER;
+    branch(p, OP_BRNZ, compare(p, CC_EQ, text, buffer).wire, found);
+    write_slot(p, link_slot, allocation);
+    jump(p, loop);
+    mark(p, found);
+    store_field(p, link, &allocation_link, load_field(p, allocation, &allocation_link));
+    mark(p, unlock);
+    unlock_word(p, lock);
+    return allocation;
 }
 
 static void begin_array_scope(VParser *p) {
@@ -1922,7 +1998,7 @@ static void begin_array_scope(VParser *p) {
 }
 
 static void end_array_scope(VParser *p) {
-    if (p->array_scope_used) release_allocations(p, p->array_scope, false);
+    if (p->array_scope_used) release_allocations(p, p->array_scope);
 }
 
 static VValue empty_array(VParser *p, VType type) {
@@ -2490,11 +2566,11 @@ static void channel_pause(VParser *p) {
     native_call(p, cf_target_windows() ? "SwitchToThread" : "sched_yield", VT_INT, NULL, 0, 0);
 }
 
-static void lock_channel(VParser *p, VValue channel) {
+static void lock_word(VParser *p, VValue address) {
     uint32_t retry = label(p), acquired = label(p);
     VValue one = constant(p, VT_INT, 1);
     mark(p, retry);
-    uint16_t busy = emit(p, OP_ATOMIC_RMW, 0, MEM_U32, channel.wire, one.wire, WIRE_NONE,
+    uint16_t busy = emit(p, OP_ATOMIC_RMW, 0, MEM_U32, address.wire, one.wire, WIRE_NONE,
                          ATOMIC_ACQUIRE | (ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS));
     branch(p, OP_BRZ, busy, acquired);
     channel_pause(p);
@@ -2502,9 +2578,9 @@ static void lock_channel(VParser *p, VValue channel) {
     mark(p, acquired);
 }
 
-static void unlock_channel(VParser *p, VValue channel) {
+static void unlock_word(VParser *p, VValue address) {
     VValue zero = constant(p, VT_INT, 0);
-    emit(p, OP_ATOMIC_ST, 0, MEM_U32, channel.wire, zero.wire, WIRE_NONE, ATOMIC_RELEASE);
+    emit(p, OP_ATOMIC_ST, 0, MEM_U32, address.wire, zero.wire, WIRE_NONE, ATOMIC_RELEASE);
 }
 
 static void channel_add(VParser *p, VValue channel, const VField *field, int delta) {
@@ -2526,7 +2602,7 @@ static void send_channel(VParser *p, VValue channel, VValue item) {
     uint32_t retry = label(p), ready = label(p);
     VValue zero = constant(p, VT_INT, 0);
     mark(p, retry);
-    lock_channel(p, channel);
+    lock_word(p, channel);
     VValue closed = load_field(p, channel, &channel_closed);
     guard_or_panic(p, compare(p, CC_EQ, closed, constant(p, VT_BOOL, 0)).wire, "send on a closed channel");
     VValue cap = load_field(p, channel, &channel_cap);
@@ -2536,14 +2612,14 @@ static void send_channel(VParser *p, VValue channel, VValue item) {
     VValue waiting = compare(p, CC_GT, load_field(p, channel, &channel_waiters), zero);
     uint16_t receiver = op(p, OP_OR, buffered.wire, waiting.wire);
     branch(p, OP_BRNZ, op(p, OP_AND, space.wire, receiver), ready);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
     channel_pause(p);
     jump(p, retry);
     mark(p, ready);
     VValue dest = channel_element_slot(p, channel, &channel_write, item.type);
     store_field(p, dest, &(VField){.type = item.type}, item);
     channel_add(p, channel, &channel_len, 1);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
 }
 
 static VValue receive_channel(VParser *p, VValue channel, bool optional, int at) {
@@ -2551,14 +2627,14 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
     VType element = channel_of(channel.type)->element;
     VType option = optional ? option_tag(p, element, at) : VT_VOID;
     uint32_t retry = label(p), ready = label(p), closed = label(p), done = label(p);
-    lock_channel(p, channel);
+    lock_word(p, channel);
     channel_add(p, channel, &channel_waiters, 1);
     mark(p, retry);
     branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
     branch(p, OP_BRNZ, load_field(p, channel, &channel_closed).wire, closed);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
     channel_pause(p);
-    lock_channel(p, channel);
+    lock_word(p, channel);
     jump(p, retry);
     mark(p, ready);
     VValue source = channel_element_slot(p, channel, &channel_read, element);
@@ -2567,11 +2643,11 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
     store_join_value(p, &join, optional ? pack_option(p, option, item, at) : item, at);
     channel_add(p, channel, &channel_len, -1);
     channel_add(p, channel, &channel_waiters, -1);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
     jump(p, done);
     mark(p, closed);
     channel_add(p, channel, &channel_waiters, -1);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
     VValue empty = optional ? pack_option(p, option, (VValue){.type = VT_NONE}, at) : default_value(p, element);
     store_join_value(p, &join, empty, at);
     mark(p, done);
@@ -3951,6 +4027,10 @@ static VValue collection_length(VParser *p, VValue value, int at) {
         uint32_t done = 0;
         if (value.string_size) {
             VValue size = {.type = VT_INT, .wire = value.string_size - 1};
+            VValue pointer = {.type = VT_POINTER, .wire = value.wire};
+            VValue empty = {.type = VT_POINTER, .wire = string_constant(p, "").wire};
+            uint16_t cleared = compare(p, CC_EQ, pointer, empty).wire;
+            size.wire = emit(p, OP_MUX, FLAG_PURE, 0, constant(p, VT_INT, 0).wire, size.wire, cleared, 0);
             result = typed_slot(p, VT_INT);
             done = label(p);
             write_slot(p, result, size);
@@ -4017,6 +4097,22 @@ static VValue clone_string(VParser *p, VValue text, int at) {
     VValue value = read_slot(p, VT_STRING, result);
     if (text.string_size) value.string_size = length.wire + 1;
     return value;
+}
+
+static VValue free_string(VParser *p, VValue text, int at) {
+    if (!p->unsafe) cf_die(at, "V: string.free requires unsafe");
+    expect(p, ')', "')' after free");
+    VValue allocation = take_string_allocation(p, text, at);
+    uint32_t done = label(p);
+    branch(p, OP_BRZ, allocation.wire, done);
+    release_string_allocation(p, allocation);
+    if (text.string_address) {
+        VValue storage = {.type = VT_POINTER, .wire = text.string_address - 1};
+        VValue empty = string_constant(p, "");
+        store_field(p, storage, &(VField){.type = text.type}, empty);
+    }
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static bool take_string_clone(VParser *p) {
@@ -4835,17 +4931,17 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
     if (cf_str_eq(member.text, CF_STR_LIT("close"))) {
         expect(p, '(', "'(' after channel close");
         expect(p, ')', "')' after channel close");
-        lock_channel(p, channel);
+        lock_word(p, channel);
         store_field(p, channel, &channel_closed, constant(p, VT_BOOL, 1));
-        unlock_channel(p, channel);
+        unlock_word(p, channel);
         return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
     }
     const VField *field = cf_str_eq(member.text, CF_STR_LIT("len")) ? &channel_len :
                           cf_str_eq(member.text, CF_STR_LIT("closed")) ? &channel_closed : NULL;
     if (!field) cf_die(member.line, "V: unknown channel member '%.*s'", CF_STR_FMT(member.text));
-    lock_channel(p, channel);
+    lock_word(p, channel);
     VValue value = load_field(p, channel, field);
-    unlock_channel(p, channel);
+    unlock_word(p, channel);
     if (field == &channel_len) {
         VValue zero = constant(p, VT_INT, 0);
         VValue buffered = compare(p, CC_GT, load_field(p, channel, &channel_cap), zero);
@@ -4950,6 +5046,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value.type = typed_pointer_tag(VT_BYTE, 1, member.line);
             value.string_binding = 0;
             value.string_size = 0;
+            value.string_address = 0;
             value.writable = false;
             continue;
         }
@@ -4980,6 +5077,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 continue;
             }
             if (method < 0 && underlying(value.type) == VT_STRING) {
+                if (cf_str_eq(member.text, CF_STR_LIT("free"))) {
+                    method = find_method(p, value, member, false);
+                    if (method < 0) {
+                        value = free_string(p, value, member.line);
+                        continue;
+                    }
+                }
                 if (cf_str_eq(member.text, CF_STR_LIT("clone"))) {
                     method = find_method(p, value, member, false);
                     if (method < 0) {
@@ -10332,8 +10436,8 @@ static void lower_test_entry(VParser *p, uint32_t id) {
 static void wrap_entry(VParser *p) {
     bool arguments = p->arguments_offset != UINT32_MAX;
     bool allocations = p->allocations_offset != UINT32_MAX;
-    bool adopted = p->adopted_offset != UINT32_MAX;
-    if (!arguments && !allocations && !adopted) return;
+    bool strings = p->strings_offset != UINT32_MAX;
+    if (!arguments && !allocations && !strings) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -10357,8 +10461,8 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
-    if (adopted) release_allocations(p, shared_allocation_list(p, &p->adopted_offset, 0), true);
-    if (allocations) release_allocations(p, application_allocations(p, 0), false);
+    if (strings) release_owned_strings(p);
+    if (allocations) release_allocations(p, application_allocations(p, 0));
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -10396,7 +10500,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
-                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .adopted_offset = UINT32_MAX};
+                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX};
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
@@ -10425,6 +10529,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     for (size_t i = 0; i < arrays.count; i++) free(arrays.data[i].name);
     arrays.count = 0;
     empty_array_offset = UINT32_MAX;
+    empty_string_offset = UINT32_MAX;
     foreign_count = 0;
     foreign_params.count = 0;
     for (int pass = 0; pass < 2; pass++) {
