@@ -129,6 +129,12 @@ Changing the assignment to `value := 2147483648` produces an overflow
 diagnostic for the implicit `int` type on both backends. The reference
 checker tests explicitly expect a signed 32-bit limit for implicit literals.
 
+The reference C backend accepts the same magnitude in an inferred array.
+`const values = [0x428a2f98, 0xb5c0fbcf]` has type `[]int` and reads back
+`3049323471` at index 1. The standalone `const value = 0xb5c0fbcf` reports
+an implicit `int` overflow. The SHA-256 round-constant table in
+`vlib/crypto/sha256/sha256block_generic.v` relies on the array behavior.
+
 ## The reference ARM64 backend uses signed division for a `u64` constant
 
 On macOS ARM64, reference V 0.5.3 (`3845720`) builds this program with both
