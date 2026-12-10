@@ -740,13 +740,29 @@ static uint8_t field_memory(VType type) {
     }
 }
 
+static VValue record_at(VParser *p, VValue base, VType type, uint32_t offset) {
+    uint16_t wire = offset ? op(p, OP_ADD, base.wire, constant(p, VT_INT, offset).wire) : base.wire;
+    return (VValue){.type = type, .wire = wire};
+}
+
 static VValue load_field(VParser *p, VValue base, const VField *field) {
+    if (record_type(field->type)) {
+        VValue value = record_at(p, base, field->type, field->offset);
+        value.writable = base.writable && field->mutable;
+        return value;
+    }
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(field->type), field_memory(field->type),
                          base.wire, WIRE_NONE, WIRE_NONE, (int32_t)field->offset);
     return (VValue){.type = field->type, .wire = wire};
 }
 
+static void copy_record(VParser *p, VValue to, VValue from);
+
 static void store_field(VParser *p, VValue base, const VField *field, VValue value) {
+    if (record_type(field->type)) {
+        copy_record(p, record_at(p, base, field->type, field->offset), value);
+        return;
+    }
     emit(p, OP_MEM_ST, flags(field->type), field_memory(field->type), base.wire,
          WIRE_NONE, value.wire, (int32_t)field->offset);
 }
@@ -781,7 +797,7 @@ static VField result_payload_field(VType payload) {
 }
 
 static VValue result_record_payload(VParser *p, VValue result, VType payload) {
-    return (VValue){.type = payload, .wire = op(p, OP_ADD, result.wire, constant(p, VT_INT, 8).wire)};
+    return record_at(p, result, payload, 8);
 }
 
 static VValue load_result_payload(VParser *p, VValue result) {
@@ -1387,7 +1403,33 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
+static VValue default_value(VParser *p, VType type);
+
+static void initialize_fields(VParser *p, const VRecord *record, VValue value, const bool *initialized) {
+    for (uint8_t i = 0; i < record->field_count; i++) {
+        if (initialized && initialized[i]) continue;
+        const VField *field = &record->fields[i];
+        VValue initial = field->has_default ? scalar_value(p, field->type, field->initial)
+                                            : default_value(p, field->type);
+        store_field(p, value, field, initial);
+    }
+}
+
+static void zero_union(VParser *p, const VRecord *record, VValue value) {
+    VValue zero = constant(p, VT_INT, 0);
+    emit(p, OP_MEM_ST, 0, union_memory(record), value.wire, WIRE_NONE, zero.wire, 0);
+}
+
 static VValue default_value(VParser *p, VType type) {
+    if (record_type(type)) {
+        const VRecord *record = record_of(type);
+        VValue value = new_record(p, type);
+        enter(p);
+        if (record->is_union) zero_union(p, record, value);
+        else initialize_fields(p, record, value, NULL);
+        p->depth--;
+        return value;
+    }
     if (array_type(type)) {
         const VArrayType *array = array_of(type);
         if (!array->length) return empty_array(p, type);
@@ -1412,10 +1454,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
-    if (record->is_union) {
-        VValue zero = constant(p, VT_INT, 0);
-        emit(p, OP_MEM_ST, 0, union_memory(record), value.wire, WIRE_NONE, zero.wire, 0);
-    }
+    if (record->is_union) zero_union(p, record, value);
     bool named = end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
     bool initialized[V_MAX_FIELDS] = {0};
@@ -1446,13 +1485,7 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (record->is_union) return value;
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
-    for (uint8_t i = 0; i < record->field_count; i++) {
-        if (initialized[i]) continue;
-        const VField *field = &record->fields[i];
-        VValue initial = field->has_default ? scalar_value(p, field->type, field->initial)
-                                            : default_value(p, field->type);
-        store_field(p, value, field, initial);
-    }
+    initialize_fields(p, record, value, initialized);
     return value;
 }
 
@@ -2320,7 +2353,7 @@ static bool assignment_start(const VParser *p) {
     if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
     v_advance(&after);
-    if (after.token.kind == '.') {
+    while (after.token.kind == '.') {
         v_advance(&after);
         if (after.token.kind != V_NAME) return false;
         v_advance(&after);
@@ -2332,14 +2365,15 @@ static bool assignment_start(const VParser *p) {
 
 static void assignment(VParser *p, VAssignment context) {
     VToken names[V_MAX_PARAMS];
-    VToken fields[V_MAX_PARAMS] = {0};
+    VLexer fields[V_MAX_PARAMS] = {0};
     bool mutable[V_MAX_PARAMS];
     unsigned count = 0;
     do {
         if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many assignment targets");
         mutable[count] = take(p, V_MUT);
         names[count] = expect(p, V_NAME, "a variable name");
-        if (take(p, '.')) fields[count] = expect(p, V_NAME, "an assigned field name");
+        fields[count] = p->lex;
+        while (take(p, '.')) expect(p, V_NAME, "an assigned field name");
         count++;
     } while (take(p, ','));
     VToken oper = token(p);
@@ -2360,13 +2394,14 @@ static void assignment(VParser *p, VAssignment context) {
     for (unsigned i = 0; i < count; i++) {
         VToken name = names[i];
         VValue value = values[i];
+        bool has_fields = fields[i].token.kind == '.';
         if (oper.kind == V_DECLARE) {
-            if (fields[i].kind) cf_die(name.line, "V: a declaration cannot target a field");
+            if (has_fields) cf_die(name.line, "V: a declaration cannot target a field");
             store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
-        if (oper.kind == '=' && !fields[i].kind && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
+        if (oper.kind == '=' && !has_fields && cf_str_eq(name.text, CF_STR_LIT("_"))) continue;
         int index = find_local(p, name.text);
         const VLocal *local = index < 0 ? NULL : &p->locals[index];
         const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
@@ -2377,21 +2412,28 @@ static void assignment(VParser *p, VAssignment context) {
         const VField *field = NULL;
         VValue base = {0};
         if (global) {
-            if (array_type(global->type) || fields[i].kind)
+            if (array_type(global->type) || has_fields)
                 cf_die(name.line, "V: global assignment requires a scalar variable");
             global_storage.type = global->type;
             field = &global_storage;
             base = global_address(p, global);
-        } else if (fields[i].kind) {
-            VToken member = fields[i];
-            if (!record_type(local->type)) cf_die(member.line, "V: field assignment requires a struct");
-            const VRecord *record = record_of(local->type);
-            int field_id = field_index(record, member.text);
-            if (field_id < 0) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-            field = &record->fields[field_id];
-            check_field_access(p, record, field, member.line);
-            if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+        } else if (has_fields) {
             base = local_value(p, index);
+            VLexer after = p->lex;
+            p->lex = fields[i];
+            while (take(p, '.')) {
+                if (field) base = load_field(p, base, field);
+                VToken member = expect(p, V_NAME, "an assigned field name");
+                if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
+                const VRecord *record = record_of(base.type);
+                int field_id = field_index(record, member.text);
+                if (field_id < 0)
+                    cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+                field = &record->fields[field_id];
+                check_field_access(p, record, field, member.line);
+                if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+            }
+            p->lex = after;
         }
         value = coerce(p, field ? field->type : local->type, value, oper.line, false);
         if (arithmetic) {
@@ -4010,18 +4052,24 @@ static void layout_record(VParser *p, VRecord *record) {
         if (field_index(record, field.text) >= 0)
             cf_die(field.line, "V: duplicate field '%.*s'", CF_STR_FMT(field.text));
         VType type = parse_type(p);
-        if (record_type(type)) cf_die(field.line, "V: embedded struct fields are unsupported");
         if (record->is_union && !c_abi_scalar(underlying(type)) && !c_pointer(type))
             cf_die(field.line, "V: union fields require a scalar or pointer type");
-        record->has_array |= array_type(type);
+        VRecord *nested = record_type(type) ? record_of(type) : NULL;
+        if (nested) layout_record(p, nested);
+        record->has_array |= borrows_array(type);
         CType abi = abi_type(type);
-        uint32_t alignment = cf_type_align(abi);
-        uint32_t offset = record->is_union ? 0 : (record->size + alignment - 1) & ~(alignment - 1);
+        uint32_t alignment = nested ? nested->alignment : cf_type_align(abi);
+        uint32_t size = nested ? nested->size : cf_type_size(abi);
+        uint64_t offset = record->is_union ? 0 : ((uint64_t)record->size + alignment - 1) & ~(uint64_t)(alignment - 1);
+        uint32_t record_alignment = alignment > record->alignment ? alignment : record->alignment;
+        if (offset + size + record_alignment - 1 > INT32_MAX)
+            cf_die(field.line, "V: struct layout is too large");
         VField *member = &record->fields[record->field_count++];
-        *member = (VField){.name = field.text, .offset = offset, .type = type, .public = public_fields,
+        *member = (VField){.name = field.text, .offset = (uint32_t)offset, .type = type, .public = public_fields,
                            .mutable = mutable_fields};
         if (take(p, '=')) {
             if (record->is_union) cf_die(field.line, "V: union fields cannot have defaults");
+            if (nested) cf_die(field.line, "V: explicit defaults for struct-valued fields are unsupported");
             if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
                 expect(p, '{', "'{' after array type");
@@ -4030,9 +4078,9 @@ static void layout_record(VParser *p, VRecord *record) {
                 register_field_default(p, member);
             }
         }
-        uint32_t size = offset + cf_type_size(abi);
+        size += (uint32_t)offset;
         if (size > record->size) record->size = size;
-        if (alignment > record->alignment) record->alignment = alignment;
+        record->alignment = record_alignment;
     }
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
     record->laid_out = true;
@@ -4165,7 +4213,7 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 
 static void check_mutable_parameter(VType type, int at) {
     if (!record_type(type) || borrows_array(type))
-        cf_die(at, "V: mutable parameters require a struct with scalar fields");
+        cf_die(at, "V: mutable parameters require a struct without borrowed arrays");
 }
 
 static void queue_function(uint16_t id, int at) {

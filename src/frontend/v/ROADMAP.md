@@ -83,7 +83,8 @@ functions still emit native code directly. Declarations marked `@[c_extern]`
 and variadic declarations call separately linked C symbols.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
-Structs support scalar and read-only array fields, including nested arrays
+Structs support scalar fields, nested structs stored by value, and read-only
+array fields, including nested arrays
 such as `[][]string`. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals
 use the creating frame for storage. Array-bearing values are immutable and
@@ -99,7 +100,7 @@ Named unions support scalar and pointer fields that share storage.
 Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
-Mutable parameters and receivers borrow scalar-only structs from callers.
+Mutable parameters and receivers borrow structs without array fields from callers.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
 Generic struct declarations acquire a layout when used with concrete type

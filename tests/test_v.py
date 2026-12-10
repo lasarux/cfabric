@@ -99,7 +99,7 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("enums_test.v", "generics_test.v", "results_test.v", "unions_test.v"):
+        for fixture in ("enums_test.v", "generics_test.v", "nested_records_test.v", "results_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"
         assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"
@@ -641,6 +641,14 @@ fn main() {
             main.write_text(f"{imports}\nfn main() {{ handle := {literal}\nprintln(handle.fd) }}\n")
             failed = run(CFABRIC, main, check=False)
             assert failed.returncode and "@[noinit] struct 'Handle'" in failed.stderr, failed
+
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "struct Loop { child Loop }\nfn main() {}", check=False)
+    assert failed.returncode and "recursive layout for 'Loop'" in failed.stderr, failed
+    borrowed = "struct Inner { values []int }\nstruct Outer { inner Inner }\n"
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 borrowed + "fn escape() Outer { return Outer{} }\nfn main() {}", check=False)
+    assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
 
 
 def test_array_fields():
