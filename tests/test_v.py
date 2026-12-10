@@ -1294,6 +1294,18 @@ fn mode_probe(value u16) u16 {
 fn wide_probe(value i64) i64 {
     return C.header_wide(value)
 }
+
+@[params]
+struct HeaderOptions {
+    offset i16 = C.HEADER_DELTA
+    wide i64 = C.HEADER_OFFSET
+}
+
+@[export: 'default_probe']
+fn default_probe() i64 {
+    options := HeaderOptions{}
+    return options.wide + i64(options.offset)
+}
 """)
         (root / "poll helper.h").write_text("""
 enum { HEADER_DELTA = 7 };
@@ -1335,6 +1347,8 @@ fn main() {
     assert poll_probe(C.HEADER_DELTA) == 0
     assert wide_probe(C.HEADER_OFFSET) == 0
     assert macro_probe(41) == 42
+    assert default_probe() == i64(4_294_967_303)
+    assert HeaderOptions{offset: i16(2)}.offset == 2
     println(poll_probe(i16(9)))
 }
 """)
@@ -1356,10 +1370,11 @@ fn main() {
 int16_t poll_probe(int16_t input);
 uint16_t mode_probe(uint16_t input);
 int64_t wide_probe(int64_t input);
+int64_t default_probe(void);
 
 int main(void) {
     return poll_probe(-11) != -18 || poll_probe(9) != 2 || mode_probe(511) != 33279 ||
-        wide_probe(1) != -INT64_C(4294967295);
+        wide_probe(1) != -INT64_C(4294967295) || default_probe() != INT64_C(4294967303);
 }
 """)
         for library in (archive, shared):

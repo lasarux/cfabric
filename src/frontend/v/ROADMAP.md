@@ -117,6 +117,8 @@ Named unions support scalar and pointer fields that share storage.
 Union literals start with zeroed storage and can initialize one named
 field. Passing and returning unions preserves their stored bits.
 Explicit literals of a struct marked `@[noinit]` are allowed in its defining module.
+Scalar field defaults can reference typed `C` constants defined in a header.
+Construction reads the constant through the same bridge as a direct `C` reference.
 Struct pointer types work in globals, function signatures, and struct fields,
 including pointers to the containing type. Pointer field defaults can use
 `unsafe { nil }`.

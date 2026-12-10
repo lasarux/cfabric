@@ -166,7 +166,7 @@ typedef struct {
     CfStr name;
     uint32_t offset;
     VType type;
-    uint16_t default_literal;
+    uint16_t default_expression;
     bool public, mutable, embedded;
     bool has_default;
     VScalar initial;
@@ -1581,20 +1581,22 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
 static VValue default_value(VParser *p, VType type);
 static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line);
 
-static VValue initialize_record_default(VParser *p, const VRecord *owner, const VField *field) {
+static VValue initialize_field_default(VParser *p, const VRecord *owner, const VField *field) {
     VLexer after = p->lex;
     uint16_t file = p->file, bindings = p->bindings;
     int local = p->local;
     bool unsafe = p->unsafe, direct = p->direct_array_access;
     const char *path = g_cf.diagnostic_file;
-    p->lex = field_defaults.data[field->default_literal - 1];
+    p->lex = field_defaults.data[field->default_expression - 1];
     p->file = owner->file;
     p->bindings = owner->bindings;
     p->local = -1;
     p->unsafe = p->direct_array_access = false;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     enter(p);
-    VValue value = record_init(p, record_of(field->type), '}', expect(p, '{', "'{' in field default").line);
+    int at = line(p);
+    VValue value = take(p, '{') ? record_init(p, record_of(field->type), '}', at)
+                                : coerce(p, field->type, typed_expression(p, 1, field->type), at, false);
     p->depth--;
     g_cf.diagnostic_file = path;
     p->unsafe = unsafe;
@@ -1611,7 +1613,7 @@ static void initialize_fields(VParser *p, const VRecord *record, VValue value, c
         if (initialized && initialized[i]) continue;
         const VField *field = &record->fields[i];
         VValue initial;
-        if (field->default_literal) initial = initialize_record_default(p, record, field);
+        if (field->default_expression) initial = initialize_field_default(p, record, field);
         else if (field->has_default) initial = scalar_value(p, field->type, field->initial);
         else initial = default_value(p, field->type);
         store_field(p, value, field, initial);
@@ -3880,7 +3882,28 @@ static void collect_c_header_bridges(const VProgram *program) {
     }
 }
 
+static void save_field_default(VField *field, VLexer expression) {
+    VLexer *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
+                                 field_defaults.count + 1, sizeof(*data));
+    if (!data) cf_die(expression.token.line, "V: out of memory for struct field defaults");
+    field_defaults.data = data;
+    data[field_defaults.count++] = expression;
+    field->default_expression = (uint16_t)field_defaults.count;
+}
+
+static bool c_constant_reference(VLexer lex);
+
 static void register_field_default(VParser *p, VField *field) {
+    if (c_constant_reference(p->lex)) {
+        VLexer after = p->lex;
+        for (int i = 0; i < 3; i++) v_advance(&after);
+        if (!arith_op(after.token.kind)) {
+            /* The declaration and its C header bridge are registered after layout. */
+            save_field_default(field, p->lex);
+            p->lex = after;
+            return;
+        }
+    }
     if (enum_type(field->type)) {
         if (!take(p, '.')) {
             VToken name = expect(p, V_NAME, "an enum type name");
@@ -4774,12 +4797,7 @@ static void layout_fields(VParser *p, VRecord *record) {
             } else if (nested) {
                 if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
                     cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
-                VLexer *data = cf_vec_reserve(field_defaults.data, &field_defaults.capacity,
-                                              field_defaults.count + 1, sizeof(*data));
-                if (!data) cf_die(field.line, "V: out of memory for struct field defaults");
-                field_defaults.data = data;
-                data[field_defaults.count++] = p->lex;
-                member->default_literal = (uint16_t)field_defaults.count;
+                save_field_default(member, p->lex);
                 skip_block(&p->lex);
             } else if (array_type(type)) {
                 if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
