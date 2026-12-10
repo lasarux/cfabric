@@ -699,6 +699,18 @@ def test_sum_types():
         run(binary)
 
 
+def test_interpolation():
+    source = EXAMPLES / "interpolation_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "interpolation"
+        run(CFABRIC, "-o", binary, source)
+        run(binary)
+    args = "fn main() { println('arguments: ${arguments().len}') }"
+    assert run(CFABRIC, "--lang=v", "-e", args).stdout == "arguments: 1\n"
+
+
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
@@ -1541,6 +1553,7 @@ def main():
     test_floats()
     test_records()
     test_sum_types()
+    test_interpolation()
     test_array_fields()
     test_constant_initialization()
     test_program_arguments()

@@ -100,7 +100,7 @@ typedef struct {
     unsigned return_count;
     uint16_t function_defer_base, return_slot, resume_slot;
     int startup_core;
-    uint32_t arguments_offset;
+    uint32_t arguments_offset, strings_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static;
@@ -1261,6 +1261,43 @@ static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
 
+static const VField string_link = {.type = VT_POINTER};
+
+static VValue string_list(VParser *p) {
+    return (VValue){.type = VT_POINTER, .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0,
+                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, p->strings_offset)};
+}
+
+/* The application owns the buffer even when a string escapes the creating function. */
+static VValue allocate_string(VParser *p, VValue capacity, int at) {
+    if (g_cf.main_core_id < 0) cf_die(at, "V: runtime strings require a V application or test entry point");
+    if (p->strings_offset == UINT32_MAX)
+        p->strings_offset = reserve_global_storage(VT_POINTER, 8, at);
+    VValue size = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 8));
+    VValue allocation = native_call(p, "malloc", VT_POINTER, &size, 1, 1);
+    VValue present = compare(p, CC_NE, allocation, constant(p, VT_POINTER, 0));
+    guard_or_panic(p, present.wire, "cannot allocate V string");
+    VValue head = string_list(p);
+    store_field(p, allocation, &string_link, load_field(p, head, &string_link));
+    store_field(p, head, &string_link, allocation);
+    return record_at(p, allocation, VT_STRING, 8);
+}
+
+static void release_strings(VParser *p) {
+    VValue head = string_list(p);
+    uint16_t current = typed_slot(p, VT_POINTER);
+    write_slot(p, current, load_field(p, head, &string_link));
+    store_field(p, head, &string_link, constant(p, VT_POINTER, 0));
+    uint32_t loop = label(p), done = label(p);
+    mark(p, loop);
+    VValue allocation = read_slot(p, VT_POINTER, current);
+    branch(p, OP_BRZ, allocation.wire, done);
+    write_slot(p, current, load_field(p, allocation, &string_link));
+    native_call(p, "free", VT_VOID, &allocation, 1, 1);
+    jump(p, loop);
+    mark(p, done);
+}
+
 static VValue empty_array(VParser *p, VType type) {
     if (empty_array_offset == UINT32_MAX) {
         size_t padding = (8 - g_cf.str_used % 8) % 8;
@@ -1346,7 +1383,7 @@ static uint16_t offset_elements(VParser *p, uint16_t data, VValue index) {
 static VValue load_element(VParser *p, VValue list, VValue index) {
     if (underlying(list.type) == VT_STRING) {
         uint16_t address = op(p, OP_ADD, list.wire, index.wire);
-        return (VValue){.type = VT_INT, .wire = emit(p, OP_MEM_LD, FLAG_PURE, MEM_U8, address,
+        return (VValue){.type = VT_BYTE, .wire = emit(p, OP_MEM_LD, FLAG_PURE, MEM_U8, address,
                                                     WIRE_NONE, WIRE_NONE, 0)};
     }
     VType element = array_of(list.type)->element;
@@ -1665,13 +1702,16 @@ static VType unqualified_alias(VParser *p, VToken name) {
     return module >= 0 ? accessible_alias(p, (uint16_t)module, name) : VT_VOID;
 }
 
+static VValue bool_string(VParser *p, VValue value) {
+    VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
+    return (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
+                                                  yes.wire, no.wire, value.wire, 0)};
+}
+
 static VValue print_value(VParser *p, VValue value, bool newline) {
     value.type = underlying(value.type);
     if (narrow_integer(value.type)) value.type = VT_INT;
-    if (value.type == VT_BOOL) {
-        VValue yes = string_constant(p, "true"), no = string_constant(p, "false");
-        value = (VValue){.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0, yes.wire, no.wire, value.wire, 0)};
-    }
+    if (value.type == VT_BOOL) value = bool_string(p, value);
     if (value.type == VT_STRING && newline) {
         native_call(p, "puts", VT_INT, &value, 1, 1);
     } else {
@@ -2021,6 +2061,87 @@ static double float_literal(VToken tok) {
     return value;
 }
 
+typedef struct {
+    VValue args[MAX_CALL_ARGS];
+    char format[8 * MAX_CALL_ARGS];
+    size_t format_len;
+    uint8_t count;
+} VInterpolation;
+
+static void interpolation_argument(VParser *p, VInterpolation *interpolation, VValue value, int at) {
+    if (interpolation->count == MAX_CALL_ARGS)
+        cf_die(at, "V: too many string interpolation parts for a native format call");
+    if (enum_type(value.type)) cf_die(at, "V: string interpolation of enum values is unsupported");
+    value.type = underlying(value.type);
+    if (narrow_integer(value.type)) value.type = VT_INT;
+    if (value.type == VT_BOOL) value = bool_string(p, value);
+    const char *format;
+    switch (value.type) {
+    case VT_STRING: format = "%s"; break;
+    case VT_INT: format = "%d"; break;
+    case VT_RUNE: format = "%u"; break;
+    case VT_I64: format = "%lld"; break;
+    case VT_USIZE: format = "%llu"; break;
+    case VT_F32:
+        value = coerce(p, VT_F64, value, at, false);
+        /* fall through */
+    case VT_F64: format = "%g"; break;
+    default: cf_die(at, "V: cannot interpolate a value of type %s", type_name(value.type));
+    }
+    size_t length = strlen(format);
+    memcpy(interpolation->format + interpolation->format_len, format, length);
+    interpolation->format_len += length;
+    interpolation->args[interpolation->count++] = value;
+}
+
+static VValue interpolate_string(VParser *p, VToken text) {
+    VInterpolation interpolation = {.count = 3};
+    VLexer after = p->lex;
+    const char *part = text.text.ptr + 1, *end = text.text.ptr + text.text.len - 1;
+    int at = text.line, part_line = at;
+    for (const char *s = part; s < end;) {
+        if (*s != '$' || s[1] != '{') {
+            if (*s == '\\' && s + 1 < end) s++;
+            at += *s == '\n' || (*s == '\r' && s[1] != '\n');
+            s++;
+            continue;
+        }
+        if (s != part) {
+            VValue prefix = literal(p, v_store_string_text(cf_str_between(part, s), part_line));
+            interpolation_argument(p, &interpolation, prefix, part_line);
+        }
+        int value_line = at;
+        p->lex = (VLexer){.next = s + 2, .token.line = at};
+        v_advance(&p->lex);
+        VValue value = expression(p, 1);
+        if (kind(p) != '}') cf_die(line(p), "V: expected '}' after interpolation expression");
+        s = p->lex.next;
+        at = line(p);
+        p->lex = after;
+        interpolation_argument(p, &interpolation, value, value_line);
+        part = s;
+        part_line = at;
+    }
+    if (part != end) {
+        VValue suffix = literal(p, v_store_string_text(cf_str_between(part, end), part_line));
+        interpolation_argument(p, &interpolation, suffix, part_line);
+    }
+    interpolation.format[interpolation.format_len] = '\0';
+    VValue *args = interpolation.args;
+    args[0] = constant(p, VT_C_STRING, 0);
+    args[1] = constant(p, VT_USIZE, 0);
+    args[2] = string_constant(p, interpolation.format);
+    VValue count = native_call(p, "snprintf", VT_INT, args, interpolation.count, 3);
+    VValue valid = compare(p, CC_GE, count, constant(p, VT_INT, 0));
+    guard_or_panic(p, valid.wire, "cannot format V string");
+    count.type = VT_USIZE;
+    args[1] = int_op(p, OP_ADD, count, constant(p, VT_USIZE, 1));
+    VValue result = allocate_string(p, args[1], text.line);
+    args[0] = result;
+    native_call(p, "snprintf", VT_INT, args, interpolation.count, 3);
+    return result;
+}
+
 static VValue operand(VParser *p) {
     VToken tok = token(p);
     if (take(p, V_FN)) return parse_function_literal(p, tok.line);
@@ -2039,7 +2160,7 @@ static VValue operand(VParser *p) {
     if (take(p, V_RUNE)) return constant(p, VT_INT, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
-    if (tok.kind == V_INTERPOLATED_STRING) cf_die(tok.line, "V: string interpolation is unsupported");
+    if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CSTRING)) {
         tok.text = cf_str(tok.text.ptr + 1, tok.text.len - 1);
@@ -2220,6 +2341,32 @@ static VValue indexed_value(VParser *p, VValue collection, int at) {
     return load_element(p, collection, index);
 }
 
+static VValue bytestr(VParser *p, VValue array, int at) {
+    expect(p, ')', "')' after bytestr");
+    VValue length = array_length(p, array);
+    VValue capacity = length;
+    capacity.type = VT_USIZE;
+    capacity = int_op(p, OP_ADD, capacity, constant(p, VT_USIZE, 1));
+    VValue result = allocate_string(p, capacity, at);
+    VValue zero = constant(p, VT_INT, 0);
+    uint16_t counter = slot(p);
+    write_slot(p, counter, zero);
+    uint32_t loop = label(p), done = label(p);
+    mark(p, loop);
+    VValue index = read_slot(p, VT_INT, counter);
+    VValue more = compare(p, CC_LT, index, length);
+    branch(p, OP_BRZ, more.wire, done);
+    VValue byte = load_element(p, array, index);
+    uint16_t address = op(p, OP_ADD, result.wire, index.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, address, WIRE_NONE, byte.wire, 0);
+    write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+    jump(p, loop);
+    mark(p, done);
+    address = op(p, OP_ADD, result.wire, length.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, address, WIRE_NONE, zero.wire, 0);
+    return result;
+}
+
 static VValue global_element_pointer(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
     VToken name = expect(p, V_NAME, "a global array name");
@@ -2331,6 +2478,11 @@ static VValue prefix(VParser *p) {
                 method = specialize_function(p, alias_of(value.type)->module, member, value.type, true);
         }
         if (take(p, '(')) {
+            if (array_type(value.type) && underlying(array_of(value.type)->element) == VT_BYTE &&
+                cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
+                value = bytestr(p, value, member.line);
+                continue;
+            }
             if (value.type == VT_ERROR && cf_str_eq(member.text, CF_STR_LIT("msg"))) {
                 expect(p, ')', "')' after err.msg");
                 value.type = VT_STRING;
@@ -5604,8 +5756,10 @@ static void lower_test_entry(VParser *p, uint32_t id) {
     p->core->is_defined = true;
 }
 
-static void wrap_entry_with_arguments(VParser *p) {
-    if (p->arguments_offset == UINT32_MAX) return;
+static void wrap_entry(VParser *p) {
+    bool arguments = p->arguments_offset != UINT32_MAX;
+    bool strings = p->strings_offset != UINT32_MAX;
+    if (!arguments && !strings) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -5616,17 +5770,20 @@ static void wrap_entry_with_arguments(VParser *p) {
     cf_reset_core(p->core);
     strcpy(p->core->name, "main");
     p->core->ret_type = abi_type(VT_INT);
-    p->core->num_params = 2;
-    p->core->param_offset = cf_reserve_param_types(2);
-    g_cf.param_types[p->core->param_offset] = abi_type(VT_INT);
-    g_cf.param_types[p->core->param_offset + 1] = (CType){.base = TY_I8, .ptr_depth = 2};
-    slot(p);
-    typed_slot(p, VT_POINTER);
     p->core->start_node = g_cf.node_count;
-    VValue argc = normalize_register(p, read_slot(p, VT_INT, 0));
-    VValue argv = read_slot(p, VT_POINTER, 1);
-    init_array(p, program_arguments(p), argv.wire, argc);
+    if (arguments) {
+        p->core->num_params = 2;
+        p->core->param_offset = cf_reserve_param_types(2);
+        g_cf.param_types[p->core->param_offset] = abi_type(VT_INT);
+        g_cf.param_types[p->core->param_offset + 1] = (CType){.base = TY_I8, .ptr_depth = 2};
+        slot(p);
+        typed_slot(p, VT_POINTER);
+        VValue argc = normalize_register(p, read_slot(p, VT_INT, 0));
+        VValue argv = read_slot(p, VT_POINTER, 1);
+        init_array(p, program_arguments(p), argv.wire, argc);
+    }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
+    if (strings) release_strings(p);
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -5650,7 +5807,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
-                 .arguments_offset = UINT32_MAX};
+                 .arguments_offset = UINT32_MAX, .strings_offset = UINT32_MAX};
     records[0] = (VRecord){.name = "Error", .module = V_MAX_MODULES, .public = true, .laid_out = true,
                            .size = 1, .alignment = 1};
     record_count = 1;
@@ -5713,7 +5870,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     p.bindings = 0;
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
-    wrap_entry_with_arguments(&p);
+    wrap_entry(&p);
     collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_pkg_config_free(p.packages);

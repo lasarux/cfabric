@@ -17,6 +17,7 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/control_flow.v
 ./cfabric examples/v/control_flow_test.v
 ./cfabric examples/v/fixed_arrays_test.v
+./cfabric examples/v/interpolation_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
 ./cfabric examples/v/sum_types_test.v
@@ -56,10 +57,13 @@ Assertions stop a failing run with exit status 1.
   storage, and `error(message)` supplies the message exposed by `err.msg()`.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
-literal-backed `string` values, plus read-only arrays. Strings
-use a C-compatible representation within this subset. Indexing reads an
-array element or a string byte and checks its bounds. String `println`
-calls libc's `puts` through the C ABI.
+`string` values, plus read-only arrays. Strings use a C-compatible
+representation. Indexing reads an array element or a string byte and checks
+its bounds. String `println` calls libc's `puts` through the C ABI.
+Multiline strings can interpolate scalar values with `${expression}`.
+`bytestr()` copies byte arrays into string storage. The application or test
+owns these runtime strings until its entry point returns, so ordinary
+functions can return them without a garbage collector.
 
 Pass an application directory to compile its V files together. Local
 imports resolve from the nearest directory containing `v.mod`. Qualified

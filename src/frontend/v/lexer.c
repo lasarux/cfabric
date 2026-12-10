@@ -60,13 +60,9 @@ static const char *scan_quote(const char *quote, int *line, unsigned depth, bool
         if (*s == *quote) return s + 1;
         if (*s == '\\' && s[1]) {
             s++;
-        } else if (interpolated && *s == '$') {
-            if (s[1] == '{') {
-                *interpolated = true;
-                s = scan_interpolation(s + 2, line, depth) - 1;
-            } else if (isalpha((unsigned char)s[1]) || s[1] == '_') {
-                *interpolated = true;
-            }
+        } else if (interpolated && *s == '$' && s[1] == '{') {
+            *interpolated = true;
+            s = scan_interpolation(s + 2, line, depth) - 1;
         }
         if (*s == '\n' || (*s == '\r' && s[1] != '\n')) {
             if (*quote == '`') cf_die(start_line, "V: expected a single-line rune literal");
@@ -251,7 +247,7 @@ uint32_t v_store_string_text(CfStr text, int line) {
     char *out = g_cf.str_pool + offset;
     for (const char *s = start; s < end; s++) {
         char ch = *s;
-        if (ch == '$' && s + 1 < end && (isalpha((unsigned char)s[1]) || s[1] == '_' || s[1] == '{'))
+        if (ch == '$' && s + 1 < end && s[1] == '{')
             cf_die(line, "V: string interpolation is unsupported here");
         if (ch == '\\') {
             if (s + 1 == end) cf_die(line, "V: incomplete string escape");
