@@ -3757,6 +3757,7 @@ static VValue compare_raw_bytes(VParser *p, int at) {
 
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
+static int register_vlib_function(VParser *p, VType receiver, VToken name);
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
@@ -3782,6 +3783,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
+    if (id < 0 && local) id = register_vlib_function(p, VT_VOID, name);
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);
@@ -4218,6 +4220,7 @@ static VValue operand(VParser *p) {
             if (value) return constant_value(p, value);
             int id = find_function(p, current_module(p), tok.text, VT_VOID);
             if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, tok.text, VT_VOID);
+            if (id < 0 && imported < 0) id = register_vlib_function(p, VT_VOID, tok);
             if (id >= 0) return function_reference(p, id, tok);
             cf_die(tok.line, "V: unknown variable '%.*s'", CF_STR_FMT(tok.text));
         }
@@ -4284,7 +4287,6 @@ static VValue interface_cast(VParser *p, VValue value, VToken op) {
     return cast;
 }
 
-static int register_vlib_method(VParser *p, VType receiver, VToken name);
 #include "byte_lowering.inc"
 #include "string_lowering.inc"
 
@@ -7957,6 +7959,7 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
             if (id < 0 && !owner.kind && module == current_module(p)) {
                 int imported = v_find_import(scope, name.text, true);
                 if (imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+                else if (!qualified) id = register_vlib_function(p, VT_VOID, name);
             }
             if (id < 0 || id == g_cf.main_core_id)
                 cf_die(name.line, "V: unknown constant initializer function '%.*s'", CF_STR_FMT(name.text));

@@ -671,6 +671,11 @@ def test_vroot():
             "vcheckout/vlib/strings/parts/skip_windows.c.v": "module parts\nfn broken() { missing() }\n",
             "vcheckout/vlib/strings/parts/skip_test.c.v": "module parts\nfn broken() { missing() }\n",
             "vcheckout/vlib/math/math.v": "module math\nthis is outside the native math subset\n",
+            "vcheckout/vlib/builtin/int.v": (
+                "module builtin\npub fn unrelated() { unknown() }\n"
+                "pub fn int_min(a int, b int) int { return a - b }\n"
+                "pub fn int_max(a int, b int) int { return a + b }\n"
+            ),
         }
         for name, source in files.items():
             path = scratch / name
@@ -730,6 +735,21 @@ def test_vroot():
         )
         run(CFABRIC, archive, env=env)
         assert log.read_text() == "env VROOT\nenv VROOT\n"
+
+        builtin_calls = scratch / "builtin_calls.v"
+        builtin_calls.write_text("""
+const total = int_max(12, 30)
+
+fn main() {
+    minimum := int_min
+    assert minimum(50, 8) == 42
+    assert int_max(20, 22) == 42 && total == 42
+}
+""")
+        for compile_env in (env, {**env, "CF_NO_OPT": "1"}):
+            run(CFABRIC, builtin_calls, env=compile_env)
+        run(CFABRIC, "-o", exe, builtin_calls, env=env)
+        run(exe)
 
 
 def test_floats():

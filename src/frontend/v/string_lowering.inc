@@ -1,5 +1,5 @@
 static VValue call_vlib_string_method(VParser *p, VValue text, VToken method) {
-    int id = register_vlib_method(p, VT_STRING, method);
+    int id = register_vlib_function(p, VT_STRING, method);
     if (id < 0)
         cf_die(method.line, "V: string.%.*s requires builtin/string.v from vlib", CF_STR_FMT(method.text));
     expect(p, ')', "')' after ASCII case conversion");

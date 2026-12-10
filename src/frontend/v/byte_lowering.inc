@@ -22,7 +22,7 @@ static VValue byte_predicate(VParser *p, VValue byte, VToken method) {
     };
     for (size_t i = 0; i < sizeof(predicates) / sizeof(*predicates); i++) {
         if (!cf_str_eq(method.text, predicates[i].name)) continue;
-        int function = register_vlib_method(p, VT_BYTE, method);
+        int function = register_vlib_function(p, VT_BYTE, method);
         if (function >= 0) return parse_function_args(p, function, &byte);
         expect(p, ')', "')' after byte predicate");
         uint16_t match = byte_in_range(p, byte, predicates[i].ranges[0].first, predicates[i].ranges[0].last);

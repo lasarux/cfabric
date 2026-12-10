@@ -557,7 +557,7 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     file->declarations = lex;
 }
 
-int v_builtin_source_file(VProgram *program, const char *name) {
+static int builtin_source_file(VProgram *program, const char *name) {
     discover_vlib(program);
     if (!program->vlib[0]) return -1;
     char directory[PATH_MAX], path[PATH_MAX];
@@ -580,6 +580,50 @@ int v_builtin_source_file(VProgram *program, const char *name) {
     v_advance(&file->declarations);
     g_cf.diagnostic_file = saved;
     return id;
+}
+
+static bool take_name(VLexer *lex, CfStr name) {
+    return cf_str_eq(lex->token.text, name) && take(lex, V_NAME);
+}
+
+static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver, CfStr result) {
+    if (!take(&lex, V_FN)) return false;
+    if (!receiver.len) return take_name(&lex, name) && lex.token.kind == '(';
+    return take(&lex, '(') && take(&lex, V_NAME) && take_name(&lex, receiver) && take(&lex, ')') &&
+           take_name(&lex, name) && take(&lex, '(') && take(&lex, ')') && take_name(&lex, result) &&
+           lex.token.kind == '{';
+}
+
+int v_find_builtin_function(VProgram *program, const char *filename, CfStr name,
+                            CfStr receiver, CfStr result, VLexer *declaration) {
+    int id = builtin_source_file(program, filename);
+    if (id < 0) return -1;
+    const VFile *file = &program->files[id];
+    const char *saved = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = file->path;
+    VLexer lex = file->declarations;
+    int found = -1;
+    /* Other builtin declarations can depend on the reference backend's layouts. */
+    while (lex.token.kind) {
+        if (lex.token.kind == '{') {
+            unsigned depth = 0;
+            do {
+                if (lex.token.kind == '{') depth++;
+                if (lex.token.kind == '}') depth--;
+                v_advance(&lex);
+            } while (depth && lex.token.kind);
+            continue;
+        }
+        bool public = lex.token.kind == V_PUB;
+        v_advance(&lex);
+        if (public && matching_builtin_function(lex, name, receiver, result)) {
+            *declaration = lex;
+            found = id;
+            break;
+        }
+    }
+    g_cf.diagnostic_file = saved;
+    return found;
 }
 
 static int compare_paths(const void *a, const void *b) {

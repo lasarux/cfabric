@@ -265,12 +265,16 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     return (uint16_t)id;
 }
 
-static int register_vlib_method(VParser *p, VType receiver, VToken name) {
+static int register_vlib_function(VParser *p, VType receiver, VToken name) {
+    if (!receiver && !cf_str_eq(name.text, CF_STR_LIT("int_min")) && !cf_str_eq(name.text, CF_STR_LIT("int_max")))
+        return -1;
     int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, receiver);
     if (function >= 0) return function;
     VLexer declaration;
-    int id = receiver == VT_STRING ? vlib_find_string_method(p->program, name.text, &declaration)
-                                   : vlib_find_byte_predicate(p->program, name.text, &declaration);
+    int id;
+    if (receiver == VT_STRING) id = vlib_find_string_method(p->program, name.text, &declaration);
+    else if (receiver == VT_BYTE) id = vlib_find_byte_predicate(p->program, name.text, &declaration);
+    else id = v_find_builtin_function(p->program, "int.v", name.text, (CfStr){0}, (CfStr){0}, &declaration);
     if (id < 0) return -1;
     VLexer saved = p->lex;
     uint16_t saved_file = p->file, saved_bindings = p->bindings;
