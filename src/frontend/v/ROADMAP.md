@@ -130,6 +130,7 @@ arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. Methods can use the concrete receiver's type arguments
 and declare additional ones, as shown in `examples/v/generics_test.v`.
 Options structs use `@[params]` and can receive named fields or defaults.
+Scalar field defaults can refer to compile-time constants.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.
 Function values can reference named functions or noncapturing function

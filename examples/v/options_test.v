@@ -2,6 +2,17 @@ struct WalkEntry {
 	err ?IError
 }
 
+const error_code_not_set = int(-1)
+
+@[params]
+struct SystemError {
+	code int = error_code_not_set
+}
+
+fn system_code(failure SystemError) int {
+	return failure.code
+}
+
 fn checked(value int) ?int {
 	if value < 0 {
 		return none
@@ -26,4 +37,9 @@ fn test_option_propagation() {
 	assert (next(41) or { 0 }) == 42
 	assert (next(-1) or { 7 }) == 7
 	assert (checked(0) or { 7 }) == 0
+}
+
+fn test_named_field_default() {
+	assert system_code() == -1
+	assert system_code(code: 0) == 0
 }

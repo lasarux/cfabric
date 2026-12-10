@@ -1291,6 +1291,8 @@ static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
 static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
+static VStaticValue parse_static_value(VParser *p, CfStr name);
+static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
@@ -3785,10 +3787,12 @@ static void register_field_default(VParser *p, VField *field) {
         field->has_default = true;
         return;
     }
+    VLexer start = p->lex;
     bool negative = take(p, '-');
     bool positive = !negative && take(p, '+');
     VToken value = token(p);
     VType type = underlying(field->type);
+    bool literal = true;
     if (!negative && !positive && (c_pointer(type) || callback_type(type)) && take(p, V_UNSAFE)) {
         expect(p, '{', "'{' before nil");
         VToken nil = expect(p, V_NAME, "nil");
@@ -3816,7 +3820,21 @@ static void register_field_default(VParser *p, VField *field) {
     } else if (!negative && !positive && type == VT_STRING && take(p, V_STRING)) {
         field->initial.string = v_store_string(value);
     } else {
-        cf_die(value.line, "V: expected a %s literal as a struct field default", type_name(type));
+        literal = false;
+    }
+    if (!literal || arith_op(kind(p))) {
+        p->lex = start;
+        VStaticValue initial = parse_static_value(p, field->name);
+        if (initial.type != type && initial.type != field->type) {
+            bool integer = initial.type == VT_INT;
+            bool fits = integer && (type == VT_I64 || (narrow_integer(type) &&
+                fits_narrow_integer(type, initial.value.integer, false)) ||
+                ((type == VT_RUNE || type == VT_USIZE) && initial.value.integer >= 0));
+            if (!fits && !(floating(type) && (integer || floating(initial.type))))
+                cf_die(value.line, "V: expected a %s constant as a struct field default", type_name(field->type));
+            initial = cast_static_value(initial, type, value.line);
+        }
+        field->initial = initial.value;
     }
     field->has_default = true;
 }
@@ -3899,8 +3917,6 @@ static VType constant_cast_type(VToken token) {
         floating(type) ? type : VT_VOID;
 }
 
-static VStaticValue parse_static_value(VParser *p, CfStr name);
-static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
 static void resolve_constant(VParser *p, VConstant *value);
 
 static VStaticValue parse_static_condition(VParser *p, CfStr name) {
