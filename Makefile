@@ -119,7 +119,7 @@ endif
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-pdp11 test-pdp11-enc test-pdp11-emu test-pdp11-sav test-pdp11-simh \
-        pdp11-example pdp11-mandelbrot \
+        pdp11-example pdp11-mandelbrot pdp11-screenshot \
         test-windows test-sqlite test-8086 test-8086-emu test-8086-dosbox 8086-example \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
@@ -348,6 +348,11 @@ pdp11-mandelbrot: $(TARGET)
 	@mkdir -p build/pdp11
 	./$(TARGET) --arch=pdp11 -o build/pdp11/mandel.bin examples/mandelbrot_pdp11.c
 	./$(TARGET) --arch=pdp11 -o build/pdp11/mandel.sav examples/mandelbrot_pdp11.c
+
+# Render the demo's real terminal output to docs/img/mandel_pdp11.png.
+# Needs Pillow (`python3 -m pip install pillow`).
+pdp11-screenshot:
+	@python3 tools/pdp11_screenshot.py
 
 # Intel 8086 / MS-DOS real-mode .COM images, executed in QEMU's real mode via
 # a boot shim with a minimal INT 21h.  Needs nasm + qemu-system-i386; skips

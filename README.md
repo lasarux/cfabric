@@ -114,6 +114,8 @@ runtime uses the monitor's EMT 340/341/350 console calls.
 See [`docs/pdp11-target.md`](docs/pdp11-target.md), `make pdp11-example` and
 `make pdp11-mandelbrot` (a 16-bit fixed-point ASCII renderer).
 
+![PDP-11 Mandelbrot in the in-tree interpreter](docs/img/mandel_pdp11.png)
+
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
 (the full integer subset plus compressed loads/stores and branches), x86-64

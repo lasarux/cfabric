@@ -216,7 +216,9 @@ tests/pdp11_run build/pdp11/mandel.bin
 
 `examples/mandelbrot_pdp11.c` renders the set on a VT52-class 80x24 terminal
 using 6.6 fixed point (no floating point and no 32-bit integers), and runs
-identically under SIMH.
+identically under SIMH. `make pdp11-screenshot` renders the program's actual
+output to `docs/img/mandel_pdp11.png` with `tools/pdp11_screenshot.py`
+(needs Pillow), since the target has no framebuffer to photograph.
 
 ## See also
 
