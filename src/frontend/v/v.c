@@ -255,6 +255,8 @@ static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
+static CF_VEC(VStaticValue) static_array_items;
+static CF_VEC(VValue) array_items;
 static CF_VEC(VGlobal) globals;
 static CF_VEC(VCallback) callbacks;
 static CF_VEC(VResultType) results;
@@ -1455,24 +1457,6 @@ static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
     return read_slot(p, VT_BOOL, found);
 }
 
-static uint32_t literal_elements(VLexer lex) {
-    uint32_t count = 1;
-    unsigned depth = 0;
-    int start = lex.token.line;
-    while (lex.token.kind) {
-        int k = lex.token.kind;
-        if (k == ']' && !depth) return count;
-        if (k == '[' || k == '(' || k == '{') depth++;
-        if (k == ']' || k == ')' || k == '}') {
-            if (!depth) break;
-            depth--;
-        }
-        v_advance(&lex);
-        if (k == ',' && !depth && lex.token.kind != ']') count++;
-    }
-    cf_die(start, "V: unterminated array literal");
-}
-
 static VValue array_literal(VParser *p) {
     if (peek(p) == ']') {
         VType type = parse_type(p);
@@ -1482,20 +1466,27 @@ static VValue array_literal(VParser *p) {
     }
     int at = line(p);
     expect(p, '[', "'['");
-    uint32_t count = literal_elements(p->lex);
-    VValue array = reserve_array_literal(p, VT_POINTER, count);
+    size_t base = array_items.count;
     VType element = VT_VOID;
-    uint32_t i = 0;
     do {
-        if (i == count) cf_die(line(p), "V: expected ']' after array elements");
+        if (!kind(p)) cf_die(at, "V: unterminated array literal");
+        int element_line = line(p);
         VValue value = expression(p, 1);
-        if (i == 0) element = value.type;
-        value = coerce(p, element, value, at, false);
-        store_array_literal_element(p, array, i++, value);
-    } while (take(p, ',') && kind(p) != ']');
+        if (array_items.count == base) element = value.type;
+        value = coerce(p, element, value, element_line, false);
+        VValue *data = cf_vec_reserve(array_items.data, &array_items.capacity, array_items.count + 1, sizeof(*data));
+        if (!data) cf_die(at, "V: cannot collect array literal elements");
+        array_items.data = data;
+        data[array_items.count++] = value;
+        take(p, ',');
+    } while (kind(p) != ']');
     expect(p, ']', "']'");
-    if (i != count) cf_die(at, "V: invalid array literal");
-    array.type = array_tag(element, take(p, '!') ? count : 0, at);
+    size_t count = array_items.count - base;
+    if (count > UINT32_MAX) cf_die(at, "V: array literal is too large");
+    VType type = array_tag(element, take(p, '!') ? (uint32_t)count : 0, at);
+    VValue array = reserve_array_literal(p, type, (uint32_t)count);
+    for (uint32_t i = 0; i < count; i++) store_array_literal_element(p, array, i, array_items.data[base + i]);
+    array_items.count = base;
     return array;
 }
 
@@ -3989,36 +3980,45 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
         return (VStaticValue){.type = type};
     }
     expect(p, '[', "'[' in constant array");
-    uint32_t count = literal_elements(p->lex);
-    size_t first = array_constants.count;
+    size_t base = static_array_items.count;
     bool save = p->declaring_records || p->saving_static;
+    enter(p);
+    VType element = VT_VOID;
+    uint32_t count = 0;
+    bool pending = false;
+    do {
+        if (!kind(p)) cf_die(at, "V: unterminated constant array literal");
+        int element_line = line(p);
+        VStaticValue value = parse_static_value(p, name);
+        if (!count) element = value.type;
+        if (count == UINT32_MAX) cf_die(at, "V: too many constant array elements");
+        value = coerce_static_element(value, element, element_line);
+        pending |= !value.type;
+        if (save && !pending) {
+            VStaticValue *data = cf_vec_reserve(static_array_items.data, &static_array_items.capacity,
+                                               static_array_items.count + 1, sizeof(*data));
+            if (!data) cf_die(at, "V: cannot collect constant array elements");
+            static_array_items.data = data;
+            data[static_array_items.count++] = value;
+        }
+        count++;
+        take(p, ',');
+    } while (kind(p) != ']');
+    expect(p, ']', "']' after constant array");
+    p->depth--;
+    bool fixed = take(p, '!');
+    static_array_items.count = base;
+    if (pending) return (VStaticValue){0};
+    size_t first = array_constants.count;
     if (save) {
         if (count > UINT32_MAX - first) cf_die(at, "V: too many constant array elements");
         VStaticValue *data = cf_vec_reserve(array_constants.data, &array_constants.capacity, first + count,
                                             sizeof(*data));
-        if (!data) cf_die(at, "V: cannot allocate constant array literals");
+        if (!data) cf_die(at, "V: cannot allocate constant array literal");
         array_constants.data = data;
+        memcpy(data + first, static_array_items.data + base, count * sizeof(*data));
         array_constants.count += count;
     }
-    enter(p);
-    VType element = VT_VOID;
-    uint32_t i = 0;
-    bool pending = false;
-    do {
-        int element_line = line(p);
-        VStaticValue value = parse_static_value(p, name);
-        if (!i) element = value.type;
-        if (i >= count) cf_die(at, "V: invalid constant array literal");
-        value = coerce_static_element(value, element, element_line);
-        if (save) array_constants.data[first + i] = value;
-        pending |= !value.type;
-        i++;
-    } while (take(p, ',') && kind(p) != ']');
-    expect(p, ']', "']' after constant array");
-    if (i != count) cf_die(at, "V: invalid constant array literal");
-    p->depth--;
-    bool fixed = take(p, '!');
-    if (pending) return (VStaticValue){0};
     VType type = array_tag(element, fixed ? count : 0, at);
     return (VStaticValue){.type = type, .first = (uint32_t)first, .count = count};
 }
@@ -6107,6 +6107,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     constants.count = 0;
     globals.count = 0;
     array_constants.count = 0;
+    static_array_items.count = 0;
+    array_items.count = 0;
     callbacks.count = 0;
     results.count = 0;
     pointer_types.count = 0;

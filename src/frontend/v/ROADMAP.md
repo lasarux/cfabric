@@ -101,7 +101,8 @@ such as `[][]string`. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals
 use the creating frame for storage. Array-bearing values are immutable and
 cannot be returned. Read-only fixed arrays support `[value, ...]!` literals
-and `[N]T` types in fields and parameters. Fixed array lengths can use
+and `[N]T` types in fields and parameters. Array literals also accept elements
+on separate lines without commas. Fixed array lengths can use
 compile-time integer expressions and are part of the type.
 Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
@@ -281,8 +282,8 @@ alias `type C.time_t = i64` in `vlib/time/time.c.v` and the C call
 `vlib/time/time_darwin.c.v`. It accepts the `&ZoneinfoLoaderNode` global
 pointer type in `vlib/time/zoneinfo.c.v` and folds the `zoneinfo_vroot_zip`
 initializer and the `@[cinit]` mutex declaration in
-`vlib/time/zoneinfo_files_nix.c.v`. The next diagnostic is a constant array
-in `vlib/encoding/utf8/utf8_tables.v`.
+`vlib/time/zoneinfo_files_nix.c.v`. It parses the comma-free constant table in
+`vlib/encoding/utf8/utf8_tables.v` and reaches VTK's `ControlContext` interface.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -777,6 +777,11 @@ const hour = seconds_per_hour
 const seconds_per_minute = 60
 const seconds_per_day = 24 * hour
 const time_units = [[seconds_per_minute, seconds_per_hour]!, [seconds_per_day, 1]!]!
+const comma_free_units = [
+    seconds_per_minute
+    /* A comment between elements. */
+    seconds_per_hour
+]!
 const negative_hour = i64(-seconds_per_hour)
 const selected = $if native { seconds_per_hour } $else { 0 }
 
@@ -800,6 +805,13 @@ fn main() {
     assert int(magic) == 61440
     assert missing == 2 && C.O_RDONLY == 0
     assert time_units[0][0] == 60 && time_units[0][1] == 3600 && time_units[1][0] == 86400
+    assert comma_free_units[0] == 60 && comma_free_units[1] == 3600
+    local_units := [
+        [1, 2]!,
+        [3
+         4]!
+    ]!
+    assert local_units[0][1] == 2 && local_units[1][0] == 3
     assert negative_hour == i64(-3600) && selected == 3600
     println(saved)
 }
