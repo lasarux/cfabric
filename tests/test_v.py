@@ -53,6 +53,16 @@ fn main() {
 '''
     assert run(CFABRIC, "--lang=vlang", "-e", source).stdout == "café\nnext\na tab:\t$5\n\n"
 
+    run(CFABRIC, "--lang=v", "-e", r"""
+fn main() {
+    assert `'` == 39 && `"` == 34 && `\t` == 9
+    assert `🚀` == `\U0001f680` && `★` == `\u2605`
+    assert `★` == `\xe2\x98\x85` && `★` == `\342\230\205`
+}
+""")
+    invalid_rune = run(CFABRIC, "--lang=v", "-e", "fn main() { assert `ab` == 0 }", check=False)
+    assert invalid_rune.returncode and "expected a single rune" in invalid_rune.stderr, invalid_rune
+
     flow = EXAMPLES / "control_flow.v"
     assertions = EXAMPLES / "control_flow_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):

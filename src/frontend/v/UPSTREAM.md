@@ -47,3 +47,11 @@ failed in the workspace. The driver would send the primary C diagnostic
 and toolchain metadata on an ordinary build. Set
 `V_C_ERROR_BUG_REPORT_DISABLED=1` for local differential tests that
 should keep diagnostics offline.
+
+## The reference ARM64 backend stops on C constants used by VTK
+
+Reference V 0.5.3 (`3845720`) cannot build VTK's desktop with
+`v -b native -gc none -o /tmp/vtk-desktop app/desktop.v` on macOS ARM64.
+It reports unresolved C constants including `C.SIGSTOP` in
+`os/process_nix.c.v` and `C.BRKINT` in VTK's `lib/platform_nix.c.v`.
+The build also emits `build_expr: unsupported expr kind: assoc` diagnostics.

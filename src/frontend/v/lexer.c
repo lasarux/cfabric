@@ -79,15 +79,16 @@ void v_advance(VLexer *lex) {
     int kind = (unsigned char)*start;
     if (isdigit((unsigned char)*start) || (*start == '.' && isdigit((unsigned char)start[1]))) {
         end = scan_number(start, &kind);
-    } else if (*start == '\'' || *start == '"' || (*start == 'c' && (start[1] == '\'' || start[1] == '"'))) {
+    } else if (*start == '\'' || *start == '"' || *start == '`' ||
+               (*start == 'c' && (start[1] == '\'' || start[1] == '"'))) {
         bool c_string = *start == 'c';
         const char *quote = start + c_string;
-        kind = c_string ? V_CSTRING : V_STRING;
+        kind = *start == '`' ? V_RUNE : (c_string ? V_CSTRING : V_STRING);
         end = quote + 1;
         while (*end != *quote) {
             if (*end == '\\' && end[1]) end++;
             if (!*end || *end == '\n' || *end == '\r')
-                cf_die(lex->token.line, "V: expected a single-line string literal");
+                cf_die(lex->token.line, "V: expected a single-line %s literal", kind == V_RUNE ? "rune" : "string");
             end++;
         }
         end++;
@@ -123,6 +124,77 @@ void v_advance(VLexer *lex) {
     }
     lex->next = end;
     lex->token = (VToken){cf_str_between(start, end), kind, lex->token.line};
+}
+
+static int digit_value(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static unsigned rune_byte(const char **cursor, const char *end, int line, bool *unicode) {
+    const char *p = *cursor;
+    if (p == end) cf_die(line, "V: expected a single rune");
+    unsigned value = (unsigned char)*p++;
+    if (value == '\\') {
+        const char *escapes = "abefnrtv\\`'\"$";
+        const char *values = "\a\b\033\f\n\r\t\v\\`'\"$";
+        char ch = *p++;
+        const char *escape = strchr(escapes, ch);
+        if (escape) {
+            value = (unsigned char)values[escape - escapes];
+        } else {
+            bool octal = ch >= '0' && ch <= '7';
+            unsigned digits = 0;
+            switch (ch) {
+            case 'x': digits = 2; break;
+            case 'u': digits = 4; break;
+            case 'U': digits = 8; break;
+            default:
+                if (!octal) cf_die(line, "V: unsupported rune escape \\%c", ch);
+                digits = 3;
+                p--;
+                break;
+            }
+            *unicode = ch == 'u' || ch == 'U';
+            unsigned base = octal ? 8 : 16;
+            value = 0;
+            for (unsigned i = 0; i < digits; i++) {
+                int digit = p < end ? digit_value(*p++) : -1;
+                if (digit < 0 || (unsigned)digit >= base) cf_die(line, "V: invalid rune escape");
+                value = value * base + (unsigned)digit;
+            }
+            if (!*unicode && value > 255) cf_die(line, "V: rune byte escape is out of range");
+        }
+    }
+    *cursor = p;
+    return value;
+}
+
+uint32_t v_rune_value(VToken token) {
+    const char *p = token.text.ptr + 1, *end = token.text.ptr + token.text.len - 1;
+    bool unicode = false;
+    uint32_t code = rune_byte(&p, end, token.line, &unicode);
+    if (!unicode && code >= 0x80) {
+        unsigned extra;
+        if (code >= 0xc2 && code <= 0xdf) extra = 1;
+        else if (code >= 0xe0 && code <= 0xef) extra = 2;
+        else if (code >= 0xf0 && code <= 0xf4) extra = 3;
+        else cf_die(token.line, "V: invalid UTF-8 in rune literal");
+        code &= 0x3f >> extra;
+        for (unsigned i = 0; i < extra; i++) {
+            unsigned byte = rune_byte(&p, end, token.line, &unicode);
+            if (unicode || (byte & 0xc0) != 0x80) cf_die(token.line, "V: invalid UTF-8 in rune literal");
+            code = (code << 6) | (byte & 0x3f);
+        }
+        static const uint32_t minimum[] = {0, 0x80, 0x800, 0x10000};
+        if (code < minimum[extra]) cf_die(token.line, "V: invalid UTF-8 in rune literal");
+    }
+    if (p != end) cf_die(token.line, "V: expected a single rune");
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+        cf_die(token.line, "V: invalid Unicode code point in rune literal");
+    return code;
 }
 
 uint32_t v_store_string(VToken token) {

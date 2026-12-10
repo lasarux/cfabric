@@ -861,6 +861,7 @@ static VValue operand(VParser *p) {
     }
     if (take(p, '[')) return array_literal(p);
     if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
+    if (take(p, V_RUNE)) return constant(p, VT_INT, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
     if (take(p, V_CSTRING)) {

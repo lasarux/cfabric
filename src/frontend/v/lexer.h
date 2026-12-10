@@ -4,7 +4,7 @@
 #include "cf_str.h"
 
 enum {
-    V_NAME = 256, V_INTEGER, V_FLOAT, V_STRING, V_CSTRING,
+    V_NAME = 256, V_INTEGER, V_FLOAT, V_STRING, V_CSTRING, V_RUNE,
     V_MODULE, V_IMPORT, V_PUB, V_FN, V_STRUCT, V_MUT, V_IF, V_ELSE, V_CT_IF, V_CT_ELSE, V_MATCH, V_FOR, V_IN, V_NOT_IN,
     V_RETURN, V_BREAK, V_CONTINUE, V_DEFER, V_UNSAFE, V_GOTO, V_ASSERT, V_TRUE, V_FALSE,
     V_DECLARE, V_EQ, V_NE, V_LE, V_GE, V_AND, V_OR, V_RANGE, V_INCLUSIVE,
@@ -25,5 +25,6 @@ typedef struct {
 
 void v_advance(VLexer *lex);
 uint32_t v_store_string(VToken token);
+uint32_t v_rune_value(VToken token);
 
 #endif
