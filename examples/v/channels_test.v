@@ -47,3 +47,24 @@ fn test_default_channel_and_close() {
 	assert closed.sequence == 0
 	assert BufferedTicker{}.ticks.cap == 2
 }
+
+fn channel_status(closed bool) ChanState {
+	if closed {
+		return .closed
+	}
+	return .not_ready
+}
+
+fn test_builtin_channel_status() {
+	assert int(ChanState.success) == 0
+	assert int(ChanState.not_ready) == 1
+	assert int(ChanState.closed) == 2
+	assert channel_status(false) == .not_ready
+	state := channel_status(true)
+	code := match state {
+		.success { 0 }
+		.not_ready { 1 }
+		.closed { 2 }
+	}
+	assert code == 2
+}

@@ -2515,7 +2515,8 @@ static VType unqualified_alias(VParser *p, VToken name) {
     VType type = accessible_alias(p, current_module(p), name);
     if (type) return type;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
-    return module >= 0 ? accessible_alias(p, (uint16_t)module, name) : VT_VOID;
+    if (module >= 0) type = accessible_alias(p, (uint16_t)module, name);
+    return type ? type : accessible_alias(p, V_BUILTIN_NAMESPACE, name);
 }
 
 static VType record_name_type(VParser *p, uint16_t module, VToken name) {
@@ -6224,6 +6225,28 @@ static VStaticValue enum_initializer(VParser *p, CfStr name) {
     return parse_static_value(p, name);
 }
 
+static void add_enum_member(VEnumMember member, int at) {
+    VEnumMember *data = cf_vec_reserve(enum_members.data, &enum_members.capacity, enum_members.count + 1,
+                                       sizeof(*data));
+    if (!data) cf_die(at, "V: cannot allocate enum members");
+    enum_members.data = data;
+    data[enum_members.count++] = member;
+}
+
+static void register_builtin_enums(VParser *p) {
+    static const VEnumMember states[] = {
+        {CF_STR_INIT("success"), 0},
+        {CF_STR_INIT("not_ready"), 1},
+        {CF_STR_INIT("closed"), 2},
+    };
+    VToken name = {.text = CF_STR_LIT("ChanState"), .kind = V_NAME};
+    VNamedType *type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
+    type->base = VT_INT;
+    type->enum_first = enum_members.count;
+    type->enum_count = sizeof(states) / sizeof(*states);
+    for (size_t i = 0; i < type->enum_count; i++) add_enum_member(states[i], 0);
+}
+
 static void register_enum(VParser *p, bool public) {
     VToken name = expect(p, V_NAME, "an enum name");
     VType base = VT_INT;
@@ -6263,11 +6286,7 @@ static void register_enum(VParser *p, bool public) {
                 cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
             if (value == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
         }
-        VEnumMember *data = cf_vec_reserve(enum_members.data, &enum_members.capacity, enum_members.count + 1,
-                                           sizeof(*data));
-        if (!data) cf_die(member.line, "V: cannot allocate enum members");
-        enum_members.data = data;
-        data[enum_members.count++] = (VEnumMember){member.text, value};
+        add_enum_member((VEnumMember){member.text, value}, member.line);
         overflow = next++ == max;
         take(p, ',');
     }
@@ -6913,6 +6932,7 @@ static void read_generic_receiver(VParser *p, VGenericFunction *generic) {
             VToken arg = token(p);
             if (bracket_depth == 1 && first_token && arg.kind == V_NAME && isupper((unsigned char)arg.text.ptr[0]) &&
                 (peek(p) == ',' || peek(p) == ']') && !builtin_type(arg) &&
+                !find_alias(V_BUILTIN_NAMESPACE, arg.text) &&
                 !find_alias(generic->module, arg.text) && !find_record(generic->module, arg.text) &&
                 find_generic_record(generic->module, arg.text) < 0 &&
                 v_find_import(&p->program->files[p->file], arg.text, true) < 0 &&
@@ -8110,6 +8130,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     type_bindings.count = 0;
     named_types.count = 0;
     enum_members.count = 0;
+    register_builtin_enums(&p);
     enum_cases.count = 0;
     constants.count = 0;
     register_builtin_constants();
