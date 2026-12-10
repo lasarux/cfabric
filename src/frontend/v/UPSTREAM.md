@@ -362,3 +362,22 @@ documented suffix. The next two lines print `[]` and
 all extra arguments after the cut and none before it. Both loops in
 `vlib/os/args.v` start searching at `argv[1]`. The existing `argv[0]` test in
 `vlib/os/os_args_cut_test.v` runs with no extra arguments.
+
+## The builtin string field comment overlooks embedded NUL bytes
+
+The comment on `string.len` in `vlib/builtin/string.v` says it always equals
+`strlen(.str)`. Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `3` and
+`1` for the program below with `v -gc none run main.v`.
+
+```v
+fn C.strlen(&char) uint
+
+fn main() {
+	text := [rune(97), rune(0), rune(98)].string()
+	println(text.len)
+	println(unsafe { C.strlen(&char(text.str)) })
+}
+```
+
+The V string keeps the NUL at byte 1 and the `b` after it. The length field
+counts both bytes while `strlen` stops at the first NUL.

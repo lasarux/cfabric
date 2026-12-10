@@ -94,3 +94,23 @@ fn test_string_runes() {
 		assert point == `�`
 	}
 }
+
+fn encode_runes(points []rune) string {
+	return points.string()
+}
+
+fn test_runes_string() {
+	assert encode_runes([]rune{}) == ''
+	assert encode_runes([rune(`A`), rune(`é`), rune(`€`), rune(`😀`)]) == 'Aé€😀'
+	assert encode_runes([rune(0xd800), rune(0xdfff), rune(0x110000), rune(0xffffffff)]) == '����'
+
+	points := [rune(0x7f), rune(0x80), rune(0x7ff), rune(0x800), rune(0xffff), rune(0x10000),
+		rune(0x10ffff)]
+	encoded := encode_runes(points)
+	assert encoded.len == 19
+	decoded := encoded.runes()
+	assert decoded.len == points.len
+	for i, point in points {
+		assert decoded[i] == point
+	}
+}
