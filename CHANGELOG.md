@@ -46,7 +46,10 @@ All notable changes to CFabric are recorded here. The format follows
   restores its link register from the stack. `-o *.lda` writes a DEC
   absolute-loader image that SIMH's `load` reads directly, and the startup
   stub waits for the console transmitter to drain before `HALT`. New opt-in
-  `.sav` output is an RT-11 memory image whose stub returns through `EMT 350`
+  The emitter takes the ISA's cheap encodings unconditionally: `MOV @slot,R0`
+  for a plain pointer dereference, `TST slot` before a branch, `CLR` for a
+  zero constant, `INC`/`DEC` for +/-1, which cuts 3.5-3.7% off representative
+  images. `.sav` output is an RT-11 memory image whose stub returns through `EMT 350`
   and whose console I/O uses `EMT 340`/`341`, the monitor's `.TTYIN`/
   `.TTYOUT`. New opt-in `make test-pdp11` (60/60 encoder vectors, 35 programs
   at `-O2` and `-O0`, the same 35 as RT-11 images with EMT calls, and the same

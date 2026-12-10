@@ -298,7 +298,11 @@ static void emit_core(IPCore *core) {
             if ((uint32_t)n->imm < MAX_LABELS) s_lbl[n->imm] = s_b.off;
             break;
         case OP_CONST:
-            pdp11_mov(&s_b, pdp11_imm((uint16_t)g_cf.consts[n->imm]), slot_op(dst));
+            /* CLR is one word shorter than MOV #0. */
+            if (g_cf.consts[n->imm] == 0)
+                pdp11_clr(&s_b, slot_op(dst));
+            else
+                pdp11_mov(&s_b, pdp11_imm((uint16_t)g_cf.consts[n->imm]), slot_op(dst));
             break;
         case OP_FFLOP_RD:
             load_slot(PDP11_R0, core->slots[n->imm].spill_idx);
@@ -331,7 +335,9 @@ static void emit_core(IPCore *core) {
             break;
         case OP_ADD_IMM:
             load_slot(PDP11_R0, expr_slot(core, n->in0));
-            pdp11_add(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
+            if (n->imm == 1)       pdp11_inc(&s_b, pdp11_r(PDP11_R0));
+            else if (n->imm == -1) pdp11_dec(&s_b, pdp11_r(PDP11_R0));
+            else                   pdp11_add(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
             store_slot(dst, PDP11_R0);
             break;
         case OP_SUB:
@@ -341,7 +347,9 @@ static void emit_core(IPCore *core) {
             break;
         case OP_SUB_IMM:
             load_slot(PDP11_R0, expr_slot(core, n->in0));
-            pdp11_sub(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
+            if (n->imm == 1)       pdp11_dec(&s_b, pdp11_r(PDP11_R0));
+            else if (n->imm == -1) pdp11_inc(&s_b, pdp11_r(PDP11_R0));
+            else                   pdp11_sub(&s_b, pdp11_imm((uint16_t)n->imm), pdp11_r(PDP11_R0));
             store_slot(dst, PDP11_R0);
             break;
         case OP_NEG:
@@ -486,8 +494,7 @@ static void emit_core(IPCore *core) {
         case OP_MUX:
             /* in2 ? in0 : in1.  Every value operand is a frame slot, so each
              * MOV below is exactly two words. */
-            load_slot(PDP11_R0, expr_slot(core, n->in2));
-            pdp11_tst(&s_b, pdp11_r(PDP11_R0));
+            pdp11_tst(&s_b, slot_op(expr_slot(core, n->in2)));
             pdp11_branch(&s_b, PDP11_BEQ, 3);       /* skip true-branch + BR */
             load_slot(PDP11_R0, expr_slot(core, n->in0));
             pdp11_branch(&s_b, PDP11_BR, 2);        /* skip the false value */
@@ -537,27 +544,50 @@ static void emit_core(IPCore *core) {
             store_slot(dst, PDP11_R0);
             break;
         case OP_MEM_LD: {
-            emit_mem_addr(core, n);
             uint8_t mk = (uint8_t)(n->aux & 0x0Fu);
-            if (mk == MEM_I8) {
-                pdp11_movb(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
-            } else if (mk == MEM_U8) {
-                pdp11_movb(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
-                pdp11_bic(&s_b, pdp11_imm(0xFF00u), pdp11_r(PDP11_R0));
+            if (n->in1 == WIRE_NONE && n->imm == 0) {
+                Pdp11Op ptr = pdp11_idxd(PDP11_R4, slot_disp(expr_slot(core, n->in0)));
+                if (mk == MEM_I8) {
+                    pdp11_movb(&s_b, ptr, pdp11_r(PDP11_R0));
+                } else if (mk == MEM_U8) {
+                    pdp11_movb(&s_b, ptr, pdp11_r(PDP11_R0));
+                    pdp11_bic(&s_b, pdp11_imm(0xFF00u), pdp11_r(PDP11_R0));
+                } else {
+                    pdp11_mov(&s_b, ptr, pdp11_r(PDP11_R0));
+                }
             } else {
-                pdp11_mov(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
+                emit_mem_addr(core, n);
+                if (mk == MEM_I8) {
+                    pdp11_movb(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
+                } else if (mk == MEM_U8) {
+                    pdp11_movb(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
+                    pdp11_bic(&s_b, pdp11_imm(0xFF00u), pdp11_r(PDP11_R0));
+                } else {
+                    pdp11_mov(&s_b, pdp11_at(PDP11_R0), pdp11_r(PDP11_R0));
+                }
             }
             store_slot(dst, PDP11_R0);
             break;
         }
         case OP_MEM_ST: {
-            emit_mem_addr(core, n);
-            load_slot(PDP11_R1, expr_slot(core, n->in2));
             uint8_t mk = (uint8_t)(n->aux & 0x0Fu);
-            if (mk == MEM_I8 || mk == MEM_U8)
-                pdp11_movb(&s_b, pdp11_r(PDP11_R1), pdp11_at(PDP11_R0));
-            else
-                pdp11_mov(&s_b, pdp11_r(PDP11_R1), pdp11_at(PDP11_R0));
+            if (n->in1 == WIRE_NONE && n->imm == 0) {
+                Pdp11Op ptr = pdp11_idxd(PDP11_R4, slot_disp(expr_slot(core, n->in0)));
+                load_slot(PDP11_R1, expr_slot(core, n->in2));
+                if (mk == MEM_I8 || mk == MEM_U8)
+                    pdp11_movb(&s_b, pdp11_r(PDP11_R1), ptr);
+                else
+                    pdp11_mov(&s_b, pdp11_r(PDP11_R1), ptr);
+            } else {
+                /* emit_mem_addr uses R0/R1 as scratch, so the value must be
+                 * loaded afterwards. */
+                emit_mem_addr(core, n);
+                load_slot(PDP11_R1, expr_slot(core, n->in2));
+                if (mk == MEM_I8 || mk == MEM_U8)
+                    pdp11_movb(&s_b, pdp11_r(PDP11_R1), pdp11_at(PDP11_R0));
+                else
+                    pdp11_mov(&s_b, pdp11_r(PDP11_R1), pdp11_at(PDP11_R0));
+            }
             break;
         }
         case OP_ARG:
@@ -650,8 +680,7 @@ static void emit_core(IPCore *core) {
         }
         case OP_BRZ:
         case OP_BRNZ:
-            load_slot(PDP11_R0, expr_slot(core, n->in0));
-            pdp11_tst(&s_b, pdp11_r(PDP11_R0));
+            pdp11_tst(&s_b, slot_op(expr_slot(core, n->in0)));
             emit_jcc_label(n->op == OP_BRZ ? CC_EQ : CC_NE, (uint32_t)n->imm);
             break;
         case OP_BR_CMP:

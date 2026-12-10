@@ -86,6 +86,7 @@ Pdp11Op pdp11_ind_post(uint8_t reg);             /* @(Rn)+ */
 Pdp11Op pdp11_pre(uint8_t reg);                  /* -(Rn) */
 Pdp11Op pdp11_ind_pre(uint8_t reg);              /* @-(Rn) */
 Pdp11Op pdp11_idx(uint8_t reg, int16_t disp);    /* X(Rn) */
+Pdp11Op pdp11_idxd(uint8_t reg, int16_t disp);   /* @X(Rn) */
 Pdp11Op pdp11_abs(uint16_t addr);                /* @#addr */
 Pdp11Op pdp11_imm(uint16_t value);               /* #value */
 

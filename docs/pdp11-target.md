@@ -113,6 +113,28 @@ the 64 KiB, and a conditional branch is an inverted `Bcc` over that `JMP`
 - **Comparisons:** PDP-11 `MOV` sets `N` and `Z` (unlike x86), so a boolean is
   materialized by branching first and loading `0`/`1` afterwards.
 
+## Code density
+
+The emitter takes every encoding shortcut the ISA offers, with no `--density`
+knob because none of them cost anything:
+
+- a plain pointer dereference is one instruction: `MOV @slot, R0` reads the
+  pointer out of the frame and dereferences it, instead of materialising the
+  address first (stores are `MOV R1, @slot`);
+- a branch on a value tests the frame slot directly, `TST slot` + `Bcc`,
+  instead of loading it into `R0` first;
+- `CLR slot` replaces `MOV #0, slot`, and `INC`/`DEC` replace `ADD #1` /
+  `SUB #1`;
+- string and global addresses are immediates (`MOV #addr, R0`), and constants
+  are stored straight into their slot.
+
+Measured across the examples (`tests/test_pdp11_emu.py` programs are tiny, so
+these are representative): hello 978 -> 942 bytes (-3.7%), the Fibonacci demo
+694 -> 670 (-3.5%), the decimal printer 826 -> 796 (-3.6%). Code dominated by
+far conditional branches gains almost nothing (a 300-way `if` chain:
+13930 -> 13916), because each far branch already costs an inverted `Bcc` plus
+a 2-word `JMP @#target`.
+
 ## Console runtime
 
 The only wired extern is the DL11 console at its real register addresses, so

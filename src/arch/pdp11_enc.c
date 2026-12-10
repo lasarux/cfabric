@@ -47,6 +47,9 @@ Pdp11Op pdp11_ind_pre(uint8_t reg) { return (Pdp11Op){ PDP11_M_DECD, (uint8_t)(r
 Pdp11Op pdp11_idx(uint8_t reg, int16_t disp) {
     return (Pdp11Op){ PDP11_M_IDX, (uint8_t)(reg & 7u), disp };
 }
+Pdp11Op pdp11_idxd(uint8_t reg, int16_t disp) {
+    return (Pdp11Op){ PDP11_M_IDXD, (uint8_t)(reg & 7u), disp };
+}
 Pdp11Op pdp11_abs(uint16_t addr) {
     return (Pdp11Op){ PDP11_M_INCD, PDP11_PC, (int16_t)addr };
 }

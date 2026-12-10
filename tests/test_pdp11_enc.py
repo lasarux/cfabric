@@ -81,6 +81,9 @@ EXPECTED = {
     "mov_inc_dec":      ["14a3"],
     "mov_incd_decd":    ["16ab"],
     "mov_abs_r0":       ["17c0", "2000"],
+    # @X(R4): mode 7, register 4 -> 0o74; MOV is 0x1000 | (0o74 << 6)
+    "mov_idxd_r0":      ["1f00", "fffc"],
+    "movb_r1_idxd":     ["907c", "fffa"],
 }
 
 

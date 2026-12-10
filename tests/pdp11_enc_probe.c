@@ -87,5 +87,7 @@ int main(void) {
     start(); pdp11_mov(&b, pdp11_post(PDP11_R2), pdp11_pre(PDP11_R3));       dump("mov_inc_dec");
     start(); pdp11_mov(&b, pdp11_ind_post(PDP11_R2), pdp11_ind_pre(PDP11_R3));     dump("mov_incd_decd");
     start(); pdp11_mov(&b, pdp11_abs(0x2000), pdp11_r(PDP11_R0));           dump("mov_abs_r0");
+    start(); pdp11_mov(&b, pdp11_idxd(PDP11_R4, -4), pdp11_r(PDP11_R0));    dump("mov_idxd_r0");
+    start(); pdp11_movb(&b, pdp11_r(PDP11_R1), pdp11_idxd(PDP11_R4, -6));   dump("movb_r1_idxd");
     return 0;
 }
