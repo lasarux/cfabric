@@ -35,6 +35,24 @@ fn unix_date(date C.tm) i64 {
 	return seconds
 }
 
+$if macos {
+	@[typedef]
+	struct C.mach_timebase_info_data_t {
+		numer u32
+		denom u32
+	}
+
+	fn C.mach_timebase_info(&C.mach_timebase_info_data_t) i32
+
+	fn read_timebase() C.mach_timebase_info_data_t {
+		mut base := C.mach_timebase_info_data_t{}
+		unsafe {
+			assert C.mach_timebase_info(&base) == 0
+		}
+		return base
+	}
+}
+
 fn main() {
 	monotonic := read_clock(C.CLOCK_MONOTONIC)
 	realtime := read_clock(C.CLOCK_REALTIME)
@@ -43,4 +61,8 @@ fn main() {
 	assert realtime.tv_sec > i64(0)
 	assert realtime.tv_nsec >= i64(0) && realtime.tv_nsec < i64(1_000_000_000)
 	assert unix_date(leap_day()) == i64(1_709_164_800)
+	$if macos {
+		base := read_timebase()
+		assert base.numer > u32(0) && base.denom > u32(0)
+	}
 }

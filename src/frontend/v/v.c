@@ -27,6 +27,9 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 
 /* Strings are immutable, NUL-terminated literals. Arrays are borrowed
  * descriptors over immutable elements stored in the creating frame. */
@@ -2626,9 +2629,16 @@ static VType host_c_record_type(VToken name) {
         V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
         V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
     };
+#ifdef __APPLE__
+    static const VField mach_timebase_info[] = {
+        V_C_FIELD(mach_timebase_info, numer, VT_RUNE), V_C_FIELD(mach_timebase_info, denom, VT_RUNE),
+    };
+#endif
 #undef V_C_FIELD
 #define V_C_LAYOUT(type) {CF_STR_INIT(#type), sizeof(type), _Alignof(type), NULL, 0}
-#define V_C_STRUCT(tag) {CF_STR_INIT(#tag), sizeof(struct tag), _Alignof(struct tag), tag, sizeof(tag) / sizeof(*tag)}
+#define V_C_RECORD(name, type, fields) {CF_STR_INIT(#name), sizeof(type), _Alignof(type), fields, \
+                                        sizeof(fields) / sizeof(*fields)}
+#define V_C_STRUCT(tag) V_C_RECORD(tag, struct tag, tag)
     static const struct {
         CfStr name;
         uint32_t size, alignment;
@@ -2640,8 +2650,12 @@ static VType host_c_record_type(VToken name) {
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),
         V_C_LAYOUT(pthread_attr_t), V_C_LAYOUT(sem_t), V_C_LAYOUT(atomic_uintptr_t),
+#ifdef __APPLE__
+        V_C_RECORD(mach_timebase_info_data_t, mach_timebase_info_data_t, mach_timebase_info),
+#endif
     };
 #undef V_C_STRUCT
+#undef V_C_RECORD
 #undef V_C_LAYOUT
     for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); i++) {
         if (!cf_str_eq(name.text, layouts[i].name)) continue;
