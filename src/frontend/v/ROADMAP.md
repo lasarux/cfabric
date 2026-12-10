@@ -165,8 +165,9 @@ desktop's dependencies and resolves the source-provided C helper path.
 On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `FileBufferMode` resolves its C enum values through the host's standard headers,
-and `os.args` accepts its `@[markused]` attribute. The next diagnostic is the
-`i64` return type of `C.sysconf` in `vlib/os/os_nix.c.v`.
+`os.args` accepts its `@[markused]` attribute, and `C.sysconf` accepts its
+`i64` return type. The next diagnostic is `@[noinit]` on `os.Pipe`
+in `vlib/os/pipe.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

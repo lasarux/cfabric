@@ -60,7 +60,7 @@ static const char *bridge_type(CType type) {
     static const char *const types[] = {
         [TY_VOID] = "void", [TY_BOOL] = "_Bool", [TY_I32] = "int32_t",
         [TY_I16] = "int16_t", [TY_U8] = "uint8_t", [TY_U16] = "uint16_t",
-        [TY_U32] = "uint32_t", [TY_U64] = "uint64_t",
+        [TY_U32] = "uint32_t", [TY_I64] = "int64_t", [TY_U64] = "uint64_t",
         [TY_F32] = "float", [TY_F64] = "double",
     };
     return type.base < sizeof(types) / sizeof(*types) ? types[type.base] : NULL;

@@ -620,12 +620,14 @@ fn main() {
         root = Path(tmp)
         provider = root / "typed.c"
         provider.write_text(
+            "#include <stdint.h>\n"
             "static unsigned short word = 42;\n"
             "unsigned short *borrow_word(void) { return &word; }\n"
             "int read_word(unsigned short *value) { return *value; }\n"
             "typedef struct { int value; } Box;\n"
             "Box *borrow_box(void) { static Box box = {42}; return &box; }\n"
             "int read_box(Box *value) { return value->value; }\n"
+            "int64_t wide_delta(int64_t value) { return value + 25; }\n"
         )
         main = root / "typed.v"
         main.write_text("""
@@ -635,10 +637,18 @@ fn C.read_word(value &u16) int
 struct C.Box {}
 fn C.borrow_box() &C.Box
 fn C.read_box(value &C.Box) int
+fn C.wide_delta(i64) i64
+const big_negative = i64(-9_000_000_000)
 
 fn main() {
     assert C.read_word(C.borrow_word()) == 42
     assert C.read_box(C.borrow_box()) == 42
+    wide := C.wide_delta(big_negative)
+    assert wide == i64(-8_999_999_975)
+    assert wide < -1 && wide - 25 == big_negative
+    assert -wide == i64(8_999_999_975)
+    assert i64(-9_223_372_036_854_775_808) >> 62 == -2
+    assert int(C.wide_delta(17)) == 42
 }
 """)
         obj, exe = root / "typed.o", root / "typed"
@@ -667,6 +677,15 @@ fn main() {
         check=False,
     )
     assert failed.returncode and "conflicting C ABI signatures for 'strlen'" in failed.stderr, failed
+    pages = run(CFABRIC, "--lang=v", "-e", """
+fn C.sysconf(i32) i64
+fn main() {
+    size := C.sysconf(C._SC_PAGESIZE)
+    assert size > 0 && (size & (size - 1)) == 0
+    assert int(size) > 0
+}
+""")
+    assert pages.stdout == ""
 
 
 def test_c_headers():
@@ -683,6 +702,7 @@ $if windows {
     #include "@DIR/poll helper.h"
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
+    fn C.header_wide(i64) i64
 }
 
 @[export: 'poll_probe']
@@ -694,10 +714,16 @@ fn poll_probe(value i16) i16 {
 fn mode_probe(value u16) u16 {
     return C.header_mode(value)
 }
+
+@[export: 'wide_probe']
+fn wide_probe(value i64) i64 {
+    return C.header_wide(value)
+}
 """)
         (root / "poll helper.h").write_text("""
 static inline int16_t header_delta(int16_t input) { return input - 7; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
+static inline int64_t header_wide(int64_t input) { return input - INT64_C(0x100000000); }
 """)
         main = root / "main.v"
         main.write_text("""
@@ -708,6 +734,7 @@ fn main() {
     assert mode_probe(u16(511)) == 33279
     assert mode_probe(u16(u32(0x10200))) == 33280
     assert u16(-1) == 65535
+    assert wide_probe(1) == i64(-4_294_967_295)
     println(poll_probe(i16(9)))
 }
 """)
@@ -728,9 +755,11 @@ fn main() {
 
 int16_t poll_probe(int16_t input);
 uint16_t mode_probe(uint16_t input);
+int64_t wide_probe(int64_t input);
 
 int main(void) {
-    return poll_probe(-11) != -18 || poll_probe(9) != 2 || mode_probe(511) != 33279;
+    return poll_probe(-11) != -18 || poll_probe(9) != 2 || mode_probe(511) != 33279 ||
+        wide_probe(1) != -INT64_C(4294967295);
 }
 """)
         for library in (archive, shared):
