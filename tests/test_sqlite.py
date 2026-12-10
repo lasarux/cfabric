@@ -27,8 +27,24 @@ URL = f"https://www.sqlite.org/2026/{ZIP_NAME}"
 SHA3 = "d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"
 SRC_DIR = os.path.join(CACHE, f"sqlite-amalgamation-{VERSION}")
 SQLITE_C = os.path.join(SRC_DIR, "sqlite3.c")
+SHELL_C = os.path.join(SRC_DIR, "shell.c")
 SMOKE_C = os.path.join(ROOT, "tests", "sqlite", "smoke.c")
 DEFINES = ["-DSQLITE_WITHOUT_ZONEMALLOC", "-DSQLITE_ENABLE_LOCKING_STYLE=0"]
+SHELL_SCRIPT = """\
+.mode list
+.headers on
+.separator |
+create table t(a integer primary key, b text);
+insert into t values(1,'one'),(2,'two'),(3,'three');
+select * from t order by a;
+.schema t
+PRAGMA integrity_check;
+.backup bak.db
+.open bak.db
+select count(*) from t;
+.dump
+.quit
+"""
 
 
 def run(cmd, **kw):
@@ -154,6 +170,48 @@ def main():
         print("    clang:  ", repr(outputs[1][2]))
         return 1
     print("  [PASS] smoke output is identical to clang")
+
+    print("  [..] compiling shell.c with cfabric")
+    shell_obj = os.path.join(CACHE, "shell-cf.o")
+    r = run([CF, "-c", "--grow-buffers", "-I", SRC_DIR,
+             "-o", shell_obj, SHELL_C], env=env, timeout=900)
+    if r.returncode:
+        print(f"  [FAIL] shell.c: {r.stderr.strip()[:600]}")
+        return 1
+    shell_cf = os.path.join(CACHE, "sqlite3-cf")
+    r = run([cc, shell_obj, obj, "-o", shell_cf, *libs])
+    if r.returncode:
+        print(f"  [FAIL] linking the CFabric shell: {r.stderr.strip()[:600]}")
+        return 1
+    print("  [PASS] built the interactive shell with cfabric")
+
+    print("  [..] building the clang shell reference")
+    shell_ref = os.path.join(CACHE, "sqlite3-clang")
+    r = run([cc, "-O1", *DEFINES, "-I", SRC_DIR, SHELL_C, SQLITE_C,
+             "-o", shell_ref, *libs], timeout=900)
+    if r.returncode:
+        print(f"  [FAIL] clang shell: {r.stderr.strip()[:600]}")
+        return 1
+
+    def shell_run(exe):
+        td = tempfile.mkdtemp()
+        try:
+            return run([exe, ":memory:"], cwd=td, input=SHELL_SCRIPT, timeout=120)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    a = shell_run(shell_cf)
+    b = shell_run(shell_ref)
+    if a.returncode or b.returncode:
+        print(f"  [FAIL] shell exited cf={a.returncode} clang={b.returncode}: "
+              f"{(a.stderr or b.stderr).strip()[:400]}")
+        return 1
+    if a.stdout != b.stdout:
+        print("  [FAIL] shell sessions differ:")
+        print("    cfabric:", repr(a.stdout))
+        print("    clang:  ", repr(b.stdout))
+        return 1
+    print("  [PASS] shell session is identical to clang")
     return 0
 
 

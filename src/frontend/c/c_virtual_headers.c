@@ -2027,6 +2027,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int access(const char *, int);\n"
                 "extern int rmdir(const char *);\n"
                 "extern ssize_t readlink(const char *, char *, size_t);\n"
+                "extern int symlink(const char *, const char *);\n"
                 "extern int unlink(const char *);\n"
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern unsigned int alarm(unsigned int);\n"
@@ -2034,6 +2035,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int pause(void);\n"
                 "extern int nice(int);\n"
                 "extern int getpid(void);\n"
+                "extern int gethostname(char *, size_t);\n"
                 "extern pid_t getpgid(pid_t);\n"
                 "extern uid_t getuid(void);\n"
                 "extern uid_t geteuid(void);\n"
@@ -2459,6 +2461,10 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 HOST_FIELD(winsize, ws_xpixel), HOST_FIELD(winsize, ws_ypixel),
             };
             EMIT_HOST_STRUCT(winsize, fields);
+#ifdef __APPLE__
+            /* Darwin's _IOR/_IOW macros spell their request type this way. */
+            cf_pp_emit_str("typedef unsigned int __uint32_t;\n");
+#endif
             DEFINE_MACRO("FIONREAD", STRINGIFY_HOST(FIONREAD));
             DEFINE_MACRO("FIONBIO", STRINGIFY_HOST(FIONBIO));
             DEFINE_MACRO("TIOCGWINSZ", STRINGIFY_HOST(TIOCGWINSZ));
@@ -2496,8 +2502,17 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #endif
             snprintf(text, sizeof(text), "((rlim_t)%" PRIuMAX "ULL)", (uintmax_t)RLIM_INFINITY);
             cf_pp_define_macro(CF_STR_LIT("RLIM_INFINITY"), cf_str_cstr(text), NULL, -1, false, false);
+            inject_select();
+            HostField ru[] = {
+                HOST_NESTED(rusage, ru_utime, timeval),
+                HOST_NESTED(rusage, ru_stime, timeval),
+            };
+            EMIT_HOST_STRUCT(rusage, ru);
+            DEFINE_HOST_INT(RUSAGE_SELF);
+            DEFINE_HOST_INT(RUSAGE_CHILDREN);
             EMIT_DECLS(vdecl_sys_resource_types, "extern int getrlimit(int, struct rlimit *);\n"
-                        "extern int setrlimit(int, const struct rlimit *);\n");
+                        "extern int setrlimit(int, const struct rlimit *);\n"
+                        "extern int getrusage(int, struct rusage *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/file.h"))) {
         if (!s_vhdr_seen[26]) {

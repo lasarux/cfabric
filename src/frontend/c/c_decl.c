@@ -493,7 +493,7 @@ uint16_t cf_register_fn_sig(FnSig sig) {
     return cf_append_fn_sig(sig, (int)cur_line());
 }
 
-CfStr cf_parse_declarator_name(void) {
+CfStr cf_parse_declarator_name(CType *type, bool parameter) {
     uint32_t first = cf_token_pos;
     while (peek_kind() == TOK_LPAREN) cf_token_pos++;
     uint32_t parens = cf_token_pos - first;
@@ -503,6 +503,10 @@ CfStr cf_parse_declarator_name(void) {
     }
     CfStr name = tok_name(cur_tok());
     cf_token_pos++;
+    /* A parenthesized declarator may carry its array suffix inside the
+     * parentheses: `static const char *(azHelp[])`.  Apply it to the type
+     * before closing the grouping parens. */
+    if (peek_kind() == TOK_LBRACK) cf_parse_array_dimensions(type, parameter);
     while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
     return name;
 }
@@ -539,7 +543,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                     name = tok_name(cur_tok());
                     cf_token_pos++;
                 } else if (peek_kind() == TOK_LPAREN) {
-                    name = cf_parse_declarator_name();
+                    name = cf_parse_declarator_name(&pt, true);
                 }
                 bool volatile_pointer = cf_parse_array_dimensions(&pt, true);
                 if (pt.is_array && !pt.ptr_to_arr) {
@@ -1128,7 +1132,7 @@ void cf_parse_typedef_decl(void) {
             cf_try_parse_fn_ptr_decl(base, &alias, &fpt, NULL);
             base = fpt;
         } else {
-            alias = cf_parse_declarator_name();
+            alias = cf_parse_declarator_name(&base, false);
             if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
             if (peek_kind() == TOK_LPAREN) {
                 FnSig sig = cf_parse_fn_parameters(base, NULL);

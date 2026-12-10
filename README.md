@@ -124,9 +124,10 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 | **23 Legacy Micro-Languages** | **Experimental (v1.2.0)** | **MicroPython** (`.py`), **MicroRust** (`.rs`), **MicroGo** (`.go`), **MicroJS** (`.js`), **MicroJava** (`.java`), **MicroPHP** (`.php`), **MicroBASIC** (`.bas`), **MicroForth** (`.fs`/`.fth`), **MicroJulia** (`.jl`), **MicroLua** (`.lua`), **MicroR** (`.r`), **MicroFortran** (`.f90`/`.f`), **MicroPascal** (`.pas`), **MicroC++** (`.cpp`/`.cc`), **MicroC#** (`.cs`), **MicroZig** (`.zig`), **MicroNim** (`.nim`), **MicroMATLAB** (`.m`), **MicroChapel** (`.chpl`), **MicroOdin** (`.odin`), **MicroD** (`.d`), **MicroAda** (`.adb`/`.ads`), **MicroMojo** (`.mojo`) | Statically-typed / type-inferred numeric & HLS micro-subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` (20/20) and `python3 tests/test_micro_conformance.py` (55/55 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
 
 The upstream **SQLite 3.55 amalgamation** also builds, unmodified, as a hosted
-object: `make test-sqlite` compiles the 9.8 MB `sqlite3.c`, links the smoke
-test, and requires output identical to a clang build. See
-[`docs/sqlite.md`](docs/sqlite.md).
+object, and its `shell.c` CLI builds with CFabric too: `make test-sqlite`
+compiles the 9.8 MB `sqlite3.c`, links the smoke test, and requires output
+identical to a clang build; it then diffs a scripted shell session against
+clang. See [`docs/sqlite.md`](docs/sqlite.md).
 
 ---
 

@@ -28,12 +28,16 @@ All notable changes to CFabric are recorded here. The format follows
   a hosted Mach-O object on macOS ARM64 with `--grow-buffers` and two VFS
   defines, links against the system libc, and passes a differential smoke test
   (in-memory + file-backed database, prepared statements, transactions, blobs,
-  `integrity_check`) with output identical to a clang build. New opt-in
-  `make test-sqlite`. The amalgamation also exposed missing virtual-header
-  declarations that are now provided: `fchown`, host-width `dev_t`/`ino_t`/
-  `nlink_t`, `EBUSY`/`ENOLCK`/`ENOTSUP`/`EOPNOTSUPP`/`ENXIO`/`EOVERFLOW`,
+  `integrity_check`) with output identical to a clang build. The upstream
+  `shell.c` CLI also compiles with CFabric and matches a clang-built shell in a
+  scripted session (`.schema`, `.dump`, `.backup`, `.open`, integrity check).
+  New opt-in `make test-sqlite`. The amalgamation also exposed missing
+  virtual-header declarations that are now provided: `fchown`, `symlink`,
+  `gethostname`, host-width `dev_t`/`ino_t`/`nlink_t`,
+  `EBUSY`/`ENOLCK`/`ENOTSUP`/`EOPNOTSUPP`/`ENXIO`/`EOVERFLOW`,
   `struct flock` + `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_RDLCK`/`F_WRLCK`/`F_UNLCK`,
-  `utimes`/`futimes`, `FILENAME_MAX`, `nanosleep`, and a Darwin
+  `utimes`/`futimes`, `struct rusage`/`getrusage`/`RUSAGE_*`,
+  `FILENAME_MAX`, `nanosleep`, Darwin's `__uint32_t`, and a Darwin
   `<sys/mount.h>` (`struct statfs`, `statfs`, `fstatfs`, `MNT_*`).
 
 - **Universal static linker (`--linker=cfabric`)** (`src/link/`). CFabric can
@@ -192,6 +196,14 @@ All notable changes to CFabric are recorded here. The format follows
   now also accepts `&(x)` and `&((x))` (exactly the parenthesized identifier,
   not `&(a+b)`), so the local is stack-allocated from the start. Covered by
   `tests/programs/48_macro_address_of_local.c`.
+
+- **Parenthesized array declarators (`src/frontend/c/c_decl.c`,
+  `src/frontend/c/c_synth.c`)**. A declaration such as
+  `static const char *(azHelp[])` (used by the SQLite shell) failed with
+  "expected ')' after declarator name": the declarator parser stopped at the
+  `[` inside the grouping parentheses.  The array suffix is now applied to the
+  type before the closing `)`.  Covered by
+  `tests/programs/49_parenthesized_array_declarator.c`.
 
 - **RV64 `OP_MEM_BLOCK` copied 8 of every 16 bytes
   (`src/arch/bitstream_rv64.c`)**. The 16-byte loop emitted one 8-byte

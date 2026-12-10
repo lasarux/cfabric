@@ -34,6 +34,11 @@ cd sqlite-amalgamation-3550000
 ../../../cfabric -c --grow-buffers -I . -o smoke.o ../../../tests/sqlite/smoke.c
 cc smoke.o sqlite3.o -o smoke -lpthread -lm
 ./smoke
+
+# The interactive CLI (shell.c) also compiles with CFabric.
+../../../cfabric -c --grow-buffers -I . -o shell.o shell.c
+cc shell.o sqlite3.o -o sqlite3-cf -lpthread -lm
+./sqlite3-cf :memory:
 ```
 
 ## Why those flags
@@ -64,13 +69,16 @@ whole library is only built as a hosted object/executable.
 - BLOB round-trip.
 - File-backed database: create, close, reopen, read, `PRAGMA integrity_check`,
   unlink (pager, VFS, POSIX locks, journal).
+- The interactive `shell.c` CLI, through a scripted session: `.schema`,
+  `.dump`, `.backup`, `.open`, ordered queries and `PRAGMA integrity_check`.
+  `make test-sqlite` diffs this session against a clang-built shell.
 
 ## Compiler changes that made it work
 
 The amalgamation surfaced a handful of missing pieces in CFabric's virtual
 libc surface.  They are generally useful, not SQLite-specific:
 
-- `<unistd.h>`: `fchown`.
+- `<unistd.h>`: `fchown`, `symlink`, `gethostname`.
 - `<sys/types.h>`: host-width `dev_t`, `ino_t`, `nlink_t` (the POSIX path only
   provided `uid_t`/`gid_t`/`id_t`).
 - `<errno.h>`: `EBUSY`, `ENOLCK`, `ENOTSUP`, `EOPNOTSUPP`, `ENXIO`,
@@ -78,10 +86,15 @@ libc surface.  They are generally useful, not SQLite-specific:
 - `<fcntl.h>`: `struct flock` with the host layout, plus
   `F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_RDLCK`/`F_WRLCK`/`F_UNLCK`.
 - `<sys/time.h>`: `utimes`, `futimes`.
+- `<sys/resource.h>`: `struct rusage`, `getrusage`, `RUSAGE_SELF` /
+  `RUSAGE_CHILDREN`.
 - `<stdio.h>`: `FILENAME_MAX`.
 - `<time.h>`: `nanosleep`.
+- `<sys/ioctl.h>` (Darwin): `__uint32_t`, which `_IOR`/`_IOW` spell out.
 - `<sys/mount.h>` (Darwin): host-accurate `struct statfs`, `statfs`/
   `fstatfs`, `MNT_RDONLY`/`MNT_LOCAL`.
+- `src/frontend/c/c_decl.c`: parenthesized array declarators
+  `(name[...])`, as in `static const char *(azHelp[])`.
 - `src/frontend/c/c_synth.c`: the address-taken prescan now recognizes
   `&(x)` and `&((x))` in addition to `&x`.  SQLite's `getVarint32` expands to
   `(u32 *)&(B)`, which previously left the local as a Flip-Flop and failed with
@@ -94,9 +107,8 @@ libc surface.  They are generally useful, not SQLite-specific:
   wasm32/bare-metal/Verilog SQLite build.
 - **Single source file.** This documents the amalgamation.  Building the
   canonical split source tree is not covered.
-- **`shell.c` is not part of the test.** It is a separate 1.3 MB translation
-  unit with its own large functions; expect to repeat the measurement before
-  claiming it.
+- The `shell.c` coverage is a scripted differential session, not the full
+  upstream shell test matrix.
 - Disabling the zone allocator and the Apple locking styles changes allocator
   and network-filesystem behaviour.  For a drop-in system library, keep using
   the platform's SQLite.

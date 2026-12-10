@@ -85,7 +85,7 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs);
 bool cf_is_type_start(uint32_t pos);
 CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs);
 CType cf_parse_type_name(void);
-CfStr cf_parse_declarator_name(void);
+CfStr cf_parse_declarator_name(CType *type, bool parameter);
 void cf_parse_pointer_stars(CType *type);
 bool cf_parse_array_dimensions(CType *type, bool parameter);
 bool cf_decl_has_volatile_types(void);

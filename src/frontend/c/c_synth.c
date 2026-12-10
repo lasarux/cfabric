@@ -10617,7 +10617,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
             is_fn_ptr_var = !nested_function;
             if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         } else {
-            name = cf_parse_declarator_name();
+            name = cf_parse_declarator_name(&ty, false);
             if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         }
         DeclAttributes attrs = common;
@@ -10879,7 +10879,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                     if (is_function_type(ty))
                         cf_die((int)cur_line(), "a function must be declared in a declaration of its own");
                 } else {
-                    name = cf_parse_declarator_name();
+                    name = cf_parse_declarator_name(&ty, false);
                     if (!name.len) cf_die((int)cur_line(), "expected global name");
                 }
                 continue;
