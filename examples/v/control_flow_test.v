@@ -90,6 +90,12 @@ fn test_loops() {
 	assert steps == 4
 	assert sum == 12
 
+	mut ticks := 0
+	for checked_nonnegative(ticks); ticks < 3; ticks++, checked_nonnegative(ticks) {
+		continue
+	}
+	assert ticks == 3
+
 	mut count := 0
 	for count < 10 {
 		count++

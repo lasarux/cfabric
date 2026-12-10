@@ -9,6 +9,7 @@
  * local int literals with a statically known length. Neither uses the V ABI. */
 enum { VT_VOID = TY_VOID, VT_INT = TY_I32, VT_BOOL = TY_BOOL, VT_STRING = TY_I8, VT_ARRAY = 255 };
 enum { V_MAX_PARAMS = 8, V_MAX_DEPTH = 128 };
+typedef enum { V_ASSIGN_STATEMENT, V_FOR_INIT, V_FOR_POST } VAssignment;
 
 typedef struct {
     uint8_t type;
@@ -543,7 +544,7 @@ static bool assignment_start(const VParser *p) {
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
-static void assignment(VParser *p, bool loop_initializer) {
+static void assignment(VParser *p, VAssignment context) {
     VToken names[V_MAX_PARAMS];
     bool mutable[V_MAX_PARAMS];
     unsigned count = 0;
@@ -553,6 +554,8 @@ static void assignment(VParser *p, bool loop_initializer) {
         names[count++] = expect(p, V_NAME, "a variable name");
     } while (take(p, ','));
     VToken oper = token(p);
+    if (oper.kind == V_DECLARE && context == V_FOR_POST)
+        cf_die(oper.line, "V: declarations are illegal in a for post clause");
     uint8_t arithmetic = arith_op(oper.kind);
     if (oper.kind != '=' && oper.kind != V_DECLARE &&
         !(count == 1 && (oper.kind == V_INC || oper.kind == V_DEC ||
@@ -568,7 +571,7 @@ static void assignment(VParser *p, bool loop_initializer) {
         VToken name = names[i];
         VValue value = values[i];
         if (oper.kind == V_DECLARE) {
-            store_local(p, name, mutable[i] || loop_initializer, value);
+            store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
@@ -937,6 +940,12 @@ static bool iterable_header(VLexer lex) {
     return lex.token.kind == V_IN;
 }
 
+static void for_clause(VParser *p, VAssignment context) {
+    if (assignment_start(p)) assignment(p, context);
+    else if (kind(p) == V_NAME && peek(p) == '(') (void)expression(p, 1);
+    else cf_die(line(p), "V: expected an assignment, update or call in the for clause");
+}
+
 static void emit_iteration(VParser *p, VLoop *loop) {
     VToken item = expect(p, V_NAME, "an iteration variable");
     VToken index = {0};
@@ -985,7 +994,7 @@ static bool emit_for(VParser *p, CfStr name) {
     p->loop = &loop;
     bool infinite = false;
     if (c_for_header(p->lex)) {
-        if (kind(p) != ';') assignment(p, true);
+        if (kind(p) != ';') for_clause(p, V_FOR_INIT);
         expect(p, ';', "';' after for initializer");
         uint32_t head = label(p), body = label(p);
         mark(p, head);
@@ -998,9 +1007,7 @@ static bool emit_for(VParser *p, CfStr name) {
         jump(p, body);
         mark(p, loop.step);
         if (kind(p) != '{') do {
-            if (!assignment_start(p) || kind(p) == V_MUT || peek(p) == V_DECLARE)
-                cf_die(line(p), "V: expected an assignment or update in the for post clause");
-            assignment(p, false);
+            for_clause(p, V_FOR_POST);
         } while (take(p, ','));
         jump(p, head);
         mark(p, body);
@@ -1138,7 +1145,7 @@ static bool statement(VParser *p) {
         if (take(p, V_FOR)) return emit_for(p, tok.text);
         return false;
     }
-    if (assignment_start(p)) assignment(p, false);
+    if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
     else if (tok.kind == V_NAME && peek(p) == '(') (void)expression(p, 1);
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
