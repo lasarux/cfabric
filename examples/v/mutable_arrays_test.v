@@ -285,6 +285,12 @@ mut:
 	bytes []u8
 }
 
+fn test_empty_array_header() {
+	header := array{}
+	assert header.len == 0 && header.cap == 0 && header.element_size == 0
+	assert header.data == unsafe { nil }
+}
+
 fn test_mutable_array_parameters() {
 	mut bytes := [u8(1), 2, 3]
 	view := unsafe { bytes[1..] }

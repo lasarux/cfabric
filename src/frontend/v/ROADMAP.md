@@ -389,9 +389,33 @@ containing `libvtk.dylib`.
 /tmp/vtk-smoke
 ```
 
-The memory model uses lifetimes, ownership, and scoped cleanup. Current V
-struct storage is stack-backed and literal storage is static. Ownership
-tracking and autofree are planned for future heap-backed V values.
+### Ownership and cleanup
+
+CFabric V uses scoped cleanup for arrays and maps without a garbage collector.
+Mutable array bindings keep a stable header. Appends and whole-array
+replacement through a mutable parameter use the caller's allocation scope.
+Replacing an array copies nested collections before updating the binding.
+Earlier slices keep their headers and can still use the old backing storage
+until its owner exits, including when `.noslices` is set.
+
+A mutable array operation that needs to grow or replace storage requires an
+allocation owner. Array elements reached through nested indexing do not yet
+carry an owning mutable header through a `mut` call. Copy the nested array
+into a mutable local, make the change there, and rebuild the enclosing array
+with the updated value.
+
+An `array{}` literal provides a zero-initialized untyped header. Bytewise
+swapping of typed array headers, as in `strings.Builder.swap`, still needs
+native lowering that keeps both buffers alive across different allocation
+scopes. Native code can exchange contents using typed assignments with
+`.clone()` while this is pending. The workaround copies the contents and
+preserves each destination's allocation owner. These are CFabric layout and
+lifetime gaps.
+
+Explicit release and ownership moves still need a native design that preserves
+outstanding views. Compiler-tracked heap lifetimes and general autofree remain
+open work.
+
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
 allocator. C clients can release these buffers with `free`. Indexing an
 `&u8` for reads or writes requires `unsafe` and uses raw pointer offsets.

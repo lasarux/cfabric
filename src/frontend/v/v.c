@@ -1094,7 +1094,8 @@ static const VField array_field_writer = {.type = VT_POINTER, .offset = V_ARRAY_
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
-    if (record->is_sum || record->is_union || record->is_interface || record->module == V_C_NAMESPACE || record->pack) {
+    if (record->type == VT_ARRAY_VIEW || record->is_sum || record->is_union || record->is_interface ||
+        record->module == V_C_NAMESPACE || record->pack) {
         copy_bytes(p, to, from, record->size);
         return;
     }
@@ -2681,8 +2682,10 @@ static VValue default_value(VParser *p, VType type) {
             return sum_value(p, type, default_value(p, record->fields[0].type), 0);
         VValue value = new_record(p, type);
         enter(p);
-        if (record->is_union || record->module == V_C_NAMESPACE) zero_record(p, record, value);
-        else initialize_fields(p, record, value, SIZE_MAX);
+        if (record->type == VT_ARRAY_VIEW || record->is_union || record->module == V_C_NAMESPACE)
+            zero_record(p, record, value);
+        else
+            initialize_fields(p, record, value, SIZE_MAX);
         if (record->is_map) set_local_map_owner(p, value);
         p->depth--;
         return value;
@@ -2715,7 +2718,8 @@ static VValue record_init(VParser *p, const VRecord *record, int end, int openin
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
-    if (record->is_union || record->module == V_C_NAMESPACE) zero_record(p, record, value);
+    if (record->type == VT_ARRAY_VIEW || record->is_union || record->module == V_C_NAMESPACE)
+        zero_record(p, record, value);
     bool spread = end == '}' && take(p, V_INCLUSIVE);
     if (spread) {
         if (record->is_union) cf_die(opening_line, "V: a union literal cannot copy a base value");
@@ -2773,7 +2777,8 @@ static VRecord *unqualified_record(VParser *p, VToken name) {
     if (record) return record;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) return accessible_record(p, (uint16_t)module, name);
-    return cf_str_eq(name.text, CF_STR_LIT("Error")) ? record_of(VT_RECORD_BASE) : NULL;
+    if (cf_str_eq(name.text, CF_STR_LIT("Error"))) return record_of(VT_RECORD_BASE);
+    return find_record(V_BUILTIN_NAMESPACE, name.text);
 }
 
 static int unqualified_generic_record(VParser *p, CfStr name) {
