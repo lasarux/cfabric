@@ -353,6 +353,41 @@ fn main() {
         assert failed.returncode and "duplicate function 'common_only'" in failed.stderr, failed
 
 
+def test_reachable_imports():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        helper = root / "helper"
+        helper.mkdir()
+        (helper / "helper.v").write_text("""
+module helper
+const start = start_value()
+fn start_value() int {
+    print('constant ')
+    return 5
+}
+fn init() { print('init ') }
+fn value() int { return start }
+pub fn callback() fn () int { return value }
+pub fn unavailable() { missing_body_function() }
+pub fn unused() {
+""" + "    println('unused body')\n" * 24_000 + "}\n")
+        main = root / "main.v"
+        main.write_text("""
+import helper
+fn main() {
+    callback := helper.callback()
+    println(callback())
+}
+""")
+        assert run(CFABRIC, "--grow-buffers", main).stdout == "constant init 5\n"
+        exe = root / "reachable"
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe).stdout == "constant init 5\n"
+        main.write_text("import helper\nfn main() { helper.unavailable() }\n")
+        failed = run(CFABRIC, main, check=False)
+        assert failed.returncode and "unknown function 'missing_body_function'" in failed.stderr, failed
+
+
 def test_platform_conditions():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2558,6 +2593,7 @@ def main():
     test_modules()
     test_c_source_overrides()
     test_arch_source_overrides()
+    test_reachable_imports()
     test_platform_conditions()
     test_manifest_literal()
     test_results()

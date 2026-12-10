@@ -176,7 +176,7 @@ typedef struct {
     VType result, receiver, params[MAX_CALL_ARGS];
     VParameterMask mutable_params;
     uint8_t param_count;
-    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn, variadic;
+    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn, variadic, markused;
     VDeprecation deprecated;
 } VFunction;
 
@@ -334,7 +334,6 @@ static CF_VEC(VCallback) callbacks;
 static CF_VEC(VResultType) results;
 static CF_VEC(VChannelType) channels;
 static CF_VEC(VPointerType) pointer_types;
-static CF_VEC(uint16_t) deferred_functions;
 static uint32_t empty_array_offset, empty_string_offset;
 static const char *output_path;
 static bool cli_input, cli_object;
@@ -8281,6 +8280,8 @@ static void register_builtin_array(void) {
                                .offset = V_ARRAY_ELEMENT_SIZE}, 0);
 }
 
+#include "reachable.inc"
+
 void v_compile_pipeline(const char *source, const char *path) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -8323,7 +8324,6 @@ void v_compile_pipeline(const char *source, const char *path) {
     results.count = 0;
     channels.count = 0;
     pointer_types.count = 0;
-    deferred_functions.count = 0;
     generic_functions.count = 0;
     for (size_t i = 0; i < arrays.count; i++) free(arrays.data[i].name);
     arrays.count = 0;
@@ -8367,10 +8367,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     } else if (g_cf.main_core_id < 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) && !cf_link_active()) {
         cf_die(1, "V: expected fn main()");
     }
-    for (uint32_t i = 0; i < definitions; i++) lower_function(&p, i);
-    for (size_t i = 0; i < constants.count; i++)
-        if (runtime_constant(&constants.data[i])) lower_constant_getter(&p, &constants.data[i]);
-    for (size_t i = 0; i < deferred_functions.count; i++) lower_function(&p, deferred_functions.data[i]);
+    lower_reachable_bodies(&p, definitions);
     p.bindings = 0;
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);

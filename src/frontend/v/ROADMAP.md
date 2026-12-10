@@ -95,6 +95,9 @@ VTK does with `lib/`. Package-qualified submodules resolve from the checkout roo
 CFabric searches the installed V standard library after project modules.
 It uses `VLIBROOT` if set, then `VROOT/vlib` if `VROOT` is set. By default
 it locates the checkout with `v env VROOT` when an import needs it.
+Imported function declarations are registered up front. Function bodies are
+lowered when reached through a call or function value, or required for module
+initialization, C exports, or `@[markused]`.
 Run `cfabric --help-v` for V frontend options.
 Use `-Dname=value` to override a scalar `$d('name', default)` value.
 Hosted module loading accepts `.c.v` sources and selects platform-specific

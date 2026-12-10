@@ -139,14 +139,6 @@ static void check_mutable_parameter(VType type, int at) {
         cf_die(at, "V: mutable parameters require a struct, array, or map");
 }
 
-static void queue_function(uint16_t id, int at) {
-    uint16_t *data = cf_vec_reserve(deferred_functions.data, &deferred_functions.capacity,
-                                     deferred_functions.count + 1, sizeof(*data));
-    if (!data) cf_die(at, "V: cannot allocate deferred functions");
-    deferred_functions.data = data;
-    data[deferred_functions.count++] = id;
-}
-
 static bool operator_method_name(int kind) {
     return kind == '+' || kind == '-' || kind == V_EQ || kind == '<';
 }
@@ -267,6 +259,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     function.param_count = count;
     function.inactive = attrs.inactive;
     function.noreturn = attrs.noreturn;
+    function.markused = attrs.markused;
     functions[id] = function;
     skip_block(&p->lex);
     return (uint16_t)id;
@@ -287,7 +280,6 @@ static int register_vlib_method(VParser *p, VType receiver, VToken name) {
     p->file = (uint16_t)id;
     p->bindings = 0;
     function = register_function(p, true, (VAttributes){.inline_hint = true}, 0);
-    queue_function(function, name.line);
     p->lex = saved;
     p->file = saved_file;
     p->bindings = saved_bindings;
@@ -451,7 +443,6 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
     p->file = file;
     p->bindings = caller_bindings;
     g_cf.diagnostic_file = path;
-    queue_function(id, name.line);
     return id;
 }
 
@@ -567,7 +558,6 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if (attrs.cinit && !global)
             cf_die(line(p), "V: cinit attribute requires a global variable");
-        /* Layout and normal code generation already visit unused concrete declarations. */
         if (attrs.markused && kind(p) != V_CONST && kind(p) != V_STRUCT && kind(p) != V_FN && kind(p) != V_TYPE)
             cf_die(line(p), "V: markused requires a constant, struct, type, or function declaration");
         if (attrs.c_extern && !foreign)
@@ -618,7 +608,6 @@ static uint16_t register_function_literal(VParser *p, int at) {
     if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
     if (g_cf.core_count == MAX_CORES) cf_die(at, "V: too many functions");
     uint32_t id = g_cf.core_count++;
-    queue_function((uint16_t)id, at);
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
     snprintf(core->name, sizeof(core->name), ".Lcf_v_lambda_%u", id);
