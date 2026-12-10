@@ -69,7 +69,7 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
-    bool mutable;
+    bool mutable, element_ref;
 } VLocal;
 
 typedef struct VLoop {
@@ -734,6 +734,8 @@ static VType array_tag(VType element, uint32_t length, int at) {
     return (VType)(VT_ARRAY_BASE + arrays.count++);
 }
 
+static const VField map_owner_field = {.type = VT_POINTER, .offset = 16};
+
 static VType map_tag(VType key, VType value, int at) {
     if (!integer_width(underlying(key)) && underlying(key) != VT_STRING)
         cf_die(at, "V: unsupported map key type '%s'", type_name(key));
@@ -743,12 +745,13 @@ static VType map_tag(VType key, VType value, int at) {
         if (map->is_map && map->fields[0].type == keys && map->fields[1].type == values) return type;
     }
     VRecord *map = add_record(at);
-    *map = (VRecord){.type = map->type, .size = 16, .alignment = 8, .module = V_MAX_MODULES,
+    *map = (VRecord){.type = map->type, .size = 24, .alignment = 8, .module = V_MAX_MODULES,
                      .public = true, .has_array = true, .laid_out = true, .is_map = true};
     int n = snprintf(map->name, sizeof(map->name), "map[%s]%s", type_name(key), type_name(value));
     if (n < 0 || (size_t)n >= sizeof(map->name)) cf_die(at, "V: map type name is too long");
     add_field(map, (VField){.type = keys}, at);
     add_field(map, (VField){.type = values, .offset = 8}, at);
+    add_field(map, map_owner_field, at);
     return map->type;
 }
 
@@ -1166,27 +1169,35 @@ static uint16_t add_local(VParser *p, VToken name, VType type, bool mutable) {
         cf_die(name.line, "V: redefinition of '%.*s'", CF_STR_FMT(name.text));
     uint16_t index = typed_slot(p, type);
     if (!cf_str_eq(name.text, CF_STR_LIT("_"))) {
-        p->locals[index] = (VLocal){name.text, p->local, type, mutable};
+        p->locals[index] = (VLocal){.name = name.text, .previous = p->local, .type = type, .mutable = mutable};
         p->local = index;
     }
     return index;
 }
 
 static VValue local_value(VParser *p, int index) {
-    VValue value = read_slot(p, p->locals[index].type, index);
-    value.writable = p->locals[index].mutable;
+    const VLocal *local = &p->locals[index];
+    VValue value = local->element_ref
+        ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
+        : read_slot(p, local->type, index);
+    value.writable = local->mutable;
     return value;
 }
+
+static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
 
 static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (value.type == VT_VOID) cf_die(name.line, "V: declaration needs a value");
     if (result_type(value.type)) cf_die(name.line, "V: handle the result with or or !");
     if (value.type == VT_NONE) cf_die(name.line, "V: none requires an option type");
-    if (mutable && map_type(value.type))
-        cf_die(name.line, "V: borrowed maps are read-only");
     if (cf_str_eq(name.text, CF_STR_LIT("_"))) return;
     uint16_t index = add_local(p, name, value.type, mutable);
-    if (record_type(value.type)) value = snapshot_record(p, value);
+    if (mutable && map_type(value.type)) {
+        value = transfer_array_value(p, value, p->array_scope);
+        p->array_scope_used = true;
+    } else if (record_type(value.type)) {
+        value = snapshot_record(p, value);
+    }
     write_slot(p, index, value);
 }
 
@@ -1792,8 +1803,6 @@ static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType e
     return op(p, OP_ADD, data, bytes);
 }
 
-static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
-
 static void fill_array(VParser *p, VValue array, VValue element) {
     VType type = array_of(array.type).element;
     uint16_t data = array_data(p, array), counter = slot(p);
@@ -1817,6 +1826,11 @@ static void fill_array(VParser *p, VValue array, VValue element) {
     mark(p, done);
 }
 
+static void set_local_map_owner(VParser *p, VValue map) {
+    store_field(p, map, &map_owner_field, p->array_scope);
+    p->array_scope_used = true;
+}
+
 static VValue lower_static_value(VParser *p, VStaticValue value) {
     if (map_type(value.type)) {
         VValue map = new_record(p, value.type);
@@ -1831,6 +1845,7 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
             }
             store_field(p, map, field, array);
         }
+        set_local_map_owner(p, map);
         return map;
     }
     if (record_type(value.type)) {
@@ -1925,7 +1940,12 @@ static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
         const VRecord *record = record_of(value.type);
         result = new_record(p, value.type);
         if (record->is_sum) copy_record(p, result, value);
-        for (uint32_t i = 0; i < record->field_count; i++) {
+        uint32_t count = record->field_count;
+        if (record->is_map) {
+            store_field(p, result, &map_owner_field, owner);
+            count--;
+        }
+        for (uint32_t i = 0; i < count; i++) {
             const VField *field = &record->fields[i];
             uint32_t skip = 0;
             if (record->is_sum) {
@@ -2320,6 +2340,7 @@ static VValue default_value(VParser *p, VType type) {
         enter(p);
         if (record->is_union || record->opaque_c) zero_record(p, record, value);
         else initialize_fields(p, record, value, SIZE_MAX);
+        if (record->is_map) set_local_map_owner(p, value);
         p->depth--;
         return value;
     }
@@ -3064,6 +3085,13 @@ static VValue interpolate_string(VParser *p, VToken text) {
 
 static VValue operand(VParser *p) {
     VToken tok = token(p);
+    if (tok.kind == V_NAME && cf_str_eq(tok.text, CF_STR_LIT("map")) &&
+        peek(p) == '[' && find_local(p, tok.text) < 0) {
+        VType type = parse_type(p);
+        expect(p, '{', "'{' after map type");
+        expect(p, '}', "'}' for an empty map literal");
+        return default_value(p, type);
+    }
     if (kind(p) == V_CHAN) {
         VType type = parse_type(p);
         expect(p, '{', "'{' after channel type");
@@ -3474,7 +3502,7 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
     mark(p, failed);
     int locals = p->local;
     uint16_t slot = typed_slot(p, VT_ERROR);
-    p->locals[slot] = (VLocal){CF_STR_INIT("err"), locals, VT_ERROR, false};
+    p->locals[slot] = (VLocal){.name = CF_STR_INIT("err"), .previous = locals, .type = VT_ERROR};
     p->local = slot;
     write_slot(p, slot, error);
     block(p, payload == VT_VOID ? NULL : &join);
@@ -3891,11 +3919,21 @@ static void assignment(VParser *p, VAssignment context) {
                 if (!field->mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
             }
             p->lex = after;
+        } else if (local->element_ref) {
+            storage.type = local->type;
+            field = &storage;
+            base = read_slot(p, VT_POINTER, index);
         }
         VType target = field ? field->type : local->type;
         VType stored = field && field->inline_array ? array_of(target).element : target;
-        if (borrows_array(stored)) cf_die(oper.line, "V: cannot replace borrowed array storage");
+        bool map = map_type(target);
+        if (!map && borrows_array(stored)) cf_die(oper.line, "V: cannot replace borrowed array storage");
         value = coerce(p, target, value, oper.line, false);
+        if (map) {
+            if (arithmetic) cf_die(oper.line, "V: a map assignment requires '='");
+            VValue current = field ? load_field(p, base, field) : local_value(p, index);
+            value = transfer_array_value(p, value, load_field(p, current, &map_owner_field));
+        }
         if (arithmetic) {
             if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 && value.type != VT_USIZE)
                 require_type(oper.line, VT_INT, value);
@@ -4200,7 +4238,7 @@ static bool match_sum(VParser *p, VJoin *join, VValue subject, VToken local) {
         if (local.kind && count == 1) {
             VValue value = load_field(p, subject, &sum->fields[variant]);
             uint16_t slot = typed_slot(p, value.type);
-            p->locals[slot] = (VLocal){local.text, locals, value.type, false};
+            p->locals[slot] = (VLocal){.name = local.text, .previous = locals, .type = value.type};
             p->local = slot;
             write_slot(p, slot, value);
         }
@@ -4404,10 +4442,12 @@ static bool c_for_header(VLexer lex) {
 }
 
 static bool iterable_header(VLexer lex) {
+    if (lex.token.kind == V_MUT) v_advance(&lex);
     if (lex.token.kind != V_NAME) return false;
     v_advance(&lex);
     if (lex.token.kind == ',') {
         v_advance(&lex);
+        if (lex.token.kind == V_MUT) v_advance(&lex);
         if (lex.token.kind != V_NAME) return false;
         v_advance(&lex);
     }
@@ -4421,17 +4461,31 @@ static void for_clause(VParser *p, VAssignment context) {
 }
 
 static void emit_iteration(VParser *p, VLoop *loop) {
+    bool mutable = take(p, V_MUT);
     VToken item = expect(p, V_NAME, "an iteration variable");
     VToken index = {0};
     if (take(p, ',')) {
+        if (mutable) cf_die(item.line, "V: an iteration key cannot be mutable");
         index = item;
+        mutable = take(p, V_MUT);
         item = expect(p, V_NAME, "an iteration value");
     }
     expect(p, V_IN, "'in'");
     int at = line(p);
     VValue source = expression(p, 1);
+    VValue keys = {0};
+    if (map_type(source.type)) {
+        if (!index.kind) cf_die(at, "V: map iteration requires a key and a value");
+        const VRecord *map = record_of(source.type);
+        keys = load_field(p, source, &map->fields[0]);
+        VValue values = load_field(p, source, &map->fields[1]);
+        values.writable = source.writable;
+        source = values;
+    }
     VValue first, last;
     bool range = take(p, V_RANGE);
+    if (mutable && (range || !array_type(source.type) || !source.writable))
+        cf_die(at, "V: mutable iteration requires a mutable array or map");
     if (range) {
         if (index.kind) cf_die(index.line, "V: range loop cannot declare an index variable");
         first = source;
@@ -4442,7 +4496,7 @@ static void emit_iteration(VParser *p, VLoop *loop) {
         first = constant(p, VT_INT, 0);
         last = collection_length(p, source, at);
     }
-    VToken counter_name = range ? item : index;
+    VToken counter_name = range ? item : keys.type ? (VToken){0} : index;
     uint16_t counter = counter_name.kind && !cf_str_eq(counter_name.text, CF_STR_LIT("_")) ?
                        add_local(p, counter_name, VT_INT, false) : slot(p);
     write_slot(p, counter, first);
@@ -4451,7 +4505,18 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     VValue current = read_slot(p, VT_INT, counter);
     VValue test = compare(p, CC_LT, current, last);
     branch(p, OP_BRZ, test.wire, loop->end);
-    if (!range) store_local(p, item, false, load_element(p, source, current));
+    if (keys.type && !cf_str_eq(index.text, CF_STR_LIT("_")))
+        store_local(p, index, false, load_element(p, keys, current));
+    if (!range && !cf_str_eq(item.text, CF_STR_LIT("_"))) {
+        if (mutable) {
+            uint16_t element = add_local(p, item, VT_POINTER, true);
+            p->locals[element].type = array_of(source.type).element;
+            p->locals[element].element_ref = true;
+            write_slot(p, element, element_address(p, source, current));
+        } else {
+            store_local(p, item, false, load_element(p, source, current));
+        }
+    }
     block(p, NULL);
     mark(p, loop->step);
     current = read_slot(p, VT_INT, counter);
@@ -6666,8 +6731,8 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 }
 
 static void check_mutable_parameter(VType type, int at) {
-    if (!array_type(type) && (!record_type(type) || map_type(type)))
-        cf_die(at, "V: mutable parameters require a struct or an array");
+    if (!array_type(type) && !record_type(type))
+        cf_die(at, "V: mutable parameters require a struct, array, or map");
 }
 
 static void queue_function(uint16_t id, int at) {

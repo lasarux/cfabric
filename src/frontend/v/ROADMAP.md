@@ -150,6 +150,9 @@ including pointers to the containing type. Pointer field defaults can use
 `unsafe { nil }`.
 Mutable parameters and receivers borrow structs from callers. They can update
 individual fields while preserving borrowed array storage.
+Mutable map parameters can update values through `for key, mut value in map`
+and replace the whole map. Replacement data belongs to the destination's
+function scope. Returning a map makes a copy in the caller's scope.
 Anonymous embedded structs promote their fields. The built-in empty `Error`
 struct can be embedded and provides default `msg()` and `code()` methods.
 Fields declared in a `mut` section can be updated through those borrows.
@@ -412,8 +415,8 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 
 1. **Control flow over more types.** Add optional values and `if value := …`
    bindings, and extend result payloads and error information. Extend
-   `match` to sum types. Add map and custom-iterator loops as
-   their representations land, and add channel `select` and V thread spawning.
+   `match` to sum types. Add custom-iterator loops, channel `select`,
+   and V thread spawning.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    richer callback signatures.

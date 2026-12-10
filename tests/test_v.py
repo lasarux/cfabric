@@ -926,6 +926,23 @@ def test_variadic_functions():
         assert failed.returncode and diagnostic in failed.stderr, failed
 
 
+def test_mutable_maps():
+    source = EXAMPLES / "mutable_maps_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "mutable-maps"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "const data = {'key': 1}\nfn main() { for _, mut value in data { value = 2 } }",
+        check=False,
+    )
+    assert failed.returncode and "mutable iteration requires a mutable array or map" in failed.stderr, failed
+
+
 def test_untyped_array_views():
     source = """
 type Words = []u16
@@ -2044,6 +2061,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_mutable_maps()
     test_untyped_array_views()
     test_record_table_growth()
     test_array_type_growth()

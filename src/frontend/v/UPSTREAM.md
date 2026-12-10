@@ -1,5 +1,29 @@
 # Reference V compatibility notes
 
+## Returning a constant map can expose its values to mutation
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `changed` for this
+program with `v -gc none run main.v`.
+
+```v
+const preset = {'HOME': 'root'}
+
+fn environment() map[string]string {
+	return preset
+}
+
+fn main() {
+	mut values := environment()
+	for _, mut value in values {
+		value = 'changed'
+	}
+	println(preset['HOME'])
+}
+```
+
+The returned map shares its value storage with the constant. CFabric copies
+the map into the caller's scope and prints `root`.
+
 ## Embedded interfaces can silently discard a conflicting method
 
 Reference V 0.5.3 (`3845720`) accepts these declarations on macOS ARM64.
