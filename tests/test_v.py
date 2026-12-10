@@ -549,6 +549,13 @@ fn main() {
     env = os.environ.copy()
     env.pop("CFABRIC_V_MISSING_ENV_FOR_TEST", None)
     run(CFABRIC, "--lang=v", "-e", source, env=env)
+    variadic = r"""
+fn C.printf(&char, ...voidptr) int
+fn main() {
+    C.printf(c'%s %d %.1f\n', c'V', u8(7), f32(1.5))
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", variadic).stdout == "V 7 1.5\n"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         provider = root / "typed.c"
@@ -570,6 +577,9 @@ fn main() {
         run("cc", "-c", "-o", obj, provider)
         run(CFABRIC, "-o", exe, main, obj)
         run(exe)
+        main.write_text(variadic)
+        run(CFABRIC, "-o", exe, main)
+        assert run(exe).stdout == "V 7 1.5\n"
 
     failed = run(
         CFABRIC, "--lang=v", "-e",

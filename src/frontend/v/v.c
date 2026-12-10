@@ -123,6 +123,7 @@ typedef struct {
     uint16_t id;
     VType result, params[V_MAX_PARAMS];
     uint8_t count;
+    bool variadic;
 } VForeign;
 
 typedef union {
@@ -898,6 +899,7 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static bool c_abi_type(VType type);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
@@ -1352,8 +1354,23 @@ static VValue foreign_call(VParser *p, VToken symbol) {
         int at = line(p);
         args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
     }
+    uint8_t count = function->count;
+    if (function->variadic && kind(p) != ')') {
+        if (count) expect(p, ',', "',' before C variadic arguments");
+        do {
+            if (count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C arguments");
+            int at = line(p);
+            VValue value = expression(p, 1);
+            if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
+            else if (value.type == VT_BOOL || value.type == VT_BYTE) value.type = VT_INT;
+            if (value.type == VT_NIL) value.type = VT_POINTER;
+            if (value.type == VT_VOID || !c_abi_type(value.type))
+                cf_die(at, "V: unsupported C variadic argument of type %s", type_name(value.type));
+            args[count++] = value;
+        } while (take(p, ',') && kind(p) != ')');
+    }
     expect(p, ')', "')' after C arguments");
-    return call(p, OP_EXTERN_CALL, function->id, function->result, args, function->count, function->count);
+    return call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
 }
 
 static int64_t integer_literal(VToken tok, bool negative) {
@@ -2482,6 +2499,12 @@ static void register_foreign(VParser *p) {
     expect(p, '(', "'(' in C declaration");
     if (kind(p) != ')') {
         do {
+            if (kind(p) == V_NAME && peek(p) == V_INCLUSIVE) v_advance(&p->lex);
+            if (take(p, V_INCLUSIVE)) {
+                signature.variadic = true;
+                if (kind(p) != ')') foreign_type(p);
+                break;
+            }
             if (signature.count >= V_MAX_PARAMS) cf_die(line(p), "V: too many C parameters");
             if (kind(p) == V_NAME && (peek(p) == V_NAME || peek(p) == '&' || peek(p) == V_AND))
                 v_advance(&p->lex);
@@ -2492,10 +2515,12 @@ static void register_foreign(VParser *p) {
     if (line(p) == close.line && (kind(p) == V_NAME || kind(p) == '&' || kind(p) == V_AND))
         signature.result = foreign_type(p);
     if (p->declaring_records) return;
-    signature.id = declare_external(p, signature.name, signature.result, signature.params, signature.count, false);
+    signature.id = declare_external(p, signature.name, signature.result, signature.params,
+                                    signature.count, signature.variadic);
     const VForeign *previous = find_foreign(signature.name);
     if (previous) {
         if (previous->result != signature.result || previous->count != signature.count ||
+            previous->variadic != signature.variadic ||
             memcmp(previous->params, signature.params, signature.count * sizeof(*signature.params)))
             cf_die(symbol.line, "V: conflicting C declaration for '%.*s'", CF_STR_FMT(symbol.text));
         return;

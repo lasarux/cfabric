@@ -55,3 +55,19 @@ Reference V 0.5.3 (`3845720`) cannot build VTK's desktop with
 It reports unresolved C constants including `C.SIGSTOP` in
 `os/process_nix.c.v` and `C.BRKINT` in VTK's `lib/platform_nix.c.v`.
 The build also emits `build_expr: unsupported expr kind: assoc` diagnostics.
+
+## The reference ARM64 backend mispasses `f32` to a C variadic call
+
+On macOS ARM64, reference V 0.5.3 (`3845720`) builds this program with both
+`v -b c -gc none` and `v -b native -gc none`.
+
+```v
+fn C.printf(&char, ...voidptr) int
+
+fn main() {
+    C.printf(c'%s %d %.1f\n', c'V', u8(7), f32(1.5))
+}
+```
+
+The C backend prints `V 7 1.5`. The native backend prints `V 7 0.0`.
+The C variadic ABI requires promoting the `f32` argument to `f64`.
