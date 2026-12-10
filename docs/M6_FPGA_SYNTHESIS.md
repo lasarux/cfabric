@@ -10,12 +10,12 @@ CFabric's compiler remains 100% dependency-free: FPGA synthesis, place-and-route
 - **Actual Hardware Testing**: No physical FPGA board was programmed or tested in this milestone; all results are from simulation, synthesis, and PnR tooling.
 
 ## Results (`benchmarks/fpga_synth_report.json`)
-| Kernel | Verilator Lint | Yosys `synth_ice40` | iCE40UP5K LUTs (`ICESTORM_LC`) | DSP | RAM | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `dsp_fir` | Pass | Pass | 8 / 5280 | 0 / 8 | 0 / 30 | Constant-folded; `sg48` IO count exceeded by 64-bit `retval` port |
-| `bitwise_popcount` | Pass | Pass | 123 / 5280 | 0 / 8 | 0 / 30 | `sg48` IO count exceeded by 64-bit `retval` port |
-| `control_gcd` | Pass | Pass | 5808 / 5280 | 0 / 8 | 0 / 30 | 64-bit combinational `%` divider exceeds iCE40UP5K LUTs |
-| `matrix_dot_2x2` | Pass | Pass | 8 / 5280 | 0 / 8 | 0 / 30 | Constant-folded; `sg48` IO count exceeded by 64-bit `retval` port |
+| Kernel | Verilator Lint | Yosys `synth_ice40` | `nextpnr-ice40 --up5k` | iCE40UP5K LUTs (`ICESTORM_LC`) | Fmax | DSP | RAM | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `dsp_fir` | Pass | Pass | Pass | 8 / 5280 | 225.38 MHz | 0 / 8 | 0 / 30 | Exact 32-bit `result` port fits `sg48` IO |
+| `bitwise_popcount` | Pass | Pass | Pass | 123 / 5280 | 53.88 MHz | 0 / 8 | 0 / 30 | Exact 32-bit `result` port fits `sg48` IO |
+| `control_gcd` | Pass | Pass | Pass | 672 / 5280 | 26.17 MHz | 0 / 8 | 0 / 30 | Multi-cycle `ST_DIV` FSM (down from 5808 LUTs) |
+| `matrix_dot_2x2` | Pass | Pass | Pass | 8 / 5280 | 230.84 MHz | 0 / 8 | 0 / 30 | Exact 32-bit `result` port fits `sg48` IO |
 
 ## Tool Availability
 - **Installed**: `verilator`, `yosys`, `nextpnr-ice40`

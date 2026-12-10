@@ -140,13 +140,14 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 
 | Frontend | Status | Extensions / `--lang` | Scope & Limitations |
 | :--- | :--- | :--- | :--- |
-| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, the Game Boy emulator, and all `make test` suites. |
-| **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems and HLS language. Uses the C frontend for lowering. |
-| **Vala** | **Experimental** | `.vala` / `--lang=vala` | Direct netlist frontend with typed inference, structs, classes, and native ABI calls. [Vala frontend](docs/vala.md) |
-| **V** | **Experimental** | `.v` / `--lang=v` | Direct netlist frontend with scalar functions, control flow, and single-file tests. Supports JIT, native objects, and executables. [V roadmap](src/frontend/v/ROADMAP.md) |
+| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, the Game Boy emulator, and all `make test` suites. First-class `--verilog` HLS frontend. |
+| **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems and HLS language. Lowers via the C frontend (inherits `#pragma cf hls` & exact-width RTL). |
+| **Vala** | **Experimental** | `.vala` / `--lang=vala` | Direct netlist frontend with typed inference, structs, classes, and native ABI calls. First-class `--verilog` frontend. [Vala frontend](docs/vala.md) |
+| **V** | **Experimental** | `.v` / `--lang=v` | Direct netlist frontend with scalar functions, control flow, and single-file tests. First-class `--verilog` frontend. [V roadmap](src/frontend/v/ROADMAP.md) |
 | **TypeScript** | **Experimental** | `.ts` / `--lang=ts` | Native functions, strings, JSON data, and typed native-module imports on ARM64 and x86-64. [TypeScript examples](examples/ts/) |
 | **Typed Forth** | **Experimental** | `.tforth` / `--lang=tforth` | Declared stack effects, typed C interop, and checked ownership of integer slices. [Typed Forth guide](docs/tforth/README.md) |
-| **23 Legacy Micro-Languages** | **Experimental (v1.2.0)** | **MicroPython** (`.py`), **MicroRust** (`.rs`), **MicroGo** (`.go`), **MicroJS** (`.js`), **MicroJava** (`.java`), **MicroPHP** (`.php`), **MicroBASIC** (`.bas`), **MicroForth** (`.fs`/`.fth`), **MicroJulia** (`.jl`), **MicroLua** (`.lua`), **MicroR** (`.r`), **MicroFortran** (`.f90`/`.f`), **MicroPascal** (`.pas`), **MicroC++** (`.cpp`/`.cc`), **MicroC#** (`.cs`), **MicroZig** (`.zig`), **MicroNim** (`.nim`), **MicroMATLAB** (`.m`), **MicroChapel** (`.chpl`), **MicroOdin** (`.odin`), **MicroD** (`.d`), **MicroAda** (`.adb`/`.ads`), **MicroMojo** (`.mojo`) | Statically-typed / type-inferred numeric & HLS micro-subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` (20/20) and `python3 tests/test_micro_conformance.py` (55/55 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
+| **Tier-1 FPGA Micro-Languages** | **Experimental (v1.2.0)** | **MicroRust** (`.rs`), **MicroZig** (`.zig`), **MicroMATLAB** (`.m`), **MicroPython** (`.py`) | FPGA-focused subsets (`src/micro/`) with explicit `i8`–`u64` widths, `#[hw]`/`@hw`/`@hls` kernel/pipeline/unroll directives, and opt-in fixed-point helpers (`cf_q8_8_mul`, `cf_q16_16_mul`, `cf_q15_sat_add`). Verified by `tests/test_fpga_hls.py` and `tests/test_micro_conformance.py`. See [`docs/fpga-hls.md`](docs/fpga-hls.md). |
+| **19 Legacy Micro-Languages** | **Experimental (v1.2.0)** | **MicroGo** (`.go`), **MicroJS** (`.js`), **MicroJava** (`.java`), **MicroPHP** (`.php`), **MicroBASIC** (`.bas`), **MicroForth** (`.fs`/`.fth`), **MicroJulia** (`.jl`), **MicroLua** (`.lua`), **MicroR** (`.r`), **MicroFortran** (`.f90`/`.f`), **MicroPascal** (`.pas`), **MicroC++** (`.cpp`/`.cc`), **MicroC#** (`.cs`), **MicroNim** (`.nim`), **MicroChapel** (`.chpl`), **MicroOdin** (`.odin`), **MicroD** (`.d`), **MicroAda** (`.adb`/`.ads`), **MicroMojo** (`.mojo`) | Statically-typed / type-inferred numeric & HLS micro-subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Verified by `python3 tests/test_micro_samples.py` and `python3 tests/test_micro_conformance.py` (55/55 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
 
 The upstream **SQLite 3.55 amalgamation** also builds, unmodified, as a hosted
 object, and its `shell.c` CLI builds with CFabric too: `make test-sqlite`
@@ -520,8 +521,11 @@ if (cf_compile("double saxpy(double a, const double *x, double *y, int n) { ... 
 ```sh
 ./cfabric --verilog -o accel.v tests/programs/03_dsp_fusion.c
 verilator --lint-only -Wno-WIDTH --top-module poly_mac accel.v
+
+# Tier-1 FPGA micro-language kernel with testbench
+./cfabric --verilog --tb -o gcd16.v kernel.zig
 ```
-`--verilog` predefines `__VERILOG__` so host-only I/O (such as `putchar` in `examples/c/rule110.c`) can be guarded with `#ifndef __VERILOG__`.
+`--verilog` infers exact `[W-1:0]` port, register, and wire widths (`1`–`64` bits), lowers `/` and `%` to a shared multi-cycle restoring `ST_DIV` FSM (pass `--verilog-comb-div` for single-cycle combinational division), guards simulation-only `$display` calls with `` `ifndef SYNTHESIS ``, and honors `#pragma cf hls kernel|pipeline|unroll` (plus `#[hw]`, `@hw`, `// @hls`, `% @hls` in Tier-1 micro-languages). It predefines `__VERILOG__` so host-only I/O (such as `putchar` in `examples/c/rule110.c`) can be guarded with `#ifndef __VERILOG__`. See [`docs/fpga-hls.md`](docs/fpga-hls.md) and [`docs/M6_FPGA_SYNTHESIS.md`](docs/M6_FPGA_SYNTHESIS.md).
 
 ### 4. Bare-Metal Kernels for ARM64 EL1, x86-64 Long Mode & RISC-V 64 M-Mode (`--bare-metal`)
 ```sh

@@ -1,0 +1,34 @@
+# CFabric FPGA High-Level Synthesis (`--verilog`)
+
+CFabric lowers its flat 16-byte Circuit Netlist IR directly into Verilator- and synthesis-clean Verilog-2001 2-process FSMD modules via [`src/fpga/verilog.c`](../src/fpga/verilog.c).
+
+## First-Class & Tier-1 Frontends
+
+- **First-class Verilog frontends**: **C99**, **Fab**, **Vala**, and **V**. C and Fab share the C frontend (`c_lexer.c` / `c_synth.c`), while Vala and V lower directly to `cf_ir_append()` and populate parameter/return types and narrow integer ops.
+- **Tier-1 FPGA Micro-Languages** (`src/micro/`): **MicroRust** (`.rs`), **MicroZig** (`.zig`), **MicroMATLAB** (`.m`), and **MicroPython** (`.py`) preserve explicit `i8`–`u64` widths and translate hardware attributes into `#pragma cf hls` directives.
+
+## HLS Pragmas & Frontend Attributes
+
+| Intent | C / Fab | MicroRust | MicroPython | MicroZig / MicroMATLAB |
+| :--- | :--- | :--- | :--- | :--- |
+| Mark top-level HW kernel | `#pragma cf hls kernel` | `#[hw]` / `#[kernel]` | `@hw` / `@kernel` | `// @hls kernel` / `% @hls kernel` |
+| Pipeline initiation interval | `#pragma cf hls pipeline 1` | `#[pipeline(1)]` | `@pipeline(1)` | `// @hls pipeline 1` / `% @hls pipeline 1` |
+| Spatial loop unroll (`--verilog`) | `#pragma cf hls unroll 4` | `#[unroll(4)]` | `@unroll(4)` | `// @hls unroll 4` / `% @hls unroll 4` |
+
+## Bitwidths, Fixed-Point & Division
+
+- **Exact-width RTL inference**: Module ports (`argN`, `result`), flip-flops (`ff_N`), and SSA wires (`wN`) are sized to `1`–`64` bits from `IPCore` parameter/return types, `node_bits[]`, and narrowing ops (`OP_SXTB`..`OP_UXTW`).
+- **Opt-in fixed-point helpers** (available in Tier-1 micro-languages when referenced):
+  - `cf_q8_8_mul(int16_t a, int16_t b)` -> `int16_t` (`(int32_t)a * b >> 8`)
+  - `cf_q16_16_mul(int32_t a, int32_t b)` -> `int32_t` (`(int64_t)a * b >> 16`)
+  - `cf_q15_sat_add(int16_t a, int16_t b)` -> `int16_t` (saturating clamp to `[-32768, 32767]`)
+- **Multi-cycle restoring divider (`ST_DIV`)**: `OP_SDIV`, `OP_UDIV`, `OP_SMOD`, and `OP_UMOD` share a sequential shift-subtract FSM state by default (shrinking `control_gcd` from 5808 to 672 LUTs on iCE40UP5K). Pass `--verilog-comb-div` to keep single-cycle combinational `/` and `%`.
+- **Synthesis guards**: Simulation-only `$display("PRINTF=...")` statements are wrapped in `` `ifndef SYNTHESIS `` / `// synthesis translate_off` / `translate_on`.
+
+## Verification
+
+```sh
+python3 tests/test_fpga_hls.py           # 6/6 C + 4/4 Tier-1 Micro HLS in Verilator
+python3 tests/test_micro_conformance.py --sim  # 55/55 native + Verilator conformance
+python3 tests/test_fpga_synth.py         # Yosys synth_ice40 + nextpnr-ice40 --up5k
+```
