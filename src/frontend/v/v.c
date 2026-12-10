@@ -4788,6 +4788,32 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
     return value;
 }
 
+static bool record_reference_literal(const VParser *p) {
+    VLexer after = p->lex;
+    if (after.token.kind != V_NAME || find_local(p, after.token.text) >= 0) return false;
+    v_advance(&after);
+    if (after.token.kind == '.') {
+        v_advance(&after);
+        if (after.token.kind != V_NAME) return false;
+        v_advance(&after);
+    }
+    return after.token.kind == '{' || type_application_followed_by(after, '{');
+}
+
+static VValue new_record_reference(VParser *p, int at) {
+    VType type = parse_type(p);
+    if (!record_type(type)) cf_die(at, "V: a reference literal requires a struct");
+    const VRecord *record = record_of(type);
+    expect(p, '{', "'{' after referenced struct type");
+    VValue value = record_init(p, record, '}', at);
+    if (borrows_array(type))
+        value = transfer_array_value(p, value, application_allocations(p, at));
+    VValue storage = allocate_application(p, constant(p, VT_USIZE, record->size), "struct references", at);
+    copy_record(p, record_at(p, storage, type, 0), value);
+    storage.type = typed_pointer_tag(type, 1, at);
+    return storage;
+}
+
 static VValue prefix(VParser *p) {
     VToken tok = token(p);
     uint32_t start = g_cf.node_count;
@@ -4806,6 +4832,7 @@ static VValue prefix(VParser *p) {
         return postfix(p, value, start, false);
     }
     if (take(p, '&')) {
+        if (record_reference_literal(p)) return postfix(p, new_record_reference(p, tok.line), start, false);
         if (kind(p) == V_NAME && builtin_type(token(p)) == VT_BYTE && peek(p) == '(') {
             v_advance(&p->lex);
             expect(p, '(', "'(' after byte pointer type");
@@ -8330,8 +8357,7 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: noinit attribute requires a struct");
         if (attrs.pack && kind(p) != V_STRUCT && kind(p) != V_UNION)
             cf_die(line(p), "V: pack attribute requires a struct or union");
-        /* Our supported by-value structs never expose their backing address,
-         * so their @heap allocation can be elided. */
+        /* Explicit reference literals allocate independently of by-value structs. */
         if (attrs.heap && kind(p) != V_STRUCT)
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.c_typedef && !foreign_record)

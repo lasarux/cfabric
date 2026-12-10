@@ -55,3 +55,26 @@ fn test_global_optional_pointer() {
 	}
 	assert active_link == none
 }
+
+@[heap]
+struct ReferencedRows {
+	rows [][]string
+	name string = 'kept'
+}
+
+fn make_referenced_rows(word string) !&ReferencedRows {
+	mut rows := [['first']]
+	rows << [word]
+	return &ReferencedRows{rows: rows}
+}
+
+fn test_record_reference_literal() {
+	first := make_referenced_rows('one') or { panic(err.msg()) }
+	second := make_referenced_rows('two') or { panic(err.msg()) }
+	assert first != second && first.name == 'kept'
+	assert first.rows == [['first'], ['one']]
+	assert second.rows == [['first'], ['two']]
+	generic := &LinkOf[int]{value: 7}
+	assert generic.value == 7 && generic.next == unsafe { nil }
+	assert (&LinkOf[int]{value: 8}).value == 8
+}
