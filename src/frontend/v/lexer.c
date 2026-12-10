@@ -151,6 +151,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
         if (cf_str_eq(text, CF_STR_LIT("$if"))) kind = V_CT_IF;
         else if (cf_str_eq(text, CF_STR_LIT("$else"))) kind = V_CT_ELSE;
         else if (cf_str_eq(text, CF_STR_LIT("$pkgconfig"))) kind = V_CT_PKGCONFIG;
+        else if (cf_str_eq(text, CF_STR_LIT("$d"))) kind = V_CT_DEFINE;
     } else if (*start) {
         end++;
         if (strncmp(start, "!in", 3) == 0 && !v_name_char((unsigned char)start[3])) {

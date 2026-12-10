@@ -85,6 +85,7 @@ CFabric searches the installed V standard library after project modules.
 It uses `VLIBROOT` if set, then `VROOT/vlib` if `VROOT` is set. By default
 it locates the checkout with `v env VROOT` when an import needs it.
 Run `cfabric --help-v` for V frontend options.
+Use `-Dname=value` to override a scalar `$d('name', default)` value.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
 On the host target, active `#include`, `#insert`, and `#define` directives

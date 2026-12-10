@@ -46,6 +46,17 @@ def test_examples():
     source = "fn main() { $if prod && opt_size ? { println('size') } $else { println('default') } }"
     assert run(CFABRIC, "--lang=v", "-e", source).stdout == "default\n"
     assert run(CFABRIC, "--lang=v", "-Dprod", "-Dopt_size", "-e", source).stdout == "size\n"
+    source = """
+const timeout = $d('timeout', 10_000)
+fn main() {
+    println(timeout)
+    println($d('label', 'default'))
+    println($d('trace', false))
+}
+"""
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == "10000\ndefault\nfalse\n"
+    overridden = run(CFABRIC, "--lang=v", "-Dtimeout=0x10", "-Dlabel=two words", "-Dtrace=true", "-e", source)
+    assert overridden.stdout == "16\ntwo words\ntrue\n"
 
     attrs = "@[inline; unsafe; manualfree]\nfn value() int { return 42 }\n"
     unsafe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert value() == 42 }")

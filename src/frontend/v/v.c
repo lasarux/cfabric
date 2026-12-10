@@ -1417,6 +1417,7 @@ static void check_mutable_parameter(VType type, int at);
 static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
 static VStaticValue parse_static_value(VParser *p, CfStr name);
+static VStaticValue parse_define_value(VParser *p, int at);
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
 static void resolve_alias_type(VParser *p, VType type);
 static VValue parse_function_literal(VParser *p, int at);
@@ -2526,6 +2527,13 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
+    if (take(p, V_CT_DEFINE)) {
+        bool saving = p->saving_static;
+        p->saving_static = true;
+        VStaticValue value = parse_define_value(p, tok.line);
+        p->saving_static = saving;
+        return scalar_value(p, value.type, value.value);
+    }
     if (take(p, V_CSTRING)) {
         tok.text = cf_str(tok.text.ptr + 1, tok.text.len - 1);
         VValue value = literal(p, v_store_string(tok));
@@ -4677,6 +4685,61 @@ static VStaticValue signed_static_value(VStaticValue value, VToken token, bool n
     return value;
 }
 
+static VStaticValue parse_define_value(VParser *p, int at) {
+    expect(p, '(', "'(' after $d");
+    VToken token = expect(p, V_STRING, "a define name in $d");
+    CfStr name = cf_str(token.text.ptr + 1, token.text.len - 2);
+    expect(p, ',', "',' before the $d default value");
+    enter(p);
+    VStaticValue value = parse_static_value(p, name);
+    p->depth--;
+    expect(p, ')', "')' after the $d default value");
+    if (!value.type) return value;
+    if (value.type != VT_BOOL && value.type != VT_STRING && !integer_width(value.type) && !floating(value.type))
+        cf_die(at, "V: $d requires a scalar default value");
+
+    const char *input = NULL;
+    for (uint32_t i = g_cf.cli_def_count; i; i--) {
+        if (!cf_str_eq(name, cf_str_cstr(g_cf.cli_defs_name[i - 1]))) continue;
+        input = g_cf.cli_defs_val[i - 1];
+        break;
+    }
+    if (!input) return value;
+    if (value.type == VT_STRING) {
+        if (p->declaring_records || p->saving_static) value.value.string = cf_store_literal(input, strlen(input) + 1);
+        return value;
+    }
+    if (value.type == VT_BOOL) {
+        if (!strcmp(input, "true") || !strcmp(input, "1")) value.value.integer = true;
+        else if (!strcmp(input, "false") || !strcmp(input, "0")) value.value.integer = false;
+        else cf_die(at, "V: expected a bool value for -D%.*s", CF_STR_FMT(name));
+        return value;
+    }
+    VLexer lex = {.next = input, .token.line = at};
+    v_advance(&lex);
+    bool negative = lex.token.kind == '-';
+    if (negative || lex.token.kind == '+') v_advance(&lex);
+    VToken number = lex.token;
+    v_advance(&lex);
+    if (lex.token.kind || (number.kind != V_INTEGER && !(number.kind == V_FLOAT && floating(value.type))))
+        cf_die(at, "V: expected a numeric literal for -D%.*s", CF_STR_FMT(name));
+    if (floating(value.type)) {
+        double result = number.kind == V_FLOAT ? float_literal(number)
+                                               : (double)signed_integer_literal(number, false, VT_I64);
+        result = negative ? -result : result;
+        value.value.real = value.type == VT_F32 ? (float)result : result;
+    } else {
+        VType wide = value.type == VT_USIZE || value.type == VT_RUNE ? value.type : VT_I64;
+        int64_t result = signed_integer_literal(number, negative, wide);
+        if ((negative && unsigned_integer(value.type)) ||
+            (narrow_integer(value.type) && !fits_narrow_integer(value.type, result, false)) ||
+            (value.type == VT_INT && (result < INT32_MIN || result > INT32_MAX)))
+            cf_die(at, "V: -D%.*s overflows %s", CF_STR_FMT(name), type_name(value.type));
+        value.value.integer = result;
+    }
+    return value;
+}
+
 static VStaticValue fold_float(VStaticValue left, VStaticValue right, VToken op) {
     bool f32 = left.type == VT_F32 || right.type == VT_F32;
     bool f64 = (left.type == VT_F64 && !left.untyped_float) || (right.type == VT_F64 && !right.untyped_float);
@@ -4735,7 +4798,10 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
     VToken literal_token = token(p);
     VLexer body;
     VStaticValue entry = {0};
-    if (take(p, V_INTEGER)) {
+    if (take(p, V_CT_DEFINE)) {
+        entry = parse_define_value(p, literal_token.line);
+        if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
+    } else if (take(p, V_INTEGER)) {
         entry.type = VT_INT;
         entry.value.integer = integer_literal(literal_token, negative);
     } else if (take(p, '(')) {

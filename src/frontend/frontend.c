@@ -68,6 +68,7 @@ CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
             "  cfabric [options] <file.v|directory> [program arguments]\n"
             "  --lang=v -e <source>      Run inline V source\n"
             "  -D <name>                Enable a custom V define\n"
+            "  -D <name>=<value>        Override a compile-time $d default\n"
             "  --exe -o <path>          Emit a native executable\n"
             "  -c -o <path>             Emit a native object (can be archived with ar)\n"
             "  -shared -o <path>        Link a native shared library\n"
