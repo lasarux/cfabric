@@ -179,7 +179,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option;
+    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum, is_option, is_interface;
 } VRecord;
 
 typedef struct {
@@ -290,6 +290,7 @@ static uint16_t current_module(const VParser *p) { return p->program->files[p->f
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
 static bool option_type(VType type) { return record_type(type) && record_of(type)->is_option; }
+static bool interface_type(VType type) { return record_type(type) && record_of(type)->is_interface; }
 static bool sum_type(VType type) {
     return record_type(type) && record_of(type)->is_sum && !record_of(type)->is_option;
 }
@@ -618,11 +619,13 @@ static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
+static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
     if (option_type(type)) return pack_option(p, type, value, at);
     if (sum_type(type)) return pack_sum(p, type, value, at);
+    if (interface_type(type)) return pack_interface(p, type, value, at);
     if (callback_type(type) &&
         (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
          (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
@@ -817,7 +820,7 @@ static VValue native_call(VParser *p, const char *name, VType result,
 
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
-    if (record->is_sum) {
+    if (record->is_sum || record->is_interface) {
         to.type = from.type = VT_POINTER;
         VValue args[] = {to, from, constant(p, VT_USIZE, record->size)};
         native_call(p, "memmove", VT_POINTER, args, 3, 3);
@@ -836,6 +839,29 @@ static void copy_record(VParser *p, VValue to, VValue from) {
 }
 
 static const VField sum_tag_field = {.type = VT_INT};
+
+static VType interface_tag(VType type) {
+    if (pointer_type(type)) {
+        const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+        if (pointer->depth == 1 && pointer->record) return pointer->record;
+    }
+    return type;
+}
+
+static VValue interface_value(VParser *p, VType type, VType tag, VValue payload) {
+    VValue value = new_record(p, type);
+    store_field(p, value, &sum_tag_field, constant(p, VT_INT, tag));
+    VField field = {.type = payload.type, .offset = 8};
+    store_field(p, value, &field, payload);
+    return value;
+}
+
+static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
+    if (record_type(payload.type) || array_type(payload.type) || result_type(payload.type) ||
+        payload.type == VT_VOID || payload.type == VT_NIL || payload.type == VT_NONE)
+        cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
+    return interface_value(p, type, interface_tag(payload.type), payload);
+}
 
 static int sum_variant_index(const VRecord *sum, VType type, int at) {
     int match = -1;
@@ -1253,7 +1279,7 @@ static int precedence(int k) {
     case V_OR: return 1;
     case V_AND: return 2;
     case V_EQ: case V_NE: case '<': case '>': case V_LE: case V_GE:
-    case V_IN: case V_NOT_IN: return 3;
+    case V_IN: case V_NOT_IN: case V_IS: case V_NOT_IS: return 3;
     case '+': case '-': case '|': case '^': return 4;
     case '*': case '/': case '%': case V_SHL: case V_SHR: case V_USHR: case '&': return 5;
     default: return 0;
@@ -1594,6 +1620,7 @@ static void zero_union(VParser *p, const VRecord *record, VValue value) {
 
 static VValue default_value(VParser *p, VType type) {
     if (option_type(type)) return pack_option(p, type, (VValue){.type = VT_NONE}, line(p));
+    if (interface_type(type)) return interface_value(p, type, VT_VOID, constant(p, VT_POINTER, 0));
     if (record_type(type)) {
         const VRecord *record = record_of(type);
         if (record->is_sum)
@@ -1626,6 +1653,8 @@ static VValue default_value(VParser *p, VType type) {
 }
 
 static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line) {
+    if (record->is_interface)
+        cf_die(opening_line, "V: interface '%s' requires an implementing value", record->name);
     if (record->is_sum)
         cf_die(opening_line, "V: sum type '%s' requires a variant value", record->name);
     if (end == '}' && record->noinit && record->module != current_module(p))
@@ -1999,9 +2028,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
         VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
-        if (record && record->is_sum) cast = record_tag(record);
+        if (record && (record->is_sum || record->is_interface)) cast = record_tag(record);
     }
-    if (builtin_cast || alias_type(cast) || sum_type(cast)) return parse_cast(p, name, cast);
+    if (builtin_cast || alias_type(cast) || sum_type(cast) || interface_type(cast)) return parse_cast(p, name, cast);
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
         VValue value = expression(p, 1);
         expect(p, ')', "')' after print argument");
@@ -2386,6 +2415,22 @@ static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
     mark(p, ok);
 }
 
+static VValue interface_test(VParser *p, VValue value, VType target, VToken op) {
+    if (!interface_type(value.type)) cf_die(op.line, "V: '%.*s' requires an empty interface", CF_STR_FMT(op.text));
+    VValue tag = load_field(p, value, &sum_tag_field);
+    return compare(p, op.kind == V_NOT_IS ? CC_NE : CC_EQ, tag, constant(p, VT_INT, interface_tag(target)));
+}
+
+static VValue interface_cast(VParser *p, VValue value, VToken op) {
+    VType target = parse_type(p);
+    VValue matches = interface_test(p, value, target, op);
+    guard_or_panic(p, matches.wire, "interface cast failed");
+    VField field = {.type = record_type(target) ? record_pointer_tag(target, 1, op.line) : target, .offset = 8};
+    VValue cast = load_field(p, value, &field);
+    cast.type = target;
+    return cast;
+}
+
 static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     if (!array_type(array.type)) cf_die(at, "V: slicing requires an array");
     VValue length = array_length(p, array);
@@ -2559,7 +2604,7 @@ static VValue prefix(VParser *p) {
     }
     uint32_t first_operand = g_cf.node_count;
     VValue value = operand(p);
-    while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' ||
+    while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' || kind(p) == V_AS ||
            kind(p) == V_OR_BLOCK || (kind(p) == '?' && option_type(value.type)) ||
            (kind(p) == '!' && result_type(value.type))) {
         int at = line(p);
@@ -2575,6 +2620,11 @@ static VValue prefix(VParser *p) {
         }
         if (take(p, '[')) {
             value = indexed_value(p, value, at);
+            continue;
+        }
+        if (kind(p) == V_AS) {
+            VToken cast = expect(p, V_AS, "'as'");
+            value = interface_cast(p, value, cast);
             continue;
         }
         v_advance(&p->lex);
@@ -2633,6 +2683,11 @@ static VValue expression(VParser *p, int min_prec) {
     for (int prec; (prec = precedence(kind(p))) >= min_prec;) {
         VToken tok = token(p);
         v_advance(&p->lex);
+        if (tok.kind == V_IS || tok.kind == V_NOT_IS) {
+            VType target = parse_type(p);
+            lhs = interface_test(p, lhs, target, tok);
+            continue;
+        }
         if (tok.kind == V_AND || tok.kind == V_OR) {
             require_type(tok.line, VT_BOOL, lhs);
             uint16_t result = slot(p);
@@ -4369,6 +4424,22 @@ static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, b
     return record;
 }
 
+static void register_interface(VParser *p, bool public) {
+    VToken name = expect(p, V_NAME, "an interface name");
+    VLexer body = p->lex;
+    expect(p, '{', "'{' after interface name");
+    if (!take(p, '}')) cf_die(line(p), "V: interface methods and fields are unsupported");
+    if (!p->declaring_records) return;
+    uint16_t module = current_module(p);
+    if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
+        find_generic_record(module, name.text) >= 0)
+        cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
+    VRecord *record = register_concrete_record(p, name, body, public);
+    record->is_interface = record->laid_out = true;
+    record->size = 16;
+    record->alignment = 8;
+}
+
 static void skip_alias_target(VParser *p) {
     while (take(p, '[')) {
         unsigned depth = 1;
@@ -4664,7 +4735,7 @@ static void layout_fields(VParser *p, VRecord *record) {
         VRecord *nested = record_type(type) ? record_of(type) : NULL;
         if (embedded) {
             if (named_fields) cf_die(field.line, "V: embedded types must precede named fields");
-            if (!nested || nested->is_sum || nested->is_union || record->is_union)
+            if (!nested || nested->is_sum || nested->is_union || nested->is_interface || record->is_union)
                 cf_die(field.line, "V: an embedded type must be a struct");
             field.text = nested->generic ? generic_records.data[nested->generic - 1].name
                                          : cf_str_cstr(nested->name);
@@ -5518,6 +5589,7 @@ static void register_declarations(VParser *p) {
         else if (foreign_record) register_foreign_record(p, attrs.c_typedef);
         else if (take(p, V_TYPE)) register_alias(p, public);
         else if (take(p, V_ENUM)) register_enum(p, public);
+        else if (take(p, V_INTERFACE)) register_interface(p, public);
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (global) {
             v_advance(&p->lex);

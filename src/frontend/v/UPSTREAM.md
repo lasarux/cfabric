@@ -1,5 +1,26 @@
 # Reference V compatibility notes
 
+## Asserting that an optional empty interface is `none` can emit invalid C
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 fails to compile this application.
+
+```v
+interface Context {}
+
+struct Holder {
+	data ?Context
+}
+
+fn main() {
+	assert Holder{}.data == none
+}
+```
+
+Run `V_C_ERROR_BUG_REPORT_DISABLED=1 v -cc clang -gc none run main.v`.
+Clang reports an assignment from `int` to `string` in the generated C.
+Using the same comparison in an `if` statement builds and takes the true
+branch. The assertion also builds when the field type is `?int`.
+
 ## A checkout rename can break imports of its own package
 
 With reference V 0.5.3 (`3845720`) on macOS ARM64, a project that imports its

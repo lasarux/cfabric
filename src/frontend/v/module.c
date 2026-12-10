@@ -437,7 +437,7 @@ static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
             used += part.text.len;
         } while (take(lex, '.'));
         VToken local = part;
-        if (lex->token.kind == V_NAME && cf_str_eq(lex->token.text, CF_STR_LIT("as"))) {
+        if (lex->token.kind == V_AS) {
             v_advance(lex);
             local = expect(lex, V_NAME, "an import alias");
         }

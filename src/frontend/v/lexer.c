@@ -97,6 +97,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
     static const struct { const char *text; int kind; } words[] = {
         {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN},
         {"struct", V_STRUCT}, {"union", V_UNION}, {"type", V_TYPE}, {"enum", V_ENUM},
+        {"interface", V_INTERFACE}, {"is", V_IS}, {"as", V_AS},
         {"const", V_CONST}, {"mut", V_MUT},
         {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN}, {"or", V_OR_BLOCK},
         {"return", V_RETURN}, {"break", V_BREAK}, {"continue", V_CONTINUE}, {"defer", V_DEFER},
@@ -154,6 +155,9 @@ static void scan_token(VLexer *lex, unsigned depth) {
         end++;
         if (strncmp(start, "!in", 3) == 0 && !v_name_char((unsigned char)start[3])) {
             kind = V_NOT_IN;
+            end = start + 3;
+        } else if (strncmp(start, "!is", 3) == 0 && !v_name_char((unsigned char)start[3])) {
+            kind = V_NOT_IS;
             end = start + 3;
         } else {
             for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++) {
