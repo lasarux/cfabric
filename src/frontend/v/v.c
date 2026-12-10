@@ -4822,7 +4822,6 @@ static void register_field_default(VParser *p, VField *field) {
         skip_block(&p->lex);
         return;
     }
-    if (defer_named_field_default(p, field, false)) return;
     if (underlying(field->type) == VT_ERROR && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
         v_advance(&p->lex);
         field->has_default = true;
@@ -6144,19 +6143,19 @@ static void layout_fields(VParser *p, VRecord *record) {
                     cf_die(field.line, "V: expected a matching channel constructor as a field default");
                 save_field_default(member, start);
                 skip_block(&p->lex);
-            } else if (nested) {
-                if (!defer_named_field_default(p, member, true)) {
+            } else if (!defer_named_field_default(p, member, nested != NULL)) {
+                if (nested) {
                     if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
                         cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);
                     save_field_default(member, p->lex);
                     skip_block(&p->lex);
+                } else if (array_type(type)) {
+                    if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
+                    expect(p, '{', "'{' after array type");
+                    expect(p, '}', "'}' for an empty array default");
+                } else {
+                    register_field_default(p, member);
                 }
-            } else if (array_type(type)) {
-                if (parse_type(p) != type) cf_die(field.line, "V: array default must match the field type");
-                expect(p, '{', "'{' after array type");
-                expect(p, '}', "'}' for an empty array default");
-            } else {
-                register_field_default(p, member);
             }
         }
         parse_field_attributes(p, member);
