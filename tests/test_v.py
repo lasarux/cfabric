@@ -908,6 +908,24 @@ fn main() {
     run(CFABRIC, "--lang=v", "-e", source)
 
 
+def test_variadic_functions():
+    source = EXAMPLES / "variadic_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "variadic"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+
+    cases = (
+        ("fn f(values ...int, last int) {}\nfn main() {}", "variadic parameter must be last"),
+        ("fn f(values ...int) {}\nfn main() { f(1, ...[2]) }", "spread must supply all variadic arguments"),
+    )
+    for source, diagnostic in cases:
+        failed = run(CFABRIC, "--lang=v", "-e", source, check=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
+
+
 def test_array_type_growth():
     fields = "\n".join(f"    length_{n} [{n}]u8" for n in range(1, 385))
     source = f"""
@@ -1985,6 +2003,7 @@ def main():
     test_sum_types()
     test_interpolation()
     test_array_fields()
+    test_variadic_functions()
     test_record_table_growth()
     test_array_type_growth()
     test_large_record_fields()

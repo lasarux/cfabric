@@ -189,6 +189,9 @@ Function values can reference named functions or noncapturing function
 literals. Native callback signatures preserve `mut` parameters and require
 matching `mut` arguments at the call site. Function-valued fields can default
 to noncapturing literals and can be called directly on the struct.
+Variadic V functions and methods receive their final `...T` parameter as an
+array. Calls can supply individual elements or forward an array with
+`...values`.
 Functions can return tuples, including tuple payloads in options and results.
 Assignments can unpack those tuples into multiple variables.
 Channels support typed handles, `chan T{cap: n}`, blocking sends and receives,

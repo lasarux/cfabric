@@ -136,7 +136,7 @@ typedef struct {
     uint16_t file, generic, bindings;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count, mutable_params;
-    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn;
+    bool public, direct_array_access, unsafe_call, inactive, borrow_receiver, noreturn, variadic;
     VDeprecation deprecated;
 } VFunction;
 
@@ -144,6 +144,7 @@ typedef struct {
     VType result, params[V_MAX_PARAMS];
     uint16_t c_signature;
     uint8_t count, mutable_params;
+    bool variadic;
 } VCallback;
 
 typedef struct {
@@ -463,10 +464,12 @@ static VType find_alias(uint16_t module, CfStr name) {
     return VT_VOID;
 }
 
-static VType callback_tag(VType result, const VType *params, uint8_t count, uint8_t mutable_params, int at) {
+static VType callback_tag(VType result, const VType *params, uint8_t count, uint8_t mutable_params,
+                          bool variadic, int at) {
     for (size_t i = 0; i < callbacks.count; i++) {
         const VCallback *type = &callbacks.data[i];
         if (type->result == result && type->count == count && type->mutable_params == mutable_params &&
+            type->variadic == variadic &&
             !memcmp(type->params, params, count * sizeof(*params)))
             return (VType)(VT_CALLBACK_BASE + i);
     }
@@ -475,7 +478,7 @@ static VType callback_tag(VType result, const VType *params, uint8_t count, uint
     if (!data) cf_die(at, "V: cannot allocate callback types");
     callbacks.data = data;
     VCallback *type = &data[callbacks.count];
-    *type = (VCallback){.result = result, .count = count, .mutable_params = mutable_params};
+    *type = (VCallback){.result = result, .count = count, .mutable_params = mutable_params, .variadic = variadic};
     memcpy(type->params, params, count * sizeof(*params));
     return (VType)(VT_CALLBACK_BASE + callbacks.count++);
 }
@@ -1060,6 +1063,7 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         const VCallback *signature = callback_of(method->type);
         const VFunction *function = id < 0 ? NULL : &functions[id];
         if (!function || function->result != signature->result || function->param_count != signature->count ||
+            function->variadic != signature->variadic ||
             function->mutable_params != (signature->mutable_params | (method->mutable ? 1u : 0u)) ||
             function->inactive || function->unsafe_call ||
             memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
@@ -1976,6 +1980,25 @@ static VValue sized_array_literal(VParser *p, VType type) {
     return array;
 }
 
+static void collect_array_item(VParser *p, VValue value, VType element, int at) {
+    value = coerce(p, element, value, at, false);
+    /* A later expression can call a function that changes a mutable record. */
+    if (record_type(value.type) && value.writable) value = snapshot_record(p, value);
+    VValue *data = cf_vec_reserve(array_items.data, &array_items.capacity, array_items.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot collect array elements");
+    array_items.data = data;
+    data[array_items.count++] = value;
+}
+
+static VValue finish_array_items(VParser *p, VType type, size_t base) {
+    size_t count = array_items.count - base;
+    if (count > UINT32_MAX) cf_die(line(p), "V: array literal is too large");
+    VValue array = count ? reserve_array_literal(p, type, (uint32_t)count) : empty_array(p, type);
+    for (uint32_t i = 0; i < count; i++) store_array_literal_element(p, array, i, array_items.data[base + i]);
+    array_items.count = base;
+    return array;
+}
+
 static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']') {
         VType type = parse_type(p);
@@ -1991,13 +2014,7 @@ static VValue array_literal(VParser *p, VType expected) {
         int element_line = line(p);
         VValue value = typed_expression(p, 1, element);
         if (!expected && array_items.count == base) element = value.type;
-        value = coerce(p, element, value, element_line, false);
-        /* Later elements can call a function that changes a mutable record. */
-        if (record_type(value.type) && value.writable) value = snapshot_record(p, value);
-        VValue *data = cf_vec_reserve(array_items.data, &array_items.capacity, array_items.count + 1, sizeof(*data));
-        if (!data) cf_die(at, "V: cannot collect array literal elements");
-        array_items.data = data;
-        data[array_items.count++] = value;
+        collect_array_item(p, value, element, element_line);
         take(p, ',');
     } while (kind(p) != ']');
     expect(p, ']', "']'");
@@ -2005,10 +2022,7 @@ static VValue array_literal(VParser *p, VType expected) {
     if (count > UINT32_MAX) cf_die(at, "V: array literal is too large");
     VType type = array_tag(element, take(p, '!') ? (uint32_t)count : 0, at);
     if (expected && type == underlying(expected)) type = expected;
-    VValue array = reserve_array_literal(p, type, (uint32_t)count);
-    for (uint32_t i = 0; i < count; i++) store_array_literal_element(p, array, i, array_items.data[base + i]);
-    array_items.count = base;
-    return array;
+    return finish_array_items(p, type, base);
 }
 
 static VValue join_value(VParser *p, VJoin join) {
@@ -2676,9 +2690,33 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     return id;
 }
 
+static VValue parse_variadic_args(VParser *p, VType type) {
+    int at = line(p);
+    if (take(p, V_INCLUSIVE)) {
+        VValue value = typed_expression(p, 1, type);
+        take(p, ',');
+        if (kind(p) != ')') cf_die(line(p), "V: a spread must supply all variadic arguments");
+        if (underlying(value.type) == type) {
+            value.type = type;
+            return value;
+        }
+        return coerce(p, type, value, at, false);
+    }
+    size_t base = array_items.count;
+    VType element = array_of(type).element;
+    while (kind(p) != ')') {
+        int element_line = line(p);
+        if (kind(p) == V_INCLUSIVE) cf_die(element_line, "V: a spread must supply all variadic arguments");
+        collect_array_item(p, typed_expression(p, 1, element), element, element_line);
+        if (!take(p, ',')) break;
+    }
+    return finish_array_items(p, type, base);
+}
+
 static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, uint8_t mutable_params,
-                       VValue args[V_MAX_PARAMS]) {
-    for (uint8_t i = first; i < count; i++) {
+                       bool variadic, VValue args[V_MAX_PARAMS]) {
+    uint8_t fixed = count - variadic;
+    for (uint8_t i = first; i < fixed; i++) {
         VType type = params[i];
         bool mutable = (mutable_params & (1u << i)) != 0;
         const VRecord *options = !mutable && i + 1 == count && record_type(type) &&
@@ -2696,6 +2734,10 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         args[i] = coerce(p, type, typed_expression(p, 1, type), at, false);
         if (mutable && !args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
     }
+    if (variadic) {
+        if (fixed > first && kind(p) != ')') expect(p, ',', "',' before variadic arguments");
+        args[fixed] = parse_variadic_args(p, params[fixed]);
+    }
     expect(p, ')', "')' after function arguments");
 }
 
@@ -2709,7 +2751,8 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
             cf_die(at, "V: method requires a mutable receiver");
         args[0] = *receiver;
     }
-    parse_args(p, function->params, receiver ? 1 : 0, function->param_count, function->mutable_params, args);
+    parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
+               function->mutable_params, function->variadic, args);
     VValue value = invoke_function(p, id, args, at);
     /* A disabled call still checks its arguments, including their types. */
     if (function->inactive) {
@@ -2724,7 +2767,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     /* Parsing a nested function literal in an argument may grow the type table. */
     VCallback signature = *callback_of(callable.type);
     VValue args[V_MAX_PARAMS];
-    parse_args(p, signature.params, 0, signature.count, signature.mutable_params, args);
+    parse_args(p, signature.params, 0, signature.count, signature.mutable_params, signature.variadic, args);
     uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
     guard_or_panic(p, valid, "cannot call a nil function");
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
@@ -2739,7 +2782,7 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
     VCallback signature = *callback_of(method->type);
     VValue args[V_MAX_PARAMS];
     args[0] = load_field(p, receiver, &interface_data_field);
-    parse_args(p, signature.params, 1, signature.count, signature.mutable_params, args);
+    parse_args(p, signature.params, 1, signature.count, signature.mutable_params, signature.variadic, args);
     VValue tag = load_field(p, receiver, &sum_tag_field);
     guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
     VValue callable = load_field(p, receiver, method);
@@ -2754,7 +2797,7 @@ static VValue function_reference(VParser *p, int id, VToken name) {
         cf_die(name.line, "V: function '%.*s' is private", CF_STR_FMT(name.text));
     report_deprecation(p, function, name.line);
     VType type = callback_tag(function->result, function->params, function->param_count,
-                              function->mutable_params, name.line);
+                              function->mutable_params, function->variadic, name.line);
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
 }
 
@@ -4600,6 +4643,20 @@ static VType parse_return_type(VParser *p) {
     return kind(p) == '{' ? VT_VOID : parse_type(p);
 }
 
+static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
+    int at = line(p);
+    *variadic = take(p, V_INCLUSIVE);
+    VType type = parse_type(p);
+    if (*variadic) {
+        if (mutable) cf_die(at, "V: variadic parameters cannot be mutable");
+        if (kind(p) != ')' && (kind(p) != ',' || peek(p) != ')'))
+            cf_die(at, "V: the variadic parameter must be last");
+        return array_tag(type, 0, at);
+    }
+    if (mutable) check_mutable_parameter(type, at);
+    return type;
+}
+
 static VCallback parse_callback_signature(VParser *p, CfStr *names) {
     VCallback signature = {0};
     expect(p, '(', "'(' in callback signature");
@@ -4609,14 +4666,11 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names) {
             bool mutable = take(p, V_MUT);
             if (names) {
                 names[signature.count] = expect(p, V_NAME, "a callback parameter name").text;
-            } else if (kind(p) == V_NAME && type_starts(peek(p))) {
+            } else if (kind(p) == V_NAME && (type_starts(peek(p)) || peek(p) == V_INCLUSIVE)) {
                 v_advance(&p->lex);
             }
-            VType type = parse_type(p);
-            if (mutable) {
-                check_mutable_parameter(type, line(p));
-                signature.mutable_params |= 1u << signature.count;
-            }
+            VType type = parse_parameter_type(p, mutable, &signature.variadic);
+            if (mutable) signature.mutable_params |= 1u << signature.count;
             signature.params[signature.count++] = type;
         } while (take(p, ',') && kind(p) != ')');
     }
@@ -4731,7 +4785,8 @@ static VType parse_type(VParser *p) {
         enter(p);
         VCallback signature = parse_callback_signature(p, NULL);
         p->depth--;
-        return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params, line(p));
+        return callback_tag(signature.result, signature.params, signature.count, signature.mutable_params,
+                            signature.variadic, line(p));
     }
     if (take(p, '(')) return parse_tuple_type(p, at);
     if (take(p, '[')) {
@@ -6257,7 +6312,8 @@ static void layout_interface(VParser *p, VRecord *record) {
             if (sig.count == V_MAX_PARAMS) cf_die(name.line, "V: too many interface method parameters");
             memmove(sig.params + 1, sig.params, sig.count * sizeof(VType));
             sig.params[0] = VT_POINTER;
-            VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1, name.line);
+            VType callback = callback_tag(sig.result, sig.params, sig.count + 1, sig.mutable_params << 1,
+                                          sig.variadic, name.line);
             add_interface_method(record, (VField){.name = name.text, .type = callback, .mutable = mutable}, name.line);
         } else {
             if (kind(p) != '.' && !isupper((unsigned char)name.text.ptr[0]))
@@ -6655,8 +6711,9 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
                 if (count == V_MAX_PARAMS) cf_die(line(p), "V: too many parameters");
                 names[++count] = expect(p, V_NAME, "a parameter name").text;
             } while (take(p, ','));
-            VType type = parse_type(p);
-            if (mutable) check_mutable_parameter(type, line(p));
+            VType type = parse_parameter_type(p, mutable, &function.variadic);
+            if (function.variadic && count != first + 1)
+                cf_die(line(p), "V: a variadic parameter must have one name");
             for (uint8_t i = first; i < count; i++) {
                 function.params[i] = type;
                 if (mutable) function.mutable_params |= 1u << i;
@@ -6667,7 +6724,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VType result = parse_return_type(p);
     if (attrs.conditional && result != VT_VOID)
         cf_die(name.line, "V: conditional functions cannot return values");
-    if (operator && (count != 2 || result == VT_VOID))
+    if (operator && (count != 2 || function.variadic || result == VT_VOID))
         cf_die(name.line, "V: a binary operator method requires one argument and a return value");
     bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
@@ -7298,7 +7355,7 @@ static uint16_t register_function_literal(VParser *p, int at) {
     VFunction *function = &functions[id];
     *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
                             .result = signature.result, .param_count = signature.count,
-                            .mutable_params = signature.mutable_params,
+                            .mutable_params = signature.mutable_params, .variadic = signature.variadic,
                             .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
     skip_block(&p->lex);
