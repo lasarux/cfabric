@@ -63,7 +63,7 @@ void v_advance(VLexer *lex) {
     static const struct { const char *text; int kind; } words[] = {
         {"module", V_MODULE}, {"import", V_IMPORT}, {"pub", V_PUB}, {"fn", V_FN},
         {"struct", V_STRUCT}, {"type", V_TYPE}, {"enum", V_ENUM}, {"const", V_CONST}, {"mut", V_MUT},
-        {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN},
+        {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN}, {"or", V_OR_BLOCK},
         {"return", V_RETURN}, {"break", V_BREAK}, {"continue", V_CONTINUE}, {"defer", V_DEFER},
         {"unsafe", V_UNSAFE}, {"goto", V_GOTO}, {"assert", V_ASSERT}, {"true", V_TRUE}, {"false", V_FALSE},
     };
@@ -101,6 +101,10 @@ void v_advance(VLexer *lex) {
             kind = words[i].kind;
             break;
         }
+    } else if (*start == '@' && !strncmp(start, "@VMOD_FILE", sizeof("@VMOD_FILE") - 1) &&
+               !v_name_char((unsigned char)start[sizeof("@VMOD_FILE") - 1])) {
+        end = start + sizeof("@VMOD_FILE") - 1;
+        kind = V_CT_VMOD_FILE;
     } else if (*start == '$' && v_name_char((unsigned char)start[1])) {
         end = start + 2;
         while (v_name_char((unsigned char)*end)) end++;

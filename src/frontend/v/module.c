@@ -157,6 +157,38 @@ static void find_project_root(char root[PATH_MAX], const char *entry_directory) 
     }
 }
 
+uint32_t v_manifest_literal(VProgram *program, uint16_t file_id, int line) {
+    VFile *file = &program->files[file_id];
+    if (file->manifest_literal) return file->manifest_literal - 1;
+    char directory[PATH_MAX], root[PATH_MAX], manifest[PATH_MAX];
+    if (file->path) {
+        if (!realpath(file->path, directory)) cf_die(line, "V: cannot locate source file '%s'", file->path);
+        parent(directory);
+    } else {
+        strcpy(directory, program->root);
+    }
+    find_project_root(root, directory);
+    join_path(manifest, root, "v.mod");
+    for (size_t i = 0; i < program->manifest_count; i++) {
+        const VManifestLiteral *entry = &program->manifests[i];
+        if (strcmp(entry->path, manifest)) continue;
+        file->manifest_literal = entry->offset + 1;
+        return entry->offset;
+    }
+    if (!regular_file(manifest)) cf_die(line, "V: @VMOD_FILE requires a v.mod file");
+    char *text = cf_load_source_owned(manifest);
+    if (!text) cf_die(line, "V: cannot read module manifest '%s'", manifest);
+    uint32_t offset = cf_store_literal(text, strlen(text) + 1);
+    free(text);
+    VManifestLiteral *data = cf_vec_reserve(program->manifests, &program->manifest_capacity,
+                                             program->manifest_count + 1, sizeof(*data));
+    if (!data) cf_die(line, "V: cannot allocate embedded module manifests");
+    program->manifests = data;
+    data[program->manifest_count++] = (VManifestLiteral){duplicate(manifest), offset};
+    file->manifest_literal = offset + 1;
+    return offset;
+}
+
 static bool query_vroot(char root[PATH_MAX]) {
     int fd[2];
     if (pipe(fd) != 0) return false;
@@ -542,5 +574,7 @@ void v_free_program(VProgram *program) {
         free(program->files[i].imports);
     }
     for (uint16_t i = 0; i < program->module_count; i++) free(program->modules[i].directory);
+    for (size_t i = 0; i < program->manifest_count; i++) free(program->manifests[i].path);
+    free(program->manifests);
     *program = (VProgram){0};
 }

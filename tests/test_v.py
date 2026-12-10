@@ -227,6 +227,92 @@ def test_modules():
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
 
 
+def test_manifest_literal():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = root / "app/main.v"
+        main.parent.mkdir()
+        dependency = root / "dependency"
+        dependency.mkdir()
+        project = "Module { name: 'probe' version: '1.2.3' }\n"
+        nested = "Module { name: 'dependency' version: '9.8.7' }\n"
+        (root / "v.mod").write_text(project)
+        (dependency / "v.mod").write_text(nested)
+        (dependency / "dep.v").write_text("module dependency\npub fn manifest() string { return @VMOD_FILE }\n")
+        main.write_text("""
+import dependency
+const manifest = @VMOD_FILE
+fn main() {
+    assert manifest == @VMOD_FILE
+    print(manifest)
+    print(dependency.manifest())
+}
+""")
+        assert run(CFABRIC, main).stdout == project + nested
+        exe = root / "probe"
+        run(CFABRIC, "-o", exe, main)
+        (root / "v.mod").unlink()
+        (dependency / "v.mod").unlink()
+        assert run(exe).stdout == project + nested
+        main.write_text("fn main() { print(@VMOD_FILE) }\n")
+        failed = run(CFABRIC, main, check=False)
+        assert failed.returncode and "@VMOD_FILE requires a v.mod file" in failed.stderr, failed
+
+
+def test_results():
+    source = """
+struct Manifest { version string }
+
+fn decode(ok bool) !Manifest {
+    if !ok { return error('invalid manifest') }
+    return Manifest{version: '1.2.3'}
+}
+
+fn forwarded(ok bool) !Manifest {
+    return decode(ok)
+}
+
+fn propagated(ok bool) !int {
+    defer { print('cleanup ') }
+    value := forwarded(ok)!
+    return if value.version == '1.2.3' { 42 } else { 0 }
+}
+
+fn check(ok bool) ! {
+    if !ok { return error('check failed') }
+}
+
+fn main() {
+    manifest := forwarded(true) or { Manifest{version: 'fallback'} }
+    assert manifest.version == '1.2.3'
+    fallback := forwarded(false) or {
+        assert err.msg() == 'invalid manifest'
+        Manifest{version: 'fallback'}
+    }
+    assert fallback.version == 'fallback'
+    assert (propagated(true) or { 0 }) == 42
+    assert (propagated(false) or { 7 }) == 7
+    check(true)!
+    check(false) or { println(err.msg()) }
+}
+"""
+    expected = "cleanup cleanup check failed\n"
+    assert run(CFABRIC, "--lang=v", "-e", source).stdout == expected
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "results.v"
+        exe = Path(tmp) / "results"
+        path.write_text(source)
+        run(CFABRIC, "-o", exe, path)
+        assert run(exe).stdout == expected
+
+        test = Path(tmp) / "fallible_test.v"
+        test.write_text("fn test_success() ! { assert true }\n")
+        run(CFABRIC, test)
+        test.write_text("fn test_failure() ! { return error('failure') }\n")
+        failed = run(CFABRIC, test, check=False)
+        assert failed.returncode == 1 and failed.stderr == "V test failed: failure\n", failed
+
+
 def test_vroot():
     with tempfile.TemporaryDirectory() as tmp:
         scratch = Path(tmp)
@@ -1202,6 +1288,8 @@ def main():
     args = parser.parse_args()
     test_examples()
     test_modules()
+    test_manifest_literal()
+    test_results()
     test_vroot()
     test_floats()
     test_records()

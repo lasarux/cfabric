@@ -21,6 +21,7 @@ typedef struct {
     VLexer declarations;
     VImport *imports;
     size_t import_count, import_capacity;
+    uint32_t manifest_literal;
     uint16_t module;
 } VFile;
 
@@ -30,12 +31,19 @@ typedef struct {
 } VModule;
 
 typedef struct {
+    char *path;
+    uint32_t offset;
+} VManifestLiteral;
+
+typedef struct {
     char root[PATH_MAX];
     char vlib[PATH_MAX], vlib_project_root[PATH_MAX];
     char project_name[CF_IDENT_SIZE], base_url[PATH_MAX];
     bool manifest_read, vlib_checked;
     VFile files[V_MAX_FILES];
     VModule modules[V_MAX_MODULES];
+    VManifestLiteral *manifests;
+    size_t manifest_count, manifest_capacity;
     uint16_t file_count, module_count;
 } VProgram;
 
@@ -43,6 +51,7 @@ void v_load_program(VProgram *program, const char *path, const char *source);
 void v_check_output(const VProgram *program, const char *path);
 void v_free_program(VProgram *program);
 int v_find_import(const VFile *file, CfStr name, bool member);
+uint32_t v_manifest_literal(VProgram *program, uint16_t file, int line);
 bool v_has_define(CfStr name);
 const char *v_library_root(VProgram *program);
 const char *v_host_platform(void);

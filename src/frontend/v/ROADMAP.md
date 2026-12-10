@@ -42,6 +42,9 @@ Assertions stop a failing run with exit status 1.
   expressions. Conditions can use platform and architecture flags, the
   `test` flag, and boolean operators. A custom `name ?` query and source
   variants such as `_d_name.v` use the shared `-D name` option.
+- Fallible functions return `!T` or `!`. Calls can use `or` fallbacks or
+  `!` propagation. Scalar and scalar-only struct payloads use caller-owned
+  storage, and `error(message)` supplies the message exposed by `err.msg()`.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 literal-backed `string` values, plus read-only arrays. Strings
@@ -53,6 +56,7 @@ Pass an application directory to compile its V files together. Local
 imports resolve from the nearest directory containing `v.mod`. Qualified
 calls and selective imports respect module visibility. `alias.v` can redirect
 an import through `@VMODROOT`, including for nested modules.
+`@VMOD_FILE` embeds the contents of the nearest `v.mod` for its source file.
 Before a program or test entry point, module `init()` functions run after
 their dependencies' initializers, including dependencies imported as `_`.
 The package named in `v.mod` can keep its own sources in `base_url`, as
@@ -209,8 +213,8 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 
 ## Next milestones
 
-1. **Control flow over more types.** Add option and result representations
-   for `if value := …`, `or` blocks, and error propagation. Extend
+1. **Control flow over more types.** Add optional values and `if value := …`
+   bindings, and extend result payloads and error information. Extend
    `match` to sum types. Add map and custom-iterator loops as
    their representations land, and channel `select` with channel support.
    Expand the upstream test set as each feature lands.
