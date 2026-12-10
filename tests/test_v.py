@@ -43,6 +43,12 @@ def test_examples():
     help_v = run(CFABRIC, "--help-v").stderr
     assert "CFabric V options" in help_v and "v env VROOT" in help_v, help_v
 
+    attrs = "@[inline; unsafe; manualfree]\nfn value() int { return 42 }\n"
+    unsafe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert value() == 42 }")
+    assert "warning: V: call to 'value' requires an unsafe block" in unsafe_call.stderr, unsafe_call
+    safe_call = run(CFABRIC, "--lang=v", "-e", attrs + "fn main() { assert unsafe { value() } == 42 }")
+    assert safe_call.stderr == "", safe_call
+
     source = r'''
 module main
 /* outer /* nested */ comment */

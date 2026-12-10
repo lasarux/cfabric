@@ -87,7 +87,7 @@ typedef struct {
     uint16_t file;
     VType result, receiver, params[V_MAX_PARAMS];
     uint8_t param_count;
-    bool public, direct_array_access;
+    bool public, direct_array_access, unsafe_call;
 } VFunction;
 
 typedef struct {
@@ -953,8 +953,14 @@ static VValue math_call(VParser *p, VToken name) {
 
 /* Private V calls pass record arguments by address. The callee copies each
  * argument into its own frame and returns records to caller-owned storage. */
-static VValue invoke_function(VParser *p, int id, const VValue *args) {
+static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
+    if (function->unsafe_call && !p->unsafe) {
+        const char *path = p->program->files[p->file].path;
+        if (path) fprintf(stderr, "cfabric: %s:%d: ", path, at);
+        else fprintf(stderr, "cfabric: line %d: ", at);
+        fprintf(stderr, "warning: V: call to '%.*s' requires an unsafe block\n", CF_STR_FMT(function->name));
+    }
     if (!record_type(function->result)) {
         uint8_t count = function->param_count;
         return call(p, OP_CORE_CALL, id, function->result, args, count, count);
@@ -982,6 +988,7 @@ static int find_method(VParser *p, VValue receiver, VToken name) {
 
 static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     const VFunction *function = &functions[id];
+    int at = line(p);
     VValue args[V_MAX_PARAMS];
     uint8_t first = receiver ? 1 : 0;
     if (receiver) args[0] = *receiver;
@@ -991,7 +998,7 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         args[i] = coerce(p, function->params[i], expression(p, 1), at, false);
     }
     expect(p, ')', "')' after function arguments");
-    return invoke_function(p, id, args);
+    return invoke_function(p, id, args, at);
 }
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
@@ -1305,7 +1312,7 @@ static VValue expression(VParser *p, int min_prec) {
         } else if (record_type(lhs.type) && (tok.kind == '+' || tok.kind == '-')) {
             int method = find_method(p, lhs, tok);
             VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
-            lhs = invoke_function(p, method, args);
+            lhs = invoke_function(p, method, args, tok.line);
         } else {
             VType type = numeric_width(lhs, rhs);
             lhs = coerce(p, type, lhs, tok.line, false);
@@ -2174,7 +2181,7 @@ static void layout_record(VParser *p, VRecord *record) {
 
 typedef struct {
     CfStr export_name;
-    bool inline_hint, no_inline, direct_array_access;
+    bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree;
 } VAttributes;
 
 static VAttributes declaration_attributes(VParser *p) {
@@ -2182,13 +2189,20 @@ static VAttributes declaration_attributes(VParser *p) {
     while (take(p, '@')) {
         expect(p, '[', "'[' in attribute");
         do {
-            VToken attribute = expect(p, V_NAME, "an attribute name");
+            VToken attribute = token(p);
+            if (take(p, V_UNSAFE)) {
+                attrs.unsafe_call = true;
+                continue;
+            }
+            expect(p, V_NAME, "an attribute name");
             if (cf_str_eq(attribute.text, CF_STR_LIT("inline"))) {
                 attrs.inline_hint = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("noinline"))) {
                 attrs.no_inline = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("direct_array_access"))) {
                 attrs.direct_array_access = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("manualfree"))) {
+                attrs.manualfree = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("export"))) {
                 if (attrs.export_name.len) cf_die(attribute.line, "V: duplicate export attribute");
                 expect(p, ':', "':' in export attribute");
@@ -2223,7 +2237,8 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
 static void register_function(VParser *p, bool public, VAttributes attrs) {
     CfStr export_name = attrs.export_name;
     expect(p, V_FN, "a function declaration");
-    VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access};
+    VFunction function = {.file = p->file, .public = public, .direct_array_access = attrs.direct_array_access,
+                          .unsafe_call = attrs.unsafe_call};
     CfStr names[V_MAX_PARAMS + 1] = {0};
     uint8_t count = 0;
     uint16_t module = current_module(p);
@@ -2303,7 +2318,8 @@ static void register_declarations(VParser *p) {
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
         if ((foreign || kind(p) != V_FN) &&
-            (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access))
+            (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
+             attrs.unsafe_call || attrs.manualfree))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p);
         else if (take(p, V_TYPE)) register_alias(p, public);
