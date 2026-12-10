@@ -45,10 +45,11 @@ enum {
 enum {
     V_MAX_TYPE_PARAMS = 8, V_MAX_TUPLE_ITEMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
-    V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
+    V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_FLAGS = 16, V_ARRAY_HEADER = 24,
     /* Mutable array fields keep their header and allocation owner in their containing record. */
-    V_ARRAY_FIELD_OWNER = 16, V_ARRAY_FIELD_WRITER = 24, V_ARRAY_FIELD_SIZE = 32,
+    V_ARRAY_FIELD_OWNER = V_ARRAY_HEADER, V_ARRAY_FIELD_WRITER = V_ARRAY_HEADER + 8, V_ARRAY_FIELD_SIZE = V_ARRAY_HEADER + 16,
     V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
+    V_ARRAY_NOSLICES = 1 << 0, V_ARRAY_NOGROW = 1 << 2, V_ARRAY_IS_SLICE = 1 << 6,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
     V_STRING_MEMBER = UINT16_MAX,
 };
@@ -69,6 +70,7 @@ typedef struct {
 typedef struct {
     VType type;
     uint16_t wire, string_binding;
+    uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     bool writable, terminates, shared_owner;
 } VValue;
@@ -77,9 +79,9 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
-    uint32_t string_offset, append_array_offset;
+    uint32_t string_offset;
     uint16_t buffer_slot;
-    bool mutable, element_ref, borrowed_array;
+    bool mutable, element_ref, borrowed_array, array_binding;
 } VLocal;
 
 typedef struct VLoop {
@@ -315,6 +317,7 @@ static CF_VEC(VTypeBindings) type_bindings;
 static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
 static CF_VEC(VEnumMember) enum_members;
+static VType array_flags_type;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
@@ -1031,8 +1034,10 @@ static VValue native_call(VParser *p, const char *name, VType result,
 
 static VValue load_field(VParser *p, VValue base, const VField *field) {
     if (field->array_binding) {
-        VValue value = snapshot_array(p, record_at(p, base, field->type, field->offset));
+        VValue binding = record_at(p, base, field->type, field->offset);
+        VValue value = snapshot_array(p, binding);
         value.writable = base.writable && field->mutable;
+        if (value.writable) value.array_binding = binding.wire + 1;
         return value;
     }
     if (field->inline_array) {
@@ -1276,8 +1281,11 @@ static VValue local_value(VParser *p, int index) {
         ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
         : read_slot(p, local->type, index);
     /* A later append can update the binding's header in place. */
-    if (local->mutable && !local->borrowed_array && array_type(value.type) && !array_of(value.type).length)
-        value = snapshot_array(p, value);
+    if (local->array_binding || local->borrowed_array) {
+        uint16_t binding = value.wire;
+        if (local->array_binding) value = snapshot_array(p, value);
+        value.array_binding = binding + 1;
+    }
     if (underlying(local->type) == VT_STRING) value.string_binding = (uint16_t)index + 1;
     if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
     value.writable = local->mutable;
@@ -1307,6 +1315,11 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (mutable && map_type(value.type)) {
         value = transfer_array_value(p, value, p->array_scope);
         p->array_scope_used = true;
+    } else if (mutable && array_type(value.type) && !array_of(value.type).length) {
+        VValue binding = stack_value(p, value.type, reserve_stack(p, V_ARRAY_FIELD_SIZE, 8));
+        store_array_binding(p, binding, value, p->array_scope);
+        p->locals[index].array_binding = true;
+        value = binding;
     } else if (record_type(value.type)) {
         value = snapshot_record(p, value);
     }
@@ -1912,24 +1925,39 @@ static uint16_t array_data(VParser *p, VValue array) {
     return emit(p, OP_MEM_LD, FLAG_PURE, MEM_I64, array.wire, WIRE_NONE, WIRE_NONE, 0);
 }
 
-static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue length, VValue capacity) {
+static VValue array_flags(VParser *p, VValue array) {
+    return load_field(p, array, &(VField){.type = array_flags_type, .offset = V_ARRAY_FLAGS});
+}
+
+static void store_array_flags(VParser *p, VValue array, VValue flags) {
+    store_field(p, array, &(VField){.type = array_flags_type, .offset = V_ARRAY_FLAGS}, flags);
+}
+
+static VValue owned_array_flags(VParser *p, VValue array) {
+    VValue value = array_flags(p, array);
+    value.wire = op(p, OP_AND, value.wire, constant(p, array_flags_type, (uint32_t)~V_ARRAY_IS_SLICE).wire);
+    return value;
+}
+
+static void init_array_capacity(VParser *p, VValue array, uint16_t data, VValue length, VValue capacity, VValue flags) {
     emit(p, OP_MEM_ST, 0, MEM_I64, array.wire, WIRE_NONE, data, 0);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, length.wire, V_ARRAY_LENGTH);
     emit(p, OP_MEM_ST, 0, MEM_I32, array.wire, WIRE_NONE, capacity.wire, V_ARRAY_CAPACITY);
+    store_array_flags(p, array, flags);
 }
 
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
-    init_array_capacity(p, array, data, length, length);
+    init_array_capacity(p, array, data, length, length, constant(p, array_flags_type, 0));
 }
 
 static VValue snapshot_array(VParser *p, VValue array) {
     VValue copy = stack_value(p, array.type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    init_array_capacity(p, copy, array_data(p, array), array_length(p, array), array_capacity(p, array));
+    init_array_capacity(p, copy, array_data(p, array), array_length(p, array), array_capacity(p, array), array_flags(p, array));
     return copy;
 }
 
 static void store_array_binding(VParser *p, VValue binding, VValue array, VValue owner) {
-    init_array_capacity(p, binding, array_data(p, array), array_length(p, array), array_capacity(p, array));
+    init_array_capacity(p, binding, array_data(p, array), array_length(p, array), array_capacity(p, array), array_flags(p, array));
     store_field(p, binding, &array_field_owner, owner);
     store_field(p, binding, &array_field_writer, constant(p, VT_POINTER, 0));
 }
@@ -1938,7 +1966,7 @@ static VValue borrow_array_view(VParser *p, VType type, VValue array) {
     VValue view = new_record(p, type);
     uint16_t data = array_data(p, array);
     VValue length = array_length(p, array), capacity = array_capacity(p, array);
-    init_array_capacity(p, view, data, length, capacity);
+    init_array_capacity(p, view, data, length, capacity, array_flags(p, array));
     VValue size = constant(p, VT_INT, element_stride(array_of(array.type).element));
     store_field(p, view, &(VField){.type = VT_INT, .offset = V_ARRAY_VIEW_ELEMENT_SIZE}, size);
     return view;
@@ -1988,7 +2016,7 @@ static VValue allocate_array(VParser *p, VType type, VValue length, VValue capac
     VValue array = allocate_linked(p, owner, size, "cannot allocate V array");
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
     array.type = type;
-    init_array_capacity(p, array, data.wire, length, capacity);
+    init_array_capacity(p, array, data.wire, length, capacity, constant(p, array_flags_type, 0));
     return array;
 }
 
@@ -2128,18 +2156,23 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
 static VValue transfer_array(VParser *p, VValue source, VValue owner) {
     VType element = array_of(source.type).element;
     VValue length = array_length(p, source), capacity = array_capacity(p, source);
+    VValue flags = owned_array_flags(p, source);
     uint16_t result = typed_slot(p, source.type);
     uint32_t done = label(p);
     write_slot(p, result, empty_array(p, source.type));
-    branch(p, OP_BRZ, capacity.wire, done);
+    branch(p, OP_BRZ, op(p, OP_OR, capacity.wire, flags.wire), done);
     VValue array = allocate_array(p, source.type, length, capacity, owner);
+    store_array_flags(p, array, flags);
     VValue data = record_at(p, array, VT_POINTER, V_ARRAY_HEADER);
     if (!borrows_array(element)) {
+        uint32_t copied = label(p);
+        branch(p, OP_BRZ, length.wire, copied);
         uint16_t stride = constant(p, VT_USIZE, element_stride(element)).wire;
         VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, length.wire, stride)};
         VValue input = {.type = VT_POINTER, .wire = array_data(p, source)};
         VValue args[] = {data, input, bytes};
         native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+        mark(p, copied);
     } else {
         uint16_t counter = slot(p);
         uint32_t head = label(p), finish = label(p);
@@ -3177,6 +3210,11 @@ static VValue parse_variadic_args(VParser *p, VType type) {
     return finish_array_items(p, type, base);
 }
 
+static VValue mutable_argument(VValue value) {
+    if (array_type(value.type) && value.array_binding) value.wire = value.array_binding - 1;
+    return value;
+}
+
 static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
                        bool variadic, VValue args[MAX_CALL_ARGS]) {
     uint8_t fixed = count - variadic;
@@ -3215,7 +3253,10 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
             }
         }
         args[i] = coerce(p, type, value, at, false);
-        if (mutable && !args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
+        if (mutable) {
+            if (!args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
+            args[i] = mutable_argument(args[i]);
+        }
     }
     if (variadic) {
         if (fixed > first && kind(p) != ')') expect(p, ',', "',' before variadic arguments");
@@ -3230,9 +3271,11 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
     int at = line(p);
     VValue args[MAX_CALL_ARGS];
     if (receiver) {
-        if (parameter_is_mutable(function->mutable_params, 0) && !receiver->writable)
-            cf_die(at, "V: method requires a mutable receiver");
         args[0] = *receiver;
+        if (parameter_is_mutable(function->mutable_params, 0)) {
+            if (!receiver->writable) cf_die(at, "V: method requires a mutable receiver");
+            args[0] = mutable_argument(args[0]);
+        }
         if (function->borrow_receiver) args[0].type = function->params[0];
     }
     parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
@@ -3943,8 +3986,12 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
     uint16_t data = offset_elements(p, array_data(p, array), start, element);
     VType type = array_tag(element, 0, at);
     VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    init_array(p, result, data, int_op(p, OP_SUB, end, start));
+    VValue flags = array_flags(p, array);
+    flags.wire = op(p, OP_OR, flags.wire, constant(p, array_flags_type, V_ARRAY_IS_SLICE).wire);
+    VValue size = int_op(p, OP_SUB, end, start);
+    init_array_capacity(p, result, data, size, size, flags);
     result.writable = array.writable;
+    if (result.writable) result.array_binding = result.wire + 1;
     return result;
 }
 
@@ -4601,6 +4648,35 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 
 static VValue sort_array(VParser *p, VValue array, int at);
 
+static VValue array_flags_member(VParser *p, VValue array) {
+    if (kind(p) != '.') return array_flags(p, array);
+    VLexer after = p->lex;
+    v_advance(&after);
+    VToken method = after.token;
+    bool has = cf_str_eq(method.text, CF_STR_LIT("has"));
+    bool set = cf_str_eq(method.text, CF_STR_LIT("set"));
+    bool clear = cf_str_eq(method.text, CF_STR_LIT("clear"));
+    if (!has && !set && !clear) return array_flags(p, array);
+    p->lex = after;
+    v_advance(&p->lex);
+    expect(p, '(', "'(' after array flag method");
+    VValue bits = coerce(p, array_flags_type, typed_expression(p, 1, array_flags_type), method.line, false);
+    expect(p, ')', "')' after array flag");
+    if (has) {
+        VValue flags = array_flags(p, array);
+        flags.wire = op(p, OP_AND, flags.wire, bits.wire);
+        return compare(p, CC_EQ, flags, bits);
+    }
+    if (!array.writable || !array.array_binding)
+        cf_die(method.line, "V: changing array flags requires a mutable array");
+    array.wire = array.array_binding - 1;
+    VValue flags = array_flags(p, array);
+    if (clear) bits.wire = op(p, OP_BITNOT, bits.wire, WIRE_NONE);
+    flags.wire = op(p, set ? OP_OR : OP_AND, flags.wire, bits.wire);
+    store_array_flags(p, array, flags);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
 static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
     while (kind(p) == '.' || kind(p) == '[' || (kind(p) == '#' && peek(p) == '[') ||
            kind(p) == '(' || kind(p) == V_AS ||
@@ -4758,6 +4834,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (method < 0) method = find_method(p, value, member, true);
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
+        } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
+            value = array_flags_member(p, value);
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("cap"))) {
             value = array_capacity(p, value);
         } else if (map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
@@ -5221,29 +5299,28 @@ static VValue copy_array_storage(VParser *p, VValue source, VValue length, VValu
     return replacement;
 }
 
-static void append_array(VParser *p, VValue array, VValue source, VValue item, VValue owner, uint16_t owns_data) {
+static void append_array(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data) {
     VType element = array_of(array.type).element;
     if (borrows_array(element)) item = transfer_array_value(p, item, owner);
-    VValue length = array_length(p, source), capacity = array_capacity(p, source);
+    VValue length = array_length(p, array), capacity = array_capacity(p, array);
     VValue limit = constant(p, VT_INT, INT32_MAX);
     guard_or_panic(p, compare(p, CC_LT, length, limit).wire, "array is too large");
     VValue next = int_op(p, OP_ADD, length, constant(p, VT_INT, 1));
     uint32_t insert = label(p);
     VValue space = compare(p, CC_LT, length, capacity);
-    uint16_t reuse = space.wire;
-    if (owns_data != WIRE_NONE) {
-        reuse = op(p, OP_AND, reuse, owns_data);
-    } else if (array.wire != source.wire) {
-        /* An assigned array may still share its backing with another binding. */
-        VValue owned = compare(p, CC_EQ, array, source);
-        reuse = op(p, OP_AND, reuse, owned.wire);
-    }
+    /* A binding can reuse spare capacity only after it has its own backing. */
+    uint16_t reuse = owns_data == WIRE_NONE ? space.wire : op(p, OP_AND, space.wire, owns_data);
     branch(p, OP_BRNZ, reuse, insert);
+    VValue flags = owned_array_flags(p, array);
+    uint16_t nogrow = op(p, OP_AND, flags.wire, constant(p, array_flags_type, V_ARRAY_NOGROW).wire);
+    uint16_t can_grow = compare(p, CC_EQ, (VValue){.type = array_flags_type, .wire = nogrow},
+                                 constant(p, array_flags_type, 0)).wire;
+    guard_or_panic(p, op(p, OP_OR, space.wire, can_grow), "array cannot grow");
     VValue growth = grown_array_capacity(p, capacity);
     growth.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, growth.wire, space.wire, 0);
     /* Earlier slices can still refer to the old data after the array grows. */
-    VValue replacement = copy_array_storage(p, source, length, growth, owner);
-    init_array_capacity(p, array, array_data(p, replacement), length, growth);
+    VValue replacement = copy_array_storage(p, array, length, growth, owner);
+    init_array_capacity(p, array, array_data(p, replacement), length, growth, flags);
     mark(p, insert);
     store_field(p, element_address(p, array, length), &(VField){.type = element}, item);
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
@@ -5361,7 +5438,7 @@ static void append_array_field(VParser *p, VValue base, int at) {
     VValue binding = record_at(p, base, field.type, field.offset);
     VValue writer = load_field(p, binding, &array_field_writer);
     VValue owned = compare(p, CC_EQ, writer, binding);
-    append_array(p, binding, binding, item, array_binding_owner(p, binding), owned.wire);
+    append_array(p, binding, item, array_binding_owner(p, binding), owned.wire);
     store_field(p, binding, &array_field_writer, binding);
 }
 
@@ -5383,17 +5460,18 @@ static void append_array_statement(VParser *p) {
     VType element = array_of(type).element;
     VValue item = coerce(p, element, typed_expression(p, 1, element), name.line, false);
     if (local) {
-        if (!local->append_array_offset) local->append_array_offset = reserve_stack(p, V_ARRAY_HEADER, 8);
-        VValue array = stack_value(p, type, local->append_array_offset);
-        append_array(p, array, read_slot(p, type, index), item, p->array_scope, WIRE_NONE);
+        VValue array = read_slot(p, type, index);
+        VValue writer = load_field(p, array, &array_field_writer);
+        VValue owned = compare(p, CC_EQ, writer, array);
+        append_array(p, array, item, p->array_scope, owned.wire);
         p->array_scope_used = true;
-        write_slot(p, index, array);
+        store_field(p, array, &array_field_writer, array);
     } else {
         if (g_cf.main_core_id < 0)
             cf_die(name.line, "V: appending to a global array requires an application or test entry point");
         VValue array = global_address(p, global);
         array.type = type;
-        append_array(p, array, array, item, application_allocations(p, name.line), WIRE_NONE);
+        append_array(p, array, item, application_allocations(p, name.line), WIRE_NONE);
     }
 }
 
@@ -5524,6 +5602,11 @@ static void assignment(VParser *p, VAssignment context) {
             VValue owner = array_binding_owner(p, binding);
             value = coerce(p, target, value, oper.line, false);
             store_array_binding(p, binding, transfer_array_value(p, value, owner), owner);
+            continue;
+        }
+        if (!field && local->array_binding && oper.kind == '=') {
+            value = coerce(p, target, value, oper.line, false);
+            store_array_binding(p, read_slot(p, target, index), value, p->array_scope);
             continue;
         }
         VType stored = field && field->inline_array ? array_of(target).element : target;
@@ -7905,6 +7988,23 @@ static void register_builtin_enums(VParser *p) {
     type->enum_first = enum_members.count;
     type->enum_count = sizeof(states) / sizeof(*states);
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(states[i], 0);
+
+    static const VEnumMember flags[] = {
+        {CF_STR_INIT("noslices"), V_ARRAY_NOSLICES},
+        {CF_STR_INIT("noshrink"), 1u << 1},
+        {CF_STR_INIT("nogrow"), V_ARRAY_NOGROW},
+        {CF_STR_INIT("nofree"), 1u << 3},
+        {CF_STR_INIT("managed"), 1u << 4},
+        {CF_STR_INIT("noscan_data"), 1u << 5},
+        {CF_STR_INIT("is_slice"), V_ARRAY_IS_SLICE},
+    };
+    name.text = CF_STR_LIT("ArrayFlags");
+    type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
+    array_flags_type = VT_ALIAS_BASE + named_types.count - 1;
+    type->base = VT_RUNE;
+    type->enum_first = enum_members.count;
+    type->enum_count = sizeof(flags) / sizeof(*flags);
+    for (size_t i = 0; i < type->enum_count; i++) add_enum_member(flags[i], 0);
 }
 
 static void register_enum(VParser *p, bool public) {

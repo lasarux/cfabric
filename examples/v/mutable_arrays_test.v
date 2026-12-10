@@ -80,6 +80,27 @@ fn (mut bytes Bytes) reset_first() {
 	bytes[0] = 0
 }
 
+fn (mut bytes Bytes) allow_slices() {
+	bytes.flags.clear(.noslices)
+}
+
+fn test_array_flags() {
+	mut bytes := Bytes([]u8{cap: 2})
+	bytes.flags.set(.noslices)
+	bytes.flags.set(.nogrow)
+	assert bytes.flags.has(.noslices)
+	assert bytes.flags.has(.nogrow)
+	assert bytes.cap == 2
+	bytes << u8(7)
+	assert bytes.flags.has(.noslices)
+	bytes.allow_slices()
+	assert !bytes.flags.has(.noslices)
+	view := unsafe { bytes[..] }
+	assert view.flags.has(.is_slice)
+	assert !view.clone().flags.has(.is_slice)
+	assert view[0] == 7
+}
+
 struct Buffer {
 mut:
 	bytes []u8

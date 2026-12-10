@@ -152,6 +152,10 @@ the caller. Borrowed mutable array parameters can update existing elements.
 Mutable dynamic array fields in native V structs support `<<` and replacement.
 Each field keeps its own header and allocation owner, so growth through a
 mutable receiver survives the call and earlier views keep their lengths.
+Dynamic array flags support `has`, `set`, and `clear`, including on aliases
+such as `strings.Builder`. Growth respects `.nogrow` and slices report
+`.is_slice`. Backing storage follows the owning scope even when an array
+sets `.noslices`.
 Mutable arrays support stable in-place `sort()` and comparator expressions
 such as `sort(a.score > b.score)`.
 Scalar globals have writable storage. In applications, their parameterless
