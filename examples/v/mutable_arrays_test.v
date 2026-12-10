@@ -160,6 +160,29 @@ fn test_array_ensure_cap() {
 	assert empty.len == 1 && empty[0] == 4 && empty.cap == 2
 }
 
+struct Span {
+	start int
+}
+
+struct SpanTable {
+mut:
+	spans []Span
+}
+
+fn test_array_grow_cap() {
+	mut table := SpanTable{spans: []Span{len: 1, cap: 3, init: Span{start: 4}}}
+	data := table.spans.data
+	table.spans.grow_cap(0)
+	table.spans.grow_cap(-1)
+	assert table.spans.data == data && table.spans.cap == 3
+
+	view := unsafe { table.spans[..] }
+	table.spans.grow_cap(4)
+	assert table.spans.len == 1 && table.spans.cap == 12 && table.spans.data != data
+	table.spans[0] = Span{start: 8}
+	assert table.spans[0].start == 8 && view[0].start == 4
+}
+
 @[unsafe]
 fn (mut bytes Bytes) release_bytes() {
 	if bytes.data != 0 {

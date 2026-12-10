@@ -4599,7 +4599,7 @@ static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue pop_array(VParser *p, VValue array, int at);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
-static VValue ensure_array_capacity(VParser *p, VValue array, int at);
+static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at);
 
 static VValue array_method_binding(VParser *p, VValue array, const char *method, int at) {
     VType target = array_pointer_target(array.type);
@@ -4852,12 +4852,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            bool ensure = cf_str_eq(member.text, CF_STR_LIT("ensure_cap"));
+            bool grow = cf_str_eq(member.text, CF_STR_LIT("grow_cap"));
+            bool reserve = grow || cf_str_eq(member.text, CF_STR_LIT("ensure_cap"));
             if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
-                (ensure || cf_str_eq(member.text, CF_STR_LIT("free")))) {
+                (reserve || cf_str_eq(member.text, CF_STR_LIT("free")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = ensure ? ensure_array_capacity(p, value, member.line) : free_array(p, value, member.line);
+                    value = reserve ? ensure_array_capacity(p, value, grow, member.line) : free_array(p, value, member.line);
                     continue;
                 }
             }

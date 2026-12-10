@@ -186,8 +186,9 @@ prefix when slices exist. Negative lengths raise a runtime diagnostic.
 `pop()` returns the last element and shortens a mutable dynamic array.
 Existing slices retain their contents when the array detaches. Popping
 an empty array raises a runtime diagnostic.
-`ensure_cap(n)` grows a dynamic array without changing its length. It
-updates the live header through typed array references and retains the old
+`ensure_cap(n)` reserves at least `n` elements and `grow_cap(n)` reserves at
+least the current capacity plus `n`. Both preserve the array length, update
+the live header through typed array references, and retain the old
 backing for existing views until the allocation owner exits.
 Unsafe code can assign a mutable dynamic array's `.len` within `0..cap`
 after initializing any newly visible elements through its backing pointer.

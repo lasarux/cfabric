@@ -162,12 +162,17 @@ static VValue array_binding_owner(VParser *p, VValue binding) {
     return owner;
 }
 
-static VValue ensure_array_capacity(VParser *p, VValue array, int at) {
+static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at) {
     VValue required = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after ensure_cap");
+    expect(p, ')', "')' after capacity argument");
 
-    array = array_method_binding(p, array, "ensure_cap", at);
+    array = array_method_binding(p, array, additional ? "grow_cap" : "ensure_cap", at);
     VValue capacity = array_capacity(p, array);
+    if (additional) {
+        VValue remaining = int_op(p, OP_SUB, constant(p, VT_INT, INT32_MAX), capacity);
+        guard_or_panic(p, compare(p, CC_LE, required, remaining).wire, "array capacity is too large");
+        required = int_op(p, OP_ADD, capacity, required);
+    }
     uint32_t done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_LE, required, capacity).wire, done);
     VValue flags = owned_array_flags(p, array);
