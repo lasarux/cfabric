@@ -1,9 +1,10 @@
 # Intel 8086 / MS-DOS target
 
 `cfabric --arch=8086` compiles the 16-bit integer C subset to **MS-DOS
-real-mode `.COM` images**. The output is a flat binary loaded at `CS:0100`
-with `CS = DS = ES = SS`, exactly like a classic DOS `.COM` program, and it
-runs in DOSBox, DOSBox-X, FreeDOS, or any other real-mode DOS.
+real-mode images**: flat `.COM` binaries loaded at `CS:0100` with
+`CS = DS = ES = SS`, and small-model MZ `.EXE` files with separate code and
+data/stack segments. Both run in DOSBox, DOSBox-X, FreeDOS, or any other
+real-mode DOS.
 
 ```sh
 ./cfabric --arch=8086 -o hello.com examples/hello_8086.c
@@ -22,9 +23,9 @@ name) writes a flat `.COM` image; `.exe` writes an MZ executable.
 `--arch=i8086`, `--arch=msdos`, `--arch=dos16`, `--target=i8086-msdos` and
 `--target=msdos` are aliases.
 
-## Image layout
+## `.COM` image layout
 
-The writer emits a `.COM` file with a 13-byte startup stub:
+The writer emits a `.COM` file with a 14-byte startup stub:
 
 | Offset | Bytes | Meaning |
 | --- | --- | --- |
@@ -42,14 +43,16 @@ data arena. The image must end below `0xF000` so the stack (growing down from
 
 ### MZ `.EXE` images
 
-`.exe` output is an MZ executable.  The single-segment form places the stub
-and compiled code/data in the load module, sets `CS = 0` / `IP = 0`, and gives
-the program a **separate 32 KiB stack segment** via `SS`/`SP` in the header.
-The startup stub loads `DS = ES = CS`, so the same 16-bit offset code runs
-unchanged:
+`.exe` output is a small-model MZ executable: **code in one segment** and
+**data + stack in a second segment**.  The load module places the stub and
+compiled code at code segment offset 0 (`CS = 0`, `IP = 0`); the data segment
+starts at the next paragraph and holds a reserved null word at offset 0, the
+string pool, globals, and an 8 KiB stack at the top.  The startup stub derives `DS`/`ES` from `CS` with an
+immediate paragraph count, so the loader needs no relocation entries:
 
 ```
 8C C8          mov ax, cs
+05 xx xx       add ax, code_paras   ; data segment follows the code segment
 8E D8          mov ds, ax
 8E C0          mov es, ax
 FC             cld
@@ -59,17 +62,21 @@ B4 4C          mov ah, 4Ch
 CD 21          int 21h
 ```
 
-No relocation entries are needed: no segment value appears in the image, and
-`DS` is derived from `CS` at run time.  The header sets `e_minalloc` to cover
-the 32 KiB stack.  Because the stack is no longer inside the code/data
-segment, programs get the full 64 KiB for code and data instead of losing it
-to stack headroom.  Code and data still share one segment, so the combined
-size remains limited to 64 KiB.
+`SS` is set by the header to the same data segment, so `DS == SS` and near
+pointers work uniformly for globals and locals.  The header's `e_minalloc`
+covers the 8 KiB stack.
 
-Because code, strings, globals, and stack share a segment, every pointer is a
-16-bit offset and there is no relocation table. String and global references
-are absolute offsets patched after the final code size is known; local labels
-and function calls are encoded as 16-bit relative displacements.
+This lifts the `.COM` restriction where code, data and stack share one 64 KiB
+segment: code can use one segment and data+stack another.  With the default
+8 KiB stack, the data image may be up to ~56 KiB; the combined code + data
+can therefore exceed 64 KiB.  `tests/test_8086_dosbox.py` checks this with a
+70 KiB image (18 KiB of code, 50 KiB of globals) that the `.COM` writer
+rejects and the `.EXE` runs.
+
+In both formats every pointer is a 16-bit offset and there is no relocation
+table.  String and global references are offsets patched after the final code
+size is known (within the data segment for `.EXE`); local labels and function
+calls are encoded as 16-bit relative displacements.
 
 ## Code generation
 
@@ -126,9 +133,10 @@ implemented yet.
   for bit manipulation.
 - Dense `switch` statements that lower to a jump table (`OP_SWITCH_TBL`) are
   rejected; small switches lower to comparisons and work.
-- `.EXE` output is single-segment: code, strings and globals still share one
-  64 KiB segment (the stack gets its own segment). A future small-model
-  writer will separate code and data.
+- `.EXE` output uses the small model: code and data are separate segments,
+  but data and stack share one 64 KiB segment (8 KiB is reserved for the
+  stack). Programs needing more than one data segment require far pointers,
+  which are not implemented.
 - `main` is called with no arguments (argc/argv decoding from the PSP command
   line is not implemented).
 - Stack frames are limited to 32 KiB (16-bit `BP`-relative displacements).
@@ -142,7 +150,7 @@ Two independent execution paths are provided:
 # Needs nasm + qemu-system-i386; skips the suite when either is missing.
 make test-8086-emu
 
-# The same .COM images under DOSBox's real MS-DOS INT 21h.
+# The same programs as .COM and .EXE under DOSBox's real MS-DOS INT 21h.
 make test-8086-dosbox
 
 # Both of the above
@@ -156,11 +164,13 @@ make 8086-example
 `tests/i8086_dos_boot.asm`, which loads it at `0100:0100`, installs an
 `INT 21h` handler on COM1, and reports the program's `INT 21h AH=4Ch` status
 through QEMU's `isa-debug-exit` device. `tests/test_8086_dosbox.py` mounts a
-temporary directory as `C:` and checks the text a program writes with output
-redirection. The suite covers arithmetic, signed/unsigned comparisons,
-multiply/divide, shifts, loops, recursion, multi-argument calls, function
-pointers, globals and initializers, string pointers, structs, local arrays,
-`switch`, and `putchar`.
+temporary directory as `C:`, checks the MZ header structurally, and runs each
+sample as both `.COM` and `.EXE`, comparing redirected output. It also builds
+a ~70 KiB `.EXE` (18 KiB of code plus 50 KiB of globals) that the `.COM`
+writer rejects and the small-model `.EXE` runs. The suite covers arithmetic,
+signed/unsigned comparisons, multiply/divide, shifts, loops, recursion,
+multi-argument calls, function pointers, globals and initializers, string
+pointers, structs, local arrays, `switch`, and `putchar`.
 
 ## See also
 

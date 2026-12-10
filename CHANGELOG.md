@@ -42,8 +42,8 @@ All notable changes to CFabric are recorded here. The format follows
 
 - **Intel 8086 / MS-DOS real-mode target (`--arch=8086`)** (`src/arch/i8086_enc.c`,
   `src/arch/bitstream_8086.c`, `src/arch/bm_8086.c`). Emits flat `.COM` images
-  loaded at `0100h` with `CS = DS = ES = SS`, and MZ `.EXE` images with a
-  separate 32 KiB stack segment, a startup stub, 16-bit frames and pointers,
+  loaded at `0100h` with `CS = DS = ES = SS`, and small-model MZ `.EXE` images with
+  separate code and data/stack segments, a startup stub, 16-bit frames and pointers,
   and `INT 21h` console calls (`putchar`, `getchar`, `exit`). Runs in
   DOSBox/DOSBox-X/FreeDOS; tested by a real-mode QEMU boot shim
   (`tests/test_8086_emu.py`, `make test-8086-emu`) and under DOSBox

@@ -93,7 +93,7 @@ See [`docs/68k-targets.md`](docs/68k-targets.md) and `make 68k-mandelbrot`.
 
 **Experimental (Intel 8086 / MS-DOS):** `--arch=8086` compiles the 16-bit
 integer C subset to real-mode MS-DOS images: flat `.COM` (`CS = DS = ES = SS =
-0100h`) and MZ `.EXE` with a separate stack segment. 16-bit pointers/offsets,
+0100h`) and small-model MZ `.EXE` with separate code and data/stack segments. 16-bit pointers/offsets,
 `INT 21h` console I/O. Runs in DOSBox, DOSBox-X and FreeDOS; validated by a
 real-mode QEMU boot shim (`make test-8086-emu`) and DOSBox output tests
 (`make test-8086-dosbox`).

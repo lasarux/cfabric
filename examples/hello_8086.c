@@ -41,6 +41,6 @@ int main(void) {
         a = b;
         b = next;
     }
-    print("\r\n16-bit ints and pointers, one 64 KiB segment.\r\n");
+    print("\r\n16-bit ints and pointers, DOS real mode.\r\n");
     return 0;
 }

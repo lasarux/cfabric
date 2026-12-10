@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""MS-DOS .COM smoke test under DOSBox.
+"""MS-DOS .COM and MZ .EXE smoke tests under DOSBox.
 
-Compiles a few programs with `cfabric --arch=8086 -o prog.com`, mounts the
-temporary directory as C: in DOSBox, runs the program with output redirected
-to a file, and checks the text it produced.  This exercises the real MS-DOS
-INT 21h path rather than the QEMU boot shim used by test_8086_emu.py.
+Compiles the same programs as both flat `.COM` images and small-model MZ
+`.EXE` images, mounts the temporary directory as C: in DOSBox, runs each with
+output redirected to a file, and checks the text it produced.  This exercises
+the real MS-DOS INT 21h path rather than the QEMU boot shim used by
+test_8086_emu.py, and it also verifies the MZ header and a ~70 KiB image that
+exceeds the .COM's single 64 KiB segment.
 
 Uses SDL's dummy video/audio drivers so it works without a display.  Skips
 (77) when `dosbox` is not installed.
@@ -55,6 +57,33 @@ int main(void) {
     return 0;
 }
 """, "DOS OK\r\n"),
+    ("local_global_ptr", """
+int putchar(int c);
+int g;
+int main(void) {
+    int x = 5;
+    int *p = &g;
+    int *q = &x;
+    *p = 37;
+    if (*q == 5 && *p == 37 && (int)p != 0) { putchar('O'); putchar('K'); }
+    else                                    { putchar('B'); putchar('A'); putchar('D'); }
+    putchar('\\r'); putchar('\\n');
+    return 0;
+}
+""", "OK\r\n"),
+    ("func_ptr", """
+int putchar(int c);
+int inc(int x) { return x + 1; }
+int dec(int x) { return x - 1; }
+int main(void) {
+    int (*fp)(int) = inc;
+    int (*fq)(int) = dec;
+    if (fp(41) == 42 && fq(43) == 42) { putchar('O'); putchar('K'); }
+    else                              { putchar('B'); putchar('A'); putchar('D'); }
+    putchar('\\r'); putchar('\\n');
+    return 0;
+}
+""", "OK\r\n"),
 ]
 
 
@@ -93,16 +122,44 @@ def check_mz(path):
     ip = u16(data, 20)
     cs = u16(data, 22)
     lfarlc = u16(data, 24)
+    minalloc = u16(data, 10)
     assert cp == (len(data) + 511) // 512, (cp, len(data))
     assert cblp == len(data) % 512, (cblp, len(data))
-    assert crlc == 0, "single-segment EXE should not need relocations"
+    assert crlc == 0, "EXE stub derives segment bases at run time"
     assert cparhdr == 2, cparhdr
     assert lfarlc >= 28, lfarlc
     assert cs == 0 and ip == 0, (cs, ip)
     assert ss > 0 and sp > 0, (ss, sp)
-    # The stack must start after the loaded image (header + module).
+    # SS is the data segment: it must start inside the module (after code),
+    # and the stack top must be covered by the image plus minalloc.
     module_paras = (len(data) - cparhdr * 16 + 15) // 16
-    assert ss >= module_paras, (ss, module_paras)
+    assert ss <= module_paras, (ss, module_paras)
+    assert ss + (sp + 15) // 16 <= module_paras + minalloc, (
+        ss, sp, module_paras, minalloc)
+
+
+def big_data_source():
+    """Code (~18 KiB) plus data (50 KiB) exceeds the .COM's single segment.
+
+    The small-model .EXE has separate code and data/stack segments, so it
+    still fits; the .COM writer must reject it.
+    """
+    funcs = "\n".join(f"int f{i}(void) {{ return {i % 7}; }}" for i in range(700))
+    return f"""int putchar(int c);
+char big[50000];
+{funcs}
+int main(void) {{
+    big[0] = 1;
+    big[49999] = 2;
+    if (big[0] + big[49999] + f699() - f699() == 3) {{
+        putchar('O'); putchar('K');
+    }} else {{
+        putchar('B'); putchar('A'); putchar('D');
+    }}
+    putchar('\\r'); putchar('\\n');
+    return 0;
+}}
+"""
 
 
 def main():
@@ -154,6 +211,52 @@ def main():
                     return 1
                 print(f"test_8086_dosbox [{name} {fmt}]: {got!r} (PASS)")
                 passed += 1
+
+        # Small model: code+data exceed one 64 KiB segment.  The .COM writer
+        # must reject the image; the .EXE splits code from data+stack.
+        total += 1
+        big_c = os.path.join(td, "BIG.C")
+        with open(big_c, "w") as f:
+            f.write(big_data_source())
+        big_com = os.path.join(td, "BIG.COM")
+        r = subprocess.run([CFABRIC, "--arch=8086", "-o", big_com, big_c],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            print("FAIL big_data [COM]: compiler accepted a >64 KiB .COM image",
+                  file=sys.stderr)
+            return 1
+        big_exe = os.path.join(td, "BIG.EXE")
+        r = subprocess.run([CFABRIC, "--arch=8086", "-o", big_exe, big_c],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"FAIL big_data [EXE]: compile failed\n{r.stderr}", file=sys.stderr)
+            return 1
+        try:
+            check_mz(big_exe)
+        except AssertionError as e:
+            print(f"FAIL big_data [EXE]: bad MZ header: {e}", file=sys.stderr)
+            return 1
+        if os.path.getsize(big_exe) <= 0x10000:
+            print(f"FAIL big_data [EXE]: image is only {os.path.getsize(big_exe)} bytes",
+                  file=sys.stderr)
+            return 1
+        out_path = os.path.join(td, "OUT.TXT")
+        if os.path.exists(out_path):
+            os.unlink(out_path)
+        try:
+            r = run_dosbox(dosbox, td, "BIG.EXE > OUT.TXT", 60)
+        except subprocess.TimeoutExpired:
+            print("FAIL big_data [EXE]: DOSBox timed out", file=sys.stderr)
+            return 1
+        got = open(out_path, "rb").read().decode("latin-1") if os.path.exists(out_path) else ""
+        if got != "OK\r\n":
+            print(f"FAIL big_data [EXE]: output={got!r} (wanted 'OK\\r\\n')",
+                  file=sys.stderr)
+            return 1
+        print(f"test_8086_dosbox [big_data EXE]: {got!r} (PASS, "
+              f"{os.path.getsize(big_exe)} bytes)")
+        passed += 1
+
         print(f"test_8086_dosbox: {passed}/{total} tests passed")
     return 0
 
