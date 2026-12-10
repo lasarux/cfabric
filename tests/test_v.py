@@ -371,6 +371,7 @@ const duration_parse_limit = u64(1) << 63
 const half = (u64(1) << 63) / u64(2)
 const maximum = u64(18_446_744_073_709_551_615)
 const sign = i64(-1) >> 63
+const select_state_scanning = u32(4_294_967_295)
 
 fn main() {
     assert duration_parse_limit > u64(9_223_372_036_854_775_807)
@@ -381,6 +382,9 @@ fn main() {
     assert value == 1
     assert maximum / u64(2) == duration_parse_limit - 1
     assert maximum % u64(2) == 1
+    assert select_state_scanning == u32(0xffff_ffff)
+    assert select_state_scanning == u32(-1)
+    assert i64(select_state_scanning) == i64(4_294_967_295)
     println(duration_parse_limit)
 }
 """

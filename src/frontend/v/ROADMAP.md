@@ -216,8 +216,9 @@ its call-and-fallback form. Compilation also accepts the unsigned shift in
 `ConcurrentShard[K, V]` declaration in `vlib/sync/concurrent_map.v`.
 Compilation accepts `#insert`, `C.ptrdiff_t` bindings, and typed C constant
 declarations in `vlib/sync/stdatomic/1.declarations.c.v` and the
-`union DataConversion` declaration in `vlib/sync/tls.v`. The next diagnostic
-is the `u32(4294967295)` initializer in `vlib/sync/channels.c.v`.
+`union DataConversion` declaration in `vlib/sync/tls.v`. It also accepts
+the `u32(4294967295)` initializer in `vlib/sync/channels.c.v`. The next
+diagnostic is the `@[noreturn]` attribute in `vlib/sync/sync.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -1733,7 +1733,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (builtin_cast || alias_type(cast)) {
         int64_t literal;
         VType base = underlying(cast);
-        if ((base == VT_I64 || base == VT_USIZE) && take_wide_integer_literal(p, base, &literal)) {
+        if (take_wide_integer_literal(p, base, &literal)) {
             expect(p, ')', "')' after cast operand");
             return constant(p, cast, literal);
         }
@@ -1813,7 +1813,7 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
         if (s[1] == 'b' || s[1] == 'B') base = 2;
         if (base != 10) s += 2;
     }
-    uint64_t value = 0, limit = type == VT_USIZE ? UINT64_MAX
+    uint64_t value = 0, limit = type == VT_USIZE ? UINT64_MAX : type == VT_RUNE ? UINT32_MAX
         : (uint64_t)(type == VT_I64 ? INT64_MAX : INT32_MAX) + negative;
     bool digit = false;
     for (; s < end; s++) {
@@ -1828,6 +1828,7 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
     }
     if (!digit) cf_die(tok.line, "V: invalid integer literal");
     uint64_t bits = negative ? 0 - value : value;
+    if (type == VT_RUNE) return (uint32_t)bits;
     int64_t result;
     memcpy(&result, &bits, sizeof(result));
     return result;
@@ -1838,6 +1839,7 @@ static int64_t integer_literal(VToken tok, bool negative) {
 }
 
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value) {
+    if (type != VT_I64 && type != VT_USIZE && type != VT_RUNE) return false;
     VLexer after = p->lex;
     bool negative = after.token.kind == '-';
     if (negative || after.token.kind == '+') v_advance(&after);
@@ -3531,7 +3533,7 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         expect(p, '(', "'(' before constant cast operand");
         enter(p);
         int64_t literal;
-        VStaticValue value = (type == VT_I64 || type == VT_USIZE) && take_wide_integer_literal(p, type, &literal)
+        VStaticValue value = take_wide_integer_literal(p, type, &literal)
             ? (VStaticValue){.type = type, .value.integer = literal} : parse_static_value(p, name);
         p->depth--;
         expect(p, ')', "')' after constant cast operand");
