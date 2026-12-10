@@ -597,7 +597,7 @@ static VType record_pointer_tag(VType record, unsigned depth, int at) {
 }
 
 static VType array_tag(VType element, uint32_t length, int at) {
-    if (element == VT_VOID || element == VT_NIL || element == VT_NONE || record_type(element))
+    if (element == VT_VOID || element == VT_NIL || element == VT_NONE || result_type(element))
         cf_die(at, "V: unsupported array element type '%s'", type_name(element));
     for (unsigned i = 0; i < array_count; i++)
         if (arrays[i].element == element && arrays[i].length == length) return (VType)(VT_ARRAY_BASE + i);
@@ -1421,10 +1421,15 @@ static VValue global_value(VParser *p, const VGlobal *global) {
     return value;
 }
 
+static uint32_t element_stride(VType element) {
+    return record_type(element) ? record_of(element)->size : V_ARRAY_STRIDE;
+}
+
 static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
-    if (count > (INT32_MAX - V_ARRAY_HEADER) / V_ARRAY_STRIDE)
+    uint32_t stride = element_stride(array_of(type)->element);
+    if (count > (INT32_MAX - V_ARRAY_HEADER) / stride)
         cf_die(line(p), "V: array literal is too large");
-    uint32_t size = V_ARRAY_HEADER + count * V_ARRAY_STRIDE;
+    uint32_t size = V_ARRAY_HEADER + count * stride;
     VValue array = stack_value(p, type, reserve_stack(p, size, 8));
     uint16_t data = op(p, OP_ADD, array.wire, constant(p, VT_INT, V_ARRAY_HEADER).wire);
     init_array(p, array, data, constant(p, VT_INT, count));
@@ -1432,8 +1437,8 @@ static VValue reserve_array_literal(VParser *p, VType type, uint32_t count) {
 }
 
 static void store_array_literal_element(VParser *p, VValue array, uint32_t index, VValue value) {
-    emit(p, OP_MEM_ST, flags(value.type), field_memory(value.type), array.wire, WIRE_NONE, value.wire,
-         (int32_t)(V_ARRAY_HEADER + index * V_ARRAY_STRIDE));
+    uint32_t offset = V_ARRAY_HEADER + index * element_stride(value.type);
+    store_field(p, array, &(VField){.type = value.type, .offset = offset}, value);
 }
 
 static VValue lower_static_value(VParser *p, VStaticValue value) {
@@ -1447,8 +1452,8 @@ static VValue lower_static_value(VParser *p, VStaticValue value) {
     return array;
 }
 
-static uint16_t offset_elements(VParser *p, uint16_t data, VValue index) {
-    uint16_t bytes = op(p, OP_MUL, index.wire, constant(p, VT_INT, V_ARRAY_STRIDE).wire);
+static uint16_t offset_elements(VParser *p, uint16_t data, VValue index, VType element) {
+    uint16_t bytes = op(p, OP_MUL, index.wire, constant(p, VT_USIZE, element_stride(element)).wire);
     return op(p, OP_ADD, data, bytes);
 }
 
@@ -1459,10 +1464,8 @@ static VValue load_element(VParser *p, VValue list, VValue index) {
                                                     WIRE_NONE, WIRE_NONE, 0)};
     }
     VType element = array_of(list.type)->element;
-    uint16_t address = offset_elements(p, array_data(p, list), index);
-    uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(element), field_memory(element),
-                         address, WIRE_NONE, WIRE_NONE, 0);
-    return (VValue){.type = element, .wire = wire};
+    VValue address = {.type = VT_POINTER, .wire = offset_elements(p, array_data(p, list), index, element)};
+    return load_field(p, address, &(VField){.type = element});
 }
 
 static VValue membership(VParser *p, VValue value, VValue list, bool negated) {
@@ -1502,6 +1505,8 @@ static VValue array_literal(VParser *p) {
         VValue value = expression(p, 1);
         if (array_items.count == base) element = value.type;
         value = coerce(p, element, value, element_line, false);
+        /* Later elements can call a function that changes a mutable record. */
+        if (record_type(value.type) && value.writable) value = snapshot_record(p, value);
         VValue *data = cf_vec_reserve(array_items.data, &array_items.capacity, array_items.count + 1, sizeof(*data));
         if (!data) cf_die(at, "V: cannot collect array literal elements");
         array_items.data = data;
@@ -2441,8 +2446,9 @@ static VValue slice_array(VParser *p, VValue array, VValue start, int at) {
     uint16_t ordered = compare(p, CC_LE, start, end).wire;
     uint16_t in_range = compare(p, CC_LE, end, length).wire;
     guard_or_panic(p, op(p, OP_AND, nonnegative, op(p, OP_AND, ordered, in_range)), "slice out of range");
-    uint16_t data = offset_elements(p, array_data(p, array), start);
-    VType type = array_tag(array_of(array.type)->element, 0, at);
+    VType element = array_of(array.type)->element;
+    uint16_t data = offset_elements(p, array_data(p, array), start, element);
+    VType type = array_tag(element, 0, at);
     VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, result, data, int_op(p, OP_SUB, end, start));
     return result;
@@ -2509,7 +2515,7 @@ static VValue global_element_pointer(VParser *p, int at) {
     uint16_t data = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, global->offset);
     const char *target = type->element == VT_USIZE ? "u64" : type_name(type->element);
     VType pointer = pointer_tag((VToken){cf_str_cstr(target), V_NAME, at}, 1, false, VT_VOID);
-    return (VValue){.type = pointer, .wire = offset_elements(p, data, index)};
+    return (VValue){.type = pointer, .wire = offset_elements(p, data, index, type->element)};
 }
 
 static void return_result(VParser *p, VValue value, int at);
@@ -2703,7 +2709,8 @@ static VValue expression(VParser *p, int min_prec) {
         }
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
-            if (!array_type(rhs.type) || array_type(array_of(rhs.type)->element))
+            if (!array_type(rhs.type) || array_type(array_of(rhs.type)->element) ||
+                record_type(array_of(rhs.type)->element))
                 cf_die(tok.line, "V: membership requires an array with scalar elements");
             lhs = coerce(p, array_of(rhs.type)->element, lhs, tok.line, false);
             lhs = membership(p, lhs, rhs, tok.kind == V_NOT_IN);
@@ -5711,6 +5718,9 @@ static void prepare_globals(VParser *p) {
         if (array_type(global->type) && !global->initial.type && !global->initializer.kind) {
             const VArrayType *array = array_of(global->type);
             if (!array->length) cf_die(global->line, "V: global arrays require a fixed length");
+            if (record_type(array->element)) cf_die(global->line, "V: global arrays of records are unsupported");
+            if (array->length > DATA_ARENA_SIZE / V_ARRAY_STRIDE)
+                cf_die(global->line, "V: global array length out of range");
             global->offset = reserve_global_storage(array->element, array->length * V_ARRAY_STRIDE, global->line);
             continue;
         }

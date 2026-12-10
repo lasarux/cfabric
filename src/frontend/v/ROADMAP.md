@@ -97,7 +97,9 @@ When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar fields, nested structs stored by value, and read-only
 array fields, including nested arrays
-such as `[][]string`. A struct-valued field can use a typed struct literal
+such as `[][]string` and arrays of structs such as v3d's `[]Keyframe`. Array
+elements that are structs use their native layout and can be indexed, sliced,
+and iterated over. A struct-valued field can use a typed struct literal
 as its default. The literal is evaluated in the declaring module whenever
 construction omits the field. Arrays can be passed to functions and stored in local
 structs. Array slices borrow the original elements. Local array literals

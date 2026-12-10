@@ -1,0 +1,45 @@
+struct Position {
+	x f64
+	y f64
+}
+
+struct Keyframe {
+	time f64
+	position Position
+mut:
+	valid bool
+}
+
+struct Track {
+	frames []Keyframe
+}
+
+struct FixedTrack {
+	frames [2]Keyframe
+}
+
+fn second_frame(frames []Keyframe) Keyframe {
+	return frames[1]
+}
+
+fn invalidate(mut frame Keyframe) Keyframe {
+	frame.valid = false
+	return frame
+}
+
+fn test_record_array_elements() {
+	mut first := Keyframe{time: 1, position: Position{2, 3}, valid: true}
+	track := Track{frames: [first, invalidate(mut first), Keyframe{time: 5}]}
+	assert !first.valid && track.frames[0].valid && !track.frames[1].valid
+	assert second_frame(track.frames).position.y == 3
+	assert track.frames[1..][1].time == 5
+	mut total := f64(0)
+	for frame in track.frames {
+		total += frame.time
+	}
+	assert total == 7
+	assert Track{}.frames.len == 0
+	assert FixedTrack{}.frames[1].position.x == 0
+	fixed := [Keyframe{time: 2}, Keyframe{time: 7}]!
+	assert fixed[1].time == 7
+}
