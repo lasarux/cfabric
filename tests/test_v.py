@@ -99,7 +99,8 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("enums_test.v", "generics_test.v", "nested_records_test.v", "results_test.v", "unions_test.v"):
+        for fixture in ("enums_test.v", "generics_test.v", "nested_records_test.v", "results_test.v",
+                        "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"
         assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"
@@ -649,6 +650,21 @@ fn main() {
     failed = run(CFABRIC, "--lang=v", "-e",
                  borrowed + "fn escape() Outer { return Outer{} }\nfn main() {}", check=False)
     assert failed.returncode and "borrowed array cannot be returned" in failed.stderr, failed
+
+
+def test_sum_types():
+    cases = (
+        ("fn main() { value := Answer(false) }", "'bool' is not a variant of 'Answer'"),
+        ("fn main() { value := Answer(1); match value { int {} } }", "match must cover every variant"),
+        ("fn main() { value := Answer(1); match value { int {} int {} else {} } }", "duplicate match case"),
+    )
+    for source, diagnostic in cases:
+        result = run(CFABRIC, "--lang=v", "-e", "type Answer = int | string\n" + source, check=False)
+        assert result.returncode and diagnostic in result.stderr, result
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "sum-types"
+        run(CFABRIC, "-o", binary, EXAMPLES / "sum_types_test.v")
+        run(binary)
 
 
 def test_array_fields():
@@ -1488,6 +1504,7 @@ def main():
     test_vroot()
     test_floats()
     test_records()
+    test_sum_types()
     test_array_fields()
     test_constant_initialization()
     test_program_arguments()

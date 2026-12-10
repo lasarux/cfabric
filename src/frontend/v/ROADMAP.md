@@ -19,6 +19,7 @@ Build CFabric with `make` or select the standalone frontend with
 ./cfabric examples/v/fixed_arrays_test.v
 ./cfabric examples/v/generics_test.v
 ./cfabric examples/v/results_test.v
+./cfabric examples/v/sum_types_test.v
 ./cfabric examples/v/unions_test.v
 ./cfabric examples/v/compile_time.v
 ./cfabric -D trace examples/v/compile_time.v
@@ -103,6 +104,11 @@ Explicit literals of a struct marked `@[noinit]` are allowed in its defining mod
 Mutable parameters and receivers borrow structs without array fields from callers.
 Fields declared in a `mut` section can be updated through those borrows.
 Named scalar and array types support explicit conversions and methods.
+Sum types store a tag and the active variant inline. A variant converts to
+its sum type at a typed parameter, field, or return, or through an explicit
+conversion such as `SeparatorOptions(',')`. A `match` on a local sum value
+narrows that local in single-variant arms. Construction and matching require
+variant types that the frontend can distinguish, such as `string | Separator`.
 Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. Methods can use the concrete receiver's type arguments
@@ -239,8 +245,9 @@ the `u32(4294967295)` initializer in `vlib/sync/channels.c.v` and the
 and `month_days` and resolves the dependencies among the integer constants
 in `vlib/time/time.v`, and accepts `@[markused]` on the `Time` struct.
 It evaluates `sizeof(int)` in the `int_size` initializer in
-`vlib/strconv/atoi.v`. The next diagnostic is an unsupported sum type in
-`vlib/strconv/format_thousands.v`.
+`vlib/strconv/atoi.v` and accepts the sum-type declarations in
+`vlib/strconv/format_thousands.v`. The next diagnostic is a floating-point
+literal cast to `u64` in `vlib/strconv/tables.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

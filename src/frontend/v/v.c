@@ -174,7 +174,7 @@ typedef struct {
     uint32_t size, alignment;
     uint16_t module, file, generic, bindings;
     uint8_t field_count;
-    bool public, has_array, params, noinit, laid_out, laying_out, is_union;
+    bool public, has_array, params, noinit, laid_out, laying_out, is_union, is_sum;
 } VRecord;
 
 typedef struct {
@@ -281,6 +281,7 @@ char *const *v_source_cflags(size_t *count) {
 static uint16_t current_module(const VParser *p) { return p->program->files[p->file].module; }
 static bool record_type(VType type) { return type >= VT_RECORD_BASE && type < VT_RECORD_BASE + V_MAX_RECORDS; }
 static VRecord *record_of(VType type) { return &records[type - VT_RECORD_BASE]; }
+static bool sum_type(VType type) { return record_type(type) && record_of(type)->is_sum; }
 static bool alias_type(VType type) { return type >= VT_ALIAS_BASE && type < VT_RESULT_BASE; }
 static const VNamedType *alias_of(VType type) { return &named_types.data[type - VT_ALIAS_BASE]; }
 static bool enum_type(VType type) { return alias_type(type) && alias_of(type)->enum_count != 0; }
@@ -585,9 +586,11 @@ static void require_type(int at, VType expected, VValue value) {
 
 static VValue normalize_register(VParser *p, VValue value);
 static bool c_abi_type(VType type);
+static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
+    if (sum_type(type)) return pack_sum(p, type, value, at);
     if (callback_type(type) &&
         (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
          (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
@@ -776,8 +779,17 @@ static uint8_t union_memory(const VRecord *record) {
     }
 }
 
+static VValue native_call(VParser *p, const char *name, VType result,
+                          const VValue *args, uint8_t count, uint8_t fixed);
+
 static void copy_record(VParser *p, VValue to, VValue from) {
     const VRecord *record = record_of(to.type);
+    if (record->is_sum) {
+        to.type = from.type = VT_POINTER;
+        VValue args[] = {to, from, constant(p, VT_USIZE, record->size)};
+        native_call(p, "memmove", VT_POINTER, args, 3, 3);
+        return;
+    }
     if (record->is_union) {
         uint8_t memory = union_memory(record);
         uint16_t bits = emit(p, OP_MEM_LD, FLAG_PURE, memory, from.wire, WIRE_NONE, WIRE_NONE, 0);
@@ -788,6 +800,33 @@ static void copy_record(VParser *p, VValue to, VValue from) {
         const VField *field = &record->fields[i];
         store_field(p, to, field, load_field(p, from, field));
     }
+}
+
+static const VField sum_tag_field = {.type = VT_INT};
+
+static int sum_variant_index(const VRecord *sum, VType type, int at) {
+    int match = -1;
+    for (uint8_t i = 0; i < sum->field_count; i++) {
+        if (sum->fields[i].type != type) continue;
+        if (match >= 0)
+            cf_die(at, "V: variants of '%s' share the native type '%s'", sum->name, type_name(type));
+        match = i;
+    }
+    return match;
+}
+
+static VValue sum_value(VParser *p, VType type, VValue payload, int variant) {
+    VValue value = new_record(p, type);
+    store_field(p, value, &sum_tag_field, constant(p, VT_INT, variant));
+    store_field(p, value, &record_of(type)->fields[variant], payload);
+    return value;
+}
+
+static VValue pack_sum(VParser *p, VType type, VValue payload, int at) {
+    const VRecord *sum = record_of(type);
+    int variant = sum_variant_index(sum, payload.type, at);
+    if (variant < 0) cf_die(at, "V: '%s' is not a variant of '%s'", type_name(payload.type), sum->name);
+    return sum_value(p, type, payload, variant);
 }
 
 static const VField result_error_field = {.type = VT_ERROR};
@@ -1393,6 +1432,7 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
 }
 
 static int field_index(const VRecord *record, CfStr name) {
+    if (record->is_sum) return -1;
     for (uint8_t i = 0; i < record->field_count; i++)
         if (cf_str_eq(name, record->fields[i].name)) return i;
     return -1;
@@ -1423,6 +1463,8 @@ static void zero_union(VParser *p, const VRecord *record, VValue value) {
 static VValue default_value(VParser *p, VType type) {
     if (record_type(type)) {
         const VRecord *record = record_of(type);
+        if (record->is_sum)
+            return sum_value(p, type, default_value(p, record->fields[0].type), 0);
         VValue value = new_record(p, type);
         enter(p);
         if (record->is_union) zero_union(p, record, value);
@@ -1451,6 +1493,8 @@ static VValue default_value(VParser *p, VType type) {
 }
 
 static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line) {
+    if (record->is_sum)
+        cf_die(opening_line, "V: sum type '%s' requires a variant value", record->name);
     if (end == '}' && record->noinit && record->module != current_module(p))
         cf_die(opening_line, "V: @[noinit] struct '%s' can only be initialized in its own module", record->name);
     VValue value = new_record(p, record_tag(record));
@@ -1796,7 +1840,11 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
                         cast == VT_POINTER || floating(cast);
     if (!builtin_cast && !cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
-    if (builtin_cast || alias_type(cast)) {
+    if (!cast) {
+        VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
+        if (record && record->is_sum) cast = record_tag(record);
+    }
+    if (builtin_cast || alias_type(cast) || sum_type(cast)) {
         int64_t literal;
         VType base = underlying(cast);
         if (take_wide_integer_literal(p, base, &literal)) {
@@ -2680,9 +2728,64 @@ static bool if_control(VParser *p, VJoin *join) {
     return terminates;
 }
 
+static bool match_sum(VParser *p, VJoin *join, VValue subject, VToken local) {
+    const VRecord *sum = record_of(subject.type);
+    VValue tag = load_field(p, subject, &sum_tag_field);
+    uint32_t end = label(p);
+    uint64_t covered = 0;
+    bool terminates = true;
+    expect(p, '{', "'{' in match");
+    while (kind(p) && kind(p) != '}' && kind(p) != V_ELSE) {
+        uint32_t body = label(p), next = label(p);
+        unsigned count = 0;
+        int variant;
+        do {
+            int at = line(p);
+            VType type = parse_type(p);
+            variant = sum_variant_index(sum, type, at);
+            if (variant < 0) cf_die(at, "V: '%s' is not a variant of '%s'", type_name(type), sum->name);
+            uint64_t bit = UINT64_C(1) << variant;
+            if (covered & bit) cf_die(at, "V: duplicate match case for '%s'", type_name(type));
+            covered |= bit;
+            VValue matches = compare(p, CC_EQ, tag, constant(p, VT_INT, variant));
+            branch(p, OP_BRNZ, matches.wire, body);
+            count++;
+        } while (take(p, ',') && kind(p) != '{');
+        jump(p, next);
+        mark(p, body);
+        int locals = p->local;
+        if (local.kind && count == 1) {
+            VValue value = load_field(p, subject, &sum->fields[variant]);
+            uint16_t slot = typed_slot(p, value.type);
+            p->locals[slot] = (VLocal){local.text, locals, value.type, false};
+            p->local = slot;
+            write_slot(p, slot, value);
+        }
+        bool arm_terminates = block(p, join);
+        p->local = locals;
+        terminates &= arm_terminates;
+        if (!arm_terminates) jump(p, end);
+        mark(p, next);
+    }
+    if (take(p, V_ELSE)) {
+        terminates &= block(p, join);
+    } else {
+        if (covered != (UINT64_C(1) << sum->field_count) - 1)
+            cf_die(line(p), "V: match must cover every variant of '%s' or use else", sum->name);
+        guard_or_panic(p, constant(p, VT_BOOL, 0).wire, "invalid sum type tag");
+    }
+    expect(p, '}', "'}' after match cases");
+    mark(p, end);
+    return terminates;
+}
+
 static bool match_control(VParser *p, VJoin *join) {
     int at = line(p);
+    VToken local = {0};
+    if (kind(p) == V_NAME && peek(p) == '{' && find_local(p, token(p).text) >= 0)
+        local = token(p);
     VValue subject = expression(p, 1);
+    if (sum_type(subject.type)) return match_sum(p, join, subject, local);
     if (subject.type == VT_VOID || array_type(subject.type) || record_type(subject.type))
         cf_die(at, "V: match requires a scalar subject");
     expect(p, '{', "'{' in match");
@@ -3087,7 +3190,7 @@ static VType builtin_type(VToken name) {
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING},
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
         {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
-        {CF_STR_INIT("i64"), VT_I64},
+        {CF_STR_INIT("i64"), VT_I64}, {CF_STR_INIT("isize"), VT_I64},
         {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
         {CF_STR_INIT("f32"), VT_F32},
         {CF_STR_INIT("f64"), VT_F64}, {CF_STR_INIT("uint"), VT_USIZE},
@@ -3826,6 +3929,16 @@ static VNamedType *register_named_type(VParser *p, VToken name, bool public) {
     return type;
 }
 
+static VRecord *register_concrete_record(VParser *p, VToken name, VLexer body, bool public) {
+    if (name.text.len >= CF_IDENT_SIZE || record_count == V_MAX_RECORDS)
+        cf_die(name.line, "V: record name or type limit exceeded");
+    VRecord *record = &records[record_count++];
+    *record = (VRecord){.module = current_module(p), .file = p->file, .public = public,
+                        .alignment = 1, .body = body};
+    cf_str_terminate(record->name, name.text);
+    return record;
+}
+
 static void skip_alias_target(VParser *p) {
     while (take(p, '[')) {
         take(p, V_INTEGER);
@@ -3895,8 +4008,20 @@ static void register_alias(VParser *p, bool public) {
     expect(p, '=', "'=' in type declaration");
     VLexer target = p->lex;
     skip_alias_target(p);
-    if (kind(p) == '|') cf_die(name.line, "V: sum types are unsupported");
-    if (p->declaring_records) register_named_type(p, name, public)->target = target;
+    if (take(p, '|')) {
+        do {
+            skip_alias_target(p);
+        } while (take(p, '|'));
+        if (p->declaring_records) {
+            uint16_t module = current_module(p);
+            if (builtin_type(name) || find_alias(module, name.text) || find_record(module, name.text) ||
+                find_generic_record(module, name.text) >= 0)
+                cf_die(name.line, "V: duplicate type '%.*s'", CF_STR_FMT(name.text));
+            register_concrete_record(p, name, target, public)->is_sum = true;
+        }
+    } else if (p->declaring_records) {
+        register_named_type(p, name, public)->target = target;
+    }
 }
 
 static void register_enum(VParser *p, bool public) {
@@ -3995,12 +4120,10 @@ static void register_record(VParser *p, bool public, bool params, bool noinit) {
         data[generic_records.count++] = (VGenericRecord){.name = name.text, .type_params = type_params,
             .body = p->lex, .module = module, .file = p->file, .public = public, .params = params, .noinit = noinit};
     } else {
-        if (record_count == V_MAX_RECORDS) cf_die(name.line, "V: too many concrete structs");
-        VRecord *record = &records[record_count++];
-        *record = (VRecord){.module = module, .file = p->file, .public = public,
-                            .params = params, .noinit = noinit, .alignment = 1, .body = p->lex,
-                            .is_union = is_union};
-        cf_str_terminate(record->name, name.text);
+        VRecord *record = register_concrete_record(p, name, p->lex, public);
+        record->params = params;
+        record->noinit = noinit;
+        record->is_union = is_union;
     }
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after struct name");
     skip_block(&p->lex);
@@ -4026,17 +4149,37 @@ static void register_foreign_record(VParser *p) {
     skip_block(&p->lex);
 }
 
-static void layout_record(VParser *p, VRecord *record) {
-    if (record->laid_out) return;
-    if (record->laying_out) cf_die(line(p), "V: recursive layout for '%s'", record->name);
-    record->laying_out = true;
-    VLexer after = p->lex;
-    uint16_t file = p->file, bindings = p->bindings;
-    const char *path = g_cf.diagnostic_file;
-    p->file = record->file;
-    p->bindings = record->bindings;
-    p->lex = record->body;
-    g_cf.diagnostic_file = p->program->files[p->file].path;
+/* The tag occupies the first word. Each variant starts at the next word. */
+static void layout_sum(VParser *p, VRecord *sum) {
+    sum->alignment = 8;
+    do {
+        VToken variant = token(p);
+        VType type = parse_type(p);
+        if (sum->field_count == V_MAX_FIELDS) cf_die(variant.line, "V: too many variants in '%s'", sum->name);
+        for (uint8_t i = 0; i < sum->field_count; i++) {
+            const VField *other = &sum->fields[i];
+            if (other->type != type) continue;
+            /* Distinct V numeric names can share one native representation. */
+            if (builtin_type(variant) && builtin_type((VToken){.text = other->name}) &&
+                !cf_str_eq(variant.text, other->name)) continue;
+            cf_die(variant.line, "V: duplicate variant '%.*s'", CF_STR_FMT(variant.text));
+        }
+        uint32_t size;
+        if (record_type(type)) {
+            VRecord *member = record_of(type);
+            layout_record(p, member);
+            size = member->size;
+        } else {
+            size = cf_type_size(abi_type(type));
+        }
+        if (size > INT32_MAX - 15u) cf_die(variant.line, "V: sum type layout is too large");
+        sum->has_array |= borrows_array(type);
+        sum->fields[sum->field_count++] = (VField){.name = variant.text, .offset = 8, .type = type};
+        if (size + 8 > sum->size) sum->size = size + 8;
+    } while (take(p, '|'));
+}
+
+static void layout_fields(VParser *p, VRecord *record) {
     expect(p, '{', "'{' after struct name");
     bool public_fields = false;
     bool mutable_fields = false;
@@ -4082,6 +4225,21 @@ static void layout_record(VParser *p, VRecord *record) {
         if (size > record->size) record->size = size;
         record->alignment = record_alignment;
     }
+}
+
+static void layout_record(VParser *p, VRecord *record) {
+    if (record->laid_out) return;
+    if (record->laying_out) cf_die(line(p), "V: recursive layout for '%s'", record->name);
+    record->laying_out = true;
+    VLexer after = p->lex;
+    uint16_t file = p->file, bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
+    p->file = record->file;
+    p->bindings = record->bindings;
+    p->lex = record->body;
+    g_cf.diagnostic_file = p->program->files[p->file].path;
+    if (record->is_sum) layout_sum(p, record);
+    else layout_fields(p, record);
     record->size = record->size ? (record->size + record->alignment - 1) & ~(record->alignment - 1) : 1;
     record->laid_out = true;
     record->laying_out = false;
