@@ -3,10 +3,10 @@
 
     python3 tools/frame_check.py [--cc ./cfabric] PROG.c [PROG.c ...]
 
-A function's prologue allocates a frame (`stp x29, x30, [sp, #-N]!` or
-`sub sp, sp, #N`); every access it makes through sp must therefore use an
-offset below N. An access at exactly N - or below zero - writes into the
-*caller's* frame. Under the JIT that silently corrupts CFabric's own stack:
+A function's prologue allocates a frame (`stp x29, x30, [sp, #-N]!` and
+optionally `sub sp, sp, #N`). Check direct SP accesses and constant SP-relative
+addresses derived within a basic block. An access outside that frame can
+corrupt another frame. Under the JIT that can corrupt CFabric's own stack:
 the emitted program prints a correct answer and the driver then aborts on a
 stack-canary mismatch, which looks nothing like a codegen bug.
 
@@ -29,20 +29,22 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-NUM = r"(0x[0-9a-f]+|\d+)"
 NUM_NC = r"(?:0x[0-9a-f]+|\d+)"
+NUM = "(" + NUM_NC + ")"
 SHIFT = r"(?:,\s*lsl\s*#(" + NUM_NC + r"))?"
 PROLOGUE = re.compile(r"stp\s+x29, x30, \[sp, #-" + NUM + r"\]!")
 SUB_SP = re.compile(r"sub\s+sp, sp, #" + NUM + SHIFT)
-SP_REF = re.compile(r"\[sp, #(" + NUM_NC + r")\]")
-ADD_SP = re.compile(r"add\s+(x\d+), sp, #(" + NUM_NC + r")" + SHIFT)
-SUB_REG_SP = re.compile(r"sub\s+(x\d+), sp, #(" + NUM_NC + r")" + SHIFT)
-ADD_REG_IMM = re.compile(r"add\s+(x\d+), (x\d+), #(" + NUM_NC + r")" + SHIFT)
-REG_REF = re.compile(r"\[(x\d+)(?:, #(" + NUM_NC + r"))?\]")
+ADD_SUB_IMM = re.compile(r"(add|sub)\s+(x\d+), (sp|x\d+), #" + NUM + SHIFT)
+MOV_REG = re.compile(r"mov\s+(x\d+), (sp|x\d+)\b")
+REG_REF = re.compile(r"\[(sp|x\d+)(?:, #(-?" + NUM_NC + r"))?\]")
+WRITEBACK = re.compile(r"\[(x\d+)\b[^\]]*\](?:!|, #)")
+GPR = re.compile(r"[xw](\d+)\b")
+BRANCH = re.compile(r"(?:b(?:\.[a-z]+)?|bl|blr|br|cbz|cbnz|tbz|tbnz|ret)\b")
+BRANCH_TARGET = re.compile(r"(?:\s|,)(0x[0-9a-f]+)(?:\s*;.*)?$")
 
 
 def to_int(text, shift=None):
-    val = int(text, 16) if text.lower().startswith("0x") else int(text)
+    val = int(text, 16) if text.lstrip("-").startswith("0x") else int(text)
     if shift is not None:
         val <<= int(shift, 16) if shift.lower().startswith("0x") else int(shift)
     return val
@@ -64,44 +66,69 @@ def scan_object(obj):
         rows.append((int(addr, 16), rest.strip()))
 
     starts = [i for i, (_, ins) in enumerate(rows) if PROLOGUE.match(ins)]
+    targets = set()
+    for _, ins in rows:
+        if BRANCH.match(ins) and (target := BRANCH_TARGET.search(ins)):
+            targets.add(to_int(target.group(1)))
     bad = []
     for idx, start in enumerate(starts):
         end = starts[idx + 1] if idx + 1 < len(starts) else len(rows)
         frame = to_int(PROLOGUE.match(rows[start][1]).group(1))
-        from_sp = {}          # register -> signed offset from sp
-        for addr, ins in rows[start:end]:
+        from_sp = {}
+        for addr, ins in rows[start + 1:end]:
+            if addr in targets:
+                from_sp.clear()
+            if BRANCH.match(ins):
+                from_sp.clear()
+                continue
             m = SUB_SP.match(ins)
             if m:
                 frame += to_int(m.group(1), m.group(2))
                 from_sp.clear()
                 continue
-            m = ADD_SP.match(ins)
+            m = ADD_SUB_IMM.fullmatch(ins)
             if m:
-                from_sp[m.group(1)] = to_int(m.group(2), m.group(3))
+                op, dst, src, imm, shift = m.groups()
+                base = 0 if src == "sp" else from_sp.get(src)
+                if base is None:
+                    from_sp.pop(dst, None)
+                else:
+                    delta = to_int(imm, shift)
+                    from_sp[dst] = base + (delta if op == "add" else -delta)
                 continue
-            m = SUB_REG_SP.match(ins)
-            if m:
-                from_sp[m.group(1)] = -to_int(m.group(2), m.group(3))
-                continue
-            m = ADD_REG_IMM.match(ins)
+            m = MOV_REG.fullmatch(ins)
             if m:
                 dst, src = m.group(1), m.group(2)
-                if src in from_sp:
-                    from_sp[dst] = from_sp[src] + to_int(m.group(3), m.group(4))
+                if src == "sp":
+                    from_sp[dst] = 0
+                elif src in from_sp:
+                    from_sp[dst] = from_sp[src]
                 else:
                     from_sp.pop(dst, None)
                 continue
-            for m in SP_REF.finditer(ins):
-                off = to_int(m.group(1))
-                if off >= frame:
-                    bad.append((rows[start][0], off, frame, ins))
             for m in REG_REF.finditer(ins):
-                base = from_sp.get(m.group(1))
+                base = 0 if m.group(1) == "sp" else from_sp.get(m.group(1))
                 if base is None:
                     continue
                 off = base + (to_int(m.group(2)) if m.group(2) else 0)
                 if off < 0 or off >= frame:
                     bad.append((rows[start][0], off, frame, ins))
+            for reg in WRITEBACK.findall(ins):
+                from_sp.pop(reg, None)
+            # Inspect addresses before invalidating destinations: a load can
+            # use and overwrite the same register. A W write also kills its X alias.
+            parts = ins.split(maxsplit=1)
+            if len(parts) != 2:
+                continue
+            mnemonic, operands = parts
+            if mnemonic in {"cmp", "cmn", "tst", "ccmp", "ccmn"}:
+                continue
+            if mnemonic.startswith("st") and not mnemonic.startswith(("stxr", "stlxr", "stxp", "stlxp")):
+                continue
+            outputs = 2 if mnemonic.startswith(("ldp", "ldnp", "ldxp", "ldaxp")) else 1
+            for operand in operands.split(",", outputs)[:outputs]:
+                if dest := GPR.fullmatch(operand.strip()):
+                    from_sp.pop("x" + dest.group(1), None)
     return bad
 
 
