@@ -147,6 +147,8 @@ appended elements live until application exit.
 Mutable local arrays accept individual elements with `<<`. The current
 function owns their appended storage and transfers any returned arrays to
 the caller. Borrowed mutable array parameters can update existing elements.
+Mutable arrays support stable in-place `sort()` and comparator expressions
+such as `sort(a.score > b.score)`.
 Scalar globals have writable storage. In applications, their parameterless
 function initializers run after constants and before module `init()` calls.
 Globals with option types can start at `none`, including a typed initializer

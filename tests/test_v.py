@@ -880,6 +880,23 @@ def test_interpolation():
     assert run(CFABRIC, "--lang=v", "-e", args).stdout == "arguments: 1\n"
 
 
+def test_array_sort():
+    source = EXAMPLES / "array_sort_test.v"
+    for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
+        run(CFABRIC, source, env=env)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "array-sort"
+        run(CFABRIC, "-o", exe, source)
+        run(exe)
+    for declaration, expr, diagnostic in (
+        ("values := [1]", "", "requires a mutable array"),
+        ("mut values := [1]", "a == b", "requires a '<' or '>' comparison"),
+        ("mut values := [1]", "a < a", "must compare 'a' and 'b'"),
+    ):
+        failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ {declaration}\nvalues.sort({expr}) }}", check=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
+
+
 def test_array_fields():
     source = EXAMPLES / "array_fields_test.v"
     fixed = EXAMPLES / "fixed_arrays_test.v"
@@ -2283,6 +2300,7 @@ def main():
     test_records()
     test_sum_types()
     test_interpolation()
+    test_array_sort()
     test_array_fields()
     test_variadic_functions()
     test_option_pointers()

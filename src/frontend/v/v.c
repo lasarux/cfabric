@@ -3881,6 +3881,8 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
     return value;
 }
 
+static VValue sort_array(VParser *p, VValue array, int at);
+
 static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
     while (kind(p) == '.' || kind(p) == '[' || kind(p) == '(' || kind(p) == V_AS ||
            (!receiving && kind(p) == V_OR_BLOCK) || (kind(p) == '?' && option_type(value.type)) ||
@@ -3933,6 +3935,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (interface_type(value.type)) {
                 value = parse_interface_method(p, value, member);
                 continue;
+            }
+            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("sort"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = sort_array(p, value, member.line);
+                    continue;
+                }
             }
             if (method < 0 && (array_type(value.type) || map_type(value.type)) &&
                 cf_str_eq(member.text, CF_STR_LIT("clone"))) {
@@ -4187,6 +4196,139 @@ static bool skip_group(VLexer *lex, int open, int close) {
         v_advance(lex);
     }
     return true;
+}
+
+static void check_sort_order(VLexer lex, int at) {
+    while (lex.token.kind == '(') {
+        VLexer after = lex;
+        if (!skip_group(&after, '(', ')') || after.token.kind != ')') break;
+        v_advance(&lex);
+    }
+    bool comparison = false;
+    int depth = 0, previous = 0;
+    unsigned operands[2] = {0};
+    for (int kind; (kind = lex.token.kind) && (depth || kind != ')');) {
+        if (kind == '(' || kind == '[' || kind == '{') {
+            depth++;
+        } else if (kind == ')' || kind == ']' || kind == '}') {
+            if (!depth) break;
+            depth--;
+        } else if (kind == V_NAME && previous != '.') {
+            if (cf_str_eq(lex.token.text, CF_STR_LIT("a"))) operands[comparison] |= 1;
+            if (cf_str_eq(lex.token.text, CF_STR_LIT("b"))) operands[comparison] |= 2;
+        } else if (!depth) {
+            int prec = precedence(kind);
+            if (prec && prec <= 3) {
+                if (comparison || (kind != '<' && kind != '>'))
+                    cf_die(at, "V: sort requires a '<' or '>' comparison");
+                comparison = true;
+            }
+        }
+        previous = kind;
+        v_advance(&lex);
+    }
+    if (!comparison) cf_die(at, "V: sort requires a '<' or '>' comparison");
+    if (!operands[0] || !operands[1] || (operands[0] & operands[1]))
+        cf_die(at, "V: sort must compare 'a' and 'b'");
+}
+
+static VValue sort_before(VParser *p, VValue a, VValue b, int at) {
+    if (!take(p, ')')) {
+        check_sort_order(p->lex, at);
+        int saved = p->local;
+        p->local = -1;
+        store_local(p, (VToken){CF_STR_LIT("a"), V_NAME, at}, false, a);
+        store_local(p, (VToken){CF_STR_LIT("b"), V_NAME, at}, false, b);
+        VValue ordered = expression(p, 1);
+        expect(p, ')', "')' after sort comparison");
+        require_type(at, VT_BOOL, ordered);
+        p->local = saved;
+        return ordered;
+    }
+    VToken less = {CF_STR_LIT("<"), '<', at};
+    int method = find_comparison_method(p, a, less);
+    if (method >= 0) return invoke_comparison_method(p, method, less, a, b);
+    VType type = underlying(a.type);
+    if (type != VT_STRING && !integer_width(type) && !floating(type))
+        cf_die(at, "V: sorting '%s' requires a comparison", type_name(a.type));
+    VValue ordered = compare(p, CC_LT, a, b);
+    if (floating(type)) {
+        VValue a_nan = compare(p, CC_NE, a, a), b_nan = compare(p, CC_NE, b, b);
+        uint16_t finite_first = op(p, OP_AND, op(p, OP_LNOT, a_nan.wire, WIRE_NONE), b_nan.wire);
+        ordered.wire = op(p, OP_OR, ordered.wire, finite_first);
+    }
+    return ordered;
+}
+
+static VValue sort_run_end(VParser *p, VValue start, VValue width, VValue count) {
+    VValue end = int_op(p, OP_ADD, start, width);
+    VValue in_range = compare(p, CC_LT, end, count);
+    end.wire = emit(p, OP_MUX, FLAG_PURE, 0, end.wire, count.wire, in_range.wire, 0);
+    return end;
+}
+
+static VValue sort_array(VParser *p, VValue array, int at) {
+    if (!array.writable) cf_die(at, "V: sort requires a mutable array");
+    VType element = array_of(array.type).element;
+    VValue length = array_length(p, array), count = length;
+    count.type = VT_I64;
+    VValue one = constant(p, VT_I64, 1), zero = constant(p, VT_I64, 0);
+    uint32_t pass = label(p), run = label(p), merge = label(p), copy = label(p), done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LE, count, one).wire, done);
+    VValue scratch = allocate_array(p, array.type, length, length, p->array_scope);
+    p->array_scope_used = true;
+    uint16_t width_slot = typed_slot(p, VT_I64), out_slot = typed_slot(p, VT_I64);
+    uint16_t left_slot = typed_slot(p, VT_I64), right_slot = typed_slot(p, VT_I64);
+    uint16_t selected = typed_slot(p, VT_I64);
+    write_slot(p, width_slot, one);
+    mark(p, pass);
+    VValue width = read_slot(p, VT_I64, width_slot);
+    write_slot(p, out_slot, zero);
+    mark(p, run);
+    VValue start = read_slot(p, VT_I64, out_slot);
+    branch(p, OP_BRNZ, compare(p, CC_GE, start, count).wire, copy);
+    VValue middle = sort_run_end(p, start, width, count);
+    VValue end = sort_run_end(p, middle, width, count);
+    write_slot(p, left_slot, start);
+    write_slot(p, right_slot, middle);
+
+    /* Merge adjacent runs. Choose the left run when their elements tie. */
+    mark(p, merge);
+    VValue out = read_slot(p, VT_I64, out_slot);
+    branch(p, OP_BRNZ, compare(p, CC_GE, out, end).wire, run);
+    VValue left = read_slot(p, VT_I64, left_slot), right = read_slot(p, VT_I64, right_slot);
+    uint32_t use_left = label(p), use_right = label(p), store = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, left, middle).wire, use_right);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, right, end).wire, use_left);
+    VValue a = load_element(p, array, right), b = load_element(p, array, left);
+    VValue before = sort_before(p, a, b, at);
+    branch(p, OP_BRNZ, before.wire, use_right);
+    mark(p, use_left);
+    write_slot(p, selected, left);
+    write_slot(p, left_slot, int_op(p, OP_ADD, left, one));
+    jump(p, store);
+    mark(p, use_right);
+    write_slot(p, selected, right);
+    write_slot(p, right_slot, int_op(p, OP_ADD, right, one));
+    mark(p, store);
+    VValue item = load_element(p, array, read_slot(p, VT_I64, selected));
+    store_field(p, element_address(p, scratch, out), &(VField){.type = element}, item);
+    write_slot(p, out_slot, int_op(p, OP_ADD, out, one));
+    jump(p, merge);
+
+    mark(p, copy);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue args[] = {
+        {.type = VT_POINTER, .wire = array_data(p, array)},
+        {.type = VT_POINTER, .wire = array_data(p, scratch)},
+        {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)},
+    };
+    native_call(p, "memcpy", VT_POINTER, args, 3, 3);
+    VValue next = int_op(p, OP_ADD, width, width);
+    write_slot(p, width_slot, next);
+    branch(p, OP_BRNZ, compare(p, CC_LT, next, count).wire, pass);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static bool assignment_path(VLexer *lex) {
