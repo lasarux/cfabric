@@ -132,7 +132,7 @@ typedef struct {
 } VDeprecation;
 
 typedef struct {
-    CfStr name;
+    CfStr name, owner;
     VLexer body;
     uint16_t file, generic, bindings;
     VType result, receiver, params[V_MAX_PARAMS];
@@ -1330,13 +1330,18 @@ static VConstant *constant_reference(VParser *p, CfStr qualifier, VToken name) {
     return &constants.data[target - constants.data];
 }
 
-static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver) {
+static int find_qualified_function(const VParser *p, uint16_t module, CfStr name, VType receiver, CfStr owner) {
     for (uint32_t i = 0; i < g_cf.core_count; i++)
         if (!functions[i].generic && functions[i].receiver == receiver &&
             p->program->files[functions[i].file].module == module &&
+            cf_str_eq(owner, functions[i].owner) &&
             cf_str_eq(name, functions[i].name))
             return (int)i;
     return -1;
+}
+
+static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver) {
+    return find_qualified_function(p, module, name, receiver, (CfStr){0});
 }
 
 static VValue call(VParser *p, uint8_t code, int id, VType result,
@@ -1577,11 +1582,17 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     return value;
 }
 
-static int64_t find_enum_member(VType type, VToken name) {
+static const VEnumMember *lookup_enum_member(VType type, CfStr name) {
     const VNamedType *named = alias_of(type);
     for (size_t i = named->enum_first; i < named->enum_first + named->enum_count; i++)
-        if (cf_str_eq(name.text, enum_members.data[i].name)) return enum_members.data[i].value;
-    cf_die(name.line, "V: unknown enum member '%.*s' of '%s'", CF_STR_FMT(name.text), named->name);
+        if (cf_str_eq(name, enum_members.data[i].name)) return &enum_members.data[i];
+    return NULL;
+}
+
+static int64_t find_enum_member(VType type, VToken name) {
+    const VEnumMember *member = lookup_enum_member(type, name.text);
+    if (!member) cf_die(name.line, "V: unknown enum member '%.*s' of '%s'", CF_STR_FMT(name.text), alias_of(type)->name);
+    return member->value;
 }
 static bool block(VParser *p, VJoin *join);
 static bool if_control(VParser *p, VJoin *join);
@@ -2520,6 +2531,18 @@ static VType unqualified_alias(VParser *p, VToken name) {
     return type ? type : accessible_alias(p, V_BUILTIN_NAMESPACE, name);
 }
 
+static bool declared_type(uint16_t module, CfStr name) {
+    return find_alias(module, name) || find_record(module, name) || find_generic_record(module, name) >= 0;
+}
+
+static int type_member_module(const VParser *p, CfStr name) {
+    uint16_t module = current_module(p);
+    if (declared_type(module, name)) return module;
+    int imported = v_find_import(&p->program->files[p->file], name, true);
+    if (imported >= 0 && declared_type((uint16_t)imported, name)) return imported;
+    return find_alias(V_BUILTIN_NAMESPACE, name) ? V_BUILTIN_NAMESPACE : -1;
+}
+
 static VType record_name_type(VParser *p, uint16_t module, VToken name) {
     bool local = module == current_module(p);
     VType alias = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
@@ -2709,7 +2732,12 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     return function->noreturn && !function->inactive ? terminating_call(p, value) : value;
 }
 
-static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types);
+static int specialize_qualified_function(VParser *p, uint16_t module, VToken name, VType receiver,
+                                         CfStr owner, bool explicit_types);
+
+static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types) {
+    return specialize_qualified_function(p, module, name, receiver, (CfStr){0}, explicit_types);
+}
 
 static int find_method(VParser *p, VValue receiver, VToken name, bool required) {
     uint16_t module;
@@ -2864,6 +2892,36 @@ static VValue function_reference(VParser *p, int id, VToken name) {
     VType type = callback_tag(function->result, function->params, function->param_count,
                               function->mutable_params, function->variadic, name.line);
     return (VValue){.type = type, .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
+}
+
+static int find_static_method(VParser *p, uint16_t module, VToken owner, VToken name, bool generic) {
+    int id = generic ? -1 : find_qualified_function(p, module, name.text, VT_VOID, owner.text);
+    if (id < 0 && (generic || kind(p) == '('))
+        id = specialize_qualified_function(p, module, name, VT_VOID, owner.text, generic);
+    if (id >= 0 && module != current_module(p) && !functions[id].public)
+        cf_die(name.line, "V: method '%.*s' is private", CF_STR_FMT(name.text));
+    return id;
+}
+
+static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
+    VToken name = expect(p, V_NAME, "a type member name");
+    bool generic = type_application_followed_by(p->lex, '(');
+    bool call = generic || kind(p) == '(';
+    VType type = find_alias(module, owner.text);
+    if (!call && enum_type(type)) {
+        const VEnumMember *member = lookup_enum_member(type, name.text);
+        if (member) {
+            accessible_alias(p, module, owner);
+            return constant(p, type, member->value);
+        }
+    }
+    int id = find_static_method(p, module, owner, name, generic);
+    if (id < 0) {
+        if (enum_type(type) && !call) find_enum_member(type, name);
+        cf_die(name.line, "V: unknown static method '%.*s.%.*s'", CF_STR_FMT(owner.text), CF_STR_FMT(name.text));
+    }
+    if (take(p, '(')) return parse_function_args(p, id, NULL);
+    return function_reference(p, id, name);
 }
 
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
@@ -3243,22 +3301,16 @@ static VValue operand(VParser *p) {
             }
         }
         if (index < 0 && kind(p) == '.') {
-            VType named = unqualified_alias(p, tok);
-            if (enum_type(named)) {
+            int owner_module = type_member_module(p, tok.text);
+            if (owner_module >= 0) {
                 v_advance(&p->lex);
-                VToken member = expect(p, V_NAME, "an enum member");
-                return constant(p, named, find_enum_member(named, member));
+                return parse_type_member(p, (uint16_t)owner_module, tok);
             }
             int module = v_find_import(&p->program->files[p->file], tok.text, false);
             if (module >= 0) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
-                if (take(p, '.')) {
-                    named = accessible_alias(p, (uint16_t)module, member);
-                    if (!enum_type(named)) cf_die(member.line, "V: expected an enum type");
-                    VToken variant = expect(p, V_NAME, "an enum member");
-                    return constant(p, named, find_enum_member(named, variant));
-                }
+                if (take(p, '.')) return parse_type_member(p, (uint16_t)module, member);
                 if (take(p, '{')) {
                     VType type = record_name_type(p, (uint16_t)module, member);
                     if (!type) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
@@ -5936,6 +5988,14 @@ static bool c_constant_reference(VLexer lex) {
     return lex.token.kind != '(';
 }
 
+static bool dotted_call(VLexer lex) {
+    if (lex.token.kind != '.') return false;
+    v_advance(&lex);
+    if (lex.token.kind != V_NAME) return false;
+    v_advance(&lex);
+    return lex.token.kind == '(';
+}
+
 static void register_constant(VParser *p, bool public, bool markused) {
     VToken name = expect(p, V_NAME, "a constant name");
     if (cf_str_eq(name.text, CF_STR_LIT("C")) && take(p, '.')) {
@@ -5953,6 +6013,10 @@ static void register_constant(VParser *p, bool public, bool markused) {
         VToken member = {0};
         if (take(p, '.')) member = expect(p, V_NAME, "a constant initializer member");
         bool imported = member.kind && v_find_import(&p->program->files[p->file], target.text, false) >= 0;
+        if (imported && dotted_call(p->lex)) {
+            v_advance(&p->lex);
+            member = expect(p, V_NAME, "a static method name");
+        }
         if (take(p, '(')) {
             bool parameterless = kind(p) == ')';
             skip_constant_args(p);
@@ -6668,7 +6732,7 @@ typedef struct {
 } VAttributes;
 
 typedef struct {
-    CfStr name, receiver;
+    CfStr name, receiver, owner;
     VLexer declaration;
     VTypeParams type_params;
     VAttributes attrs;
@@ -6781,7 +6845,7 @@ static VAttributes declaration_attributes(VParser *p) {
 
 static void check_export(CfStr name, VToken function, const VFunction *signature,
                          uint8_t count, VType result, int replaced) {
-    if (signature->receiver || cf_str_eq(function.text, CF_STR_LIT("main")))
+    if (signature->receiver || (!signature->owner.len && cf_str_eq(function.text, CF_STR_LIT("main"))))
         cf_die(function.line, "V: C exports require a function other than main");
     for (uint32_t i = 0; i < g_cf.core_count; i++)
         if ((int)i != replaced && !g_cf.cores[i].is_static && cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name)))
@@ -6808,6 +6872,15 @@ static void queue_function(uint16_t id, int at) {
 
 static bool operator_method_name(int kind) {
     return kind == '+' || kind == '-' || kind == V_EQ || kind == '<';
+}
+
+static CfStr static_method_owner(VParser *p, bool has_receiver, VToken *name) {
+    if (has_receiver || !take(p, '.')) return (CfStr){0};
+    VToken owner = *name;
+    if (!declared_type(current_module(p), owner.text))
+        cf_die(owner.line, "V: unknown local type '%.*s' for static method", CF_STR_FMT(owner.text));
+    *name = expect(p, V_NAME, "a static method name");
+    return owner.text;
 }
 
 static uint16_t register_function(VParser *p, bool public, VAttributes attrs, uint16_t generic) {
@@ -6845,7 +6918,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     bool operator = function.receiver && operator_method_name(name.kind);
     if (operator) v_advance(&p->lex);
     else name = expect(p, V_NAME, "a function or method name");
-    int replaced = generic ? -1 : find_function(p, module, name.text, function.receiver);
+    function.owner = static_method_owner(p, function.receiver != VT_VOID, &name);
+    int replaced = generic ? -1 : find_qualified_function(p, module, name.text, function.receiver, function.owner);
     if (name.text.len >= CF_IDENT_SIZE || (replaced < 0 && g_cf.core_count == MAX_CORES))
         cf_die(name.line, "V: function or name limit exceeded");
     if (replaced >= 0 && !v_c_source_override(p->program->files[functions[replaced].file].path,
@@ -6880,9 +6954,10 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
         (result != VT_BOOL || function.params[1] != function.receiver ||
          function.mutable_params || function.borrow_receiver))
         cf_die(name.line, "V: a comparison method requires two values of the same type and returns bool");
-    bool is_main = module == 0 && !function.receiver && cf_str_eq(name.text, CF_STR_LIT("main"));
+    bool free_function = !function.receiver && !function.owner.len;
+    bool is_main = module == 0 && free_function && cf_str_eq(name.text, CF_STR_LIT("main"));
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
-    if (!function.receiver && cf_str_eq(name.text, CF_STR_LIT("init")) && (count || result != VT_VOID))
+    if (free_function && cf_str_eq(name.text, CF_STR_LIT("init")) && (count || result != VT_VOID))
         cf_die(name.line, "V: init must have no parameters or return type");
     if (export_name.len) check_export(export_name, name, &function, count, result, replaced);
     uint32_t id = replaced < 0 ? g_cf.core_count++ : (uint32_t)replaced;
@@ -6892,7 +6967,7 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     core->no_inline = attrs.no_inline;
     core->no_profile = attrs.no_profile;
     if (export_name.len) cf_str_terminate(core->name, export_name);
-    else if (module == 0 && !function.receiver && !generic) cf_str_terminate(core->name, name.text);
+    else if (module == 0 && free_function && !generic) cf_str_terminate(core->name, name.text);
     else snprintf(core->name, sizeof(core->name), ".Lcf_v_%u_%u", module, id);
     core->is_static = !is_main && !export_name.len;
     uint8_t hidden = indirect_result(result);
@@ -6965,6 +7040,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     VToken name = token(p);
     if (generic.receiver.len && operator_method_name(name.kind)) v_advance(&p->lex);
     else name = expect(p, V_NAME, "a function or method name");
+    generic.owner = static_method_owner(p, generic.receiver.len != 0, &name);
     generic.name = name.text;
     if (take(p, '[')) {
         VTypeParams explicit = type_parameter_names(p);
@@ -6979,14 +7055,14 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         p->lex = generic.declaration;
         return false;
     }
-    if (attrs.export_name.len || (!generic.receiver.len &&
+    if (attrs.export_name.len || (!generic.receiver.len && !generic.owner.len &&
         (cf_str_eq(name.text, CF_STR_LIT("main")) || cf_str_eq(name.text, CF_STR_LIT("init")))))
         cf_die(name.line, "V: entry points and C exports cannot be generic");
     size_t i = 0;
     for (; i < generic_functions.count; i++) {
         const VGenericFunction *other = &generic_functions.data[i];
         if (other->module == generic.module && cf_str_eq(other->name, generic.name) &&
-            cf_str_eq(other->receiver, generic.receiver)) {
+            cf_str_eq(other->receiver, generic.receiver) && cf_str_eq(other->owner, generic.owner)) {
             if (!v_c_source_override(p->program->files[other->file].path, p->program->files[p->file].path))
                 cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
             break;
@@ -7007,7 +7083,8 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     return true;
 }
 
-static int specialize_function(VParser *p, uint16_t module, VToken name, VType receiver, bool explicit_types) {
+static int specialize_qualified_function(VParser *p, uint16_t module, VToken name, VType receiver,
+                                         CfStr owner, bool explicit_types) {
     CfStr receiver_name = {0};
     const VRecord *record = record_type(receiver) ? record_of(receiver) : NULL;
     if (record) receiver_name = record->generic
@@ -7017,7 +7094,7 @@ static int specialize_function(VParser *p, uint16_t module, VToken name, VType r
     for (; index < generic_functions.count; index++) {
         const VGenericFunction *candidate = &generic_functions.data[index];
         if (candidate->module == module && cf_str_eq(candidate->name, name.text) &&
-            cf_str_eq(candidate->receiver, receiver_name)) break;
+            cf_str_eq(candidate->receiver, receiver_name) && cf_str_eq(candidate->owner, owner)) break;
     }
     if (index == generic_functions.count) return -1;
     const VGenericFunction *generic = &generic_functions.data[index];
@@ -7681,15 +7758,24 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
     int module = -1;
     if (kind(p) == '.')
         module = cf_str_eq(name.text, CF_STR_LIT("C")) ? V_C_NAMESPACE : v_find_import(scope, name.text, false);
+    bool qualified = module >= 0;
     if (module >= 0) {
         expect(p, '.', "'.' in qualified initializer");
         name = expect(p, V_NAME, "a qualified initializer name");
     } else {
         module = current_module(p);
     }
+    VToken owner = {0};
+    int owner_module = -1;
+    if (module != V_C_NAMESPACE && dotted_call(p->lex)) {
+        owner = name;
+        owner_module = qualified ? module : type_member_module(p, owner.text);
+        v_advance(&p->lex);
+        name = expect(p, V_NAME, "a static method name");
+    }
 
     VType type;
-    if (take(p, '(')) {
+    if (kind(p) == '(') {
         if (module == V_C_NAMESPACE) {
             type = c_alias_type(p, name);
             if (!type) {
@@ -7699,8 +7785,13 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
                 type = function->result;
             }
         } else {
-            int id = find_function(p, (uint16_t)module, name.text, VT_VOID);
-            if (id < 0 && module == current_module(p)) {
+            int id = -1;
+            if (owner.kind) {
+                if (owner_module >= 0) id = find_static_method(p, (uint16_t)owner_module, owner, name, false);
+            } else {
+                id = find_function(p, (uint16_t)module, name.text, VT_VOID);
+            }
+            if (id < 0 && !owner.kind && module == current_module(p)) {
                 int imported = v_find_import(scope, name.text, true);
                 if (imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
             }
@@ -7708,6 +7799,7 @@ static VType infer_constant_type(VParser *p, VConstant *value) {
                 cf_die(name.line, "V: unknown constant initializer function '%.*s'", CF_STR_FMT(name.text));
             type = functions[id].result;
         }
+        v_advance(&p->lex);
         skip_constant_args(p);
         if (take(p, V_OR_BLOCK)) {
             if (option_type(type)) type = record_of(type)->fields[0].type;
@@ -7881,7 +7973,7 @@ static void emit_constant_init(VParser *p, uint32_t core_id, VStartup *startup) 
 static void prepare_program_init(VParser *p) {
     bool needed = false;
     for (uint32_t i = 0; !needed && i < g_cf.core_count; i++)
-        needed = !functions[i].receiver && cf_str_eq(functions[i].name, CF_STR_LIT("init"));
+        needed = !functions[i].receiver && !functions[i].owner.len && cf_str_eq(functions[i].name, CF_STR_LIT("init"));
     for (size_t i = 0; !needed && i < constants.count; i++)
         needed = runtime_constant(&constants.data[i]);
     for (size_t i = 0; !needed && i < globals.count; i++)

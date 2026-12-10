@@ -139,7 +139,7 @@ fn main() {
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "owned_arrays_test.v", "packed_records_test.v", "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v",
-                        "string_escapes_test.v", "sum_types_test.v", "unions_test.v"):
+                        "static_methods_test.v", "string_escapes_test.v", "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"
         assert run(CFABRIC, compile_time, env=env).stdout == "Hello from V\n"
@@ -227,6 +227,7 @@ def test_modules():
                 "import geom.scalar as _\nimport probe.util as _\n"
                 "const public_id = g.answer_id\n"
                 "const combined = g.answer_id + answer_id * 2\n"
+                "const origin = g.Pair.make(0)\n"
                 "struct Bag {\n"
                 "    entries Digits = g.make_digits(42)\n"
                 "    empty Digits\n"
@@ -239,6 +240,8 @@ def test_modules():
                 "    assert bag.empty.len == 0 && Bag{entries: Digits([]u8{})}.entries.len == 0\n"
                 "    assert public_id == 42 && marker == `!`\n"
                 "    assert combined == 126\n"
+                "    assert origin.value == 0 && Pair.make(3).value == 3\n"
+                "    assert g.Pair.make(4).value == 4\n"
                 "    selected := $if feature ? { extra() } $else { 0 }\n"
                 "    println(echo(Pair{value: answer()}) + correction() + probe.offset() + selected)\n"
                 "}\n"
@@ -251,6 +254,7 @@ def test_modules():
             "geom/alias.v": "@[alias: '@VMODROOT/lib/geom']\nmodule geom\n",
             "lib/geom/value.v": (
                 "module geom\nimport geom.scalar\npub struct Pair { pub: value int }\n"
+                "pub fn Pair.make(value int) Pair { return Pair{value: value} }\n"
                 "pub type Digits = Bytes\ntype Bytes = []u8\n"
                 "pub fn make_digits(initial u8) Digits { return Digits([initial, 17]) }\n"
                 "pub const answer_id = 42\npub const marker = `!`\n"
@@ -275,6 +279,11 @@ def test_modules():
         failed = run(CFABRIC, "-o", imported, project / "app", check=False)
         assert failed.returncode and "is an input file" in failed.stderr, failed
         assert imported.read_text() == files["lib/geom/value.v"]
+
+        imported.write_text(files["lib/geom/value.v"].replace("pub fn Pair.make", "fn Pair.make"))
+        failed = run(CFABRIC, project / "app", check=False)
+        assert failed.returncode and "method 'make' is private" in failed.stderr, failed
+        imported.write_text(files["lib/geom/value.v"])
 
         (project / "lib/geom/scalar/value.v").write_text("module scalar\nfn value() int { return 43 }\n")
         failed = run(CFABRIC, project / "app", check=False)
