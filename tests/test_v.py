@@ -359,7 +359,11 @@ def test_platform_conditions():
         source = root / "main.v"
         source.write_text("""
 fn main() {
-    $if dragonfly || termux || solaris || qnx || haiku || serenity || vinix || wasm32_emscripten {
+    $if js || js_node || js_browser || js_freestanding {
+        println('js-backend')
+    } $else $if windows && !js {
+        println('windows-platform')
+    } $else $if dragonfly || termux || solaris || qnx || haiku || serenity || vinix || wasm32_emscripten {
         println('other-platform')
     } $else $if bsd {
         println('bsd-platform')
@@ -368,12 +372,15 @@ fn main() {
     }
 }
 """)
-        for platform, expected in (("linux", b"default-platform"), ("freebsd", b"bsd-platform")):
+        for platform, expected in (
+            ("linux", b"default-platform"), ("freebsd", b"bsd-platform"), ("windows", b"windows-platform"),
+        ):
             obj = root / f"{platform}.o"
-            run(CFABRIC, f"--os={platform}", "-c", "-o", obj, source)
+            run(CFABRIC, f"--os={platform}", "--arch=x64", "-c", "-o", obj, source)
             artifact = obj.read_bytes()
             assert expected + b"\0" in artifact
             assert b"other-platform\0" not in artifact
+            assert b"js-backend\0" not in artifact
 
 
 def test_arch_source_overrides():

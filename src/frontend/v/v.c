@@ -6529,6 +6529,8 @@ static bool comptime_flag(VParser *p, VToken name) {
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
     if (cf_str_eq(flag, CF_STR_LIT("prod"))) return v_has_define(flag);
     if (cf_str_eq(flag, CF_STR_LIT("native"))) return true;
+    if (cf_str_eq(flag, CF_STR_LIT("js")) || cf_str_eq(flag, CF_STR_LIT("js_node")) ||
+        cf_str_eq(flag, CF_STR_LIT("js_browser")) || cf_str_eq(flag, CF_STR_LIT("js_freestanding"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("cross")))
         return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
     if (cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
