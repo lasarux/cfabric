@@ -479,9 +479,8 @@ static VValue decode_utf8(VParser *p, VValue text, VValue remaining, VValue *cod
     return read_slot(p, VT_USIZE, result);
 }
 
-static VValue string_runes(VParser *p, VValue text, int at) {
-    expect(p, ')', "')' after runes");
-    VValue length = native_call(p, "strlen", VT_USIZE, &text, 1, 1);
+static VValue decode_string_runes(VParser *p, VValue text, VValue length, int at) {
+    length.type = VT_USIZE;
     guard_or_panic(p, compare(p, CC_LE, length, constant(p, VT_USIZE, INT32_MAX)).wire, "rune array is too large");
     VType type = array_tag(VT_RUNE, 0, at);
     VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
@@ -510,6 +509,11 @@ static VValue string_runes(VParser *p, VValue text, int at) {
     write_slot(p, result, array);
     mark(p, done);
     return read_slot(p, type, result);
+}
+
+static VValue string_runes(VParser *p, VValue text, int at) {
+    expect(p, ')', "')' after runes");
+    return decode_string_runes(p, text, collection_length(p, text, at), at);
 }
 
 static VValue utf8_scalar_value(VParser *p, VValue rune) {
@@ -577,24 +581,22 @@ static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate) {
     return (VValue){.type = VT_STRING, .wire = dest.wire, .string_size = width.wire + 1};
 }
 
-static VValue runes_string(VParser *p, VValue array, int at) {
-    expect(p, ')', "')' after string");
-    VValue count = array_length(p, array);
+static VValue encode_rune_span(VParser *p, VValue array, VValue first, VValue end, int at) {
     VValue zero = constant(p, VT_USIZE, 0), one = constant(p, VT_USIZE, 1);
     uint16_t result = typed_slot(p, VT_STRING), buffer = typed_slot(p, VT_STRING);
     uint16_t index = typed_slot(p, VT_USIZE), length = typed_slot(p, VT_USIZE);
     uint32_t pass = label(p), loop = label(p), advance = label(p), finish = label(p);
     uint32_t terminate = label(p), done = label(p);
     write_slot(p, result, string_constant(p, ""));
-    branch(p, OP_BRZ, count.wire, done);
-    count.type = VT_USIZE;
+    write_slot(p, length, zero);
+    branch(p, OP_BRNZ, compare(p, CC_EQ, first, end).wire, done);
     write_slot(p, buffer, constant(p, VT_STRING, 0));
     mark(p, pass);
-    write_slot(p, index, zero);
+    write_slot(p, index, first);
     write_slot(p, length, zero);
     mark(p, loop);
     VValue i = read_slot(p, VT_USIZE, index);
-    branch(p, OP_BRNZ, compare(p, CC_GE, i, count).wire, finish);
+    branch(p, OP_BRNZ, compare(p, CC_GE, i, end).wire, finish);
     VValue rune = utf8_scalar_value(p, load_element(p, array, i));
     VValue width = utf8_rune_width(p, rune);
     VValue out = read_slot(p, VT_STRING, buffer), used = read_slot(p, VT_USIZE, length);
@@ -616,11 +618,122 @@ static VValue runes_string(VParser *p, VValue array, int at) {
     write_slot(p, buffer, allocate_string(p, int_op(p, OP_ADD, used, one), at));
     jump(p, pass);
     mark(p, terminate);
-    uint16_t end = op(p, OP_ADD, out.wire, used.wire);
-    emit(p, OP_MEM_ST, 0, MEM_U8, end, WIRE_NONE, zero.wire, 0);
+    uint16_t terminator = op(p, OP_ADD, out.wire, used.wire);
+    emit(p, OP_MEM_ST, 0, MEM_U8, terminator, WIRE_NONE, zero.wire, 0);
     write_slot(p, result, out);
     mark(p, done);
-    return read_slot(p, VT_STRING, result);
+    VValue text = read_slot(p, VT_STRING, result);
+    text.string_size = read_slot(p, VT_INT, length).wire + 1;
+    return text;
+}
+
+static VValue runes_string(VParser *p, VValue array, int at) {
+    expect(p, ')', "')' after string");
+    return encode_rune_span(p, array, constant(p, VT_INT, 0), array_length(p, array), at);
+}
+
+typedef enum {
+    V_TRIM_NONE = 0, V_TRIM_LEFT = 1, V_TRIM_RIGHT = 2,
+    V_TRIM_BOTH = V_TRIM_LEFT | V_TRIM_RIGHT, V_TRIM_SPACE = 4,
+} VStringTrim;
+
+static VStringTrim string_trim_method(CfStr name) {
+    static const CfStr names[] = {
+        [V_TRIM_LEFT] = CF_STR_INIT("trim_left"),
+        [V_TRIM_RIGHT] = CF_STR_INIT("trim_right"),
+        [V_TRIM_BOTH] = CF_STR_INIT("trim"),
+        [V_TRIM_SPACE | V_TRIM_LEFT] = CF_STR_INIT("trim_space_left"),
+        [V_TRIM_SPACE | V_TRIM_RIGHT] = CF_STR_INIT("trim_space_right"),
+        [V_TRIM_SPACE | V_TRIM_BOTH] = CF_STR_INIT("trim_space"),
+    };
+    for (unsigned i = 1; i < sizeof(names) / sizeof(*names); i++)
+        if (cf_str_eq(name, names[i])) return (VStringTrim)i;
+    return V_TRIM_NONE;
+}
+
+static VValue trim_edge(VParser *p, VValue text, VValue cutset, VValue size,
+                        VValue start, VValue end, bool right) {
+    uint16_t position = slot(p);
+    uint32_t next = label(p), done = label(p);
+    VValue one = constant(p, VT_INT, 1);
+    write_slot(p, position, right ? end : start);
+    mark(p, next);
+    VValue cursor = read_slot(p, VT_INT, position);
+    VValue bound = right ? start : end;
+    branch(p, OP_BRNZ, compare(p, CC_EQ, cursor, bound).wire, done);
+    VValue index = right ? int_op(p, OP_SUB, cursor, one) : cursor;
+    VValue item = load_element(p, text, index);
+    if (array_type(text.type)) {
+        VValue found = array_index_of(p, item, cutset);
+        branch(p, OP_BRNZ, compare(p, CC_LT, found, constant(p, VT_INT, 0)).wire, done);
+    } else {
+        branch(p, OP_BRZ, find_byte(p, cutset, item, size).wire, done);
+    }
+    write_slot(p, position, right ? index : int_op(p, OP_ADD, cursor, one));
+    jump(p, next);
+    mark(p, done);
+    return read_slot(p, VT_INT, position);
+}
+
+static VValue trim_bytes(VParser *p, VValue text, VValue length, VValue cutset, VValue size,
+                         VStringTrim mode, int at) {
+    VValue start = constant(p, VT_INT, 0), end = length;
+    if (mode & V_TRIM_LEFT) start = trim_edge(p, text, cutset, size, start, end, false);
+    if (mode & V_TRIM_RIGHT) end = trim_edge(p, text, cutset, size, start, end, true);
+    VValue count = int_op(p, OP_SUB, end, start);
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t done = label(p);
+    write_slot(p, result, string_constant(p, ""));
+    branch(p, OP_BRZ, count.wire, done);
+    VValue body = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
+    write_slot(p, result, copy_string(p, body, count, at));
+    mark(p, done);
+    VValue value = read_slot(p, VT_STRING, result);
+    value.string_size = count.wire + 1;
+    return value;
+}
+
+static VValue trim_string(VParser *p, VValue text, VStringTrim mode, int at) {
+    VValue cutset = mode & V_TRIM_SPACE ? string_constant(p, " \t\n\v\f\r")
+        : coerce(p, VT_STRING, typed_expression(p, 1, VT_STRING), at, false);
+    expect(p, ')', "')' after trim arguments");
+    VValue length = collection_length(p, text, at), size = collection_length(p, cutset, at);
+    const Node *literal = &g_cf.nodes[cutset.wire];
+    if (!cutset.string_size && literal->op == OP_STR_ADDR) {
+        const unsigned char *data = (const unsigned char *)g_cf.str_pool + literal->imm;
+        const unsigned char *scan = data;
+        while (*scan && *scan < 0x80) scan++;
+        if (!*scan || (mode == V_TRIM_RIGHT && !data[1]))
+            return trim_bytes(p, text, length, cutset, size, mode, at);
+    }
+
+    uint32_t next = label(p), bytes = label(p), runes = label(p), done = label(p);
+    VValue zero = constant(p, VT_INT, 0), one = constant(p, VT_INT, 1);
+    branch(p, OP_BRZ, length.wire, bytes);
+    if (mode == V_TRIM_RIGHT) branch(p, OP_BRNZ, compare(p, CC_LE, size, one).wire, bytes);
+    uint16_t position = slot(p);
+    write_slot(p, position, zero);
+    mark(p, next);
+    VValue cursor = read_slot(p, VT_INT, position);
+    branch(p, OP_BRNZ, compare(p, CC_GE, cursor, size).wire, bytes);
+    VValue byte = load_element(p, cutset, cursor);
+    branch(p, OP_BRNZ, compare(p, CC_GE, byte, constant(p, VT_BYTE, 0x80)).wire, runes);
+    write_slot(p, position, int_op(p, OP_ADD, cursor, one));
+    jump(p, next);
+
+    mark(p, runes);
+    VValue values = decode_string_runes(p, text, length, at);
+    VValue cuts = decode_string_runes(p, cutset, size, at);
+    VValue start = zero, end = array_length(p, values);
+    if (mode & V_TRIM_LEFT) start = trim_edge(p, values, cuts, zero, start, end, false);
+    if (mode & V_TRIM_RIGHT) end = trim_edge(p, values, cuts, zero, start, end, true);
+    VJoin join = {.slot = WIRE_NONE};
+    store_join_value(p, &join, encode_rune_span(p, values, start, end, at), at);
+    jump(p, done);
+    mark(p, bytes);
+    store_join_value(p, &join, trim_bytes(p, text, length, cutset, size, mode, at), at);
+    mark(p, done);
+    return join_value(p, join);
 }
 
 static VValue split_string(VParser *p, VValue text, int at) {

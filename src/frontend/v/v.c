@@ -4727,6 +4727,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     value = search_string(p, value, search, member.line);
                     continue;
                 }
+                VStringTrim trim = string_trim_method(member.text);
+                if (trim != V_TRIM_NONE) {
+                    value = trim_string(p, value, trim, member.line);
+                    continue;
+                }
                 if (cf_str_eq(member.text, CF_STR_LIT("split"))) {
                     value = split_string(p, value, member.line);
                     continue;

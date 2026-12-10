@@ -92,6 +92,41 @@ fn test_string_replace() {
 	assert copy.len == 6 && copy[0] == 97 && copy[1] == 0
 }
 
+fn trim_dynamic(text string, cutset string) string {
+	return text.trim(cutset)
+}
+
+fn test_string_trim() {
+	assert 'line\r\n\r\n'.trim_right('\r\n') == 'line'
+	assert '-- x --'.trim_left(' -') == 'x --'
+	assert '-- x --'.trim(' -') == 'x'
+	assert '---'.trim('-') == '' && '---'.trim_right('-') == ''
+	assert 'x'.trim('') == 'x' && ''.trim('é') == ''
+	assert trim_dynamic('-- x --', ' -') == 'x'
+	assert trim_dynamic('é💡x💡é', 'é💡') == 'x'
+	assert 'é💡x💡é'.trim_left('é💡') == 'x💡é'
+	assert 'é💡x💡é'.trim_right('é💡') == 'é💡x'
+	assert 'xá'.trim_right('ã') == 'xá'
+
+	space := ' \t\r\nfoo \x0b\x0c'
+	assert space.trim_space() == 'foo'
+	assert space.trim_space_left() == 'foo \x0b\x0c'
+	assert space.trim_space_right() == ' \t\r\nfoo'
+	assert '\xc2\xa0foo\xc2\xa0'.trim_space() == '\xc2\xa0foo\xc2\xa0'
+
+	assert '\xffxß'.trim_right('ß') == '�x'
+	assert '\xffx\xff'.trim_right('\xff') == '\xffx'
+
+	mut bytes := [u8(97), 0, 98, 13, 0]!
+	buffer := unsafe { tos(&bytes[0], 4) }
+	trimmed := buffer.trim_right('\r')
+	copy := buffer.trim('')
+	bytes[0] = 120
+	assert trimmed.len == 3 && trimmed[0] == 97 && trimmed[1] == 0 && trimmed[2] == 98
+	assert copy.len == 4 && copy[0] == 97
+	assert unsafe { trimmed.str[3] } == 0
+}
+
 fn test_string_slices() {
 	text := 'α::β::γ'
 	assert text[..2] == 'α' && text[4..6] == 'β' && text[8..] == 'γ'

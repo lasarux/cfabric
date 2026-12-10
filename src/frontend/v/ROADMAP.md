@@ -310,7 +310,9 @@ supports `contains`, `starts_with`, and `ends_with`. `index_after` and
 or `-1` for no match, respectively. `contains_u8`, `index_u8`, and
 `last_index_u8` search the bytes within the string length, including
 embedded NUL bytes. `replace` processes non-overlapping matches and
-allocates a single result buffer. String suffix slices
+allocates a single result buffer. `trim`, `trim_left`, and `trim_right`
+use byte matching for ASCII cutsets and rune matching for Unicode cutsets.
+The `trim_space` variants strip ASCII whitespace. String suffix slices
 reuse the source's terminator. Bounded slices that need a new terminator
 copy into application-owned storage.
 Clamped array and string slices use `#[start..end]`. Negative bounds count
