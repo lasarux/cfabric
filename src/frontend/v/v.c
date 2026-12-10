@@ -689,6 +689,7 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
         V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
         V_C_INT(POLLIN), V_C_INT(POLLOUT), V_C_INT(POLLERR), V_C_INT(POLLHUP),
+        V_C_INT(_IOFBF), V_C_INT(_IOLBF), V_C_INT(_IONBF),
         V_C_INT(BRKINT), V_C_INT(ICANON), V_C_INT(ICRNL), V_C_INT(INPCK), V_C_INT(ISTRIP),
         V_C_INT(IXON), V_C_INT(ECHO), V_C_INT(IEXTEN), V_C_INT(ISIG), V_C_INT(CS8),
         V_C_INT(VMIN), V_C_INT(VTIME), V_C_INT(TCSAFLUSH), V_C_INT(TCSANOW),
@@ -2707,6 +2708,15 @@ static int32_t constant_integer_factor(VParser *p) {
         p->depth--;
         return negative ? (int32_t)(0u - (uint32_t)value) : value;
     }
+    if (kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
+        v_advance(&p->lex);
+        expect(p, '.', "'.' before C symbol");
+        VToken symbol = expect(p, V_NAME, "a C integer constant");
+        int64_t value = c_integer_constant(symbol).value.integer;
+        if (negative) value = -value;
+        if (value < INT32_MIN || value > INT32_MAX) cf_die(symbol.line, "V: C constant does not fit int");
+        return (int32_t)value;
+    }
     return (int32_t)integer_literal(expect(p, V_INTEGER, "an integer constant operand"), negative);
 }
 
@@ -3010,10 +3020,7 @@ static void register_enum(VParser *p, bool public) {
     int64_t next = 0;
     while (!take(p, '}')) {
         VToken member = expect(p, V_NAME, "an enum member");
-        if (take(p, '=')) {
-            bool negative = take(p, '-');
-            next = integer_literal(expect(p, V_INTEGER, "an integer enum value"), negative);
-        }
+        if (take(p, '=')) next = constant_integer_tail(p, constant_integer_factor(p), 1);
         if (next > INT32_MAX) cf_die(member.line, "V: enum value overflows int");
         for (size_t i = type->enum_first; i < enum_members.count; i++) {
             if (cf_str_eq(member.text, enum_members.data[i].name))

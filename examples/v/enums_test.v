@@ -4,6 +4,12 @@ enum Mode {
     stopped = 9
 }
 
+enum BufferMode {
+    full = C._IOFBF
+    line = C._IOLBF
+    none = C._IONBF
+}
+
 @[params]
 struct Settings {
     mode Mode
@@ -29,4 +35,10 @@ fn test_enum_values() {
     assert Settings{}.fallback == .stopped
     assert mode_value(.running) == 20
     assert mode_value(unsafe { Mode(9) }) == 30
+}
+
+fn test_c_enum_values() {
+    assert int(BufferMode.full) == C._IOFBF
+    assert int(BufferMode.line) == C._IOLBF
+    assert int(BufferMode.none) == C._IONBF
 }
