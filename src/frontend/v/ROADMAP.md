@@ -117,6 +117,9 @@ to options, results, and calls through V function values. Mutable arrays
 support indexed writes. A `mut` array parameter or slice borrows the caller's
 elements, so writes are visible to the caller. Returning recursively nested
 array types still needs support.
+The internal `array` type used by `os.write_file_array` borrows the
+backing data of a dynamic array and exposes its length, capacity, and
+native element size.
 Fixed arrays support `[value, ...]!` literals
 and `[N]T` types in fields and parameters. Array literals also accept elements
 on separate lines without commas. Fixed array lengths can use

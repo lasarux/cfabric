@@ -926,6 +926,46 @@ def test_variadic_functions():
         assert failed.returncode and diagnostic in failed.stderr, failed
 
 
+def test_untyped_array_views():
+    source = """
+type Words = []u16
+fn C.memcmp(voidptr, &char, u64) int
+
+fn write_file_array(path string, buffer array) ! {
+    assert path == 'output'
+    assert buffer.len == 2 && buffer.cap == 2 && buffer.element_size == 2
+    unsafe {
+        assert C.memcmp(buffer.data, c'ABCD', uint(buffer.len * buffer.element_size)) == 0
+    }
+}
+
+fn capacity(buffer array) int {
+    assert buffer.len == 0 && buffer.element_size == 1
+    return buffer.cap
+}
+
+fn main() {
+    words := Words([u16(0), 0x4241, 0x4443])
+    write_file_array('output', words[1..])!
+    assert capacity([]u8{cap: 17}) == 17
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "array-view.v"
+        path.write_text(source)
+        run(CFABRIC, path)
+        exe = Path(tmp) / "array-view"
+        run(CFABRIC, "-o", exe, path)
+        run(exe)
+
+    failed = run(
+        CFABRIC, "--lang=v", "-e",
+        "fn escape() array { return [1, 2] }\nfn main() {}",
+        check=False,
+    )
+    assert failed.returncode and "an untyped array view cannot be returned" in failed.stderr, failed
+
+
 def test_array_type_growth():
     fields = "\n".join(f"    length_{n} [{n}]u8" for n in range(1, 385))
     source = f"""
@@ -2004,6 +2044,7 @@ def main():
     test_interpolation()
     test_array_fields()
     test_variadic_functions()
+    test_untyped_array_views()
     test_record_table_growth()
     test_array_type_growth()
     test_large_record_fields()

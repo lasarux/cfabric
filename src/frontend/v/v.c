@@ -35,7 +35,7 @@ enum {
     VT_F32 = TY_F32, VT_F64 = TY_F64, VT_USIZE = TY_U64, VT_BYTE = TY_U8, VT_RUNE = TY_U32,
     VT_I16 = TY_I16, VT_U16 = TY_U16, VT_I64 = TY_I64,
     VT_C_STRING = 16, VT_POINTER, VT_NIL, VT_ERROR, VT_I8, VT_NONE,
-    VT_RECORD_BASE = 32, VT_ALIAS_BASE = VT_RECORD_BASE + 1024,
+    VT_RECORD_BASE = 32, VT_ARRAY_VIEW = VT_RECORD_BASE + 1, VT_ALIAS_BASE = VT_RECORD_BASE + 1024,
     VT_CHANNEL_BASE = 4096, VT_RESULT_BASE = 8192, VT_POINTER_BASE = 16384, VT_CALLBACK_BASE = 32768,
     VT_ARRAY_BASE = UINT16_MAX + 1,
 };
@@ -43,6 +43,7 @@ enum {
     V_MAX_PARAMS = 8, V_MAX_DEPTH = 128, V_MAX_SUM_VARIANTS = 32,
     V_MAX_RECORDS = VT_ALIAS_BASE - VT_RECORD_BASE, V_RECORD_BLOCK = 32,
     V_ARRAY_LENGTH = 8, V_ARRAY_CAPACITY = 12, V_ARRAY_HEADER = 16,
+    V_ARRAY_VIEW_ELEMENT_SIZE = V_ARRAY_HEADER, V_ARRAY_VIEW_SIZE = V_ARRAY_HEADER + 8,
     V_C_NAMESPACE = V_MAX_MODULES + 1, V_BUILTIN_NAMESPACE = V_MAX_MODULES + 2,
 };
 typedef uint32_t VType;
@@ -762,6 +763,7 @@ static int field_index(const VRecord *record, CfStr name);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at);
+static VValue borrow_array_view(VParser *p, VType type, VValue array);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
@@ -770,6 +772,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         value.type = type;
         return value;
     }
+    if (underlying(type) == VT_ARRAY_VIEW && array_type(value.type) && !array_of(value.type).length)
+        return borrow_array_view(p, type, value);
     if (array_type(type) && array_type(value.type)) {
         VArrayType expected = array_of(type), actual = array_of(value.type);
         if (expected.length == actual.length && record_type(expected.element) &&
@@ -1714,6 +1718,16 @@ static void init_array(VParser *p, VValue array, uint16_t data, VValue length) {
     init_array_capacity(p, array, data, length, length);
 }
 
+static VValue borrow_array_view(VParser *p, VType type, VValue array) {
+    VValue view = new_record(p, type);
+    uint16_t data = array_data(p, array);
+    VValue length = array_length(p, array), capacity = array_capacity(p, array);
+    init_array_capacity(p, view, data, length, capacity);
+    VValue size = constant(p, VT_INT, element_stride(array_of(array.type).element));
+    store_field(p, view, &(VField){.type = VT_INT, .offset = V_ARRAY_VIEW_ELEMENT_SIZE}, size);
+    return view;
+}
+
 static const VGlobal *find_global(uint16_t module, CfStr name) {
     for (size_t i = 0; i < globals.count; i++) {
         const VGlobal *global = &globals.data[i];
@@ -1901,6 +1915,8 @@ static VValue transfer_array(VParser *p, VValue source, VValue owner) {
 
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
     if (!borrows_array(value.type)) return value;
+    if (underlying(value.type) == VT_ARRAY_VIEW)
+        cf_die(line(p), "V: an untyped array view cannot be returned");
     enter(p);
     VValue result;
     if (array_type(value.type)) {
@@ -4616,6 +4632,7 @@ static VType builtin_type(VToken name) {
     static const struct { CfStr name; VType type; } types[] = {
         {CF_STR_INIT("int"), VT_INT}, {CF_STR_INIT("i32"), VT_INT},
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING}, {CF_STR_INIT("IError"), VT_ERROR},
+        {CF_STR_INIT("array"), VT_ARRAY_VIEW},
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
         {CF_STR_INIT("char"), CHAR_MIN < 0 ? VT_I8 : VT_BYTE},
         {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
@@ -7933,6 +7950,20 @@ static void wrap_entry(VParser *p) {
     p->core->is_defined = true;
 }
 
+static void register_builtin_array(void) {
+    VRecord *record = add_record(0);
+    *record = (VRecord){.name = "array", .type = VT_ARRAY_VIEW, .module = V_BUILTIN_NAMESPACE,
+                        .public = true, .laid_out = true, .has_array = true,
+                        .size = V_ARRAY_VIEW_SIZE, .alignment = 8};
+    add_field(record, (VField){.name = CF_STR_LIT("data"), .type = VT_POINTER, .public = true}, 0);
+    add_field(record, (VField){.name = CF_STR_LIT("len"), .type = VT_INT, .public = true,
+                               .offset = V_ARRAY_LENGTH}, 0);
+    add_field(record, (VField){.name = CF_STR_LIT("cap"), .type = VT_INT, .public = true,
+                               .offset = V_ARRAY_CAPACITY}, 0);
+    add_field(record, (VField){.name = CF_STR_LIT("element_size"), .type = VT_INT, .public = true,
+                               .offset = V_ARRAY_VIEW_ELEMENT_SIZE}, 0);
+}
+
 void v_compile_pipeline(const char *source, const char *path) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -7956,6 +7987,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
+    register_builtin_array();
     field_defaults.count = 0;
     initialized_fields.count = 0;
     generic_records.count = 0;
