@@ -73,6 +73,11 @@ static CfStr source_stem(const char *name) {
     return cf_str(name, strlen(name) - (suffix(name, ".c.v") ? 4 : 2));
 }
 
+bool v_c_source_override(const char *common, const char *specialized) {
+    return common && specialized && suffix(common, ".v") && !suffix(common, ".c.v") &&
+        suffix(specialized, ".c.v") && cf_str_eq(source_stem(common), source_stem(specialized));
+}
+
 bool v_has_define(CfStr name) {
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++)
         if (cf_str_eq(name, cf_str_cstr(g_cf.cli_defs_name[i]))) return true;

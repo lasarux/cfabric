@@ -281,6 +281,51 @@ def test_modules():
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
 
 
+def test_c_source_overrides():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        overrides = root / "overrides"
+        overrides.mkdir()
+        (overrides / "choose.v").write_text("""
+module overrides
+pub struct Item {}
+@[export: 'probe_selected']
+pub fn selected() int { return 11 }
+pub fn common_only() int { return 3 }
+pub fn (item Item) code() int { return 4 }
+pub fn generic[T](item T) int { return 5 }
+pub fn trace() { println('common') }
+""")
+        (overrides / "choose.c.v").write_text("""
+module overrides
+@[export: 'probe_selected']
+pub fn selected(value int) int { return 22 + value }
+pub fn (item Item) code() int { return 8 }
+pub fn generic[T](item T) int { return 9 }
+@[if feature ?]
+pub fn trace() { println('specialized') }
+""")
+        main = root / "main.v"
+        main.write_text("""
+module main
+import overrides
+fn main() {
+    item := overrides.Item{}
+    assert overrides.selected(1) == 23 && overrides.common_only() == 3
+    assert item.code() == 8 && overrides.generic[int](1) == 9
+    overrides.trace()
+}
+""")
+        assert run(CFABRIC, main).stdout == ""
+        exe = root / "overrides-check"
+        run(CFABRIC, "-Dfeature", "-o", exe, main)
+        assert run(exe).stdout == "specialized\n"
+
+        (overrides / "unrelated.c.v").write_text("module overrides\npub fn common_only() int { return 7 }\n")
+        failed = run(CFABRIC, main, check=False)
+        assert failed.returncode and "duplicate function 'common_only'" in failed.stderr, failed
+
+
 def test_manifest_literal():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1929,6 +1974,7 @@ def main():
     args = parser.parse_args()
     test_examples()
     test_modules()
+    test_c_source_overrides()
     test_manifest_literal()
     test_results()
     test_manifest_constants()

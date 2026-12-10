@@ -6578,11 +6578,12 @@ static VAttributes declaration_attributes(VParser *p) {
     return attrs;
 }
 
-static void check_export(CfStr name, VToken function, const VFunction *signature, uint8_t count, VType result) {
+static void check_export(CfStr name, VToken function, const VFunction *signature,
+                         uint8_t count, VType result, int replaced) {
     if (signature->receiver || cf_str_eq(function.text, CF_STR_LIT("main")))
         cf_die(function.line, "V: C exports require a function other than main");
     for (uint32_t i = 0; i < g_cf.core_count; i++)
-        if (!g_cf.cores[i].is_static && cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name)))
+        if ((int)i != replaced && !g_cf.cores[i].is_static && cf_str_eq(name, cf_str_cstr(g_cf.cores[i].name)))
             cf_die(function.line, "V: duplicate C export '%.*s'", CF_STR_FMT(name));
     if (!c_abi_type(result))
         cf_die(function.line, "V: unsupported C export result type '%s'", type_name(result));
@@ -6638,9 +6639,11 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     VToken name = token(p);
     bool operator = function.receiver && (take(p, '+') || take(p, '-'));
     if (!operator) name = expect(p, V_NAME, "a function or method name");
-    if (name.text.len >= CF_IDENT_SIZE || g_cf.core_count == MAX_CORES)
+    int replaced = generic ? -1 : find_function(p, module, name.text, function.receiver);
+    if (name.text.len >= CF_IDENT_SIZE || (replaced < 0 && g_cf.core_count == MAX_CORES))
         cf_die(name.line, "V: function or name limit exceeded");
-    if (!generic && find_function(p, module, name.text, function.receiver) >= 0)
+    if (replaced >= 0 && !v_c_source_override(p->program->files[functions[replaced].file].path,
+                                               p->program->files[p->file].path))
         cf_die(name.line, "V: duplicate function '%.*s'", CF_STR_FMT(name.text));
     if (generic && take(p, '[')) type_parameter_names(p);
     expect(p, '(', "'(' in function signature");
@@ -6670,8 +6673,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     if (is_main && (count || result != VT_VOID)) cf_die(name.line, "V: main must have no parameters or return type");
     if (!function.receiver && cf_str_eq(name.text, CF_STR_LIT("init")) && (count || result != VT_VOID))
         cf_die(name.line, "V: init must have no parameters or return type");
-    if (export_name.len) check_export(export_name, name, &function, count, result);
-    uint32_t id = g_cf.core_count++;
+    if (export_name.len) check_export(export_name, name, &function, count, result, replaced);
+    uint32_t id = replaced < 0 ? g_cf.core_count++ : (uint32_t)replaced;
     IPCore *core = &g_cf.cores[id];
     cf_reset_core(core);
     core->inline_hint = attrs.inline_hint;
@@ -6767,18 +6770,25 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     if (attrs.export_name.len || (!generic.receiver.len &&
         (cf_str_eq(name.text, CF_STR_LIT("main")) || cf_str_eq(name.text, CF_STR_LIT("init")))))
         cf_die(name.line, "V: entry points and C exports cannot be generic");
-    if (generic_functions.count == UINT16_MAX) cf_die(name.line, "V: too many generic functions");
-    for (size_t i = 0; i < generic_functions.count; i++) {
+    size_t i = 0;
+    for (; i < generic_functions.count; i++) {
         const VGenericFunction *other = &generic_functions.data[i];
         if (other->module == generic.module && cf_str_eq(other->name, generic.name) &&
-            cf_str_eq(other->receiver, generic.receiver))
-            cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
+            cf_str_eq(other->receiver, generic.receiver)) {
+            if (!v_c_source_override(p->program->files[other->file].path, p->program->files[p->file].path))
+                cf_die(name.line, "V: duplicate generic function '%.*s'", CF_STR_FMT(generic.name));
+            break;
+        }
     }
-    VGenericFunction *data = cf_vec_reserve(generic_functions.data, &generic_functions.capacity,
-                                             generic_functions.count + 1, sizeof(*data));
-    if (!data) cf_die(name.line, "V: cannot allocate generic functions");
-    generic_functions.data = data;
-    data[generic_functions.count++] = generic;
+    if (i == generic_functions.count) {
+        if (generic_functions.count == UINT16_MAX) cf_die(name.line, "V: too many generic functions");
+        VGenericFunction *data = cf_vec_reserve(generic_functions.data, &generic_functions.capacity,
+                                               i + 1, sizeof(*data));
+        if (!data) cf_die(name.line, "V: cannot allocate generic functions");
+        generic_functions.data = data;
+        generic_functions.count++;
+    }
+    generic_functions.data[i] = generic;
     while (kind(p) && kind(p) != '{' && kind(p) != '}') v_advance(&p->lex);
     if (kind(p) != '{') cf_die(line(p), "V: expected a generic function body");
     skip_block(&p->lex);
