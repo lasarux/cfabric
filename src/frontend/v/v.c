@@ -3048,6 +3048,11 @@ static VType parse_type(VParser *p) {
     if (builtin != VT_VOID) return builtin;
     const VRecord *record;
     if (take(p, '.')) {
+        if (cf_str_eq(name.text, CF_STR_LIT("C"))) {
+            VToken type = expect(p, V_NAME, "a C type name");
+            if (cf_str_eq(type.text, CF_STR_LIT("ptrdiff_t"))) return VT_I64;
+            cf_die(type.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(type.text));
+        }
         int imported = v_find_import(&p->program->files[p->file], name.text, false);
         if (imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
         name = expect(p, V_NAME, "a type name after module qualifier");
@@ -4377,13 +4382,14 @@ static void register_pkgconfig(VParser *p, CfStr input, int at) {
     free(packages);
 }
 
-static void register_c_header(VParser *p, CfStr text, int at) {
+static void register_c_header(VParser *p, CfStr text, int at, bool insert) {
     while (text.len && isspace((unsigned char)*text.ptr)) {
         text.ptr++;
         text.len--;
     }
-    if (!text.len || (*text.ptr != '<' && *text.ptr != '"'))
-        cf_die(at, "V: #include requires a quoted path or a system header");
+    if (!text.len || (*text.ptr != '"' && (insert || *text.ptr != '<')))
+        cf_die(at, insert ? "V: #insert requires a quoted path" :
+                           "V: #include requires a quoted path or a system header");
     bool system = *text.ptr == '<';
     const char *end = text.ptr + text.len;
     const char *close = memchr(text.ptr + 1, system ? '>' : '"', text.len - 1);
@@ -4404,13 +4410,20 @@ static void register_c_header(VParser *p, CfStr text, int at) {
         char relative[PATH_MAX];
         directive_path(p, header, true, relative, at);
         if (!realpath(relative, path)) {
-            if (header.ptr[0] == '@' || header.ptr[0] == '/' || header.len >= sizeof(path))
+            if (insert || header.ptr[0] == '@' || header.ptr[0] == '/' || header.len >= sizeof(path))
                 cf_die(at, "V: cannot open C header '%s'", relative);
             cf_str_terminate(path, header);
         }
     }
     if (strpbrk(path, "\"\\<>\r\n")) cf_die(at, "V: invalid character in C header path");
-    v_add_bridge_header(p->file, path, system, at);
+    if (insert) {
+        struct stat status;
+        if (stat(path, &status) != 0 || !S_ISREG(status.st_mode))
+            cf_die(at, "V: #insert requires a regular file '%s'", path);
+        v_add_bridge_insert(p->file, path, at);
+    } else {
+        v_add_bridge_header(p->file, path, system, at);
+    }
     p->bridge_context = true;
 }
 
@@ -4429,8 +4442,9 @@ static void register_directive(VParser *p) {
     if (define) text = cf_str_between(text.ptr, end);
     p->lex.next = end;
     v_advance(&p->lex);
-    if (cf_str_eq(directive, CF_STR_LIT("include"))) {
-        if (!p->declaring_records) register_c_header(p, text, at);
+    bool insert = cf_str_eq(directive, CF_STR_LIT("insert"));
+    if (insert || cf_str_eq(directive, CF_STR_LIT("include"))) {
+        if (!p->declaring_records) register_c_header(p, text, at, insert);
         return;
     }
     if (define) {

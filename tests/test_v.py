@@ -1069,13 +1069,14 @@ def test_c_headers():
 module main
 
 $if windows {
-    #include "@DIR/missing.h"
+    #insert "@DIR/missing.h"
 } $else {
     #include <stdint.h>
     #include "@DIR/poll helper.h"
+    #insert "@DIR/pointer delta.h"
     fn C.header_delta(i16) i16
     fn C.header_mode(u16) u16
-    fn C.header_wide(i64) i64
+    fn C.header_wide(C.ptrdiff_t) C.ptrdiff_t
 }
 
 @[export: 'poll_probe']
@@ -1096,8 +1097,11 @@ fn wide_probe(value i64) i64 {
         (root / "poll helper.h").write_text("""
 static inline int16_t header_delta(int16_t input) { return input - 7; }
 static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
-static inline int64_t header_wide(int64_t input) { return input - INT64_C(0x100000000); }
 """)
+        (root / "pointer delta.h").write_text(
+            "#include <stddef.h>\n"
+            "static inline ptrdiff_t header_wide(ptrdiff_t input) { return input - INT64_C(0x100000000); }"
+        )
         (root / "macros.c.v").write_text(r"""
 module main
 

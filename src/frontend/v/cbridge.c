@@ -3,7 +3,7 @@
 #include "cfabric_ir.h"
 #include "module.h"
 
-typedef enum { V_QUOTED_HEADER, V_SYSTEM_HEADER, V_DEFINE } VDirectiveKind;
+typedef enum { V_QUOTED_HEADER, V_SYSTEM_HEADER, V_DEFINE, V_INSERT } VDirectiveKind;
 
 typedef struct {
     char *text;
@@ -45,6 +45,10 @@ static void add_directive(uint16_t file, VDirectiveKind kind, CfStr text, int li
 
 void v_add_bridge_header(uint16_t file, const char *path, bool system, int line) {
     add_directive(file, system ? V_SYSTEM_HEADER : V_QUOTED_HEADER, cf_str_cstr(path), line);
+}
+
+void v_add_bridge_insert(uint16_t file, const char *path, int line) {
+    add_directive(file, V_INSERT, cf_str_cstr(path), line);
 }
 
 void v_add_bridge_define(uint16_t file, CfStr definition, int line) {
@@ -125,6 +129,14 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     return fputs(");\n}\n", out) != EOF;
 }
 
+static bool write_insert(FILE *out, const char *path) {
+    char *source = cf_load_source_owned(path);
+    if (!source) return false;
+    bool ok = fputs(source, out) != EOF && fputc('\n', out) != EOF;
+    free(source);
+    return ok;
+}
+
 bool v_write_header_bridges(FILE *out, size_t unit) {
     uint16_t file = units[unit];
     /* V's hosted C preamble declares signal() for source macros. */
@@ -136,6 +148,9 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
         case V_DEFINE: fprintf(out, "#define %s\n", directive->text); break;
         case V_SYSTEM_HEADER: fprintf(out, "#include <%s>\n", directive->text); break;
         case V_QUOTED_HEADER: fprintf(out, "#include \"%s\"\n", directive->text); break;
+        case V_INSERT:
+            if (!write_insert(out, directive->text)) return false;
+            break;
         }
     }
     if (g_cf.fn_sig_count) {

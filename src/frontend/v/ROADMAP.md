@@ -69,8 +69,9 @@ it locates the checkout with `v env VROOT` when an import needs it.
 Run `cfabric --help-v` for V frontend options.
 Hosted module loading accepts `.c.v` sources and selects platform-specific
 files before falling back to the corresponding `_default` sources.
-On the host target, active `#include` and `#define` directives provide C
-bindings. Fixed-signature C declarations following a directive in the same
+On the host target, active `#include`, `#insert`, and `#define` directives
+provide C bindings. `#insert` copies the contents of a quoted C source or
+header into the bridge. Fixed-signature C declarations following a directive in the same
 file can call header functions and macros through compiled C wrappers. The V
 functions still emit native code directly. Declarations marked `@[c_extern]`
 and variadic declarations call separately linked C symbols.
@@ -117,7 +118,7 @@ Runtime constant initializers run once before module initialization.
 `fn C.name(...)` declares a C function. Call it as
 `C.name(...)` and pass C objects, archives, or shared libraries to the
 normal native linker. The accepted C ABI types include `int` or `i32`,
-`bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), and pointers
+`bool`, `u8`, `u32`, `f32`, `f64`, `uint` (also `usize`), `C.ptrdiff_t`, and pointers
 such as `&char`, `&u16`, `&C.dirent`, and `voidptr`.
 Variadic C calls apply the default C argument promotions.
 Named and inline function types can cross the C interface when their
@@ -204,7 +205,9 @@ initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
 its call-and-fallback form. Compilation also accepts the unsigned shift in
 `duration_parse_limit` in `vlib/time/duration_parse.v` and the generic
 `ConcurrentShard[K, V]` declaration in `vlib/sync/concurrent_map.v`.
-The next diagnostic is `#insert` in `vlib/sync/stdatomic/1.declarations.c.v`.
+Compilation accepts `#insert` and the `C.ptrdiff_t` bindings in
+`vlib/sync/stdatomic/1.declarations.c.v`. The next diagnostic is the
+typed C constant declaration for `C.memory_order_relaxed` in the same file.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.
