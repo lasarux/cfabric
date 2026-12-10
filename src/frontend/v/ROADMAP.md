@@ -112,6 +112,8 @@ Zero-initialized fixed global arrays provide stable storage for word-sized
 values. Their element addresses can be passed through the C ABI.
 Scalar globals have writable storage. In applications, their parameterless
 function initializers run after constants and before module `init()` calls.
+Globals with option types can start at `none`, including a typed initializer
+such as `?&Driver(none)`.
 Scalar-only structs support value returns into caller-owned storage.
 Named unions support scalar and pointer fields that share storage.
 Union literals start with zeroed storage and can initialize one named
@@ -307,6 +309,7 @@ in blocks and holds the types required by `vlib/json2/decode.v`. It parses
 the `unicode_transform_escapes` constant map in `vlib/json2/scanner.v` and
 the constant arrays of `RuneRange` in VTK's `lib/emoji_data.v`. The terminal
 setup strings in `lib/presenter.v` use two-digit `\xHH` byte escapes.
+That file's `active_driver` uses a global optional pointer.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

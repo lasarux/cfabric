@@ -2,6 +2,7 @@
 module main
 
 __global head &Link
+__global active_link = ?&Link(none)
 
 struct Link {
 mut:
@@ -27,4 +28,15 @@ fn test_record_pointer_types() {
 	assert Link{}.next == unsafe { nil }
 	generic := make_link[int](7)
 	assert generic.value == 7 && generic.next == unsafe { nil }
+}
+
+fn test_global_optional_pointer() {
+	assert active_link == none
+	mut link := Link{}
+	reference := unsafe { &link }
+	active_link = reference
+	saved := active_link
+	active_link = none
+	assert (saved or { panic('missing link') }) == reference
+	assert active_link == none
 }

@@ -1476,7 +1476,10 @@ static VValue global_address(VParser *p, const VGlobal *global) {
 static VValue global_value(VParser *p, const VGlobal *global) {
     if (global->c_initializer.kind) cf_die(line(p), "V: use a C-initialized global by address");
     VValue address = global_address(p, global);
-    if (!array_type(global->type)) return load_field(p, address, &(VField){.type = global->type});
+    if (!array_type(global->type)) {
+        VValue value = load_field(p, address, &(VField){.type = global->type});
+        return record_type(value.type) ? snapshot_record(p, value) : value;
+    }
     VValue value = stack_value(p, global->type, reserve_stack(p, V_ARRAY_HEADER, 8));
     init_array(p, value, address.wire, constant(p, VT_INT, array_of(global->type)->length));
     return value;
@@ -2984,7 +2987,7 @@ static void assignment(VParser *p, VAssignment context) {
         if (global) {
             if (global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
             if (array_type(global->type) || has_fields)
-                cf_die(name.line, "V: global assignment requires a scalar variable");
+                cf_die(name.line, "V: global assignment requires a whole non-array value");
             storage.type = global->type;
             field = &storage;
             base = global_address(p, global);
@@ -5857,6 +5860,18 @@ static void register_global(VParser *p, bool cinit) {
         if (take(p, '=')) {
             if (!typed && kind(p) == '[') {
                 global.type = global_array_type(p, name.line);
+            } else if (!typed && kind(p) == '?') {
+                if (p->declaring_records) skip_alias_target(p);
+                else global.type = parse_type(p);
+                expect(p, '(', "'(' in global option initializer");
+                VToken none = expect(p, V_NAME, "none as a global option initializer");
+                if (!cf_str_eq(none.text, CF_STR_LIT("none")))
+                    cf_die(none.line, "V: expected none as a global option initializer");
+                expect(p, ')', "')' after none");
+                global.initial.type = VT_NONE;
+            } else if (typed && kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("none"))) {
+                v_advance(&p->lex);
+                global.initial.type = VT_NONE;
             } else if (kind(p) == V_NAME && peek(p) == '(' && !constant_cast_type(token(p))) {
                 global.initializer = expect(p, V_NAME, "a global initializer");
                 expect(p, '(', "'(' after global initializer name");
@@ -6049,6 +6064,12 @@ static void prepare_globals(VParser *p) {
             if (array->length > DATA_ARENA_SIZE / V_ARRAY_STRIDE)
                 cf_die(global->line, "V: global array length out of range");
             global->offset = reserve_global_storage(array->element, array->length * V_ARRAY_STRIDE, global->line);
+            continue;
+        }
+        if (option_type(global->type) && !global->initializer.kind &&
+            (!global->initial.type || global->initial.type == VT_NONE)) {
+            if (borrows_array(global->type)) cf_die(global->line, "V: a global cannot store a borrowed array");
+            global->offset = reserve_global_storage(global->type, record_of(global->type)->size, global->line);
             continue;
         }
         if (global->initializer.kind) {
