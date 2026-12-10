@@ -161,7 +161,8 @@ From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
 On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
-and reaches the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
+and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`. It
+reaches the C constants used by `FileBufferMode` in `vlib/os/file_buffering.c.v`.
 The app also needs C layout information and mutable structs with owned
 array storage.
 VTK's terminal backend uses C types and constants from system headers.

@@ -674,15 +674,22 @@ $if windows {
     #include <stdint.h>
     #include "@DIR/poll helper.h"
     fn C.header_delta(i16) i16
+    fn C.header_mode(u16) u16
 }
 
 @[export: 'poll_probe']
 fn poll_probe(value i16) i16 {
     return C.header_delta(value)
 }
+
+@[export: 'mode_probe']
+fn mode_probe(value u16) u16 {
+    return C.header_mode(value)
+}
 """)
         (root / "poll helper.h").write_text("""
 static inline int16_t header_delta(int16_t input) { return input - 7; }
+static inline uint16_t header_mode(uint16_t input) { return input | 0x8000; }
 """)
         main = root / "main.v"
         main.write_text("""
@@ -690,6 +697,9 @@ module main
 
 fn main() {
     assert poll_probe(i16(-11)) == -18
+    assert mode_probe(u16(511)) == 33279
+    assert mode_probe(u16(u32(0x10200))) == 33280
+    assert u16(-1) == 65535
     println(poll_probe(i16(9)))
 }
 """)
@@ -709,9 +719,10 @@ fn main() {
 #include <stdint.h>
 
 int16_t poll_probe(int16_t input);
+uint16_t mode_probe(uint16_t input);
 
 int main(void) {
-    return poll_probe(-11) != -18 || poll_probe(9) != 2;
+    return poll_probe(-11) != -18 || poll_probe(9) != 2 || mode_probe(511) != 33279;
 }
 """)
         for library in (archive, shared):
