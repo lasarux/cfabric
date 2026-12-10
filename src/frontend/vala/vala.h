@@ -785,6 +785,8 @@ VExpr vala_async_resume_value(VParser *p);
 CfStr vala_async_owner(const VParser *p);
 unsigned vala_async_callback_tokens(const VToken *token, CfStr owner);
 VExpr vala_captured_async_callback(VParser *p);
+bool vala_take_checked_idle(VParser *p, const VFunction *fn);
+void vala_async_checked_idle(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);

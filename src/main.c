@@ -1653,8 +1653,12 @@ int main(int argc, char **argv) {
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
 #if CF_FRONTEND_VALA
+    size_t checked_packages;
+    char *const *checked_requests = cf_pkg_config_requests(g_cf.packages, &checked_packages);
+    bool checked_package_set = !checked_packages ||
+        (checked_packages == 1 && !strcmp(checked_requests[0], "gio-2.0"));
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) &&
-        (dependency_scan || link_mode || native_inputs || vala_input_count || special_output || g_cf.packages ||
+        (dependency_scan || link_mode || native_inputs || vala_input_count || special_output || !checked_package_set ||
          g_cf.par_threads || g_cf.par_unroll || g_cf.target_os != HOST_OS ||
          (g_cf.target_arch != HOST_ARCH && !(g_cf.cli_flags & CLI_EMIT_ONLY)) ||
          (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||

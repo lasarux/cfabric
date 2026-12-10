@@ -3,7 +3,7 @@
 #include <stdlib.h>
 
 enum ViewKind { VIEW_SCALAR, VIEW_OWNER, VIEW_PARAMETER, VIEW_BORROW, VIEW_TABLE, VIEW_ENTRY };
-enum ViewOp { VIEW_USE, VIEW_DEFINE, VIEW_WRITE, VIEW_CALL };
+enum ViewOp { VIEW_USE, VIEW_DEFINE, VIEW_WRITE, VIEW_CALL, VIEW_SUSPEND };
 
 #define NO_VIEW_EDGE SIZE_MAX
 #define VIEW_WORDS ((MAX_LOCALS + 63) / 64)
@@ -42,7 +42,7 @@ typedef struct {
     uint16_t local_count, binding_count, function;
     bool has_borrows;
     ViewBlock *blocks;
-    size_t block, exit, block_count, block_capacity;
+    size_t block, exit, handler, block_count, block_capacity;
     ViewEvent *events;
     size_t event_count, event_capacity;
     uint64_t (*writes)[CF_PARAM_WORDS];
@@ -249,11 +249,21 @@ static void check_hash_entry(ViewCheck *check) {
     add_local(check, name, VIEW_ENTRY, root, V_NONE, 0);
 }
 
-static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
+static void check_call_error_edge(ViewCheck *check) {
+    if (check->handler == NO_VIEW_EDGE) return;
+    size_t normal = new_block(check);
+    check->blocks[check->block].next = normal;
+    check->blocks[check->block].alternate = check->handler;
+    check->block = normal;
+}
+
+static uint16_t check_call(ViewCheck *check, VToken token, bool view_result, bool waits) {
     VParser *p = check->parser;
     const VFunction *target = vala_function(p, V_NO_RECORD, (CfStr){0}, token.text, false);
     if (!target || target->external || target->entry)
         cf_die(token.line, "Vala: unknown call effects for '%.*s' in --checked-views", CF_STR_FMT(token.text));
+    if (target->async != waits)
+        cf_die(token.line, "Vala: checked async calls must be yielded in an async function");
     if (view_result != returns_view(target))
         cf_die(token.line, "Vala: checked call result must match the scalar or borrowed destination");
     uint16_t input = view_result ? borrowed_input(p->unit, target) : V_NONE;
@@ -294,6 +304,8 @@ static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
     }
     if (first != check->call_count)
         emit_event(check, (ViewEvent){.op = VIEW_CALL, .first_call = first, .end_call = check->call_count});
+    if (waits) emit_event(check, (ViewEvent){.op = VIEW_SUSPEND, .line = token.line});
+    if (target->error_count) check_call_error_edge(check);
     return result;
 }
 
@@ -306,6 +318,17 @@ static void check_indices(ViewCheck *check, unsigned rank) {
     vala_expect(p, ']', "']' after array indices");
 }
 
+static void check_async_wait(ViewCheck *check, int line) {
+    VParser *p = check->parser;
+    if (!p->unit->functions[check->function].async)
+        cf_die(line, "Vala: checked yield requires an async function");
+    VToken callee = vala_peek(p);
+    if (callee.kind != V_ID)
+        cf_die(line, "Vala: checked yield requires a known async call or a preceding GLib.Idle.add callback");
+    p->pos++;
+    check_call(check, callee, false, true);
+}
+
 static void check_atom(ViewCheck *check) {
     VParser *p = check->parser;
     while (vala_take(p, '!') || vala_take(p, '-') || vala_take(p, '+')) {}
@@ -314,12 +337,17 @@ static void check_atom(ViewCheck *check) {
         vala_expect(p, ')', "')'");
         return;
     }
+    int line = vala_line(p);
+    if (vala_take_word(p, CF_STR_LIT("yield"))) {
+        check_async_wait(check, line);
+        return;
+    }
     if (vala_take(p, V_INT) || vala_take(p, V_TEXT) || vala_take_word(p, CF_STR_LIT("true")) ||
         vala_take_word(p, CF_STR_LIT("false")) || vala_take_word(p, CF_STR_LIT("null"))) return;
     VToken token = vala_peek(p);
     vala_expect(p, V_ID, "a scalar expression in --checked-views");
     if (vala_kind(p) == '(') {
-        check_call(check, token, false);
+        check_call(check, token, false, false);
         return;
     }
     uint16_t local = local_index(check, token);
@@ -398,7 +426,7 @@ static uint16_t check_view_expression(ViewCheck *check) {
     VParser *p = check->parser;
     VToken source = vala_peek(p);
     vala_expect(p, V_ID, "a slice or borrowed call result");
-    if (vala_kind(p) == '(') return check_call(check, source, true);
+    if (vala_kind(p) == '(') return check_call(check, source, true, false);
     uint16_t local = local_index(check, source);
     uint16_t owner = array_owner(check, local);
     if (!vala_take(p, '[')) {
@@ -449,6 +477,52 @@ static void check_condition(ViewCheck *check) {
     vala_expect(p, '(', "'(' in --checked-views");
     check_expression(check);
     vala_expect(p, ')', "')' after the condition");
+}
+
+static void checked_error_name(VParser *p) {
+    vala_expect(p, V_ID, "a checked error type");
+    while (vala_take(p, '.')) vala_expect(p, V_ID, "a member of the checked error type");
+}
+
+static void check_try(ViewCheck *check) {
+    VParser *p = check->parser;
+    size_t outer = check->handler;
+    size_t handler = new_block(check);
+    check->handler = handler;
+    check_scope(check);
+    size_t success = check->block;
+    check->handler = outer;
+    check->block = new_block(check);
+    check->blocks[handler].next = check->block;
+    check->blocks[handler].alternate = outer;
+    if (!vala_take_word(p, CF_STR_LIT("catch")))
+        cf_die(vala_line(p), "Vala: a checked try requires a catch");
+    vala_expect(p, '(', "'(' after catch");
+    checked_error_name(p);
+    uint16_t count = check->binding_count;
+    if (vala_kind(p) == V_ID)
+        add_local(check, vala_name(p), VIEW_SCALAR, V_NONE, V_NONE, 0);
+    vala_expect(p, ')', "')' after the checked catch parameter");
+    check_scope(check);
+    check->binding_count = count;
+    if (vala_at_word(p, CF_STR_LIT("catch")) || vala_at_word(p, CF_STR_LIT("finally")))
+        cf_die(vala_line(p), "Vala: checked try supports one catch clause");
+    size_t done = new_block(check);
+    check->blocks[success].next = done;
+    check->blocks[check->block].next = done;
+    check->block = done;
+}
+
+static void check_throw(ViewCheck *check) {
+    VParser *p = check->parser;
+    expect_word(p, "new");
+    checked_error_name(p);
+    vala_expect(p, '(', "'(' before the checked error message");
+    vala_expect(p, V_TEXT, "a string literal as the checked error message");
+    vala_expect(p, ')', "')' after the checked error message");
+    vala_expect(p, ';', "';' after the checked throw");
+    check->blocks[check->block].next = check->handler == NO_VIEW_EDGE ? check->exit : check->handler;
+    check->block = new_block(check);
 }
 
 static void check_statement(ViewCheck *check) {
@@ -512,6 +586,15 @@ static void check_statement(ViewCheck *check) {
         check->blocks[check->block].next = head;
         check->block = done;
         check->binding_count = bindings;
+    } else if (vala_take_word(p, CF_STR_LIT("try"))) {
+        check_try(check);
+    } else if (vala_take_word(p, CF_STR_LIT("throw"))) {
+        check_throw(check);
+    } else if (vala_take_checked_idle(p, &p->unit->functions[check->function])) {
+        emit_event(check, (ViewEvent){.op = VIEW_SUSPEND, .line = p->unit->tokens[p->pos - 2].line});
+    } else if (vala_take_word(p, CF_STR_LIT("yield"))) {
+        check_async_wait(check, p->unit->tokens[p->pos - 1].line);
+        vala_expect(p, ';', "';' after the checked yield");
     } else if (vala_take_word(p, CF_STR_LIT("return"))) {
         const VFunction *fn = &p->unit->functions[check->function];
         if (returns_view(fn)) {
@@ -544,7 +627,7 @@ static void check_statement(ViewCheck *check) {
             VToken token = vala_peek(p);
             vala_expect(p, V_ID, "a checked assignment or call");
             if (vala_kind(p) == '(') {
-                check_call(check, token, false);
+                check_call(check, token, false, false);
             } else {
                 uint16_t local = local_index(check, token);
                 if (check->locals[local].kind == VIEW_TABLE) {
@@ -591,6 +674,15 @@ static void transfer_liveness(ViewCheck *check, const ViewEvent *event, uint64_t
     case VIEW_WRITE:
         if (validate && has_view(check, event->local, live))
             reject_write(&check->locals[event->local], event->line, event->replace);
+        break;
+    case VIEW_SUSPEND:
+        if (validate) {
+            for (size_t w = 0; w < VIEW_WORDS; w++) {
+                if (!live[w]) continue;
+                CfStr name = check->locals[w * 64 + __builtin_ctzll(live[w])].name;
+                cf_die(event->line, "Vala: unowned view '%.*s' is live across yield", CF_STR_FMT(name));
+            }
+        }
         break;
     case VIEW_CALL:
         for (size_t i = event->first_call; i < event->end_call; i++) {
@@ -640,12 +732,17 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
         (fn->result.base != TY_I32 && fn->result.base != TY_BOOL && fn->result.base != TY_VOID) ||
         (fn->entry && fn->count))
         cf_die(line, "Vala: --checked-views requires top-level functions and a parameterless main");
+    if (fn->async && fn->result.array)
+        cf_die(line, "Vala: checked async results must be scalar or void");
+    if (fn->async && fn->entry && fn->error_count)
+        cf_die(line, "Vala: checked async main must handle errors locally");
     uint16_t input = returns_view(fn) ? borrowed_input(p->unit, fn) : V_NONE;
     if (returns_view(fn) && input == V_NONE)
         cf_die(line, "Vala: a borrowed result requires exactly one array parameter");
     check->local_count = check->binding_count = 0;
     check->block_count = check->event_count = 0;
     check->has_borrows = false;
+    check->handler = NO_VIEW_EDGE;
     size_t entry = new_block(check);
     check->block = entry;
     check->exit = new_block(check);
@@ -654,6 +751,8 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
         if (param->mode != V_IN || param->initializer || param->type.stars || param->type.nullable ||
             (param->type.base != TY_I32 && (param->type.array || param->type.base != TY_BOOL)))
             cf_die(line, "Vala: --checked-views parameters must be int, bool, or int array input values");
+        if (fn->async && param->type.array)
+            cf_die(line, "Vala: checked async parameters must be scalar");
         add_local(check, param->name, param->type.array ? VIEW_PARAMETER : VIEW_SCALAR, V_NONE, i, param->type.array);
     }
     if (fn->requires) {

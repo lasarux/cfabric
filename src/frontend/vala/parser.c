@@ -3653,6 +3653,10 @@ static bool statement_inner(VParser *p) {
         return flows;
     }
     if (vala_take(p, ';')) return true;
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && vala_take_checked_idle(p, p->function)) {
+        vala_async_checked_idle(p);
+        return true;
+    }
     if (vala_at_word(p, CF_STR_LIT("yield")) && p->unit->tokens[p->pos + 1].kind == ';') {
         vala_async_pause(p);
         p->pos += 2;
@@ -4915,7 +4919,10 @@ static void compile_sources(const char *source, const char *path, const char *co
     for (size_t i = 0; i < unit.error_count; i++)
         if (unit.error_specs[i].code.len) (void)vala_error_code(&p, unit.error_specs[i]);
     if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
-        if (unit.record_count != builtin_records || unit.generic_count)
+        bool user_record = false;
+        for (uint16_t i = builtin_records; i < unit.record_count; i++)
+            user_record |= !unit.records[i].binding_source && !unit.records[i].error_type;
+        if (user_record || unit.generic_count)
             cf_die(0, "Vala: --checked-views supports top-level functions without classes or generics");
         vala_check_views(&p);
     }

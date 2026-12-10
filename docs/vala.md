@@ -201,6 +201,14 @@ each return and keeps the caller's array under a shared loan through the
 last use of the result. Such a helper must leave its input read-only.
 A checked `foreach` keeps a shared loan on the array during iteration.
 
+With `--pkg gio-2.0`, checked top-level async functions can take scalar
+parameters, return a scalar or `void`, and hold owned integer arrays across
+`yield`. Use `GLib.Idle.add (name.callback); yield;` to suspend and resume
+on the task's main context, or use `yield name (...)` for a checked async
+call. The checker rejects an unowned view used after either suspension,
+including uses in a catch handler. Checked `try` supports one catch clause.
+An async `main` handles its errors locally.
+
 The compiler drops bounds checks it can prove from a stable array shape and
 constant indices. A remaining multidimensional access emits one guard for
 all unproven indices. Flat `foreach` computes the element count once and

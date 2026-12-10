@@ -3785,6 +3785,50 @@ def test_async_borrowed_compact(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_checked_async(directory):
+    source = """
+        errordomain FrameError { FAILED }
+        async int value (bool fail) throws FrameError {
+            int[] data = {20, 22};
+            unowned int[] view = data[0:1];
+            int first = view[0];
+            GLib.Idle.add (value.callback); yield;
+            GLib.Idle.add (value.callback); yield;
+            if (fail) throw new FrameError.FAILED ("failed");
+            return first + data[1];
+        }
+        async int main () {
+            try { int result = yield value (true); return 1; }
+            catch (FrameError error) {}
+            try { return yield value (false); }
+            catch (FrameError error) { return 2; }
+        }
+    """
+    good = fixture(directory, "checked_async.vala", source)
+    borrow = fixture(directory, "checked_async_borrow.vala",
+                     source.replace("first + data[1]", "view[0] + data[1]"))
+    catch_use = fixture(directory, "checked_async_catch.vala", source.replace(
+        "try { int result = yield value (true); return 1; }",
+        "int[] data = {1}; unowned int[] view = data[:];\n"
+        "try { int result = yield value (true); return 1; }").replace(
+        "catch (FrameError error) {}", "catch (FrameError error) { int caught = view[0]; }"))
+    bare_yield = fixture(directory, "checked_async_bare_yield.vala",
+                         source.replace("GLib.Idle.add (value.callback); yield;", "yield;", 1))
+    args = (CFABRIC, "--checked-views", "--pkg", "gio-2.0")
+    for optimized in (True, False):
+        env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+        if optimized:
+            env.pop("CF_NO_OPT", None)
+        else:
+            env["CF_NO_OPT"] = "1"
+        expect(run(*args, good, env=env), code=42)
+        for path, error in ((borrow, "unowned view 'view' is live across yield"),
+                            (catch_use, "unowned view 'view' is live across yield"),
+                            (bare_yield, "checked yield requires a known async call")):
+            result = run(*args, path, env=env)
+            assert result.returncode == 1 and error in result.stderr, result
+
+
 def test_owned_async_arrays(directory, hosted):
     source = fixture(directory, "owned_async_arrays.vala", """
         async int sum (owned int[] numbers) {
@@ -8980,6 +9024,7 @@ def main():
         test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
+        test_checked_async(directory)
         test_owned_async_arrays(directory, hosted)
         test_async_borrowed_compact(directory, hosted)
         test_native_async_strv(directory, hosted)

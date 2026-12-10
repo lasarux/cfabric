@@ -217,7 +217,19 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     uint16_t destroy = vala_native_core(p, "async_frame_destroy", 1);
     native(p, "g_task_set_task_data", VT(TY_VOID),
            (VExpr[]){task, pointer(state->frame), pointer(vala_core_pointer(p, destroy))}, 3);
+    bool checked = (g_cf.cli_flags & CLI_CHECKED_VIEWS) != 0;
+    VExpr context;
+    if (checked) {
+        context = native(p, "g_task_get_context", VP(TY_VOID), &task, 1);
+        native(p, "g_main_context_ref", VP(TY_VOID), &context, 1);
+        VExpr acquired = native(p, "g_main_context_acquire", VT(TY_BOOL), &context, 1);
+        vala_abort_unless(p, acquired.wire);
+    }
     vala_call_abi(p, OP_CORE_CALL, fn->async_resume, VT(TY_VOID), (VExpr[]){source, nil, task}, 3, 3);
+    if (checked) {
+        native(p, "g_main_context_release", VT(TY_VOID), &context, 1);
+        native(p, "g_main_context_unref", VT(TY_VOID), &context, 1);
+    }
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
 
@@ -572,13 +584,45 @@ VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority
     return native(p, timeout ? "g_timeout_add_full" : "g_idle_add_full", VT(TY_U32), args, count);
 }
 
-void vala_async_pause(VParser *p) {
-    if (!p->async) cf_die(vala_line(p), "Vala: yield requires an async function");
+bool vala_take_checked_idle(VParser *p, const VFunction *fn) {
+    if (!fn || !fn->async || !vala_at_word(p, CF_STR_LIT("GLib"))) return false;
+    uint32_t saved = p->pos;
+    p->pos++;
+    if (vala_take(p, '.') && vala_take_word(p, CF_STR_LIT("Idle")) && vala_take(p, '.') &&
+        vala_take_word(p, CF_STR_LIT("add")) && vala_take(p, '(') && vala_take_word(p, fn->name) &&
+        vala_take(p, '.') && vala_take_word(p, CF_STR_LIT("callback")) && vala_take(p, ')') &&
+        vala_take(p, ';') && vala_take_word(p, CF_STR_LIT("yield")) && vala_take(p, ';')) return true;
+    p->pos = saved;
+    return false;
+}
+
+static void mark_idle_pending(VParser *p) {
     set_resume_state(p);
     VType type = VT(TY_U32);
     VExpr ticket = next_source_ticket(p);
     vala_assign(p, frame_value(type, p->async->frame, ASYNC_TICKET), ticket, true);
     vala_assign(p, frame_value(type, p->async->frame, ASYNC_WAITING), ticket, true);
+}
+
+void vala_async_checked_idle(VParser *p) {
+    /* Make the callback's ticket before publishing the pending state.
+     * The GTask context remains acquired until this invocation returns. */
+    uint16_t data = async_source_context(p);
+    mark_idle_pending(p);
+    VExpr source = native(p, "g_idle_source_new", VP(TY_VOID), NULL, 0);
+    VExpr callback = pointer(vala_core_pointer(p, p->function->async_continue));
+    VExpr destroy = pointer(vala_core_pointer(p, vala_context_destroy(p)));
+    native(p, "g_source_set_callback", VT(TY_VOID), (VExpr[]){source, callback, pointer(data), destroy}, 4);
+    VExpr task = pointer(p->async->task);
+    VExpr context = native(p, "g_task_get_context", VP(TY_VOID), &task, 1);
+    native(p, "g_source_attach", VT(TY_U32), (VExpr[]){source, context}, 2);
+    native(p, "g_source_unref", VT(TY_VOID), &source, 1);
+    emit_suspend(p);
+}
+
+void vala_async_pause(VParser *p) {
+    if (!p->async) cf_die(vala_line(p), "Vala: yield requires an async function");
+    mark_idle_pending(p);
     emit_suspend(p);
 }
 

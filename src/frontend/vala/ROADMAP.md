@@ -195,10 +195,10 @@ verification is tracked in the [optional safety verification RFC](../../../docs/
   Qualify payloads and their cleanup for transfer independently of their
   reference-count implementation. Keep context-bound state on its owner.
   [Shared thread contract](../../../docs/rfc/safetyplan.md#saf-014)
-- [ ] Verify ownership before existing GIO async frame lowering. Start with
-  serialized resume and owned captures, preserve `GError` cleanup, and
-  check cancellation and callback teardown. Record main-context guarantees
-  and OS-thread affinity separately.
+- [x] Check owned integer arrays and unowned views across GIO idle suspension
+  and yielded checked calls. Cover error propagation into a checked catch.
+- [ ] Qualify cancellation, callback teardown, additional capture types,
+  and their thread affinity.
   [Shared coroutine contract](../../../docs/rfc/safetyplan.md#saf-026)
 
 ## Conformance criteria
