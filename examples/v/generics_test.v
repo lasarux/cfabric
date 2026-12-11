@@ -130,3 +130,26 @@ fn test_comptime_type_checks() {
 	assert classify(missing.value) == 'option'
 	assert classify[int](1) == 'other'
 }
+
+struct Row {
+	Counter
+	header string
+	body string
+}
+
+fn describe_fields[T](value T) string {
+	mut description := ''
+	$for item in T.fields {
+		$if item.is_embed {
+			description += 'embed:' + item.name + ';'
+		} $else $if item.typ is string {
+			description += item.name + '=' + value.$(item.name) + ';'
+		}
+	}
+	return description
+}
+
+fn test_comptime_field_loop() {
+	assert describe_fields[Row](Row{header: 'A', body: 'B'}) == 'embed:Counter;header=A;body=B;'
+	assert describe_fields(1) == ''
+}

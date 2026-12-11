@@ -1,7 +1,51 @@
+struct VComptimeField {
+    const VComptimeField *outer;
+    CfStr name;
+    const VField *field;
+};
+
+static const VField *find_comptime_field(const VParser *p, CfStr name) {
+    for (const VComptimeField *binding = p->comptime_field; binding; binding = binding->outer)
+        if (cf_str_eq(name, binding->name)) return binding->field;
+    return NULL;
+}
+
+static VValue comptime_field_value(VParser *p, VToken name) {
+    const VField *field = find_comptime_field(p, name.text);
+    if (!field) return (VValue){0};
+    expect(p, '.', "'.' before compile-time field property");
+    VToken member = expect(p, V_NAME, "a compile-time field property");
+    if (cf_str_eq(member.text, CF_STR_LIT("name")))
+        return literal(p, v_store_string_text(field->name, member.line));
+    if (cf_str_eq(member.text, CF_STR_LIT("is_embed")))
+        return constant(p, VT_BOOL, field->embedded);
+    cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
+}
+
+static VToken field_selector(VParser *p, const char *what) {
+    if (kind(p) != '$' || peek(p) != '(') return expect_member_name(p, what);
+    int at = line(p);
+    v_advance(&p->lex);
+    expect(p, '(', "'(' after '$'");
+    VToken name = expect(p, V_NAME, "a compile-time field variable");
+    expect(p, '.', "'.' before compile-time field name");
+    VToken member = expect(p, V_NAME, "'name' in compile-time member selector");
+    expect(p, ')', "')' after compile-time member selector");
+    const VField *field = find_comptime_field(p, name.text);
+    if (!field || !cf_str_eq(member.text, CF_STR_LIT("name")))
+        cf_die(at, "V: expected a compile-time field name in member selector");
+    return (VToken){field->name, V_NAME, at};
+}
+
 static VType comptime_base_type(VType type) {
     while (alias_type(type) && !enum_type(type))
         type = alias_of(type)->aliased;
     return type;
+}
+
+static bool comptime_struct_type(VType type) {
+    return type != VT_ARRAY_VIEW && record_type(type) && !record_of(type)->is_union &&
+           !sum_type(type) && !option_type(type) && !interface_type(type) && !map_type(type) && !tuple_type(type);
 }
 
 static bool comptime_type_group(VType type, VToken group) {
@@ -22,9 +66,7 @@ static bool comptime_type_group(VType type, VToken group) {
     if (cf_str_eq(name, CF_STR_LIT("$array_fixed"))) return array_type(base) && array_of(base).length;
     if (cf_str_eq(name, CF_STR_LIT("$array_dynamic")))
         return base == VT_ARRAY_VIEW || (array_type(base) && !array_of(base).length);
-    if (cf_str_eq(name, CF_STR_LIT("$struct")))
-        return base != VT_ARRAY_VIEW && record_type(base) && !record_of(base)->is_union &&
-               !sum_type(base) && !option_type(base) && !interface_type(base) && !map_type(base) && !tuple_type(base);
+    if (cf_str_eq(name, CF_STR_LIT("$struct"))) return comptime_struct_type(base);
     cf_die(group.line, "V: unsupported compile-time type group '%.*s'", CF_STR_FMT(name));
 }
 
@@ -50,11 +92,22 @@ static bool comptime_implements(const VParser *p, VType type, VType interface) {
 }
 
 static bool comptime_type_condition(VParser *p, VToken subject) {
-    int local = find_local(p, subject.text);
-    VType type = local >= 0 ? p->locals[local].type : bound_type(p, subject.text);
-    if (!type) type = builtin_type(subject);
-    if (!type)
-        cf_die(subject.line, "V: unknown compile-time type or variable '%.*s'", CF_STR_FMT(subject.text));
+    const VField *field = find_comptime_field(p, subject.text);
+    VType type;
+    if (field) {
+        expect(p, '.', "'.' before compile-time field property");
+        VToken member = expect(p, V_NAME, "a compile-time field property");
+        if (cf_str_eq(member.text, CF_STR_LIT("is_embed"))) return field->embedded;
+        if (cf_str_eq(member.text, CF_STR_LIT("unaliased_typ"))) type = comptime_base_type(field->type);
+        else if (cf_str_eq(member.text, CF_STR_LIT("typ"))) type = field->type;
+        else cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
+    } else {
+        int local = find_local(p, subject.text);
+        type = local >= 0 ? p->locals[local].type : bound_type(p, subject.text);
+        if (!type) type = builtin_type(subject);
+        if (!type)
+            cf_die(subject.line, "V: unknown compile-time type or variable '%.*s'", CF_STR_FMT(subject.text));
+    }
     if (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a compile-time type property");
         if (!cf_str_eq(member.text, CF_STR_LIT("unaliased_typ")))
@@ -74,4 +127,33 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
                   (interface_type(expected) && comptime_implements(p, type, expected));
     }
     return matches != negate;
+}
+
+static bool comptime_field_loop(VParser *p) {
+    VToken name = expect(p, V_NAME, "a compile-time loop variable");
+    expect(p, V_IN, "'in' after compile-time loop variable");
+    VType type = comptime_base_type(parse_type(p));
+    expect(p, '.', "'.' before compile-time collection");
+    VToken member = expect(p, V_NAME, "a compile-time collection");
+    if (!cf_str_eq(member.text, CF_STR_LIT("fields")))
+        cf_die(member.line, "V: unsupported compile-time collection '%.*s'", CF_STR_FMT(member.text));
+    if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time loop body");
+    VLexer body = p->lex, after = body;
+    skip_block(&after);
+    if (!comptime_struct_type(type)) {
+        p->lex = after;
+        return false;
+    }
+    const VRecord *record = record_of(type);
+    VComptimeField binding = {.outer = p->comptime_field, .name = name.text};
+    p->comptime_field = &binding;
+    bool terminates = false;
+    for (uint32_t i = 0; i < record->field_count && !terminates; i++) {
+        binding.field = &record->fields[i];
+        p->lex = body;
+        terminates = block(p, NULL);
+    }
+    p->comptime_field = binding.outer;
+    p->lex = after;
+    return terminates;
 }

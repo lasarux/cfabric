@@ -108,6 +108,8 @@ typedef struct {
     bool defined;
 } VLabel;
 
+typedef struct VComptimeField VComptimeField;
+
 typedef struct {
     VLexer lex;
     IPCore *core;
@@ -118,6 +120,7 @@ typedef struct {
     VLocal locals[MAX_LOCALS];
     int local;
     VLoop *loop;
+    const VComptimeField *comptime_field;
     VDefer defers[V_MAX_DEPTH];
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
@@ -1892,6 +1895,8 @@ static int64_t find_enum_member(VType type, VToken name) {
     return member->value;
 }
 static bool block(VParser *p, VJoin *join);
+static VValue comptime_field_value(VParser *p, VToken name);
+static VToken field_selector(VParser *p, const char *what);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
 static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
@@ -4248,6 +4253,10 @@ static VValue operand(VParser *p) {
             return scalar_value(p, value.type, value.value);
         }
         int index = find_local(p, tok.text);
+        if (index < 0 && kind(p) == '.') {
+            VValue field = comptime_field_value(p, tok);
+            if (field.type) return field;
+        }
         if (take(p, '(')) {
             if (index >= 0) return parse_callback_args(p, local_value(p, index), tok.line);
             return parse_call(p, tok, current_module(p));
@@ -4847,7 +4856,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             continue;
         }
         v_advance(&p->lex);
-        VToken member = expect_member_name(p, "a member name");
+        VToken member = field_selector(p, "a member name");
         VType target = single_pointer_target(value.type);
         if (underlying(target) == VT_STRING) {
             value = load_field(p, value, &(VField){.type = target});
@@ -6225,7 +6234,7 @@ static bool is_exit_call(const VParser *p) {
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
-    case V_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
+    case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
     case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p);
@@ -6792,6 +6801,7 @@ static bool statement(VParser *p) {
     if (take(p, V_IF)) return if_control(p, NULL);
     if (take(p, V_MATCH)) return match_control(p, NULL);
     if (take(p, V_CT_IF)) return comptime_control(p, NULL, false);
+    if (take(p, V_CT_FOR)) return comptime_field_loop(p);
     if (take(p, V_FOR)) return emit_for(p, (CfStr){0});
     if (take(p, V_BREAK) || take(p, V_CONTINUE)) {
         loop_jump(p, tok);
