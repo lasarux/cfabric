@@ -275,6 +275,10 @@ fn (counter &RowCounter) measure(row &Row, extra int) int {
 	return counter.base + measure_row(extra, row) + row.item_count()
 }
 
+fn measure_through(counter &RowCounter, row &Row) int {
+	return counter.measure(row, 3)
+}
+
 fn preserve_row(row &Row) &Row {
 	return row
 }
@@ -298,6 +302,7 @@ fn test_implicit_record_borrow() {
 	assert counter.count(row) == 12
 	assert counter.forward_count(row) == 12
 	assert counter.measure(&row, 3) == 17
+	assert measure_through(&counter, &row) == 17
 	named := NamedRow{label: '.txt'}
 	assert upper_name(&named) == 'TXT'
 	first := new_row_reference(21)

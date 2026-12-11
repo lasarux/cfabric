@@ -46,10 +46,14 @@ static bool unshadowed_call_name(VLexer body, CfStr name, int following) {
 static int borrow_callee(VParser *p, const VFunction *function, VBorrowCall call) {
     if (call.method.kind != V_NAME) return -1;
     if (call.receiver.kind) {
-        if (!function->receiver || !cf_str_eq(call.receiver.text, function_parameter_name(function, 0)) ||
-            !unshadowed_call_name(function->body, call.receiver.text, '.')) return -1;
-        int module = method_module(function->receiver);
-        return module < 0 ? -1 : find_function(p, (uint16_t)module, call.method.text, function->receiver);
+        if (!unshadowed_call_name(function->body, call.receiver.text, '.')) return -1;
+        for (uint8_t i = 0; i < function->param_count; i++) {
+            if (!cf_str_eq(call.receiver.text, function_parameter_name(function, i))) continue;
+            VType receiver = i == 0 && function->receiver ? function->receiver : method_receiver_type(function->params[i]);
+            int module = method_module(receiver);
+            return module < 0 ? -1 : find_function(p, (uint16_t)module, call.method.text, receiver);
+        }
+        return -1;
     }
     if (!unshadowed_call_name(function->body, call.method.text, '(')) return -1;
     uint16_t module = p->program->files[function->file].module;
