@@ -7724,22 +7724,27 @@ static void check_header_bridge(const VProgram *program, uint16_t file, int at) 
     }
 }
 
-static void collect_c_header_bridges(const VProgram *program) {
-    bool referenced[MAX_EXTERNS] = {0};
+static bool referenced_foreign_calls[MAX_EXTERNS];
+
+static void mark_referenced_foreign_calls(void) {
     for (uint32_t i = 0; i < g_cf.node_count; i++) {
         const Node *node = &g_cf.nodes[i];
-        if (node->op == OP_EXTERN_CALL) referenced[node->imm] = true;
+        if (node->op == OP_EXTERN_CALL) referenced_foreign_calls[node->imm] = true;
     }
+}
+
+static void collect_c_header_bridges(const VProgram *program) {
+    mark_referenced_foreign_calls();
     for (unsigned i = 0; i < foreign_count; i++) {
         const VForeign *function = &foreign_functions[i];
-        if (!function->header_file || !referenced[function->id]) continue;
+        if (!function->header_file || !referenced_foreign_calls[function->id]) continue;
         uint16_t file = function->header_file - 1;
         check_header_bridge(program, file, function->line);
         v_use_header_bridge(file, function->id, function->name, function->constant, function->line);
     }
     for (size_t i = 0; i < globals.count; i++) {
         const VGlobal *global = &globals.data[i];
-        if (!global->c_initializer.kind || !referenced[global->c_address]) continue;
+        if (!global->c_initializer.kind || !referenced_foreign_calls[global->c_address]) continue;
         check_header_bridge(program, global->file, global->line);
         bool c_typedef = pointer_types.data[global->type - VT_POINTER_BASE].c_typedef ||
             find_alias(V_C_NAMESPACE, global->c_type.text);

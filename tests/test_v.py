@@ -1651,7 +1651,8 @@ def test_native_batches():
     with tempfile.TemporaryDirectory() as tmp:
         path, exe = Path(tmp) / "batches.v", Path(tmp) / "batches"
         path.write_text(
-            f"fn echo_value(value int) int {{ return value }}\n{functions}\n"
+            '#include <stdlib.h>\nfn C.abs(int) int\n'
+            f"fn echo_value(value int) int {{ return C.abs(value) }}\n{functions}\n"
             f"fn main() {{\n{calls}\n    println(7)\n}}\n"
         )
         assert run(CFABRIC, path).stdout == "7\n"

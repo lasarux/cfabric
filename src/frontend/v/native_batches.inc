@@ -15,6 +15,7 @@ static void reset_native_batches(void) {
     for (size_t i = 0; i < native_batches.count; i++) free(native_batches.data[i].nodes);
     native_batches.count = 0;
     next_native_batch = 0;
+    memset(referenced_foreign_calls, 0, sizeof(referenced_foreign_calls));
 }
 
 static void save_native_batch(VParser *p, bool final) {
@@ -27,6 +28,7 @@ static void save_native_batch(VParser *p, bool final) {
     Node *nodes = malloc(g_cf.node_count * sizeof(*nodes));
     if (!nodes) cf_die(line(p), "V: cannot store native code batch");
     memcpy(nodes, g_cf.nodes, g_cf.node_count * sizeof(*nodes));
+    mark_referenced_foreign_calls();
     data[index] = (VNativeBatch){nodes, g_cf.node_count};
     native_batches.count++;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
