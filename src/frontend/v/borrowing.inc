@@ -3,11 +3,13 @@ static CfStr function_parameter_name(const VFunction *function, unsigned paramet
     return g_cf.body_params[core->body_param_offset + indirect_result(function->result) + parameter].name;
 }
 
-static bool uses_record_fields(VLexer path) {
+static bool uses_record_fields(VLexer path, VType type) {
     if (path.token.kind != '.') return false;
     while (path.token.kind == '.' || path.token.kind == '[') {
         if (path.token.kind == '[') {
             if (!skip_group(&path, '[', ']')) return false;
+            if (array_type(type)) type = array_of(type).element;
+            else if (type != VT_STRING) type = VT_VOID;
             continue;
         }
         v_advance(&path);
@@ -15,6 +17,10 @@ static bool uses_record_fields(VLexer path) {
         if (field.kind != V_NAME || cf_str_eq(field.text, CF_STR_LIT("data")) ||
             cf_str_eq(field.text, CF_STR_LIT("str"))) return false;
         v_advance(&path);
+        if (path.token.kind == '(') return type == VT_STRING;
+        type = method_receiver_type(type);
+        VField selected;
+        type = record_type(type) && select_field(record_of(type), field, &selected) ? selected.type : VT_VOID;
     }
     return path.token.kind != '(';
 }
@@ -91,7 +97,7 @@ static bool short_record_borrow(VParser *p, const VFunction *function, unsigned 
         if (token.kind == V_UNSAFE || token.kind == V_INTERPOLATED_STRING) return false;
         if (token.kind == V_NAME && cf_str_eq(token.text, name)) {
             if (previous[0].kind == '&' || previous[0].kind == V_MUT) return false;
-            if (!uses_record_fields(body)) {
+            if (!uses_record_fields(body, single_pointer_target(function->params[parameter]))) {
                 int callee = borrow_receiver_method(p, function->params[parameter], body);
                 unsigned index = 0;
                 if (callee < 0 && argument && (previous[0].kind == '(' || previous[0].kind == ',') &&

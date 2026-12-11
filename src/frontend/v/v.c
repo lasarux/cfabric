@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -702,6 +703,11 @@ static bool rune_integer_pair(VType a, VType b) {
     return (a == VT_RUNE && integer_width(b)) || (b == VT_RUNE && integer_width(a));
 }
 
+static bool c_integer_conversion(VType target, VType source) {
+    source = underlying(source);
+    return integer_width(underlying(target)) && (integer_width(source) || source == VT_BOOL);
+}
+
 static bool vlib_scalar_receiver(VType type) {
     return type == VT_STRING || type == VT_BOOL || integer_width(type) || floating(type);
 }
@@ -1353,6 +1359,7 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
     VType tag = interface_tag(payload.type);
     VValue value = interface_value(p, type, tag, payload);
+    value.writable = payload.writable;
     const VRecord *interface = record_of(type);
     for (uint32_t i = 0; i < interface->field_count; i++) {
         const VField *method = &interface->fields[i];
@@ -1625,7 +1632,8 @@ static VValue scalar_value(VParser *p, VType type, VScalar initial) {
 static VStaticValue c_integer_constant(VToken name) {
 #define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
     static const struct { CfStr name; int64_t value; } entries[] = {
-        V_C_INT(EACCES), V_C_INT(EAGAIN), V_C_INT(EBADF), V_C_INT(EEXIST), V_C_INT(EINPROGRESS), V_C_INT(EINTR),
+        V_C_INT(EACCES), V_C_INT(EADDRNOTAVAIL), V_C_INT(EAFNOSUPPORT), V_C_INT(EAGAIN), V_C_INT(EBADF),
+        V_C_INT(EEXIST), V_C_INT(EINPROGRESS), V_C_INT(EINTR), V_C_INT(EPROTONOSUPPORT),
         V_C_INT(EINVAL), V_C_INT(EIO), V_C_INT(ENOENT), V_C_INT(ENOMEM), V_C_INT(ENOSYS),
         V_C_INT(ENOTDIR), V_C_INT(EPERM), V_C_INT(EPIPE), V_C_INT(EWOULDBLOCK),
         V_C_INT(STDIN_FILENO), V_C_INT(STDOUT_FILENO), V_C_INT(STDERR_FILENO),
@@ -1643,12 +1651,15 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(CLOCK_REALTIME), V_C_INT(CLOCK_MONOTONIC),
         V_C_INT(SOCK_DGRAM), V_C_INT(SOCK_STREAM), V_C_INT(SOCK_SEQPACKET), V_C_INT(SOCK_RAW),
         V_C_INT(AF_UNIX), V_C_INT(AF_INET), V_C_INT(AF_INET6), V_C_INT(AF_UNSPEC),
-        V_C_INT(IPPROTO_ICMP), V_C_INT(IPPROTO_TCP), V_C_INT(IPPROTO_UDP), V_C_INT(IPPROTO_IPV6),
+        V_C_INT(IPPROTO_IP), V_C_INT(IPPROTO_ICMP), V_C_INT(IPPROTO_TCP), V_C_INT(IPPROTO_UDP), V_C_INT(IPPROTO_IPV6),
         V_C_INT(IPPROTO_RAW), V_C_INT(IPPROTO_ICMPV6), V_C_INT(IPV6_V6ONLY),
         V_C_INT(SO_BROADCAST), V_C_INT(SO_DEBUG), V_C_INT(SO_DONTROUTE), V_C_INT(SO_ERROR),
         V_C_INT(SO_KEEPALIVE), V_C_INT(SO_LINGER), V_C_INT(SO_OOBINLINE), V_C_INT(SO_REUSEADDR),
         V_C_INT(SO_RCVBUF), V_C_INT(SO_RCVLOWAT), V_C_INT(SO_RCVTIMEO), V_C_INT(SO_SNDBUF),
-        V_C_INT(SO_SNDLOWAT), V_C_INT(SO_SNDTIMEO), V_C_INT(SO_TYPE),
+        V_C_INT(SO_SNDLOWAT), V_C_INT(SO_SNDTIMEO), V_C_INT(SO_TYPE), V_C_INT(SOL_SOCKET), V_C_INT(TCP_NODELAY),
+#ifdef SO_NOSIGPIPE
+        V_C_INT(SO_NOSIGPIPE),
+#endif
 #ifdef MSG_NOSIGNAL
         V_C_INT(MSG_NOSIGNAL),
 #endif
@@ -3375,7 +3386,9 @@ static VValue record_init(VParser *p, VRecord *record, int end, int opening_line
         mark_field_initialized(record, initialized + (size_t)index, at);
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, at);
-        store_field(p, value, field, coerce(p, field->type, typed_expression(p, 1, field->type), at, false));
+        VValue initial = typed_expression(p, 1, field->type);
+        bool convert = record->module == V_C_NAMESPACE && c_integer_conversion(field->type, initial.type);
+        store_field(p, value, field, coerce(p, field->type, initial, at, convert));
         if (!take(p, ',') && kind(p) != end && (!named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
         if (record->is_union && kind(p) != end)
@@ -4656,9 +4669,7 @@ static VValue foreign_argument(VParser *p, VType type, int at) {
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
     if (foreign_byte_pointer(type) && foreign_byte_pointer(arg.type)) arg.type = type;
-    VType source = underlying(arg.type);
-    bool integer_conversion = integer_width(underlying(type)) && (integer_width(source) || source == VT_BOOL);
-    return coerce(p, type, arg, at, integer_conversion);
+    return coerce(p, type, arg, at, c_integer_conversion(type, arg.type));
 }
 
 static VValue foreign_intrinsic(VParser *p, const VForeign *function, const VValue *args) {
@@ -6747,18 +6758,9 @@ static bool array_append_start(const VParser *p) {
     if (kind(p) != V_NAME) return false;
     VLexer after = p->lex;
     v_advance(&after);
-    if (after.token.kind != '.' && after.token.kind != V_SHL) return false;
-    int local = find_local(p, token(p).text);
-    const VGlobal *global = local < 0 && after.token.kind == V_SHL ? find_global(current_module(p), token(p).text) : NULL;
-    VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
-    while (after.token.kind == '.' && record_type(method_receiver_type(type))) {
-        type = method_receiver_type(type);
-        v_advance(&after);
-        VField field;
-        if (after.token.kind != V_NAME || !select_field(record_of(type), after.token, &field)) return false;
-        type = field.type;
-        v_advance(&after);
-    }
+    if (after.token.kind != V_SHL && after.token.kind != '.' && after.token.kind != '[') return false;
+    if (after.token.kind != V_SHL && find_local(p, token(p).text) < 0) return false;
+    VType type = assignment_target_type(p, token(p), &after);
     return after.token.kind == V_SHL && array_type(type);
 }
 
@@ -7160,20 +7162,26 @@ static VValue prepend_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static void append_array_field(VParser *p, VValue base, int at) {
-    VField field;
-    do {
-        expect(p, '.', "'.' before array field");
-        field = mutable_field(p, base, expect(p, V_NAME, "an array field name"));
-        if (kind(p) == '.') base = load_field(p, base, &field);
-    } while (kind(p) == '.');
-    expect(p, V_SHL, "'<<' after array field");
-    if (array_of(field.type).length) cf_die(at, "V: cannot append to a fixed array");
-    if (!field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
-    VType element = array_of(field.type).element;
-    VValue item = typed_expression(p, 1, element);
-    VValue binding = record_at(p, base, field.type, field.offset);
-    extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, at);
+static VValue append_field_binding(VParser *p, VValue base, int at) {
+    for (;;) {
+        if (take(p, '[')) {
+            if (!array_type(base.type) || !base.writable)
+                cf_die(at, "V: indexed append requires a mutable array");
+            VValue index = subscript_expression(p, at);
+            expect(p, ']', "']' after array index");
+            check_index_bounds(p, base, index, at);
+            base = load_element(p, base, index);
+            continue;
+        }
+        if (!take(p, '.')) cf_die(at, "V: cannot append to borrowed array storage");
+        VField field = mutable_field(p, base, expect(p, V_NAME, "an array field name"));
+        if (take(p, V_SHL)) {
+            if (array_of(field.type).length) cf_die(at, "V: cannot append to a fixed array");
+            if (!field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
+            return record_at(p, base, field.type, field.offset);
+        }
+        base = load_field(p, base, &field);
+    }
 }
 
 static void append_array_statement(VParser *p) {
@@ -7181,8 +7189,10 @@ static void append_array_statement(VParser *p) {
     int index = find_local(p, name.text);
     VLocal *local = index < 0 ? NULL : &p->locals[index];
     if (local && !local->mutable) cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
-    if (local && kind(p) == '.') {
-        append_array_field(p, local_value(p, index), name.line);
+    if (local && (kind(p) == '.' || kind(p) == '[')) {
+        VValue binding = append_field_binding(p, local_value(p, index), name.line);
+        VValue item = typed_expression(p, 1, array_of(binding.type).element);
+        extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, name.line);
         return;
     }
     expect(p, V_SHL, "'<<' after array name");

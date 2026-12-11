@@ -161,6 +161,10 @@ fn (mut source ByteSource) read_twice(mut buffer []u8) !int {
 	return first + second
 }
 
+fn read_source(mut source ByteSource, mut buffer []u8) !int {
+	return source.read(mut buffer)
+}
+
 fn test_read_only_receiver_implements_mutable_interface() {
 	mut source := ByteSource(&FilledByte{value: 42})
 	mut buffer := [u8(0)]
@@ -168,4 +172,7 @@ fn test_read_only_receiver_implements_mutable_interface() {
 	assert count == 1 && buffer[0] == 42
 	twice := source.read_twice(mut buffer) or { panic(err.msg()) }
 	assert twice == 2 && buffer[0] == 42
+	mut concrete := &FilledByte{value: 17}
+	direct := read_source(mut concrete, mut buffer) or { panic(err.msg()) }
+	assert direct == 1 && buffer[0] == 17
 }

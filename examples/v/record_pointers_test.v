@@ -269,6 +269,14 @@ fn preserve_row(row &Row) &Row {
 	return row
 }
 
+struct NamedRow {
+	label string
+}
+
+fn upper_name(row &NamedRow) string {
+	return row.label[1..].to_upper()
+}
+
 fn new_row_reference(value int) &Row {
 	row := Row{items: [Counter{value: value}]}
 	return preserve_row(row)
@@ -280,6 +288,8 @@ fn test_implicit_record_borrow() {
 	assert counter.count(row) == 12
 	assert counter.forward_count(row) == 12
 	assert counter.measure(&row, 3) == 17
+	named := NamedRow{label: '.txt'}
+	assert upper_name(&named) == 'TXT'
 	first := new_row_reference(21)
 	second := new_row_reference(42)
 	assert first.items[0].value == 21 && second.items[0].value == 42

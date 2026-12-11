@@ -77,3 +77,15 @@ fn test_array_field_from_named_default() {
 	assert Palette{}.colors == [12, 34]
 	assert changed.colors == [90, 34]
 }
+
+struct Palettes {
+mut:
+	entries []Palette
+}
+
+fn test_append_to_indexed_array_field() {
+	mut palettes := Palettes{entries: [Palette{}, Palette{}]}
+	palettes.entries[1].colors << 56
+	assert palettes.entries[0].colors == [12, 34]
+	assert palettes.entries[1].colors == [12, 34, 56]
+}

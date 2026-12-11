@@ -871,3 +871,11 @@ fn main() {
 The second channel orders the mutation before the read. The example
 demonstrates shared backing storage without concurrent access to the
 same element. CFabric copies array storage on send and prints `1`.
+
+## Vlib's `C.timeval` fields differ from the Darwin C declaration
+
+V 0.5.3 (`3845720`) declares `tv_sec` and `tv_usec` as `u64` in
+`vlib/os/fd.c.v` and `vlib/time/time.c.v`. On macOS ARM64, C static
+assertions against `<sys/time.h>` confirm that the fields are a signed
+64-bit `long` and a signed 32-bit `int`, respectively. CFabric uses
+the native field widths and applies C integer conversion on initialization.
