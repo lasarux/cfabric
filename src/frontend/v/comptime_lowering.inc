@@ -4,6 +4,7 @@ struct VComptimeField {
     const VField *field;
     VType enum_type;
     VEnumMember enum_member;
+    VFieldAttribute attribute;
 };
 
 static const VComptimeField *find_comptime_binding(const VParser *p, CfStr name) {
@@ -70,6 +71,11 @@ static VValue comptime_field_value(VParser *p, VToken name) {
     if (!binding) return (VValue){0};
     expect(p, '.', "'.' before compile-time field property");
     VToken member = expect(p, V_NAME, "a compile-time field property");
+    if (binding->attribute.name.len) {
+        if (cf_str_eq(member.text, CF_STR_LIT("name")))
+            return literal(p, v_store_string_text(binding->attribute.name, member.line));
+        cf_die(member.line, "V: unsupported compile-time attribute property '%.*s'", CF_STR_FMT(member.text));
+    }
     if (binding->enum_type) {
         if (cf_str_eq(member.text, CF_STR_LIT("value")))
             return constant(p, binding->enum_type, binding->enum_member.value);
@@ -311,21 +317,26 @@ static bool comptime_field_loop(VParser *p) {
     expect(p, '.', "'.' before compile-time collection");
     VToken member = expect(p, V_NAME, "a compile-time collection");
     bool values = cf_str_eq(member.text, CF_STR_LIT("values"));
-    if (!values && !cf_str_eq(member.text, CF_STR_LIT("fields")))
+    bool attributes = cf_str_eq(member.text, CF_STR_LIT("attributes"));
+    if (!values && !attributes && !cf_str_eq(member.text, CF_STR_LIT("fields")))
         cf_die(member.line, "V: unsupported compile-time collection '%.*s'", CF_STR_FMT(member.text));
     if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time loop body");
     VLexer body = p->lex, after = body;
     skip_block(&after);
-    const VRecord *record = !values && comptime_struct_type(type) ? record_of(type) : NULL;
-    const VNamedType *enumeration = values && enum_type(type) ? alias_of(type) : NULL;
-    size_t first = enumeration ? enumeration->enum_first : 0;
-    size_t count = enumeration ? enumeration->enum_count : record ? record->field_count : 0;
+    const VRecord *record = !values && !attributes && comptime_struct_type(type) ? record_of(type) : NULL;
+    const VNamedType *enumeration = (values || attributes) && enum_type(type) ? alias_of(type) : NULL;
+    size_t first = 0, count = record ? record->field_count : 0;
+    if (enumeration) {
+        first = attributes ? enumeration->attributes.start : enumeration->enum_first;
+        count = attributes ? enumeration->attributes.count : enumeration->enum_count;
+    }
     VComptimeField binding = {.outer = p->comptime_field, .name = name.text};
-    if (enumeration) binding.enum_type = type;
+    if (values && enumeration) binding.enum_type = type;
     p->comptime_field = &binding;
     bool terminates = false;
     for (size_t i = 0; i < count && !terminates; i++) {
         if (record) binding.field = &record->fields[i];
+        else if (attributes) binding.attribute = field_attributes.data[first + i];
         else binding.enum_member = enum_members.data[first + i];
         p->lex = body;
         terminates = block(p, NULL);

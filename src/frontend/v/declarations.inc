@@ -3,7 +3,7 @@ typedef struct {
     uint8_t pack;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
     bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn, trusted, ignore_overflow;
-    bool cinit, noalloc, flag;
+    bool cinit, noalloc, flag, json_as_number;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -89,6 +89,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.heap = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("flag"))) {
                 attrs.flag = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("json_as_number"))) {
+                attrs.json_as_number = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("packed")) || cf_str_eq(attribute.text, CF_STR_LIT("_packed"))) {
                 attrs.pack = 1;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("_pack"))) {
@@ -295,7 +297,7 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     else if (take(p, V_ENUM)) {
         bool declaring = p->declaring_records;
         p->declaring_records = true;
-        register_enum(p, public, attrs.flag);
+        register_enum(p, public, attrs.flag, declaration);
         p->declaring_records = declaring;
     }
     else function = register_function(p, public, attrs, 0);
@@ -887,6 +889,7 @@ static void register_declarations(VParser *p) {
             register_directive(p);
             continue;
         }
+        VLexer attributes = p->lex;
         VAttributes attrs = declaration_attributes(p);
         bool public = take(p, V_PUB);
         bool foreign = foreign_declaration(p->lex);
@@ -902,6 +905,8 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.flag && kind(p) != V_ENUM)
             cf_die(line(p), "V: flag attribute requires an enum");
+        if (attrs.json_as_number && kind(p) != V_ENUM)
+            cf_die(line(p), "V: json_as_number attribute requires an enum");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if (attrs.cinit && !global)
@@ -926,7 +931,7 @@ static void register_declarations(VParser *p) {
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p, attrs.c_typedef);
         else if (take(p, V_TYPE)) register_alias(p, public);
-        else if (take(p, V_ENUM)) register_enum(p, public, attrs.flag);
+        else if (take(p, V_ENUM)) register_enum(p, public, attrs.flag, attributes);
         else if (take(p, V_INTERFACE)) register_interface(p, public);
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (global) {

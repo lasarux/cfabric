@@ -297,6 +297,7 @@ typedef struct {
     VType base, aliased;
     uint16_t module, file;
     size_t enum_first, enum_count;
+    VMemberAttributes attributes;
     bool public, resolving, flag_enum;
 } VNamedType;
 
@@ -9702,7 +9703,7 @@ static void register_builtin_enums(VParser *p) {
 
 static VMemberAttributes parse_member_attributes(VParser *p, bool *required);
 
-static void register_enum(VParser *p, bool public, bool flag) {
+static void register_enum(VParser *p, bool public, bool flag, VLexer attributes) {
     VToken name = expect(p, V_NAME, "an enum name");
     VType base = flag ? VT_RUNE : VT_INT;
     if (take(p, V_AS)) {
@@ -9716,6 +9717,10 @@ static void register_enum(VParser *p, bool public, bool flag) {
         return;
     }
     VNamedType *type = register_named_type(p, name, public, current_module(p));
+    VLexer body = p->lex;
+    p->lex = attributes;
+    type->attributes = parse_member_attributes(p, NULL);
+    p->lex = body;
     type->base = base;
     type->flag_enum = flag;
     type->enum_first = enum_members.count;

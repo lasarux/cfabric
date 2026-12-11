@@ -178,9 +178,19 @@ fn test_comptime_enum_values() {
     assert values[1] == Capabilities.write && values[3] == Capabilities.high
 }
 
+@[json_as_number]
 enum DisplayMode {
     plain
     highlighted = 4 @[json: 'highlighted-mode'; custom]
+}
+
+fn enum_uses_number[T]() bool {
+    $for attr in T.attributes {
+        if attr.name == 'json_as_number' {
+            return true
+        }
+    }
+    return false
 }
 
 fn test_comptime_enum_member_attrs() {
@@ -190,4 +200,6 @@ fn test_comptime_enum_member_attrs() {
     }
     assert attributes[0].len == 0
     assert attributes[1] == ["json: 'highlighted-mode'", 'custom']
+    assert enum_uses_number[DisplayMode]()
+    assert !enum_uses_number[Capabilities]()
 }
