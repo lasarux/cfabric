@@ -152,6 +152,7 @@ to options, results, and calls through V function values. Mutable arrays
 support indexed writes. A `mut` array parameter or slice borrows the caller's
 elements, so writes are visible to the caller. Returning recursively nested
 array types still needs support.
+`for mut` can iterate over the writable array returned by `filter`.
 Replacing a struct or option that contains arrays copies its active arrays
 into the current function's storage for local targets, or into application
 storage when the target is retained or borrowed from another function.

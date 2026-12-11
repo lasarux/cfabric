@@ -6061,6 +6061,7 @@ static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicat
         VType type = array_tag(element, 0, at);
         result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
         store_array_binding(p, result, empty_array(p, type), p->array_scope);
+        result.writable = true;
         p->array_scope_used = true;
     } else {
         matches = typed_slot(p, scalar);

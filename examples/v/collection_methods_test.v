@@ -70,3 +70,19 @@ fn test_array_quantifiers() {
 	assert ![1, 1].any(it == 2)
 	assert []int{}.all(it > 0) && ![]int{}.any(it > 0)
 }
+
+fn test_mutable_iteration_over_filtered_array() {
+	values := [SeenValues{digits: 1}, SeenValues{digits: 2}, SeenValues{digits: 3}]
+	mut total := 0
+	for mut value in values.filter(it.digits > 1) {
+		value.digits += 10
+		total += value.digits
+	}
+	assert total == 25 && values[1].digits == 2 && values[2].digits == 3
+
+	records := [&SeenValues{digits: 1}, &SeenValues{digits: 2}]
+	for mut record in records.filter(it.digits == 2) {
+		record.digits = 42
+	}
+	assert records[0].digits == 1 && records[1].digits == 42
+}
