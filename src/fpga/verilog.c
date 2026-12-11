@@ -326,7 +326,20 @@ static void emit_verilog_core(const IPCore *core) {
     uint8_t ret_bits = 64, ret_uns = 0;
     compute_core_widths(core, param_bits, param_uns, &ret_bits, &ret_uns);
 
+    double hls_fmax = 0.0;
+    uint32_t hls_work = 0;
+    uint32_t hls_crit = 0;
     bool use_seq_div = !(g_cf.cli_flags & CLI_VERILOG_COMB_DIV);
+    if ((g_cf.cli_flags & CLI_TIMING) || core->hls_pipeline_ii > 0) {
+        hls_crit = cf_timing_core_crit(core, &hls_fmax, &hls_work);
+        /* Analytical HLS trade-off: when --timing is active and critical path
+         * already clears 100 MHz with a narrow divider, combinational div avoids
+         * multi-cycle ST_DIV stall without violating Fmax. */
+        if ((g_cf.cli_flags & CLI_TIMING) && !(g_cf.cli_flags & CLI_VERILOG_COMB_DIV) &&
+            hls_crit > 0 && hls_fmax >= 100.0 && ret_bits <= 16) {
+            use_seq_div = false;
+        }
+    }
     bool use_stream  = core->hls_stream || (g_cf.cli_flags & CLI_VERILOG_STREAM);
     uint32_t div_nodes[64];
     uint32_t div_node_bb[64];
@@ -445,6 +458,12 @@ static void emit_verilog_core(const IPCore *core) {
     /* Module Header */
     if (core->hls_pipeline_ii > 0) {
         v_printf("// CFabric HLS: pipeline II=%u\n", (unsigned)core->hls_pipeline_ii);
+    }
+    if ((g_cf.cli_flags & CLI_TIMING) || core->hls_pipeline_ii > 0) {
+        v_printf("// CFabric HLS schedule: states=%u crit=%u fmax=%.1fMHz work=%u div=%s\n",
+                 (unsigned)(num_bb + 2 + num_call_nodes + (num_div_nodes > 0 ? 1u : 0u)),
+                 (unsigned)hls_crit, hls_fmax, (unsigned)hls_work,
+                 num_div_nodes > 0 ? "seq" : "comb");
     }
     v_printf("module %s (\n", core->name);
     v_printf("    input  wire        clk,\n");

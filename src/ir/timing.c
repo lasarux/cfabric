@@ -267,6 +267,30 @@ void cf_dump_timing(void) {
                 s_forward_refs);
 }
 
+uint32_t cf_timing_core_crit(const IPCore *core, double *out_fmax_mhz, uint32_t *out_work) {
+    if (!core || !core->is_defined || core->end_node <= core->start_node) {
+        if (out_fmax_mhz) *out_fmax_mhz = 0.0;
+        if (out_work) *out_work = 0;
+        return 0;
+    }
+    cf_compute_timing();
+    uint32_t long_max = 0;
+    uint32_t work = 0;
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+        work += timing_latency(n);
+        if (s_long[i] > long_max) long_max = s_long[i];
+    }
+    if (out_fmax_mhz) {
+        *out_fmax_mhz = (long_max > 0 && s_ns_per_unit > 0.0)
+            ? (1000.0 / ((double)long_max * s_ns_per_unit))
+            : 0.0;
+    }
+    if (out_work) *out_work = work;
+    return long_max;
+}
+
 #ifdef CF_EMBED
 const CfScratch cf_scratch_timing[] = {
     CF_SCRATCH_ENTRY(s_long),

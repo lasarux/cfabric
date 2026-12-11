@@ -559,15 +559,20 @@ static bool inline_into_core(uint32_t caller_id) {
      * asks for this on every candidate call site, but it depends only on the
      * caller's node range, which does not change until the rewrite at the end
      * of this function.  Count it once instead of once per call. */
-    uint8_t caller_live_int[MAX_LOCALS];
+    uint8_t caller_live_int[MAX_LOCALS], caller_live_fp[MAX_LOCALS];
     memset(caller_live_int, 0, sizeof(caller_live_int));
-    uint32_t caller_int_cnt = 0;
+    memset(caller_live_fp, 0, sizeof(caller_live_fp));
+    uint32_t caller_int_cnt = 0, caller_fp_cnt = 0;
     for (uint32_t ci = start; ci < end; ci++) {
         const Node *cn = &g_cf.nodes[ci];
-        if (!(cn->flags & FLAG_DEAD) && (cn->op == OP_FFLOP_RD || cn->op == OP_FFLOP_WR) &&
-            !caller->slots[cn->imm].is_fp && !caller_live_int[cn->imm]) {
-            caller_live_int[cn->imm] = 1;
-            caller_int_cnt++;
+        if (!(cn->flags & FLAG_DEAD) && (cn->op == OP_FFLOP_RD || cn->op == OP_FFLOP_WR)) {
+            if (!caller->slots[cn->imm].is_fp && !caller_live_int[cn->imm]) {
+                caller_live_int[cn->imm] = 1;
+                caller_int_cnt++;
+            } else if (caller->slots[cn->imm].is_fp && !caller_live_fp[cn->imm]) {
+                caller_live_fp[cn->imm] = 1;
+                caller_fp_cnt++;
+            }
         }
     }
 
@@ -615,7 +620,7 @@ static bool inline_into_core(uint32_t caller_id) {
             /* Check if caller arguments for read-only params are direct FFLOP_RD or OP_CONST wires! */
             int reuse_caller_slot[MAX_CALL_ARGS];
             int reuse_const_node[MAX_CALL_ARGS];
-            uint32_t new_int_slots = 0, new_slots_total = 0;
+            uint32_t new_int_slots = 0, new_fp_slots = 0, new_slots_total = 0;
             uint8_t pi = 0, pf = 0;
             for (uint8_t p = 0; p < cal->num_params; p++) {
                 reuse_caller_slot[p] = -1;
@@ -644,6 +649,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 if (s < cal->num_params && (reuse_caller_slot[s] >= 0 || reuse_const_node[s] >= 0)) continue;
                 new_slots_total++;
                 if (!cal->slots[s].is_fp) new_int_slots++;
+                else new_fp_slots++;
             }
             if (has_ret && !direct_return && !wide_ret) new_slots_total++;
 
@@ -669,11 +675,20 @@ static bool inline_into_core(uint32_t caller_id) {
                                  (g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502 ||
                                   g_cf.target_arch == ARCH_I8086 ||
                                   g_cf.target_arch == ARCH_PDP11) ? 2u : 7u;
+                uint32_t fp_limit = (g_cf.target_arch == ARCH_ARM64) ? ((cs == 1) ? 14u : 12u) :
+                                    (g_cf.target_arch == ARCH_RV64)  ? 12u : 10u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
+                if (new_fp_slots > 0 && caller_fp_cnt + new_fp_slots > fp_limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
-                       cal_span > 96 && new_int_slots > 4 &&
-                       caller_int_cnt + new_int_slots > ((g_cf.target_arch == ARCH_ARM64) ? 16u : 12u)) {
-                reg_ok = false;
+                       cal_span > 96) {
+                if (new_int_slots > 4 &&
+                    caller_int_cnt + new_int_slots > ((g_cf.target_arch == ARCH_ARM64) ? 16u : 12u)) {
+                    reg_ok = false;
+                }
+                if (new_fp_slots > 4 &&
+                    caller_fp_cnt + new_fp_slots > ((g_cf.target_arch == ARCH_ARM64) ? 14u : 12u)) {
+                    reg_ok = false;
+                }
             }
 
             /* Keep room for the rest of the caller and the callee's return copies and jumps. */

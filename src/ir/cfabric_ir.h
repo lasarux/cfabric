@@ -1553,6 +1553,7 @@ void     cf_compute_timing(void);
 void     cf_dump_timing(void);
 uint32_t cf_timing_long(uint32_t node);
 uint32_t cf_timing_short(uint32_t node);
+uint32_t cf_timing_core_crit(const IPCore *core, double *out_fmax_mhz, uint32_t *out_work);
 void     cf_pnr_allocate(int target_arch);
 bool     cf_pnr_is_loop_header(uint32_t label, uint32_t position);
 bool     cf_pnr_arm_int_store_only(uint32_t wire);
