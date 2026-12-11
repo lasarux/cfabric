@@ -3192,8 +3192,11 @@ static VValue bool_string(VParser *p, VValue value) {
                                                   yes.wire, no.wire, value.wire, 0)};
 }
 
+static VValue error_string(VParser *p, VValue error, int at);
+
 static VValue print_value(VParser *p, VValue value, bool newline) {
     value.type = underlying(value.type);
+    if (value.type == VT_ERROR) value = error_string(p, value, line(p));
     if (narrow_integer(value.type)) value.type = VT_INT;
     if (value.type == VT_BOOL) value = bool_string(p, value);
     if (value.type == VT_STRING && newline) {
@@ -3975,6 +3978,37 @@ typedef struct {
     uint8_t count;
 } VInterpolation;
 
+static VValue format_string(VParser *p, const char *format, VValue *args, uint8_t count, int at) {
+    args[0] = constant(p, VT_C_STRING, 0);
+    args[1] = constant(p, VT_USIZE, 0);
+    args[2] = string_constant(p, format);
+    VValue length = native_call(p, "snprintf", VT_INT, args, count, 3);
+    VValue valid = compare(p, CC_GE, length, constant(p, VT_INT, 0));
+    guard_or_panic(p, valid.wire, "cannot format V string");
+    length.type = VT_USIZE;
+    args[1] = int_op(p, OP_ADD, length, constant(p, VT_USIZE, 1));
+    VValue result = allocate_string(p, args[1], at);
+    args[0] = result;
+    native_call(p, "snprintf", VT_INT, args, count, 3);
+    result.string_size = length.wire + 1;
+    return result;
+}
+
+static VValue error_string(VParser *p, VValue error, int at) {
+    uint16_t result = typed_slot(p, VT_STRING);
+    uint32_t done = label(p);
+    write_slot(p, result, string_constant(p, "none"));
+    branch(p, OP_BRZ, error.wire, done);
+    VValue code = error_value(p, error, false);
+    VValue message = error_value(p, error, true);
+    write_slot(p, result, message);
+    branch(p, OP_BRNZ, compare(p, CC_LE, code, constant(p, VT_INT, 0)).wire, done);
+    VValue args[5] = {[3] = message, [4] = code};
+    write_slot(p, result, format_string(p, "%s; code: %d", args, 5, at));
+    mark(p, done);
+    return read_slot(p, VT_STRING, result);
+}
+
 static VValue interpolate_enum(VParser *p, VValue value, int at) {
     const VNamedType *enumeration = alias_of(value.type);
     int method = find_function(p, enumeration->module, CF_STR_LIT("str"), value.type);
@@ -4013,6 +4047,7 @@ static void interpolation_argument(VParser *p, VInterpolation *interpolation, VV
         cf_die(at, "V: too many string interpolation parts for a native format call");
     if (enum_type(value.type)) value = interpolate_enum(p, value, at);
     value.type = underlying(value.type);
+    if (value.type == VT_ERROR) value = error_string(p, value, at);
     if (narrow_integer(value.type)) value.type = VT_INT;
     if (value.type == VT_BOOL) value = bool_string(p, value);
     const char *format;
@@ -4067,19 +4102,7 @@ static VValue interpolate_string(VParser *p, VToken text) {
         interpolation_argument(p, &interpolation, suffix, part_line);
     }
     interpolation.format[interpolation.format_len] = '\0';
-    VValue *args = interpolation.args;
-    args[0] = constant(p, VT_C_STRING, 0);
-    args[1] = constant(p, VT_USIZE, 0);
-    args[2] = string_constant(p, interpolation.format);
-    VValue count = native_call(p, "snprintf", VT_INT, args, interpolation.count, 3);
-    VValue valid = compare(p, CC_GE, count, constant(p, VT_INT, 0));
-    guard_or_panic(p, valid.wire, "cannot format V string");
-    count.type = VT_USIZE;
-    args[1] = int_op(p, OP_ADD, count, constant(p, VT_USIZE, 1));
-    VValue result = allocate_string(p, args[1], text.line);
-    args[0] = result;
-    native_call(p, "snprintf", VT_INT, args, interpolation.count, 3);
-    return result;
+    return format_string(p, interpolation.format, interpolation.args, interpolation.count, text.line);
 }
 
 static VValue operand(VParser *p) {
@@ -4948,6 +4971,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             }
             bool message = cf_str_eq(member.text, CF_STR_LIT("msg"));
             bool error_code = cf_str_eq(member.text, CF_STR_LIT("code"));
+            if (underlying(value.type) == VT_ERROR && cf_str_eq(member.text, CF_STR_LIT("str"))) {
+                expect(p, ')', "')' after error method");
+                value = error_string(p, value, member.line);
+                continue;
+            }
             if (underlying(value.type) == VT_ERROR && (message || error_code)) {
                 expect(p, ')', "')' after error method");
                 value = error_value(p, value, message);

@@ -57,6 +57,7 @@ fn test_typed_errors() {
 		''
 	}
 	_ = forward_line(7) or {
+		assert '${err}' == 'invalid line; code: 7'
 		assert err is ParseFailure
 		assert err.code() == 7 && err.msg() == 'invalid line'
 		details := err as ParseFailure
@@ -66,6 +67,14 @@ fn test_typed_errors() {
 	_ = forward_line(-1) or {
 		assert err !is EndOfInput
 		assert err.code() == 22 && err.msg() == 'invalid position'
+		assert err.str() == 'invalid position; code: 22'
 		''
 	}
+}
+
+fn test_error_interpolation() {
+	plain := error('parse failed')
+	negative := error_with_code('invalid position', -1)
+	assert 'error: ${plain}' == 'error: parse failed'
+	assert '${negative}' == 'invalid position'
 }
