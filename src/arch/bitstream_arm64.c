@@ -1219,6 +1219,27 @@ static CF_SCRATCH(uint8_t, s_cmp_flags_only, MAX_NODES);
 static CF_SCRATCH(uint8_t, s_arm_frame_fold, MAX_NODES);
 static CF_SCRATCH(int32_t, s_arm_frame_off, MAX_NODES);
 
+static void arm64_emit_link_call(ExternFn *ef) {
+    if (!ef->resolved_addr) {
+        ef->resolved_addr = cf_link_lookup(ef->name);
+        if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+    }
+    if (ef->resolved_addr) {
+#ifndef CF_EMBED
+        intptr_t delta = (intptr_t)ef->resolved_addr - (intptr_t)(g_cf.jit_buf + s_off);
+        if (delta >= -0x08000000LL && delta < 0x08000000LL && (delta & 3) == 0) {
+            emit32(0x94000000u | (((uint32_t)delta >> 2) & 0x03FFFFFFu));
+            return;
+        }
+#endif
+        a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
+    } else {
+        cf_link_record_reloc(s_off, ef->name);
+        a_mov64_placeholder(16);
+    }
+    emit32(0xD63F0200u); /* blr x16 */
+}
+
 static void emit_one_core_arm64(IPCore *core) {
     uint32_t core_idx = (uint32_t)(core - g_cf.cores);
     if ((g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_GC_FUNCTIONS)) ==
@@ -3026,17 +3047,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 if (g_cf.cli_flags & CLI_HOSTED) {
                     a_reloc(0, RELOC_CALL_EXTERN, sc_eid);
                 } else if (cf_link_active()) {
-                    if (!sc_ef->resolved_addr) {
-                        sc_ef->resolved_addr = cf_link_lookup(sc_ef->name);
-                        if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern_quiet(sc_ef->name);
-                    }
-                    if (sc_ef->resolved_addr) {
-                        a_mov_imm64(16, (uint64_t)(uintptr_t)sc_ef->resolved_addr);
-                    } else {
-                        cf_link_record_reloc(s_off, sc_ef->name);
-                        a_mov64_placeholder(16);
-                    }
-                    emit32(0xD63F0200u); /* blr x16 */
+                    arm64_emit_link_call(sc_ef);
                 } else {
                     if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern(sc_ef->name);
                     if (!sc_ef->resolved_addr) {
@@ -3068,17 +3079,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     a_reloc(0, RELOC_CALL_EXTERN, (uint32_t)n->imm);
                 }
             } else if (cf_link_active()) {
-                if (!ef->resolved_addr) {
-                    ef->resolved_addr = cf_link_lookup(ef->name);
-                    if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
-                }
-                if (ef->resolved_addr) {
-                    a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
-                } else {
-                    cf_link_record_reloc(s_off, ef->name);
-                    a_mov64_placeholder(16);
-                }
-                emit32(0xD63F0200u); /* blr x16 */
+                arm64_emit_link_call(ef);
             } else {
                 if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
                 if (!ef->resolved_addr) {
