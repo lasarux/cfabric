@@ -38,8 +38,8 @@ INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs",
 RUNTIME_INTRINSICS = {"cf_run_parallel"}
 
 # Present only in the Darwin virtual headers.
-DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
-               "pthread_jit_write_protect_np", "sys_icache_invalidate"}
+DARWIN_ONLY = {"__error", "fstatfs", "mach_absolute_time", "mach_timebase_info",
+               "pthread_jit_write_protect_np", "statfs", "sys_icache_invalidate"}
 LINUX_ONLY = {"__errno_location", "clock_nanosleep", "explicit_bzero", "malloc_usable_size", "ptrace",
               "pthread_condattr_setclock", "syscall"}
 
