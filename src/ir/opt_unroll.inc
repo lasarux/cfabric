@@ -800,10 +800,11 @@ static void pass_hoist_global_addrs(IPCore *core) {
         s_glob_ldepth[k] = (uint8_t)(run > 6 ? 6 : (run < 0 ? 0 : run));
     }
 
-    if (g_cf.target_arch == ARCH_X64 && !(g_cf.cli_flags & CLI_PIC)) {
+    if (g_cf.target_arch == ARCH_X64 && !(g_cf.cli_flags & (CLI_PIC | CLI_HOSTED_OBJ))) {
         /* x86-64: Check which OP_GLOB_ADDR nodes are used EXCLUSIVELY as in0 of MEM_LD/MEM_ST.
-         * Disabled for PIC: one hoisted base plus constant offsets is invalid once
-         * a global can be interposed (or copied into the executable). */
+         * Disabled for PIC and hosted objects: one hoisted base (imm = 0) plus constant
+         * offsets is invalid once globals live in separate .data/.bss/.tdata symbols or
+         * can be interposed. */
         for (uint32_t i = start; i < end; i++) {
             const Node *n = &g_cf.nodes[i];
             s_glob_elig[i] = (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) ? 1 : 0;
