@@ -53,9 +53,10 @@ static uint32_t read_closure_captures(VParser *p, uint32_t start) {
                 cf_die(name.line, "V: duplicate closure capture '%.*s'", CF_STR_FMT(name.text));
         VType type = p->locals[local].type;
         bool binding = mutable && array_type(type) && !array_of(type).length;
+        bool borrowed_record = mutable && p->locals[local].borrowed_record && record_of(type)->heap;
         size = (size + 7u) & ~7u;
         uint32_t bytes = binding ? V_ARRAY_HEADER :
-            record_type(type) ? record_of(type)->size : cf_type_size(abi_type(type));
+            record_type(type) && !borrowed_record ? record_of(type)->size : cf_type_size(abi_type(type));
         if (bytes > INT32_MAX - size - 7u) cf_die(name.line, "V: closure storage is too large");
         if (closure_captures.count == UINT32_MAX) cf_die(name.line, "V: too many closure captures");
         VField *data = cf_vec_reserve(closure_captures.data, &closure_captures.capacity,
@@ -63,7 +64,7 @@ static uint32_t read_closure_captures(VParser *p, uint32_t start) {
         if (!data) cf_die(name.line, "V: cannot allocate closure captures");
         closure_captures.data = data;
         data[closure_captures.count++] = (VField){.name = name.text, .type = type, .offset = size,
-                                                 .mutable = mutable, .array_binding = binding};
+            .mutable = mutable, .array_binding = binding, .borrowed_record = borrowed_record};
         size += bytes;
         if (!take(p, ',') && kind(p) != ']') cf_die(line(p), "V: expected ',' or ']' after closure capture");
     }
@@ -78,6 +79,11 @@ static VValue capture_closure(VParser *p, const VFunction *function, VValue code
     for (uint16_t i = 0; i < function->capture_count; i++) {
         const VField *capture = &closure_captures.data[function->capture_start + i];
         VValue value = local_value(p, find_local(p, capture->name));
+        if (capture->borrowed_record) {
+            value.type = VT_POINTER;
+            store_field(p, context, &(VField){.type = VT_POINTER, .offset = capture->offset}, value);
+            continue;
+        }
         if (borrows_array(value.type)) {
             VValue owner = application_allocations(p, at);
             value = transfer_array_value(p, value, owner);
@@ -99,9 +105,13 @@ static void bind_closure_captures(VParser *p, const VFunction *function) {
         const VField *capture = &closure_captures.data[function->capture_start + i];
         VToken name = {capture->name, V_NAME, line(p)};
         uint16_t local = add_local(p, name, capture->type, capture->mutable);
-        write_slot(p, local, record_at(p, context, VT_POINTER, capture->offset));
+        VValue storage = record_at(p, context, VT_POINTER, capture->offset);
+        if (capture->borrowed_record) storage = load_field(p, storage, &closure_code);
+        write_slot(p, local, storage);
         VLocal *binding = &p->locals[local];
         binding->addressable_record = record_type(capture->type);
+        binding->borrowed_record = capture->borrowed_record;
+        binding->stable_record = binding->addressable_record;
         binding->array_binding = capture->array_binding;
         binding->element_ref = !binding->addressable_record && !binding->array_binding;
     }

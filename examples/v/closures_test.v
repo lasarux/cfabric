@@ -49,3 +49,25 @@ fn read_row_field(row Row, index int) int {
 fn test_addressed_parameter_with_trailing_argument() {
 	assert read_row_field(Row{items: [10, 20]}, 1) == 20
 }
+
+@[heap]
+struct SharedState {
+mut:
+    value int
+}
+
+fn (mut state SharedState) getter() fn () int {
+    get := fn [mut state] () int { return state.value }
+    state.value = 42
+    return get
+}
+
+fn make_getter() fn () int {
+    mut state := &SharedState{value: 7}
+    return state.getter()
+}
+
+fn test_mutable_heap_receiver_capture() {
+    get := make_getter()
+    assert get() == 42
+}

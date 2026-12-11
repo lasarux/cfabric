@@ -49,7 +49,10 @@ typedef struct {
     uint16_t file_count, module_count;
 } VProgram;
 
-void v_load_program(VProgram *program, const char *path, const char *source);
+typedef bool (*VCondition)(void *context, VLexer condition);
+void v_load_program(VProgram *program, const char *path, const char *source,
+                    VCondition test_condition, void *context);
+void v_skip_imports(VLexer *lex);
 void v_check_output(const VProgram *program, const char *path);
 void v_free_program(VProgram *program);
 int v_find_import(const VFile *file, CfStr name, bool member);
@@ -62,9 +65,8 @@ int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool 
 int v_find_builtin_record(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_enum(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *declaration);
-typedef bool (*VBuiltinCondition)(void *context, VLexer condition);
-void v_bind_builtin_imports(VProgram *program, uint16_t file, VBuiltinCondition test_condition, void *context);
-int v_find_builtin_c_function(VProgram *program, CfStr name, VBuiltinCondition test_condition,
+void v_bind_builtin_imports(VProgram *program, uint16_t file, VCondition test_condition, void *context);
+int v_find_builtin_c_function(VProgram *program, CfStr name, VCondition test_condition,
                               void *context, VLexer *declaration);
 const char *v_host_platform(void);
 const char *v_target_platform(void);

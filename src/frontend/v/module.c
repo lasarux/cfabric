@@ -529,8 +529,11 @@ static void read_imports(VProgram *program, VFile *file, VLexer *lex, bool load)
             v_advance(lex);
             local = expect(lex, V_NAME, "an import alias");
         }
-        int module = load ? load_import(program, name, first.line) : loaded_builtin_import(program, name);
-        g_cf.diagnostic_file = file->path;
+        int module = -1;
+        if (program) {
+            module = load ? load_import(program, name, first.line) : loaded_builtin_import(program, name);
+            g_cf.diagnostic_file = file->path;
+        }
         if (module >= 0) add_import(file, local, (uint16_t)module, false);
         if (take(lex, '{')) {
             do {
@@ -542,6 +545,10 @@ static void read_imports(VProgram *program, VFile *file, VLexer *lex, bool load)
             expect(lex, '}', "'}' after imported members");
         }
     }
+}
+
+void v_skip_imports(VLexer *lex) {
+    read_imports(NULL, NULL, lex, false);
 }
 
 static void load_file(VProgram *program, uint16_t module_id, const char *path, const char *source) {
@@ -614,7 +621,7 @@ typedef struct {
     CfStr name, receiver;
     int kind;
     bool local;
-    VBuiltinCondition test_condition;
+    VCondition test_condition;
     void *context;
 } VBuiltinSearch;
 
@@ -640,11 +647,11 @@ static bool builtin_branch(VLexer *branch, VLexer *body, VLexer *condition) {
     return true;
 }
 
-static void read_builtin_imports(VProgram *program, VFile *file, VLexer lex,
-                                 VBuiltinCondition test_condition, void *context, unsigned depth) {
-    if (depth == 128) cf_die(lex.token.line, "V: builtin import nesting limit exceeded");
+static void read_header_imports(VProgram *program, VFile *file, VLexer lex, bool load,
+                                VCondition test_condition, void *context, unsigned depth) {
+    if (depth == 128) cf_die(lex.token.line, "V: conditional import nesting limit exceeded");
     for (;;) {
-        read_imports(program, file, &lex, false);
+        read_imports(program, file, &lex, load);
         if (lex.token.kind != V_CT_IF) return;
         VLexer after = lex, body, condition;
         bool imports = false;
@@ -655,7 +662,7 @@ static void read_builtin_imports(VProgram *program, VFile *file, VLexer lex,
         if (!imports) return;
         while (builtin_branch(&lex, &body, &condition)) {
             if (!condition.token.kind || test_condition(context, condition)) {
-                read_builtin_imports(program, file, body, test_condition, context, depth + 1);
+                read_header_imports(program, file, body, load, test_condition, context, depth + 1);
                 break;
             }
             if (lex.token.kind != V_CT_ELSE) break;
@@ -664,14 +671,14 @@ static void read_builtin_imports(VProgram *program, VFile *file, VLexer lex,
     }
 }
 
-void v_bind_builtin_imports(VProgram *program, uint16_t id, VBuiltinCondition test_condition, void *context) {
+void v_bind_builtin_imports(VProgram *program, uint16_t id, VCondition test_condition, void *context) {
     VFile *file = &program->files[id];
     if (file->builtin_imports_bound) return;
     file->builtin_imports_bound = true;
     VLexer header = {.next = file->owned_source, .token.line = 1};
     v_advance(&header);
     if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
-    read_builtin_imports(program, file, header, test_condition, context, 0);
+    read_header_imports(program, file, header, false, test_condition, context, 0);
 }
 
 static bool search_builtin_conditional(VLexer *lex, const VBuiltinSearch *search, VLexer *declaration,
@@ -853,7 +860,7 @@ int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *d
     return find_builtin_declaration(program, name, (CfStr){0}, local, V_CONST, declaration);
 }
 
-int v_find_builtin_c_function(VProgram *program, CfStr name, VBuiltinCondition test_condition,
+int v_find_builtin_c_function(VProgram *program, CfStr name, VCondition test_condition,
                               void *context, VLexer *declaration) {
     char symbol[CF_IDENT_SIZE];
     if (name.len >= sizeof(symbol)) return -1;
@@ -890,7 +897,8 @@ static void load_directory(VProgram *program, uint16_t id, bool portable_bits) {
     free_source_list(files);
 }
 
-void v_load_program(VProgram *program, const char *path, const char *source) {
+void v_load_program(VProgram *program, const char *path, const char *source,
+                    VCondition test_condition, void *context) {
     char canonical[PATH_MAX];
     if (!realpath(path ? path : ".", canonical)) cf_die(0, "V: cannot find input '%s'", path ? path : ".");
     bool grouped = path && directory(canonical);
@@ -900,6 +908,11 @@ void v_load_program(VProgram *program, const char *path, const char *source) {
     program->modules[0] = (VModule){.directory = duplicate(canonical)};
     if (grouped) load_directory(program, 0, false);
     else load_file(program, 0, path, source);
+    for (uint16_t i = 0; i < program->file_count; i++) {
+        VFile *file = &program->files[i];
+        g_cf.diagnostic_file = file->path;
+        read_header_imports(program, file, file->declarations, true, test_condition, context, 0);
+    }
 }
 
 void v_check_output(const VProgram *program, const char *path) {

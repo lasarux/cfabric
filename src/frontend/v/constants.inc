@@ -70,7 +70,7 @@ static void register_field_default(VParser *p, VField *field) {
                 cf_die(name.line, "V: expected a member of '%s'", type_name(field->type));
             expect(p, '.', "'.' before enum member");
         }
-        field->initial.integer = find_enum_member(field->type, expect(p, V_NAME, "an enum member"));
+        field->initial.integer = find_enum_member(field->type, expect_member_name(p, "an enum member"));
         field->has_default = true;
         return;
     }
@@ -644,9 +644,9 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     CfStr qualifier = {0};
     if (take(p, '.')) {
         qualifier = name.text;
-        name = expect(p, V_NAME, "a qualified constant name");
+        name = expect_member_name(p, "a qualified constant name");
         if (take(p, '.')) {
-            VToken member = expect(p, V_NAME, "an enum member");
+            VToken member = expect_member_name(p, "an enum member");
             if (p->scanning_static) return (VStaticValue){0};
             int module = v_find_import(&p->program->files[p->file], qualifier, false);
             VType type = module < 0 ? VT_VOID : accessible_alias(p, (uint16_t)module, name);
@@ -726,7 +726,7 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry.type = VT_RUNE;
         entry.value.integer = v_rune_value(literal_token);
     } else if (!negative && !positive && take(p, '.')) {
-        VToken member = expect(p, V_NAME, "an enum member");
+        VToken member = expect_member_name(p, "an enum member");
         if (p->scanning_static) return (VStaticValue){0};
         if (!p->expected_enum) cf_die(member.line, "V: shorthand enum member needs a known enum type");
         entry.type = p->expected_enum;

@@ -78,9 +78,21 @@ static bool interpolation_mentions(CfStr text, CfStr name) {
     return false;
 }
 
+typedef struct VBorrowPath {
+    const VFunction *function;
+    const struct VBorrowPath *previous;
+    unsigned parameter, depth;
+} VBorrowPath;
+
 /* Treat only field reads and forwarding to proven direct calls as short borrows. */
-static bool short_record_borrow(VParser *p, const VFunction *function, unsigned parameter, unsigned depth) {
-    if (!function || parameter >= function->param_count || depth == 16 || function->unsafe_call) return false;
+static bool short_record_borrow(VParser *p, const VFunction *function, unsigned parameter,
+                                const VBorrowPath *path) {
+    if (!function || parameter >= function->param_count || function->unsafe_call) return false;
+    for (const VBorrowPath *entry = path; entry; entry = entry->previous)
+        if (entry->function == function && entry->parameter == parameter) return true;
+    unsigned depth = path ? path->depth + 1 : 0;
+    if (depth == 16) return false;
+    VBorrowPath current = {.function = function, .previous = path, .parameter = parameter, .depth = depth};
     bool mutable = parameter_is_mutable(function->mutable_params, parameter);
     bool interface = mutable && interface_type(function->params[parameter]);
     VType target = single_pointer_target(function->params[parameter]);
@@ -129,7 +141,7 @@ static bool short_record_borrow(VParser *p, const VFunction *function, unsigned 
                     callee = borrow_callee(p, function, *call);
                     index = call->parameter + !!call->receiver.kind;
                 }
-                if (callee < 0 || !short_record_borrow(p, &functions[callee], index, depth + 1)) return false;
+                if (callee < 0 || !short_record_borrow(p, &functions[callee], index, &current)) return false;
             }
         }
         previous[2] = previous[1];

@@ -2,6 +2,8 @@
 
 ## A generic mutable parameter can specialize to a scalar
 
+**Fixed in https://github.com/vlang/v/pull/33875**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `updated` for this
 program with `v -gc none run main.v`.
 

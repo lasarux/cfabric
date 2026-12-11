@@ -494,6 +494,12 @@ static VNumericOperand inference_expression(VParser *p, VLexer *argument, int mi
 static VType inference_call_result(VParser *p, uint16_t module, VToken name, VType receiver,
                                    VLexer arguments, unsigned depth);
 
+static VType inference_record_literal(VParser *p, uint16_t module, VToken name, VLexer *argument) {
+    VType type = record_name_type(p, module, name);
+    if (!type || !skip_group(argument, '{', '}')) return VT_VOID;
+    return path_value_type(p, type, argument, true);
+}
+
 static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, unsigned depth) {
     VType type = local_or_global_type(p, name);
     const VFile *scope = &p->program->files[p->file];
@@ -504,6 +510,8 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         if (value) type = value->type;
     }
     if (type) type = path_value_type(p, type, argument, true);
+    if (!type && argument->token.kind == '{')
+        return inference_record_literal(p, current_module(p), name, argument);
     if (argument->token.kind == '.') {
         v_advance(argument);
         VToken member = argument->token;
@@ -516,6 +524,8 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         } else {
             module = v_find_import(scope, name.text, false);
         }
+        if (!receiver && module >= 0 && argument->token.kind == '{')
+            return inference_record_literal(p, (uint16_t)module, member, argument);
         if (argument->token.kind != '(') {
             const VConstant *value = receiver ? NULL : accessible_constant(p, module, member);
             return value ? path_value_type(p, value->type, argument, true) : VT_VOID;
@@ -881,6 +891,10 @@ static void register_global(VParser *p, bool cinit) {
 
 static void register_declarations(VParser *p) {
     while (kind(p) && kind(p) != '}') {
+        if (kind(p) == V_IMPORT) {
+            v_skip_imports(&p->lex);
+            continue;
+        }
         if (take(p, V_CT_IF)) {
             comptime_control(p, NULL, true);
             continue;

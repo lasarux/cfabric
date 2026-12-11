@@ -310,6 +310,90 @@ def test_modules():
         assert failed.returncode and "function 'value' is private" in failed.stderr, failed
 
 
+def test_tender_language_cases():
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        (project / "v.mod").write_text("Module { name: 'probe' }")
+        (project / "choice").mkdir()
+        (project / "choice" / "value.v").write_text(
+            "module choice\npub fn value() int { return 7 }\n"
+        )
+        main = project / "main.v"
+        main.write_text("""
+module main
+
+$if missing ? {
+    import unavailable as selected
+} $else $if linux || macos {
+    import choice as selected
+} $else {
+    import choice as selected
+}
+
+enum Operation {
+    union
+    difference
+}
+
+const operations = [Operation.union, .difference]!
+
+struct Point {
+    x int
+}
+
+fn (point &Point) count(steps int) int {
+    if steps == 0 { return point.x }
+    return point.count(steps - 1) + 1
+}
+
+fn count(point &Point) int {
+    return point.count(2)
+}
+
+fn capture(point &Point) fn () int {
+    return fn [point] () int { return point.x }
+}
+
+fn captured_value() fn () int {
+    point := Point{42}
+    return capture(&point)
+}
+
+fn number() f64 {
+    return 1.25
+}
+
+fn identity[T](value T) T {
+    return value
+}
+
+fn get(points []Point, i int) ?Point {
+    return points[i] or { none }
+}
+
+fn main() {
+    assert operations[0] == .union
+    assert selected.value() == 7
+    point := identity(Point{3})
+    assert count(&point) == 5
+    read := captured_value()
+    assert read() == 42
+    points := [point]
+    assert point in points && Point{4} !in points
+    assert get(points, 0) != none && get(points, 1) == none
+    mut values := map[int][]int{}
+    for i in 0 .. 10 { values[i % 3] << i }
+    assert values[0] == [0, 3, 6, 9] && values[1] == [1, 4, 7]
+    mut narrowed := f32(0)
+    narrowed = number()
+    assert narrowed == f32(1.25)
+}
+""")
+        run(CFABRIC, main)
+        missing = run(CFABRIC, "-Dmissing", main, check=False)
+        assert missing.returncode and "cannot find module 'unavailable'" in missing.stderr, missing
+
+
 def test_c_source_overrides():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2947,6 +3031,7 @@ def main():
     args = parser.parse_args()
     test_examples()
     test_modules()
+    test_tender_language_cases()
     test_c_source_overrides()
     test_arch_source_overrides()
     test_reachable_imports()
