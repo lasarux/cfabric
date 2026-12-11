@@ -3751,6 +3751,9 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
                 value = global ? global_address(p, global) : allocate_string_reference(p, value, type, at);
                 value.type = type;
             }
+        } else if (underlying(type) == VT_STRING && string_reference(value.type) && argument.kind != '&') {
+            guard_or_panic(p, value.wire, "cannot pass a nil string reference as a string");
+            value = load_field(p, value, &(VField){.type = type});
         }
         args[i] = coerce(p, type, value, at, false);
         if (mutable) {

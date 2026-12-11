@@ -40,6 +40,21 @@ fn test_string_reference_arguments() {
 	assert with_optional_borrow(false) == 'after'
 }
 
+fn string_length(data string) int {
+	return data.len
+}
+
+fn string_length_at(values []string, index int) int {
+	address := &values[index]
+	return string_length(address)
+}
+
+fn test_pass_string_reference_by_value() {
+	assert string_length_at(['abc', 'café'], 1) == 5
+	text := 'alpha'
+	assert string_length(keep_string(&text)) == 5
+}
+
 fn first_byte(pointer byteptr) u8 {
 	return unsafe { pointer[0] }
 }
