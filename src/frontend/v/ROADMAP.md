@@ -159,8 +159,8 @@ array types still needs support.
 `for mut` can iterate over the writable array returned by `filter`.
 `copy(mut destination, source)` supports overlapping fixed and dynamic array
 slices. A string can supply bytes for a `[]u8` destination.
-`delete` and `delete_many` preserve order and leave existing slices on their
-original backing storage.
+Indexed `insert`, `delete`, and `delete_many` preserve order and leave
+existing slices on their original backing storage.
 Replacing a struct or option that contains arrays copies its active arrays
 into the current function's storage for local targets, or into application
 storage when the target is retained or borrowed from another function.

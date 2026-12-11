@@ -1054,3 +1054,20 @@ fn test_array_delete() {
 	assert values == [1, 5] && values.cap == 2
 	assert view == [1, 3, 4, 5]
 }
+
+fn test_array_insert() {
+	mut values := []int{len: 3, cap: 8, init: 2 * index + 1}
+	values.insert(1, 2)
+	assert values == [1, 2, 3, 5] && values.cap == 8
+
+	view := unsafe { values[1..3] }
+	values.insert(2, view)
+	assert values == [1, 2, 2, 3, 3, 5]
+	assert view == [2, 3]
+	values.insert(values.len, 6)
+	assert values.last() == 6
+
+	mut rows := [[3, 4]]
+	rows.insert(0, [1, 2])
+	assert rows == [[1, 2], [3, 4]]
+}
