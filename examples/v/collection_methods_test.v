@@ -42,3 +42,11 @@ fn test_array_search_methods() {
 	assert []int{}.last_index(1) == -1
 	assert [7, 21].index(21) == 1
 }
+
+fn test_array_count() {
+	values := [&Entry{score: 4}, &Entry{score: 7}, &Entry{score: 1}]
+	minimum := 4
+	assert values.count(it.score >= minimum) == 2
+	assert [4, 7, 1].count(it == 2) == 0
+	assert []int{}.count(it > 0) == 0
+}

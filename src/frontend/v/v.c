@@ -5059,7 +5059,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 }
 
 static VValue sort_array(VParser *p, VValue array, int at);
-static VValue filter_array(VParser *p, VValue array, int at);
+static VValue array_predicate(VParser *p, VValue array, VToken member);
 static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
@@ -5295,10 +5295,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("filter"))) {
+            if (method < 0 && array_type(value.type) &&
+                (cf_str_eq(member.text, CF_STR_LIT("filter")) || cf_str_eq(member.text, CF_STR_LIT("count")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = filter_array(p, value, member.line);
+                    value = array_predicate(p, value, member);
                     continue;
                 }
             }
@@ -6157,11 +6158,21 @@ static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue
     extend_array(p, binding, item, owner, owned.wire, prepend, at);
 }
 
-static VValue filter_array(VParser *p, VValue array, int at) {
-    VType element = array_of(array.type).element, type = array_tag(element, 0, at);
-    VValue result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
-    store_array_binding(p, result, empty_array(p, type), p->array_scope);
-    p->array_scope_used = true;
+static VValue array_predicate(VParser *p, VValue array, VToken member) {
+    int at = member.line;
+    VType element = array_of(array.type).element;
+    bool counting = cf_str_eq(member.text, CF_STR_LIT("count"));
+    VValue result = {0};
+    uint16_t matches = WIRE_NONE;
+    if (counting) {
+        matches = typed_slot(p, VT_INT);
+        write_slot(p, matches, constant(p, VT_INT, 0));
+    } else {
+        VType type = array_tag(element, 0, at);
+        result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
+        store_array_binding(p, result, empty_array(p, type), p->array_scope);
+        p->array_scope_used = true;
+    }
     VValue length = array_length(p, array);
     uint16_t counter = slot(p), pass = typed_slot(p, VT_BOOL);
     write_slot(p, counter, constant(p, VT_INT, 0));
@@ -6188,7 +6199,7 @@ static VValue filter_array(VParser *p, VValue array, int at) {
     mark(p, evaluate);
     uint32_t first = g_cf.node_count;
     VValue predicate = expression(p, 1);
-    expect(p, ')', "')' after filter predicate");
+    expect(p, ')', "')' after array predicate");
     p->local = saved;
     bool callback = callback_type(predicate.type);
     uint16_t callable = WIRE_NONE;
@@ -6196,11 +6207,11 @@ static VValue filter_array(VParser *p, VValue array, int at) {
         const VCallback *signature = callback_of(predicate.type);
         if (signature->count != 1 || signature->variadic || has_mutable_parameters(signature->mutable_params) ||
             signature->result != VT_BOOL || underlying(signature->params[0]) != underlying(element))
-            cf_die(at, "V: filter requires a function of one array element returning bool");
+            cf_die(at, "V: %.*s requires a function of one array element returning bool", CF_STR_FMT(member.text));
         for (uint32_t i = first; i < g_cf.node_count; i++) {
             const Node *node = &g_cf.nodes[i];
             if (node->op == OP_FFLOP_RD && node->imm == it)
-                cf_die(at, "V: a filter callback expression cannot refer to 'it'");
+                cf_die(at, "V: a %.*s callback expression cannot refer to 'it'", CF_STR_FMT(member.text));
         }
         callable = typed_slot(p, predicate.type);
         write_slot(p, callable, predicate);
@@ -6223,7 +6234,12 @@ static VValue filter_array(VParser *p, VValue array, int at) {
     }
     mark(p, accept);
     branch(p, OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
-    extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
+    if (counting) {
+        VValue count = read_slot(p, VT_INT, matches);
+        write_slot(p, matches, int_op(p, OP_ADD, count, constant(p, VT_INT, 1)));
+    } else {
+        extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
+    }
     mark(p, step);
     index = read_slot(p, VT_INT, counter);
     write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
@@ -6231,7 +6247,7 @@ static VValue filter_array(VParser *p, VValue array, int at) {
     mark(p, setup);
     jump(p, callback ? evaluate : head);
     mark(p, done);
-    return result;
+    return counting ? read_slot(p, VT_INT, matches) : result;
 }
 
 static VValue prepend_array(VParser *p, VValue array, int at) {
