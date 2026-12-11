@@ -1606,6 +1606,7 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(MSG_DONTWAIT),
 #endif
         V_C_INT(_IOFBF), V_C_INT(_IOLBF), V_C_INT(_IONBF),
+        V_C_INT(SEEK_SET), V_C_INT(SEEK_CUR), V_C_INT(SEEK_END),
 #ifdef _SC_PAGESIZE
         V_C_INT(_SC_PAGESIZE),
 #endif

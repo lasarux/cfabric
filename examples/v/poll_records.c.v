@@ -21,6 +21,7 @@ fn C.pipe(voidptr) int
 fn C.write(int, &char, u64) i64
 fn C.strlen(&u8) u64
 fn C.close(int) int
+fn C.lseek(int, i64, int) i64
 fn C.poll(voidptr, u32, int) int
 fn C.ioctl(int, u64, ...voidptr) int
 fn C.open(&char, int, ...int) int
@@ -90,6 +91,9 @@ fn check_descriptor_flags() {
 	assert C.fcntl(fd, C.F_GETFD) & C.FD_CLOEXEC != 0
 	assert C.fcntl(fd, C.F_SETFD, 0) == 0
 	assert C.fcntl(fd, C.F_GETFD) & C.FD_CLOEXEC == 0
+	assert C.lseek(fd, i64(0), C.SEEK_END) == 0
+	assert C.lseek(fd, i64(0), C.SEEK_CUR) == 0
+	assert C.lseek(fd, i64(0), C.SEEK_SET) == 0
 	assert C.POLLNVAL != C.POLLHUP
 }
 
