@@ -527,6 +527,9 @@ test-vala: all
 test-v: all
 	python3 tests/test_v.py
 
+test-onebit: all
+	python3 tests/test_onebit.py
+
 test-ts: all
 	python3 tests/test_ts.py
 
