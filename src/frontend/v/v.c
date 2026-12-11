@@ -85,7 +85,7 @@ typedef struct {
     int previous;
     VType type;
     uint32_t string_offset, scalar_offset;
-    uint16_t buffer_slot, string_size;
+    uint16_t buffer_slot, string_size, scalar_address_slot;
     bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record;
     bool array_parameter;
 } VLocal;
@@ -334,7 +334,7 @@ static CF_VEC(bool) initialized_fields;
 static CF_VEC(VGenericRecord) generic_records;
 typedef struct {
     CfStr name;
-    bool field;
+    bool field, explicit_address;
 } VAddressedName;
 
 static CF_VEC(VAddressedName) addressed_names;
@@ -1424,14 +1424,21 @@ static VAddressedName *addressed_name(CfStr name) {
 }
 
 static VValue scalar_local_address(VParser *p, const VLocal *local) {
+    if (local->scalar_address_slot) return read_slot(p, VT_POINTER, local->scalar_address_slot - 1);
     return stack_value(p, VT_POINTER, local->scalar_offset - 1);
 }
 
-static void init_scalar_local(VParser *p, uint16_t index, VValue value) {
+static void init_scalar_local(VParser *p, uint16_t index, VValue value, bool explicit_address) {
     uint32_t size = cf_type_size(abi_type(value.type));
     VLocal *local = &p->locals[index];
     local->scalar_offset = reserve_stack(p, size, size) + 1;
-    store_field(p, scalar_local_address(p, local), &(VField){.type = value.type}, value);
+    VValue address = stack_value(p, VT_POINTER, local->scalar_offset - 1);
+    store_field(p, address, &(VField){.type = value.type}, value);
+    if (explicit_address && g_cf.main_core_id >= 0) {
+        uint16_t storage = typed_slot(p, VT_POINTER);
+        write_slot(p, storage, address);
+        local->scalar_address_slot = storage + 1;
+    }
 }
 
 static VValue local_value(VParser *p, int index) {
@@ -1489,7 +1496,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     }
     VAddressedName *addressed = addressed_name(name.text);
     if (uses_mutable_cell(value.type) && addressed) {
-        init_scalar_local(p, index, value);
+        init_scalar_local(p, index, value, addressed->explicit_address);
         return;
     }
     if (mutable && map_type(value.type)) {
@@ -2124,6 +2131,25 @@ static VValue address_string_local(VParser *p, uint16_t index, int at) {
     mark(p, ready);
     if (local->string_size) write_string_size(p, local->string_size, (VValue){0});
     return read_slot(p, type, index);
+}
+
+static VValue address_scalar_local(VParser *p, const VLocal *local, int at) {
+    if (!local->scalar_address_slot) {
+        if (!p->unsafe) cf_die(at, "V: safe scalar references require an application entry point");
+        return scalar_local_address(p, local);
+    }
+    uint16_t slot = local->scalar_address_slot - 1;
+    VValue address = read_slot(p, VT_POINTER, slot);
+    VValue initial = stack_value(p, VT_POINTER, local->scalar_offset - 1);
+    uint32_t ready = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_NE, address, initial).wire, ready);
+    VValue size = constant(p, VT_USIZE, cf_type_size(abi_type(local->type)));
+    VValue retained = allocate_application(p, size, "scalar references", at);
+    VField field = {.type = local->type};
+    store_field(p, retained, &field, load_field(p, address, &field));
+    write_slot(p, slot, retained);
+    mark(p, ready);
+    return read_slot(p, VT_POINTER, slot);
 }
 
 static void release_allocations(VParser *p, VValue head) {
@@ -4818,8 +4844,7 @@ static VValue variable_address(VParser *p, int at) {
         if (underlying(p->locals[local].type) == VT_STRING && kind(p) != '.')
             return address_string_local(p, (uint16_t)local, at);
         if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
-            if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
-            VValue address = scalar_local_address(p, &p->locals[local]);
+            VValue address = address_scalar_local(p, &p->locals[local], at);
             address.type = typed_pointer_tag(p->locals[local].type, 1, at);
             address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(p->locals[local].type))).wire + 1;
             return address;
@@ -8447,13 +8472,14 @@ static unsigned inspect_function_body(VLexer lex) {
             VAddressedName *known = addressed_name(lex.token.text);
             if (known) {
                 known->field |= field;
+                known->explicit_address |= address;
                 continue;
             }
             VAddressedName *names = cf_vec_reserve(addressed_names.data, &addressed_names.capacity,
                                                   addressed_names.count + 1, sizeof(*names));
             if (!names) cf_die(lex.token.line, "V: cannot collect address-taken locals");
             addressed_names.data = names;
-            names[addressed_names.count++] = (VAddressedName){lex.token.text, field};
+            names[addressed_names.count++] = (VAddressedName){lex.token.text, field, address};
         }
     } while (depth);
     return count;
@@ -8955,8 +8981,9 @@ static void lower_function(VParser *p, uint32_t id) {
             local->array_parameter = true;
         } else if (base == VT_STRING) {
             init_string_local(p, index, value);
-        } else if (uses_mutable_cell(type) && addressed_name(name)) {
-            init_scalar_local(p, index, value);
+        } else if (uses_mutable_cell(type)) {
+            VAddressedName *addressed = addressed_name(name);
+            if (addressed) init_scalar_local(p, index, value, addressed->explicit_address);
         }
     }
     if (function_defers) {

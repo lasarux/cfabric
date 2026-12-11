@@ -99,3 +99,16 @@ fn test_address_of_string_byte() {
 	assert unsafe { *(&text.str[1]) } == u8(`e`)
 	assert unsafe { *(&view.text.str[2]) } == u8(`l`)
 }
+
+fn retained_byte(value u8) &u8 {
+	return &value
+}
+
+fn test_scalar_reference_lifetime() {
+	retained := retained_byte(42)
+	mut value := 7
+	address := &value
+	value = 9
+	assert address == &value
+	assert unsafe { *retained } == 42 && unsafe { *address } == 9
+}

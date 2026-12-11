@@ -265,6 +265,9 @@ Taking the address of an already borrowed array uses its existing header
 for reference comparisons.
 An element of an array parameter can be borrowed with `&values[index]`.
 The reference follows the lifetime of the caller's backing storage.
+Taking the address of a scalar local in a hosted application moves its cell
+to application-owned storage on first use, so a returned reference remains
+valid until the application exits.
 Structs with a `next() ?T` method can drive `for` loops. The loop advances a
 private copy of the value until `next()` returns `none`.
 Struct aliases reuse the original layout and can call methods on the original
