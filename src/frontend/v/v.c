@@ -5419,6 +5419,50 @@ static VValue prefix(VParser *p) {
     return postfix(p, operand(p), start, false);
 }
 
+static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at);
+
+static VValue record_equality(VParser *p, VValue lhs, VValue rhs, int at) {
+    rhs = coerce(p, lhs.type, rhs, at, false);
+    const VRecord *record = record_of(lhs.type);
+    if (record->is_union || record->is_interface || record->is_map || record->type == VT_ARRAY_VIEW)
+        cf_die(at, "V: unsupported comparison of %s", type_name(lhs.type));
+    enter(p);
+    uint16_t result = typed_slot(p, VT_BOOL);
+    uint32_t done = label(p);
+    VValue no = constant(p, VT_BOOL, false), yes = constant(p, VT_BOOL, true);
+    write_slot(p, result, no);
+    if (record->is_sum) {
+        VValue tag = load_field(p, lhs, &sum_tag_field);
+        VValue other = load_field(p, rhs, &sum_tag_field);
+        branch(p, OP_BRNZ, compare(p, CC_NE, tag, other).wire, done);
+        if (record->is_option) {
+            write_slot(p, result, yes);
+            branch(p, OP_BRZ, tag.wire, done);
+        }
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            uint32_t next = label(p);
+            uint32_t variant = record->is_option ? 1 : i;
+            branch(p, OP_BRNZ, compare(p, CC_NE, tag, constant(p, VT_INT, variant)).wire, next);
+            const VField *field = &record->fields[i];
+            VValue a = load_field(p, lhs, field), b = load_field(p, rhs, field);
+            write_slot(p, result, field_equality(p, a, b, at));
+            jump(p, done);
+            mark(p, next);
+        }
+        write_slot(p, result, no);
+    } else {
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            const VField *field = &record->fields[i];
+            VValue a = load_field(p, lhs, field), b = load_field(p, rhs, field);
+            branch(p, OP_BRZ, field_equality(p, a, b, at).wire, done);
+        }
+        write_slot(p, result, yes);
+    }
+    mark(p, done);
+    p->depth--;
+    return read_slot(p, VT_BOOL, result);
+}
+
 static VValue array_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     require_type(at, lhs.type, rhs);
     enter(p);
@@ -5448,17 +5492,8 @@ static VValue array_equality(VParser *p, VValue lhs, VValue rhs, int at) {
         mark(p, compare_next);
         VValue index = read_slot(p, VT_INT, cursor);
         branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, done);
-        VValue a = load_element(p, lhs, index), b = load_element(p, rhs, index), equal;
-        if (array_type(element)) {
-            equal = array_equality(p, a, b, at);
-        } else {
-            VToken op = {CF_STR_LIT("=="), V_EQ, at};
-            int method = find_comparison_method(p, a, op);
-            if (method >= 0) equal = invoke_comparison_method(p, method, op, a, b);
-            else if (record_type(element))
-                cf_die(at, "V: comparing arrays of %s requires an equality method", type_name(element));
-            else equal = compare(p, CC_EQ, a, b);
-        }
+        VValue a = load_element(p, lhs, index), b = load_element(p, rhs, index);
+        VValue equal = field_equality(p, a, b, at);
         branch(p, OP_BRZ, equal.wire, different);
         write_slot(p, cursor, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
         jump(p, compare_next);
@@ -5468,6 +5503,15 @@ static VValue array_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     mark(p, done);
     p->depth--;
     return read_slot(p, VT_BOOL, result);
+}
+
+static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at) {
+    VToken token = {CF_STR_LIT("=="), V_EQ, at};
+    int method = find_comparison_method(p, lhs, token);
+    if (method >= 0) return invoke_comparison_method(p, method, token, lhs, rhs);
+    if (array_type(lhs.type)) return array_equality(p, lhs, rhs, at);
+    if (record_type(lhs.type)) return record_equality(p, lhs, rhs, at);
+    return compare(p, CC_EQ, lhs, rhs);
 }
 
 static VValue expression(VParser *p, int min_prec) {
@@ -5520,8 +5564,9 @@ static VValue expression(VParser *p, int min_prec) {
         }
         if (comparison_method >= 0) {
             lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
-        } else if (array_type(lhs.type) && (tok.kind == V_EQ || tok.kind == V_NE)) {
-            lhs = array_equality(p, lhs, rhs, tok.line);
+        } else if ((array_type(lhs.type) || (record_type(lhs.type) && record_type(rhs.type))) &&
+                   (tok.kind == V_EQ || tok.kind == V_NE)) {
+            lhs = array_type(lhs.type) ? array_equality(p, lhs, rhs, tok.line) : record_equality(p, lhs, rhs, tok.line);
             if (tok.kind == V_NE) lhs.wire = op(p, OP_LNOT, lhs.wire, WIRE_NONE);
         } else if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
             if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);

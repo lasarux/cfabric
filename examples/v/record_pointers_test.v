@@ -115,3 +115,18 @@ fn test_mutable_record_reference_field() {
 	holder.counter.value = 42
 	assert view.value == 42
 }
+
+struct Row {
+	items []Counter
+	label ?string
+}
+
+fn test_record_field_equality() {
+	assert Counter{} == Counter{value: 0}
+	assert Counter{value: 1} != Counter{}
+	assert Row{} == Row{}
+	assert Row{label: 'item'} != Row{}
+	assert Row{label: 'item'} == Row{label: 'item'}
+	assert Row{items: [Counter{value: 2}]} == Row{items: [Counter{value: 2}]}
+	assert Row{items: [Counter{value: 2}]} != Row{items: [Counter{value: 9}]}
+}
