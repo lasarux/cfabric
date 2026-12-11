@@ -49,6 +49,15 @@ static VValue comptime_field_attributes(VParser *p, const VField *field, int at)
     return value;
 }
 
+static int comptime_field_flag(const VField *field, CfStr name) {
+    if (cf_str_eq(name, CF_STR_LIT("is_embed"))) return field->embedded;
+    if (cf_str_eq(name, CF_STR_LIT("is_pub"))) return field->public;
+    if (cf_str_eq(name, CF_STR_LIT("is_mut"))) return field->mutable;
+    /* Shared field declarations are not yet supported. */
+    if (cf_str_eq(name, CF_STR_LIT("is_shared"))) return 0;
+    return -1;
+}
+
 static VValue comptime_field_value(VParser *p, VToken name) {
     const VField *field = find_comptime_field(p, name.text);
     if (!field) return (VValue){0};
@@ -56,10 +65,10 @@ static VValue comptime_field_value(VParser *p, VToken name) {
     VToken member = expect(p, V_NAME, "a compile-time field property");
     if (cf_str_eq(member.text, CF_STR_LIT("name")))
         return literal(p, v_store_string_text(field->name, member.line));
-    if (cf_str_eq(member.text, CF_STR_LIT("is_embed")))
-        return constant(p, VT_BOOL, field->embedded);
     if (cf_str_eq(member.text, CF_STR_LIT("attrs")))
         return comptime_field_attributes(p, field, member.line);
+    int flag = comptime_field_flag(field, member.text);
+    if (flag >= 0) return constant(p, VT_BOOL, flag);
     cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
 }
 
@@ -92,6 +101,7 @@ static bool comptime_struct_type(VType type) {
 static bool comptime_type_group(VType type, VToken group) {
     VType base = comptime_base_type(type);
     CfStr name = group.text;
+    if (cf_str_eq(name, CF_STR_LIT("$shared"))) return false;
     if (cf_str_eq(name, CF_STR_LIT("$alias"))) return alias_type(type) && !enum_type(type);
     if (cf_str_eq(name, CF_STR_LIT("$enum"))) return enum_type(base);
     if (cf_str_eq(name, CF_STR_LIT("$int"))) return integer_width(base) != 0;
@@ -138,7 +148,8 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
     if (field) {
         expect(p, '.', "'.' before compile-time field property");
         VToken member = expect(p, V_NAME, "a compile-time field property");
-        if (cf_str_eq(member.text, CF_STR_LIT("is_embed"))) return field->embedded;
+        int flag = comptime_field_flag(field, member.text);
+        if (flag >= 0) return flag;
         if (cf_str_eq(member.text, CF_STR_LIT("unaliased_typ"))) type = comptime_base_type(field->type);
         else if (cf_str_eq(member.text, CF_STR_LIT("typ"))) type = field->type;
         else cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));

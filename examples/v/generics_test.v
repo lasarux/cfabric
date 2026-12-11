@@ -168,6 +168,9 @@ struct Metadata {
 fn describe_attributes[T]() string {
 	mut description := ''
 	$for item in T.fields {
+		$if item.is_shared || item.typ is $shared {
+			panic('unexpected shared field')
+		}
 		for attr in item.attrs {
 			description += item.name + '=' + attr + ';'
 		}
