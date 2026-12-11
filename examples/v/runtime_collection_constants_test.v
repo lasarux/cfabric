@@ -47,3 +47,19 @@ fn test_runtime_collection_constants() {
 	assert alternate[0] == 'alternate' && dependencies[0] == 'toolkit'
 	assert loads == 2
 }
+
+fn borrow_manifest(value &Manifest) &Manifest {
+	return value
+}
+
+fn manifest_reference() &Manifest {
+	return borrow_manifest(manifest)
+}
+
+fn test_borrow_runtime_collection_constant() {
+	first := manifest_reference()
+	second := manifest_reference()
+	assert voidptr(first) == voidptr(second)
+	assert first.dependencies[0] == 'toolkit' && second.unknown['tag'][0] == 'desktop'
+	assert loads == 2
+}

@@ -395,6 +395,9 @@ requested function or method in the installed `vlib/builtin` sources selected
 for the target. It loads concrete builtin structs, methods, and compile-time
 constants as needed. Private constants are available to builtin code.
 Builtin code can call into vlib modules already loaded by the program.
+A runtime struct constant can be passed directly to a read-only reference
+parameter. The reference uses the application's constant storage, including
+the backing of any collection fields.
 Source-backed string methods such as `repeat` and
 `to_lower_ascii` receive the receiver's byte length and return a byte length
 with string results, including results with embedded NULs.

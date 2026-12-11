@@ -711,3 +711,32 @@ A C probe using `<sys/time.h>` reports `sizeof(stamp.tv_usec) == 4`.
 The generated C can still call `gettimeofday` correctly because it uses
 the system's `struct timeval`. CFabric uses the host headers for both the
 layout and the integer loads.
+
+## Implicit borrowing of a struct constant can return a stack address
+
+V 0.5.3 (`3845720`) accepts this program with `-cc clang -gc none`:
+
+```v
+struct Table {
+	values []int
+}
+
+const table = Table{values: [3, 5, 7]}
+
+fn borrow(value &Table) &Table {
+	return value
+}
+
+fn table_ref() &Table {
+	return borrow(table)
+}
+
+fn main() {
+	assert table_ref().values[1] == 5
+}
+```
+
+In the default C backend, `table_ref` copies the global `table` to an
+automatic local named `__ref_arg_0` and returns the address of that copy
+through `borrow`. The copy's lifetime ends when `table_ref` returns.
+CFabric borrows the constant directly from application storage.

@@ -140,7 +140,7 @@ typedef struct {
     VValue array_scope;
     int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
-    VType result_type, expected_enum, expected_integer;
+    VType result_type, expected_enum, expected_integer, expected_record_reference;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_constants;
 } VParser;
@@ -1730,6 +1730,11 @@ static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->process_arguments) return program_arguments(p);
     if (runtime_constant(value)) {
         VValue result = call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
+        if (p->depth == p->pointer_argument_depth && p->expected_record_reference &&
+            underlying(result.type) == p->expected_record_reference) {
+            result.addressable_record = true;
+            return result;
+        }
         if (borrows_array(result.type)) {
             p->array_scope_used = true;
             result = transfer_array_value(p, result, p->array_scope);
@@ -3776,9 +3781,12 @@ static VValue mutable_cell_argument(VParser *p, VType type, int at) {
 
 static VValue call_argument(VParser *p, VType type) {
     unsigned outer = p->pointer_argument_depth;
+    VType expected = p->expected_record_reference, target = single_pointer_target(type);
     p->pointer_argument_depth = c_pointer(type) ? p->depth + 1 : 0;
+    p->expected_record_reference = record_type(target) ? underlying(target) : VT_VOID;
     VValue value = typed_expression(p, 1, type);
     p->pointer_argument_depth = outer;
+    p->expected_record_reference = expected;
     return value;
 }
 
@@ -3826,6 +3834,9 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         } else if (underlying(type) == VT_STRING && string_reference(value.type) && argument.kind != '&') {
             guard_or_panic(p, value.wire, "cannot pass a nil string reference as a string");
             value = load_field(p, value, &(VField){.type = type});
+        } else if (!mutable && value.addressable_record && record_type(value.type) &&
+                   underlying(single_pointer_target(type)) == underlying(value.type)) {
+            value.type = type;
         }
         args[i] = coerce(p, type, value, at, false);
         if (mutable) {
