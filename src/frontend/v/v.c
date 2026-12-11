@@ -226,11 +226,18 @@ typedef union {
 typedef struct {
     CfStr name;
     uint32_t offset, default_expression;
+    uint32_t attribute_start, attribute_count;
     VType type;
     bool public, mutable, embedded, inline_array, array_binding, required;
     bool has_default;
     VScalar initial;
 } VField;
+
+typedef struct {
+    CfStr name;
+    VToken argument;
+    uint32_t literal_plus_one;
+} VFieldAttribute;
 
 typedef struct {
     char name[CF_IDENT_SIZE];
@@ -325,6 +332,7 @@ static CF_VEC(CfStr) addressed_names;
 static CF_VEC(VTypeBindings) type_bindings;
 static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
+static CF_VEC(VFieldAttribute) field_attributes;
 static CF_VEC(VEnumMember) enum_members;
 static VType array_flags_type;
 static CF_VEC(uint64_t) enum_cases;
@@ -7821,18 +7829,30 @@ static void layout_interface(VParser *p, VRecord *record) {
 }
 
 static void parse_field_attributes(VParser *p, VField *field) {
+    if (kind(p) != '@') return;
+    field->attribute_start = (uint32_t)field_attributes.count;
     while (take(p, '@')) {
         expect(p, '[', "'[' in field attribute");
         do {
             VToken attr = expect(p, V_NAME, "a field attribute name");
+            VToken argument = {0};
             if (cf_str_eq(attr.text, CF_STR_LIT("required"))) {
                 field->required = true;
             } else if (cf_str_eq(attr.text, CF_STR_LIT("json"))) {
                 expect(p, ':', "':' after json field attribute");
-                expect(p, V_STRING, "a JSON field name");
-            } else {
-                cf_die(attr.line, "V: unsupported field attribute '%.*s'", CF_STR_FMT(attr.text));
+                argument = expect(p, V_STRING, "a JSON field name");
+            } else if (take(p, ':')) {
+                argument = token(p);
+                if (!take(p, V_STRING) && !take(p, V_NAME) && !take(p, V_INTEGER))
+                    cf_die(argument.line, "V: expected a field attribute value");
             }
+            if (field_attributes.count == UINT32_MAX) cf_die(attr.line, "V: too many field attributes");
+            VFieldAttribute *data = cf_vec_reserve(field_attributes.data, &field_attributes.capacity,
+                                                  field_attributes.count + 1, sizeof(*data));
+            if (!data) cf_die(attr.line, "V: cannot collect field attributes");
+            field_attributes.data = data;
+            data[field_attributes.count++] = (VFieldAttribute){.name = attr.text, .argument = argument};
+            field->attribute_count++;
         } while (take(p, ';') && kind(p) != ']');
         expect(p, ']', "']' after field attributes");
     }
@@ -8668,6 +8688,7 @@ void v_compile_pipeline(const char *source, const char *path) {
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
     register_builtin_array();
     field_defaults.count = 0;
+    field_attributes.count = 0;
     initialized_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;

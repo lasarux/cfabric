@@ -10,6 +10,45 @@ static const VField *find_comptime_field(const VParser *p, CfStr name) {
     return NULL;
 }
 
+static uint32_t field_attribute_literal(VFieldAttribute *attribute, int at) {
+    if (attribute->literal_plus_one) return attribute->literal_plus_one - 1;
+    CfStr name = attribute->name;
+    VToken argument = attribute->argument;
+    uint32_t offset;
+    if (!argument.kind) {
+        offset = v_store_string_text(name, at);
+    } else {
+        bool quoted = argument.kind == V_STRING;
+        uint32_t argument_offset = quoted ? v_store_string(argument) : 0;
+        size_t length = quoted ? g_cf.str_used - argument_offset - 1 : argument.text.len;
+        offset = cf_reserve_literal(name.len + 2 + length + 2 * quoted + 1);
+        char *destination = g_cf.str_pool + offset;
+        memcpy(destination, name.ptr, name.len);
+        destination += name.len;
+        memcpy(destination, ": ", 2);
+        destination += 2;
+        if (quoted) *destination++ = argument.text.ptr[0];
+        memcpy(destination, quoted ? g_cf.str_pool + argument_offset : argument.text.ptr, length);
+        destination += length;
+        if (quoted) *destination++ = argument.text.ptr[0];
+        *destination = '\0';
+    }
+    attribute->literal_plus_one = offset + 1;
+    return offset;
+}
+
+static VValue comptime_field_attributes(VParser *p, const VField *field, int at) {
+    VType type = array_tag(VT_STRING, 0, at);
+    if (!field->attribute_count) return empty_array(p, type);
+    VValue value = reserve_array_literal(p, type, field->attribute_count);
+    for (uint32_t i = 0; i < field->attribute_count; i++) {
+        VFieldAttribute *attribute = &field_attributes.data[field->attribute_start + i];
+        VValue item = literal(p, field_attribute_literal(attribute, at));
+        store_array_literal_element(p, value, i, item);
+    }
+    return value;
+}
+
 static VValue comptime_field_value(VParser *p, VToken name) {
     const VField *field = find_comptime_field(p, name.text);
     if (!field) return (VValue){0};
@@ -19,6 +58,8 @@ static VValue comptime_field_value(VParser *p, VToken name) {
         return literal(p, v_store_string_text(field->name, member.line));
     if (cf_str_eq(member.text, CF_STR_LIT("is_embed")))
         return constant(p, VT_BOOL, field->embedded);
+    if (cf_str_eq(member.text, CF_STR_LIT("attrs")))
+        return comptime_field_attributes(p, field, member.line);
     cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
 }
 

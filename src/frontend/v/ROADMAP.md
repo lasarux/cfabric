@@ -291,7 +291,8 @@ Generic `$if` branches can compare bound types and local types with `is`
 and `!is`, check type groups such as `$array_dynamic`, and match a
 method interface. The `.unaliased_typ` property unwraps aliases while
 preserving enum types.
-Compile-time loops over `T.fields` expose field names, types, and embedding.
+Compile-time loops over `T.fields` expose field names, types, attributes,
+and embedding.
 `value.$(field.name)` reads the corresponding member.
 `T{}` and `$zero(T)` use the bound type's default values.
 Options structs use `@[params]` and can receive named fields or defaults.

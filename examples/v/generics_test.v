@@ -160,6 +160,25 @@ fn test_comptime_field_loop() {
 	assert describe_fields(1) == ''
 }
 
+struct Metadata {
+	title string @[json: 'display title'; required]
+	count int
+}
+
+fn describe_attributes[T]() string {
+	mut description := ''
+	$for item in T.fields {
+		for attr in item.attrs {
+			description += item.name + '=' + attr + ';'
+		}
+	}
+	return description
+}
+
+fn test_comptime_field_attributes() {
+	assert describe_attributes[Metadata]() == "title=json: 'display title';title=required;"
+}
+
 struct Defaults {
 	value int = 5
 }
