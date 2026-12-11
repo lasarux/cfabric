@@ -157,10 +157,18 @@ bool v_compile_native_c(const char *source, const char *object) {
 typedef struct {
     char *source, *object;
     pid_t pid;
+    uint64_t flags;
     bool ok;
 } VLinkSourceCompile;
 
 static CF_VEC(VLinkSourceCompile) link_source_compiles;
+
+static uint64_t hash_flags(char *const *flags, size_t count) {
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < count; i++)
+        for (const char *c = flags[i]; *c; c++) hash = (hash ^ (unsigned char)*c) * 1099511628211ull;
+    return hash;
+}
 
 static bool ends_with(const char *text, const char *end) {
     size_t length = strlen(text), tail = strlen(end);
@@ -174,6 +182,7 @@ void v_start_link_source_compiles(void) {
     char *const *cflags = v_source_cflags(&flags);
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = "/tmp";
+    uint64_t flag_hash = hash_flags(cflags, flags);
     for (size_t i = 0; i < count; i++) {
         const char *source = artifacts[i];
         if (source[0] != '/' || !ends_with(source, ".c")) continue;
@@ -211,12 +220,15 @@ void v_start_link_source_compiles(void) {
         if (!data) cf_die(0, "V: cannot track compiled C link sources");
         link_source_compiles.data = data;
         data[link_source_compiles.count++] = (VLinkSourceCompile){
-            .source = strdup(source), .object = strdup(object), .pid = pid,
+            .source = strdup(source), .object = strdup(object), .pid = pid, .flags = flag_hash,
         };
     }
 }
 
 bool v_wait_link_source_compiles(void) {
+    size_t flags;
+    char *const *cflags = v_source_cflags(&flags);
+    uint64_t flag_hash = hash_flags(cflags, flags);
     bool all = true;
     for (size_t i = 0; i < link_source_compiles.count; i++) {
         VLinkSourceCompile *compile = &link_source_compiles.data[i];
@@ -224,6 +236,7 @@ bool v_wait_link_source_compiles(void) {
             compile->ok = cf_wait_child(compile->pid);
             compile->pid = 0;
         }
+        if (compile->flags != flag_hash) compile->ok = false;
         if (!compile->ok) all = false;
     }
     return all;

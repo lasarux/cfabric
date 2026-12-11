@@ -11012,6 +11012,7 @@ void v_compile_pipeline(const char *source, const char *path) {
                 layout_record(&p, record_of(type));
         }
     }
+    if (output_path && !cli_object) v_start_link_source_compiles();
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
@@ -11040,7 +11041,6 @@ void v_compile_pipeline(const char *source, const char *path) {
     lower_program_failure(&p);
     lower_program_exit(&p);
     wrap_entry(&p);
-    if (output_path && !cli_object) v_start_link_source_compiles();
     v_check_output(&program, output_path);
     collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;

@@ -44,7 +44,7 @@ All notable changes to CFabric are recorded here. The format follows
   independent C header-bridge units compile concurrently, and vlib C link
   sources are compiled in the background during code generation and
   substituted as objects at link time. Building VTK Calc on macOS ARM64 fell
-  from 6.73 s to 1.13 s (median of 10), 2.42× faster than reference V 0.5.3 in
+  from 6.73 s to 0.87 s (median of 10), 3.13× faster than reference V 0.5.3 in
   the same session. See [`docs/performance.md` §6.7](docs/performance.md#67-v-frontend-vtk-calc).
 
 ### Added

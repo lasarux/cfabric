@@ -627,7 +627,7 @@ discarded.
 | | median of 10 | vs reference V in the same session |
 |---|---:|---:|
 | cfabric, before | 6.73 s | 1.48× slower |
-| cfabric, after | 1.13 s | 2.42× faster |
+| cfabric, after | 0.87 s | 3.13× faster |
 
 Reference V's own absolute time drifted between 2.7 s and 4.5 s across sessions
 on this host, so only the same-session ratios are comparable. The in-process
@@ -646,9 +646,11 @@ Three changes, found by sampling the compile and measuring the child processes:
    before they are merged.
 3. **Overlapped link-source compiles.** The vlib C sources handed to the final
    link were compiled after everything else. `stbi.c` alone takes 633 ms, so
-   they are now started in the background as soon as V lowering finishes,
-   overlapping code generation and the bridge compiles, and the resulting
-   objects are substituted at link time.
+   they are now started in the background once the declaration pass has read
+   every `#flag` (before lowering), overlapping the whole lowering and code
+   generation phase, and the resulting objects are substituted at link time.
+   The flag set is hashed; if it changes later, the build falls back to
+   compiling the sources at link time.
 
 `tests/test_v.py` passes, and the `--app-info` output of the cfabric- and
 V-built binaries is identical.
