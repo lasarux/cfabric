@@ -19,6 +19,7 @@ fn C.pipe(voidptr) int
 fn C.write(int, &char, u64) i64
 fn C.close(int) int
 fn C.poll(voidptr, u32, int) int
+fn C.ioctl(int, u64, ...voidptr) int
 
 struct PollSet {
 	entries [2]C.pollfd
@@ -53,6 +54,7 @@ fn check_poll_records() {
 
 fn check_window_size_record() {
 	mut size := C.winsize{ws_row: 24, ws_col: 80}
+    assert C.ioctl(-1, u64(C.TIOCGWINSZ), &size) == -1
 	assert size.ws_row == 24 && size.ws_xpixel == 0
 	size.ws_col = 120
 	assert size.ws_col == 120

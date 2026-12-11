@@ -4142,24 +4142,29 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     return parse_function_args(p, id, NULL);
 }
 
+static VValue foreign_record_address(VParser *p, VType expected, int at) {
+    if (kind(p) != '&' || (expected && !c_pointer(expected))) return (VValue){0};
+    VLexer after = p->lex;
+    v_advance(&after);
+    VToken name = after.token;
+    if (name.kind != V_NAME) return (VValue){0};
+    v_advance(&after);
+    if (after.token.kind != ',' && after.token.kind != ')') return (VValue){0};
+    int local = find_local(p, name.text);
+    VType record = local < 0 ? VT_VOID : underlying(p->locals[local].type);
+    if (!record_type(record) || record_of(record)->module != V_C_NAMESPACE) return (VValue){0};
+    VType pointer = typed_pointer_tag(record, 1, at);
+    if (expected && underlying(expected) != VT_POINTER && underlying(expected) != pointer)
+        return (VValue){0};
+    p->lex = after;
+    VValue argument = local_value(p, local);
+    argument.type = expected ? expected : pointer;
+    return argument;
+}
+
 static VValue foreign_argument(VParser *p, VType type, int at) {
-    if (kind(p) == '&' && pointer_type(type)) {
-        VLexer after = p->lex;
-        v_advance(&after);
-        VToken name = after.token;
-        if (name.kind == V_NAME) {
-            v_advance(&after);
-            int local = find_local(p, name.text);
-            VType record = local < 0 ? VT_VOID : underlying(p->locals[local].type);
-            if ((after.token.kind == ',' || after.token.kind == ')') && record_type(record) &&
-                record_of(record)->module == V_C_NAMESPACE && typed_pointer_tag(record, 1, at) == underlying(type)) {
-                p->lex = after;
-                VValue argument = local_value(p, local);
-                argument.type = type;
-                return argument;
-            }
-        }
-    }
+    VValue address = foreign_record_address(p, type, at);
+    if (address.type) return address;
     VValue arg = typed_expression(p, 1, type);
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
@@ -4183,7 +4188,8 @@ static VValue foreign_call(VParser *p, VToken symbol) {
         do {
             if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C arguments");
             int at = line(p);
-            VValue value = expression(p, 1);
+            VValue value = foreign_record_address(p, VT_VOID, at);
+            if (!value.type) value = expression(p, 1);
             value.type = underlying(value.type);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
             else if (value.type == VT_BOOL || narrow_integer(value.type)) value.type = VT_INT;
