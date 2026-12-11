@@ -60,3 +60,13 @@ fn test_mutable_method_on_record_reference() {
 	increment_through_reference(reference)
 	assert counter.value == 2
 }
+
+fn checked_counter(container OptionalCounter) int {
+	if container.counter == none { return -1 }
+	return container.counter.value
+}
+
+fn test_option_member_after_early_return() {
+	assert checked_counter(OptionalCounter{}) == -1
+	assert checked_counter(OptionalCounter{counter: &Counter{value: 7}}) == 7
+}

@@ -7439,10 +7439,14 @@ static bool block(VParser *p, VJoin *join) {
     p->block_depth++;
     expect(p, '{', "'{'");
     int locals = p->local;
+    uint32_t narrowing = p->narrowing;
     unsigned defer_base = p->defer_count;
     bool terminates = false, yielded = false;
     while (kind(p) && kind(p) != '}') {
-        if (kind(p) == V_NAME && peek(p) == ':') terminates = false;
+        if (kind(p) == V_NAME && peek(p) == ':') {
+            terminates = false;
+            p->narrowing = narrowing;
+        }
         if (join && lower_untyped_enum_branch(p, join)) {
             yielded = true;
         } else if (join && takes_value(p)) {
@@ -7478,6 +7482,7 @@ static bool block(VParser *p, VJoin *join) {
     }
     p->defer_count = defer_base;
     p->local = locals;
+    p->narrowing = narrowing;
     p->block_depth--;
     p->depth--;
     return terminates;
@@ -7568,10 +7573,9 @@ static bool if_control(VParser *p, VJoin *join) {
         mark(p, otherwise);
         if (!take(p, V_ELSE)) {
             if (join) cf_die(line(p), "V: an if expression requires else");
-            terminates = false;
             mark(p, end);
-            p->narrowing = outer;
-            return terminates;
+            if (!terminates) p->narrowing = outer;
+            return false;
         }
     } while (take(p, V_IF));
     if (error.type) bind_error(p, error);
