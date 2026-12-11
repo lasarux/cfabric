@@ -2547,6 +2547,7 @@ fn main() {
         run(exe)
 
         (root / "layout_probe.h").write_text("""
+#pragma once
 #include <stdint.h>
 typedef struct { uint64_t hidden; uint32_t count; } CFTestRecord;
 static CFTestRecord *touch_record(CFTestRecord *record) {
@@ -2555,8 +2556,21 @@ static CFTestRecord *touch_record(CFTestRecord *record) {
     return record;
 }
 """)
+        opaque = root / "opaque"
+        opaque.mkdir()
+        (opaque / "opaque.c.v").write_text("""
+module opaque
+#include "@DIR/../layout_probe.h"
+@[typedef]
+pub struct C.CFTestRecord {}
+pub fn record_size() int {
+    return sizeof(C.CFTestRecord)
+}
+""")
         probe = root / "probe.c.v"
         probe.write_text("""
+import opaque
+
 #include "@DIR/layout_probe.h"
 @[typedef]
 struct C.CFTestRecord {
@@ -2568,7 +2582,7 @@ struct Envelope {
 }
 fn main() {
     mut envelope := Envelope{}
-    assert sizeof(C.CFTestRecord) == 16
+    assert sizeof(C.CFTestRecord) == 16 && opaque.record_size() == 16
     address := unsafe { C.touch_record(&envelope.payload) }
     assert address != unsafe { nil }
     assert address.count == 431 && envelope.payload.count == 431

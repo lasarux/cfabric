@@ -3900,8 +3900,17 @@ static VType declared_c_record_type(VParser *p, VToken name) {
     VType known = host_c_record_type(name);
     if (known) return known;
     if (g_cf.target_arch != HOST_ARCH || strcmp(v_target_platform(), v_host_platform())) return VT_VOID;
-    size_t index = 0;
-    while (index < c_records.count && !cf_str_eq(name.text, c_records.data[index].name)) index++;
+    size_t index = c_records.count;
+    uint16_t module = current_module(p);
+    for (size_t i = 0; i < c_records.count; i++) {
+        const VCRecordDeclaration *candidate = &c_records.data[i];
+        if (!cf_str_eq(name.text, candidate->name)) continue;
+        if (p->program->files[candidate->file].module == module) {
+            index = i;
+            break;
+        }
+        if (index == c_records.count) index = i;
+    }
     if (index == c_records.count) return VT_VOID;
     VCRecordDeclaration declaration = c_records.data[index];
     if (declaration.type) return declaration.type;
