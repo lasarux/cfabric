@@ -608,10 +608,13 @@ Earlier slices keep their headers and can still use the old backing storage
 until its owner exits, including when `.noslices` is set.
 
 A mutable array operation that needs to grow or replace storage requires an
-allocation owner. Array elements reached through nested indexing do not yet
-carry an owning mutable header through a `mut` call. Copy the nested array
-into a mutable local, make the change there, and rebuild the enclosing array
-with the updated value.
+allocation owner. Appending to a nested array by index or through a mutable
+iteration variable uses the enclosing collection's owner and replaces the
+element descriptor. Earlier reads keep their original length. Passing such an
+array element through a `mut` call still needs an owning mutable header.
+Unsafe writes to an option through a reference keep its nested collections in
+application storage, since the current pointer ABI carries no allocation
+owner for an empty option.
 
 An `array{}` literal provides a zero-initialized untyped header.
 `sizeof` measures the native array descriptor. `vmemcpy` and `vmemmove`
@@ -694,6 +697,8 @@ On the same host, `cfabric app/manpages.v` builds and runs with the installed
 standard library. A terminal test indexes a manual page from a temporary
 `MANPATH`, renders the catalog entry received from a worker, and exits
 on Ctrl-C. `cfabric app/word.v` builds and renders the Untitled document.
+`cfabric app/irc.v` links against the installed mbedTLS and renders the IRC
+window in a terminal smoke test.
 
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
