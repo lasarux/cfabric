@@ -7614,8 +7614,14 @@ static void assign_pointer(VParser *p, int at) {
     if (option && value.type == VT_NONE) {
         store_field(p, address, &sum_tag_field, constant(p, VT_INT, 0));
     } else {
-        if (borrows_array(type)) cf_die(at, "V: cannot replace borrowed array storage");
-        store_field(p, address, &(VField){.type = type}, coerce(p, type, value, at, false));
+        value = coerce(p, type, value, at, false);
+        if (borrows_array(type)) {
+            if (!option || g_cf.main_core_id < 0)
+                cf_die(at, "V: cannot replace borrowed array storage");
+            /* The option can outlive this function even when it was empty. */
+            value = transfer_array_value(p, value, application_allocations(p, at));
+        }
+        store_field(p, address, &(VField){.type = type}, value);
     }
 }
 

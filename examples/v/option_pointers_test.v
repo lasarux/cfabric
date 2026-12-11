@@ -35,6 +35,27 @@ fn test_pointer_to_option() ! {
 	assert read_rune(reference) == none
 }
 
+struct OptionalRows {
+mut:
+	rows ?[][]int
+}
+
+fn replace_rows(field &?[][]int) {
+	mut rows := [[1, 2]]
+	rows << [3]
+	unsafe { *field = rows }
+	rows[0][0] = 9
+}
+
+fn test_store_array_through_option_pointer() {
+	mut table := OptionalRows{}
+	reference := unsafe { &table.rows }
+	replace_rows(reference)
+	assert (table.rows or { panic('missing rows') }) == [[1, 2], [3]]
+	unsafe { *reference = none }
+	assert table.rows == none
+}
+
 struct Counter {
 mut:
 	value int
