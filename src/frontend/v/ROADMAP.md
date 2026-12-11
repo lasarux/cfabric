@@ -700,9 +700,11 @@ on Ctrl-C. `cfabric app/word.v` builds and renders the Untitled document.
 `cfabric app/irc.v` links against the installed mbedTLS and renders the IRC
 window in a terminal smoke test.
 
-From the VTK checkout, use `cfabric app/desktop.v` for the native integration
-check. With `v` on PATH, CFabric discovers the standard library and loads the
-desktop's dependencies and resolves the source-provided C helper path.
+From the VTK checkout, `cfabric app/desktop.v` builds and runs on macOS ARM64
+with `v` on PATH. CFabric discovers the standard library and resolves C
+headers and libraries from the source directives. The terminal smoke test
+renders the desktop bar, opens Start, and exits through Quit.
+`cfabric app/desktop.v --app-info` matches reference V.
 On macOS ARM64, compilation accepts the poll helper header in `vlib/os/fd.c.v`
 and the unsigned 16-bit `C.mkfifo` parameter in `vlib/os/fifo_nix.c.v`.
 `FileBufferMode` resolves its C enum values through the host's standard headers,
@@ -768,7 +770,6 @@ The host layout accepts `sync.Mutex` and the atomic fields in `sync.Channel`.
 It also accepts `sync.Channel.close_err` with an `IError` default of `none`.
 The fixed byte arrays in the Base64 datablock unions share storage with the
 corresponding integer fields.
-The app also needs more C layout information and mutable array storage.
 VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests
@@ -776,7 +777,8 @@ VTK's terminal backend uses C types and constants from system headers.
 Large V programs lower completed functions in batches so they can exceed
 the 16-bit IR node limit across the program. Individual functions and
 builds that request whole-program function collection still use the
-existing IR limit.
+existing IR limit. Standalone ARM64 and x86-64 object emission grows its code
+buffer to fit larger applications such as VTK Desktop.
 
 Run the selected upstream fixtures from a V source checkout.
 
