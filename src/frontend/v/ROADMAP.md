@@ -324,6 +324,8 @@ its sum type at a typed parameter, field, or return, or through an explicit
 conversion such as `SeparatorOptions(',')`. A `match` on a local sum value
 narrows that local in single-variant arms. Construction and matching require
 variant types that the frontend can distinguish, such as `string | Separator`.
+`is` and `!is` narrow a checked sum value in guarded branches. `as` checks
+the tag before retrieving the requested variant.
 Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. A parameter declared directly as a type parameter can

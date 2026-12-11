@@ -43,14 +43,14 @@ static bool same_value_address(uint16_t first, uint16_t second, unsigned depth) 
     }
 }
 
-static const VNarrowing *find_narrowing(uint32_t id, uint16_t address, bool interface) {
+static const VNarrowing *find_narrowing(uint32_t id, uint16_t address, bool typed) {
     if (!id) return NULL;
     const VNarrowing *fact = &narrowing.data[id - 1];
     if (!fact->left) {
-        return (fact->target != VT_VOID) == interface && same_value_address(fact->address, address, 0) ? fact : NULL;
+        return (fact->target != VT_VOID) == typed && same_value_address(fact->address, address, 0) ? fact : NULL;
     }
-    const VNarrowing *left = find_narrowing(fact->left, address, interface);
-    return left ? left : find_narrowing(fact->right, address, interface);
+    const VNarrowing *left = find_narrowing(fact->left, address, typed);
+    return left ? left : find_narrowing(fact->right, address, typed);
 }
 
 static VValue narrow_option_member(VParser *p, VValue value) {
@@ -60,13 +60,18 @@ static VValue narrow_option_member(VParser *p, VValue value) {
     return load_field(p, value, &record_of(value.type)->fields[0]);
 }
 
-static VValue narrow_interface_value(VParser *p, VValue value, int at) {
-    if (!interface_type(value.type) && underlying(value.type) != VT_ERROR) return value;
+static VValue narrow_variant_value(VParser *p, VValue value, int at) {
+    bool sum = sum_type(value.type);
+    if (!sum && !interface_type(value.type) && underlying(value.type) != VT_ERROR) return value;
     const VNarrowing *fact = find_narrowing(p->narrowing, value.wire, true);
     if (!fact) return value;
     VType type = fact->target;
     VToken test = {.text = CF_STR_LIT("is"), .kind = V_IS, .line = at};
-    VValue matches = interface_test(p, value, type, test);
+    VValue matches = variant_test(p, value, type, test);
+    if (sum) {
+        guard_or_panic(p, matches.wire, "sum value changed after a type check");
+        return load_field(p, value, &record_of(value.type)->fields[sum_type_index(value.type, type, at)]);
+    }
     guard_or_panic(p, matches.wire, "interface value changed after a type check");
     /* A boxed struct's interface payload is a reference to the concrete value. */
     if (record_type(type)) type = typed_pointer_tag(type, 1, at);

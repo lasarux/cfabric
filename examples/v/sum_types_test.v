@@ -62,3 +62,19 @@ fn test_sum_type_constants() {
 	assert describe_model(compact_model) == 'compact'
 	assert describe_model(custom_model) == '_.'
 }
+
+fn separator_text(value SeparatorOptions) string {
+	if value !is Separator {
+		return value as string
+	} else {
+		return value.decimal
+	}
+}
+
+fn test_sum_type_guards() {
+	grouping := choose(true)
+	assert grouping is Separator && grouping.integer == '.'
+	assert separator_text(grouping) == ','
+	assert separator_text(choose(false)) == ','
+	assert (grouping as Separator).decimal == ','
+}

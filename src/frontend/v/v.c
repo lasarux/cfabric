@@ -4780,16 +4780,26 @@ static void guard_or_panic(VParser *p, uint16_t valid, const char *message) {
     mark(p, ok);
 }
 
-static VValue interface_test(VParser *p, VValue value, VType target, VToken op) {
+static uint32_t sum_type_index(VType type, VType target, int at) {
+    const VRecord *sum = record_of(type);
+    int index = sum_variant_index(sum, target, at);
+    if (index < 0) cf_die(at, "V: '%s' is not a variant of '%s'", type_name(target), sum->name);
+    return (uint32_t)index;
+}
+
+static VValue variant_test(VParser *p, VValue value, VType target, VToken op) {
     VValue tag;
+    VType expected = interface_tag(target);
     if (underlying(value.type) == VT_ERROR) {
-        if (!record_type(interface_tag(target))) cf_die(op.line, "V: IError type tests require an error struct");
+        if (!record_type(expected)) cf_die(op.line, "V: IError type tests require an error struct");
         tag = error_tag(p, value);
     } else {
-        if (!interface_type(value.type)) cf_die(op.line, "V: '%.*s' requires an interface", CF_STR_FMT(op.text));
+        if (sum_type(value.type)) expected = sum_type_index(value.type, target, op.line);
+        else if (!interface_type(value.type))
+            cf_die(op.line, "V: '%.*s' requires an interface or sum type", CF_STR_FMT(op.text));
         tag = load_field(p, value, &sum_tag_field);
     }
-    return compare(p, op.kind == V_NOT_IS ? CC_NE : CC_EQ, tag, constant(p, VT_INT, interface_tag(target)));
+    return compare(p, op.kind == V_NOT_IS ? CC_NE : CC_EQ, tag, constant(p, VT_INT, expected));
 }
 
 static VValue interface_payload(VParser *p, VValue value, VType target, int at) {
@@ -4800,9 +4810,13 @@ static VValue interface_payload(VParser *p, VValue value, VType target, int at) 
     return cast;
 }
 
-static VValue interface_cast(VParser *p, VValue value, VToken op) {
+static VValue variant_cast(VParser *p, VValue value, VToken op) {
     VType target = parse_type(p);
-    VValue matches = interface_test(p, value, target, op);
+    VValue matches = variant_test(p, value, target, op);
+    if (sum_type(value.type)) {
+        guard_or_panic(p, matches.wire, "sum type cast failed");
+        return load_field(p, value, &record_of(value.type)->fields[sum_type_index(value.type, target, op.line)]);
+    }
     guard_or_panic(p, matches.wire, "interface cast failed");
     return interface_payload(p, value, target, op.line);
 }
@@ -5380,13 +5394,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         }
         if (kind(p) == V_AS) {
             VToken cast = expect(p, V_AS, "'as'");
-            value = interface_cast(p, value, cast);
+            value = variant_cast(p, value, cast);
             continue;
         }
         v_advance(&p->lex);
         VToken member = field_selector(p, "a member name");
         value = narrow_option_member(p, value);
-        value = narrow_interface_value(p, value, member.line);
+        value = narrow_variant_value(p, value, member.line);
         VType target = single_pointer_target(value.type);
         if (underlying(target) == VT_STRING) {
             value = read_string_reference(p, value, target);
@@ -5660,7 +5674,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         }
     }
     if (kind(p) == V_IS || kind(p) == V_NOT_IS) return value;
-    return narrow_interface_value(p, value, line(p));
+    return narrow_variant_value(p, value, line(p));
 }
 
 static bool reference_type_followed_by(const VParser *p, int end) {
@@ -5921,7 +5935,7 @@ static VValue expression(VParser *p, int min_prec) {
         if (tok.kind == V_IS || tok.kind == V_NOT_IS) {
             VType target = parse_type(p);
             uint32_t fact = save_narrowing((VNarrowing){.address = lhs.wire, .target = target}, tok.line);
-            lhs = interface_test(p, lhs, target, tok);
+            lhs = variant_test(p, lhs, target, tok);
             if (tok.kind == V_IS) lhs.narrow_if_true = fact;
             else lhs.narrow_if_false = fact;
             continue;
