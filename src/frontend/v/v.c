@@ -4385,9 +4385,9 @@ static VValue operand(VParser *p) {
         }
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
             VToken symbol = expect(p, V_NAME, "a C symbol name");
-            if (take(p, '{')) {
-                VType type = host_c_record_type(symbol);
-                if (!type) cf_die(symbol.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(symbol.text));
+            VType type = kind(p) == '{' ? host_c_record_type(symbol) : VT_VOID;
+            if (type) {
+                expect(p, '{', "'{' after C struct type");
                 VRecord *record = record_of(type);
                 if (!record->opaque_c) return record_init(p, record, '}', symbol.line);
                 expect(p, '}', "'}' for an opaque C initializer");
