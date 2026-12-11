@@ -115,3 +115,27 @@ fn test_optional_branch_values() {
 	assert (select_number(2) or { i64(0) }) == i64(42)
 	assert select_number(-1) == none
 }
+
+fn lookup_text(data []string, index int) string {
+	return data[index] or { 'missing' }
+}
+
+fn test_optional_collection_indices() {
+	data := ['clock']
+	assert lookup_text(data, 0) == 'clock'
+	assert lookup_text(data, -1) == 'missing'
+	assert lookup_text(data, 1) == 'missing'
+	if value := data[1] {
+		panic(value)
+	}
+	if value := data[0] {
+		assert value == 'clock'
+	} else {
+		assert false
+	}
+	optional := [?int(none), ?int(5)]
+	assert (optional[0] or { 9 }) == 9
+	assert (optional[1] or { 9 }) == 5
+	assert (optional[2] or { 9 }) == 9
+	assert ('ab'[5] or { u8(0) }) == 0
+}

@@ -69,6 +69,8 @@ Assertions stop a failing run with exit status 1.
   place. Writes through the pointer require `unsafe`.
 - An `if value := call()` guard binds an option or result payload in the
   successful branch. A direct `else` can access the error from a result.
+- An array or string index can use an `or` fallback or an `if` guard to
+  handle an out-of-range index.
 - Option checks against `none` expose the payload to member access, local
   bindings, and typed arguments in guarded branches and short-circuit
   expressions.

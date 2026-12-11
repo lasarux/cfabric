@@ -4867,12 +4867,31 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
     return result;
 }
 
-static void check_index_bounds(VParser *p, VValue collection, VValue index, int at) {
-    if (array_type(collection.type) && p->direct_array_access) return;
+static uint16_t index_in_bounds(VParser *p, VValue collection, VValue index, int at) {
     VValue length = collection_length(p, collection, at);
     VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
     VValue in_range = compare(p, CC_LT, index, length);
-    guard_or_panic(p, op(p, OP_AND, nonnegative.wire, in_range.wire), "index out of range");
+    return op(p, OP_AND, nonnegative.wire, in_range.wire);
+}
+
+static void check_index_bounds(VParser *p, VValue collection, VValue index, int at) {
+    if (array_type(collection.type) && p->direct_array_access) return;
+    guard_or_panic(p, index_in_bounds(p, collection, index, at), "index out of range");
+}
+
+static VValue optional_index(VParser *p, VValue collection, VValue index, int at) {
+    VType element = array_type(collection.type) ? array_of(collection.type).element : VT_BYTE;
+    VType option = option_type(element) ? element : option_tag(p, element, at);
+    uint32_t missing = label(p), done = label(p);
+    branch(p, OP_BRZ, index_in_bounds(p, collection, index, at), missing);
+    VJoin join = {.slot = WIRE_NONE};
+    VValue value = load_element(p, collection, index);
+    store_join_value(p, &join, coerce(p, option, value, at, false), at);
+    jump(p, done);
+    mark(p, missing);
+    store_join_value(p, &join, pack_option(p, option, (VValue){.type = VT_NONE}, at), at);
+    mark(p, done);
+    return join_value(p, join);
 }
 
 static VValue map_entry_value(VParser *p, VValue map, VValue key, bool optional, int at) {
@@ -4927,6 +4946,8 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
     if (take(p, V_RANGE)) return slice_collection(p, collection, index, gated, at);
     expect(p, ']', "']' after index");
     if (gated) index = relative_index(p, index, collection_length(p, collection, at));
+    if (kind(p) == V_OR_BLOCK || (kind(p) == '{' && p->depth == p->guard_depth))
+        return optional_index(p, collection, index, at);
     check_index_bounds(p, collection, index, at);
     VValue value = load_element(p, collection, index);
     if (underlying(value.type) == VT_STRING) value.string_binding = V_STRING_MEMBER;
