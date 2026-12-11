@@ -94,3 +94,16 @@ fn test_numeric_interpolation_format() {
 	denominator := 8.0
 	assert '${1.0 / denominator:.3f}' == '0.125'
 }
+
+fn check_hex_interpolation(color int, negative int, wide u64, lowest i64) {
+	assert '#${color:06x}' == '#0012ab'
+	assert '[${negative:x}][${negative:06x}][${negative:6x}][${negative:-6X}]' == '[-2a][-0002a][   -2a][-2A   ]'
+	assert '${wide:X}' == 'FEDCBA9876543210'
+	assert '${lowest:x}' == '-8000000000000000'
+}
+
+fn test_hex_interpolation() {
+	check_hex_interpolation(0x12ab, -42, u64(0xfedcba9876543210), i64(-9223372036854775807) - 1)
+	assert '${int(0):6x}' == '     0'
+	assert '${u16(0xab):06x}' == '0000ab'
+}

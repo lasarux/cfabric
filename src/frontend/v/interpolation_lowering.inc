@@ -23,7 +23,7 @@ static VInterpolationFormat parse_interpolation_format(const char *begin, const 
         if (p == digits) cf_die(at, "V: expected digits after interpolation precision");
     }
     result.modifiers = cf_str_between(begin, p);
-    if (p < end && strchr("dfFeEgG", *p)) result.conversion = *p++;
+    if (p < end && strchr("dfFeEgGxX", *p)) result.conversion = *p++;
     if (p != end || p == begin || result.modifiers.len > 20)
         cf_die(at, "V: unsupported interpolation format");
     return result;
@@ -93,6 +93,42 @@ static VValue interpolate_enum(VParser *p, VValue value, int at) {
     return read_slot(p, VT_STRING, result);
 }
 
+static VValue interpolate_signed_hex(VParser *p, VValue value, VInterpolationFormat spec, int at) {
+    const char *flags = spec.modifiers.ptr;
+    bool left = spec.modifiers.len && *flags == '-';
+    bool zeros = spec.modifiers.len > left && flags[left] == '0';
+    int64_t width = 0;
+    for (size_t i = left; i < spec.modifiers.len; i++) {
+        width = width * 10 + flags[i] - '0';
+        if (width > INT32_MAX) cf_die(at, "V: hex interpolation width is too large");
+    }
+
+    VValue zero = constant(p, VT_INT, 0), empty = string_constant(p, "");
+    VValue negative = compare(p, CC_LT, value, zero);
+    VValue dash = string_constant(p, "-");
+    VValue sign = {.type = VT_STRING, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
+                                                  dash.wire, empty.wire, negative.wire, 0)};
+    VValue magnitude = {.type = VT_USIZE, .wire = op(p, OP_ABS, value.wire, WIRE_NONE)};
+    VValue padding = int_op(p, OP_SUB, constant(p, VT_INT, width), negative);
+    bool upper = spec.conversion == 'X';
+    if (width && !left && !zeros) {
+        /* Count the digits first so the spaces precede the sign. */
+        uint16_t nonzero = op(p, OP_OR, magnitude.wire, constant(p, VT_USIZE, 1).wire);
+        VValue leading = {.type = VT_INT, .wire = op(p, OP_CLZ, nonzero, WIRE_NONE)};
+        VValue bits = int_op(p, OP_SUB, constant(p, VT_INT, 67), leading);
+        VValue digits = int_op(p, OP_ASR, bits, constant(p, VT_INT, 2));
+        padding = int_op(p, OP_SUB, padding, digits);
+        VValue positive = compare(p, CC_GT, padding, zero);
+        padding.wire = emit(p, OP_MUX, FLAG_PURE, 0, padding.wire, zero.wire, positive.wire, 0);
+        VValue args[7] = {[3] = padding, [4] = empty, [5] = sign, [6] = magnitude};
+        return format_string(p, upper ? "%*s%s%llX" : "%*s%s%llx", args, 7, at);
+    }
+    if (!width) padding = zero;
+    const char *format = left ? (upper ? "%s%-*llX" : "%s%-*llx") : (upper ? "%s%0*llX" : "%s%0*llx");
+    VValue args[6] = {[3] = sign, [4] = padding, [5] = magnitude};
+    return format_string(p, format, args, 6, at);
+}
+
 static void interpolation_argument(VParser *p, VInterpolation *interpolation, VValue value,
                                    VInterpolationFormat spec, int at) {
     if (interpolation->count == MAX_CALL_ARGS)
@@ -127,8 +163,18 @@ static void interpolation_argument(VParser *p, VInterpolation *interpolation, VV
     }
     value.type = underlying(value.type);
     if (value.type == VT_ERROR) value = error_string(p, value, at);
-    if (narrow_integer(value.type)) value.type = VT_INT;
     if (value.type == VT_BOOL) value = bool_string(p, value);
+    if (spec.conversion == 'x' || spec.conversion == 'X') {
+        if (!integer_width(value.type) || spec.precision || (spec.modifiers.len && *spec.modifiers.ptr == '+'))
+            cf_die(at, "V: hex interpolation requires an integer and optional padding");
+        if (!unsigned_integer(value.type)) {
+            value = interpolate_signed_hex(p, value, spec, at);
+            spec = (VInterpolationFormat){0};
+        } else {
+            value.type = VT_USIZE;
+        }
+    }
+    if (narrow_integer(value.type)) value.type = VT_INT;
     const char *conversion;
     switch (value.type) {
     case VT_STRING: conversion = "s"; break;
@@ -150,6 +196,8 @@ static void interpolation_argument(VParser *p, VInterpolation *interpolation, VV
     if (spec.precision && !floating(value.type)) cf_die(at, "V: interpolation precision requires a float");
     if (spec.conversion) {
         if (floating(value.type) && strchr("fFeEgG", spec.conversion)) conversion = float_conversion;
+        else if (spec.conversion == 'x') conversion = "llx";
+        else if (spec.conversion == 'X') conversion = "llX";
         else if (!(spec.conversion == 'd' && integer_width(value.type)))
             cf_die(at, "V: interpolation format '%c' is invalid for %s", spec.conversion, type_name(value.type));
     }

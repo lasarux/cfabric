@@ -824,3 +824,11 @@ fn main() {
 
 `$match T.pointee_type` also skips the `int` arm for `T = &int`.
 CFabric selects the same pointee type in both compile-time constructs.
+
+## A plus flag silently changes hexadecimal interpolation to decimal
+
+V 0.5.3 (`3845720`) with `-cc clang -gc none` prints `[42]` for
+`'[${value:+6x}]'` with `value := 42`. It accepts the format and drops
+both the hexadecimal conversion and the width. The interpolation
+documentation defines `+` for decimal and floating-point values.
+CFabric diagnoses the combination.
