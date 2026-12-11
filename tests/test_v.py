@@ -889,6 +889,18 @@ fn (a Point) + (b Point) Point {
     return Point{a.x + b.x, a.y + b.y}
 }
 
+fn (a Point) * (b Point) Point {
+    return Point{a.x * b.x, a.y * b.y}
+}
+
+fn (a Point) / (b Point) Point {
+    return Point{a.x / b.x, a.y / b.y}
+}
+
+fn (a Point) % (b Point) Point {
+    return Point{f32(int(a.x) % int(b.x)), f32(int(a.y) % int(b.y))}
+}
+
 fn (a Point) length_squared() f32 {
     return a.x * a.x + a.y * a.y
 }
@@ -918,6 +930,9 @@ fn main() {
     original := Point{3.0, 4.0}
     assert moved(original, 1).x == 4
     assert original.length_squared() == 25
+    assert (original + Point{4.0, 3.0} * original).x == 15
+    assert (original / Point{1.0, 2.0}).y == 2
+    assert (original % Point{2.0, 3.0}).x == 1
     shifted := if original.x > 0 { original + Point{x: 2} } else { Point{} }
     assert shifted.x == 5 && shifted.y == 4
     mut a := original

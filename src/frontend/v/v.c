@@ -3592,6 +3592,10 @@ static VType method_receiver_type(VType type) {
     return record_type(target) ? target : type;
 }
 
+static bool arithmetic_method_name(int kind) {
+    return kind == '+' || kind == '-' || kind == '*' || kind == '/' || kind == '%';
+}
+
 static int find_comparison_method(VParser *p, VValue receiver, VToken operator) {
     receiver.type = method_receiver_type(receiver.type);
     if (!record_type(receiver.type) && !alias_type(receiver.type)) return -1;
@@ -5740,7 +5744,7 @@ static VValue expression(VParser *p, int min_prec) {
                 ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
                 cf_die(tok.line, "V: unsupported comparison of %s", type_name(lhs.type));
             lhs = compare(p, comparison(tok.kind), lhs, rhs);
-        } else if (record_type(lhs.type) && (tok.kind == '+' || tok.kind == '-')) {
+        } else if (record_type(lhs.type) && arithmetic_method_name(tok.kind)) {
             int method = find_method(p, lhs, tok, true);
             VValue args[] = {lhs, coerce(p, functions[method].params[1], rhs, tok.line, false)};
             lhs = invoke_function(p, method, args, tok.line);

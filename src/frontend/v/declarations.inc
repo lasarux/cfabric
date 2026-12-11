@@ -142,7 +142,7 @@ static void check_mutable_parameter(VType type, bool bound, int at) {
 }
 
 static bool operator_method_name(int kind) {
-    return kind == '+' || kind == '-' || kind == V_EQ || kind == '<';
+    return arithmetic_method_name(kind) || kind == V_EQ || kind == '<';
 }
 
 static CfStr static_method_owner(VParser *p, bool has_receiver, VToken *name) {
