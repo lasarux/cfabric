@@ -1336,7 +1336,8 @@ static void emit_x64_atomic(const Node *n) {
         return;
     }
     uint8_t op32, op8;
-    if (operation == ATOMIC_RMW_AND)      { op32 = 0x23; op8 = 0x22; }
+    if (operation == ATOMIC_RMW_ADD)      { op32 = 0x03; op8 = 0x02; }
+    else if (operation == ATOMIC_RMW_AND) { op32 = 0x23; op8 = 0x22; }
     else if (operation == ATOMIC_RMW_OR)  { op32 = 0x0B; op8 = 0x0A; }
     else if (operation == ATOMIC_RMW_XOR) { op32 = 0x33; op8 = 0x32; }
     else cf_die(0, "x86-64 backend: unsupported atomic RMW operation %u", operation);

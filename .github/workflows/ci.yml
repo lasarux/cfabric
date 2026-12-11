@@ -15,6 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # test_v.py compiles V examples against a reference V standard library.
+      # Pin it (UPSTREAM.md's 0.5.3) instead of relying on whatever `v`, if any,
+      # the runner image happens to have: an older V rejects `v env VROOT`.
+      - name: Reference V standard library
+        run: |
+          git init -q "$RUNNER_TEMP/v"
+          git -C "$RUNNER_TEMP/v" remote add origin https://github.com/vlang/v
+          git -C "$RUNNER_TEMP/v" fetch -q --depth 1 origin 3845720b31fa49dcf02005fcbc49dd266015a93c
+          git -C "$RUNNER_TEMP/v" checkout -q FETCH_HEAD
+          echo "VLIBROOT=$RUNNER_TEMP/v/vlib" >> "$GITHUB_ENV"
+
       # The codebase is warning-clean under -Wall -Wextra -Werror; `make check`
       # rebuilds from scratch with -Werror so a new warning fails the build.
       - name: Build with warnings as errors
@@ -176,6 +187,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # test_v.py compiles V examples against a reference V standard library.
+      # Pin it (UPSTREAM.md's 0.5.3) instead of relying on whatever `v`, if any,
+      # the runner image happens to have: an older V rejects `v env VROOT`.
+      - name: Reference V standard library
+        run: |
+          git init -q "$RUNNER_TEMP/v"
+          git -C "$RUNNER_TEMP/v" remote add origin https://github.com/vlang/v
+          git -C "$RUNNER_TEMP/v" fetch -q --depth 1 origin 3845720b31fa49dcf02005fcbc49dd266015a93c
+          git -C "$RUNNER_TEMP/v" checkout -q FETCH_HEAD
+          echo "VLIBROOT=$RUNNER_TEMP/v/vlib" >> "$GITHUB_ENV"
 
       - name: Install toolchain
         run: |
