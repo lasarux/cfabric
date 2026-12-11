@@ -177,3 +177,17 @@ fn test_comptime_enum_values() {
     assert names == ['read', 'write', 'execute', 'high']
     assert values[1] == Capabilities.write && values[3] == Capabilities.high
 }
+
+enum DisplayMode {
+    plain
+    highlighted = 4 @[json: 'highlighted-mode'; custom]
+}
+
+fn test_comptime_enum_member_attrs() {
+    mut attributes := [][]string{}
+    $for member in DisplayMode.values {
+        attributes << member.attrs
+    }
+    assert attributes[0].len == 0
+    assert attributes[1] == ["json: 'highlighted-mode'", 'custom']
+}

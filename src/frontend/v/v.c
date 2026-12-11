@@ -244,9 +244,13 @@ typedef union {
 } VScalar;
 
 typedef struct {
+    uint32_t start, count;
+} VMemberAttributes;
+
+typedef struct {
     CfStr name;
     uint32_t offset, default_expression;
-    uint32_t attribute_start, attribute_count;
+    VMemberAttributes attributes;
     VType type;
     bool public, mutable, embedded, inline_array, array_binding, required;
     bool has_default;
@@ -299,6 +303,7 @@ typedef struct {
 typedef struct {
     CfStr name;
     int64_t value;
+    VMemberAttributes attributes;
 } VEnumMember;
 
 typedef struct {
@@ -9634,9 +9639,9 @@ static void add_enum_member(VEnumMember member, int at) {
 
 static void register_builtin_enums(VParser *p) {
     static const VEnumMember states[] = {
-        {CF_STR_INIT("success"), V_CHANNEL_SUCCESS},
-        {CF_STR_INIT("not_ready"), V_CHANNEL_NOT_READY},
-        {CF_STR_INIT("closed"), V_CHANNEL_CLOSED},
+        {.name = CF_STR_INIT("success"), .value = V_CHANNEL_SUCCESS},
+        {.name = CF_STR_INIT("not_ready"), .value = V_CHANNEL_NOT_READY},
+        {.name = CF_STR_INIT("closed"), .value = V_CHANNEL_CLOSED},
     };
     VToken name = {.text = CF_STR_LIT("ChanState"), .kind = V_NAME};
     VNamedType *type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
@@ -9647,13 +9652,13 @@ static void register_builtin_enums(VParser *p) {
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(states[i], 0);
 
     static const VEnumMember flags[] = {
-        {CF_STR_INIT("noslices"), V_ARRAY_NOSLICES},
-        {CF_STR_INIT("noshrink"), 1u << 1},
-        {CF_STR_INIT("nogrow"), V_ARRAY_NOGROW},
-        {CF_STR_INIT("nofree"), V_ARRAY_NOFREE},
-        {CF_STR_INIT("managed"), V_ARRAY_MANAGED},
-        {CF_STR_INIT("noscan_data"), V_ARRAY_NOSCAN_DATA},
-        {CF_STR_INIT("is_slice"), V_ARRAY_IS_SLICE},
+        {.name = CF_STR_INIT("noslices"), .value = V_ARRAY_NOSLICES},
+        {.name = CF_STR_INIT("noshrink"), .value = 1u << 1},
+        {.name = CF_STR_INIT("nogrow"), .value = V_ARRAY_NOGROW},
+        {.name = CF_STR_INIT("nofree"), .value = V_ARRAY_NOFREE},
+        {.name = CF_STR_INIT("managed"), .value = V_ARRAY_MANAGED},
+        {.name = CF_STR_INIT("noscan_data"), .value = V_ARRAY_NOSCAN_DATA},
+        {.name = CF_STR_INIT("is_slice"), .value = V_ARRAY_IS_SLICE},
     };
     name.text = CF_STR_LIT("ArrayFlags");
     type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
@@ -9663,6 +9668,8 @@ static void register_builtin_enums(VParser *p) {
     type->enum_count = sizeof(flags) / sizeof(*flags);
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(flags[i], 0);
 }
+
+static VMemberAttributes parse_member_attributes(VParser *p, bool *required);
 
 static void register_enum(VParser *p, bool public, bool flag) {
     VToken name = expect(p, V_NAME, "an enum name");
@@ -9705,7 +9712,8 @@ static void register_enum(VParser *p, bool public, bool flag) {
                 cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
             if (value == enum_members.data[i].value) cf_die(member.line, "V: duplicate enum value");
         }
-        add_enum_member((VEnumMember){member.text, value}, member.line);
+        VMemberAttributes attributes = parse_member_attributes(p, NULL);
+        add_enum_member((VEnumMember){member.text, value, attributes}, member.line);
         overflow = next++ == max;
         take(p, ',');
     }
@@ -9904,16 +9912,15 @@ static void layout_interface(VParser *p, VRecord *record) {
     }
 }
 
-static void parse_field_attributes(VParser *p, VField *field) {
-    if (kind(p) != '@') return;
-    field->attribute_start = (uint32_t)field_attributes.count;
+static VMemberAttributes parse_member_attributes(VParser *p, bool *required) {
+    VMemberAttributes attributes = {.start = (uint32_t)field_attributes.count};
     while (take(p, '@')) {
         expect(p, '[', "'[' in field attribute");
         do {
             VToken attr = expect(p, V_NAME, "a field attribute name");
             VToken argument = {0};
-            if (cf_str_eq(attr.text, CF_STR_LIT("required"))) {
-                field->required = true;
+            if (required && cf_str_eq(attr.text, CF_STR_LIT("required"))) {
+                *required = true;
             } else if (cf_str_eq(attr.text, CF_STR_LIT("json"))) {
                 expect(p, ':', "':' after json field attribute");
                 argument = expect(p, V_STRING, "a JSON field name");
@@ -9928,10 +9935,11 @@ static void parse_field_attributes(VParser *p, VField *field) {
             if (!data) cf_die(attr.line, "V: cannot collect field attributes");
             field_attributes.data = data;
             data[field_attributes.count++] = (VFieldAttribute){.name = attr.text, .argument = argument};
-            field->attribute_count++;
+            attributes.count++;
         } while (take(p, ';') && kind(p) != ']');
         expect(p, ']', "']' after field attributes");
     }
+    return attributes;
 }
 
 static void register_array_field_default(VParser *p, VField *field, int at) {
@@ -10048,7 +10056,7 @@ static void layout_fields(VParser *p, VRecord *record) {
                 }
             }
         }
-        parse_field_attributes(p, member);
+        member->attributes = parse_member_attributes(p, &member->required);
         size += (uint32_t)offset;
         if (size > record->size) record->size = size;
         record->alignment = record_alignment;

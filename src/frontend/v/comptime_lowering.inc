@@ -44,12 +44,12 @@ static uint32_t field_attribute_literal(VFieldAttribute *attribute, int at) {
     return offset;
 }
 
-static VValue comptime_field_attributes(VParser *p, const VField *field, int at) {
+static VValue comptime_member_attributes(VParser *p, VMemberAttributes attributes, int at) {
     VType type = array_tag(VT_STRING, 0, at);
-    if (!field->attribute_count) return empty_array(p, type);
-    VValue value = reserve_array_literal(p, type, field->attribute_count);
-    for (uint32_t i = 0; i < field->attribute_count; i++) {
-        VFieldAttribute *attribute = &field_attributes.data[field->attribute_start + i];
+    if (!attributes.count) return empty_array(p, type);
+    VValue value = reserve_array_literal(p, type, attributes.count);
+    for (uint32_t i = 0; i < attributes.count; i++) {
+        VFieldAttribute *attribute = &field_attributes.data[attributes.start + i];
         VValue item = literal(p, field_attribute_literal(attribute, at));
         store_array_literal_element(p, value, i, item);
     }
@@ -75,13 +75,15 @@ static VValue comptime_field_value(VParser *p, VToken name) {
             return constant(p, binding->enum_type, binding->enum_member.value);
         if (cf_str_eq(member.text, CF_STR_LIT("name")))
             return literal(p, v_store_string_text(binding->enum_member.name, member.line));
+        if (cf_str_eq(member.text, CF_STR_LIT("attrs")))
+            return comptime_member_attributes(p, binding->enum_member.attributes, member.line);
         cf_die(member.line, "V: unsupported compile-time enum property '%.*s'", CF_STR_FMT(member.text));
     }
     const VField *field = binding->field;
     if (cf_str_eq(member.text, CF_STR_LIT("name")))
         return literal(p, v_store_string_text(field->name, member.line));
     if (cf_str_eq(member.text, CF_STR_LIT("attrs")))
-        return comptime_field_attributes(p, field, member.line);
+        return comptime_member_attributes(p, field->attributes, member.line);
     int flag = comptime_field_flag(field, member.text);
     if (flag >= 0) return constant(p, VT_BOOL, flag);
     cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
