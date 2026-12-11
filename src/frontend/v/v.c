@@ -5229,8 +5229,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 continue;
             }
             if (method < 0 && (byte_pointer(value.type) || underlying(value.type) == VT_C_STRING) &&
-                cf_str_eq(member.text, CF_STR_LIT("vstring_with_len"))) {
-                value = vstring_with_len(p, value, member.line);
+                (cf_str_eq(member.text, CF_STR_LIT("vstring")) || cf_str_eq(member.text, CF_STR_LIT("vstring_with_len")))) {
+                value = vstring_from_pointer(p, value, member);
                 continue;
             }
             if (method < 0 && (byte_pointer(value.type) || underlying(value.type) == VT_POINTER) &&

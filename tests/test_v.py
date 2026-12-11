@@ -1137,6 +1137,7 @@ fn main() {
         ("_ = c'hello'.vstring_with_len(3)", "vstring_with_len requires unsafe"),
         ("_ = unsafe { c'hello'.vstring_with_len(-1) }", "negative V string length"),
         ("_ = unsafe { malloc_noscan(1).vstring_with_len(2) }", "V string length exceeds buffer size"),
+        ("bytes := [u8(65)]!\n_ = unsafe { (&bytes[0]).vstring() }", "V string has no terminator within its buffer"),
         ("text := 'hello'\ntext.free()", "string.free requires unsafe"),
         ("_ = unsafe { tos(nil, 0) }", "nil V string buffer"),
         ("mut bytes := [u8(65)]!\n_ = unsafe { tos(&bytes[0], 2) }", "V string length exceeds buffer size"),

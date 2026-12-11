@@ -317,3 +317,17 @@ fn test_vstring_with_len() {
 		assert copy == 'BBB'
 	}
 }
+
+fn test_vstring_from_terminated_pointer() {
+	assert unsafe { c'café'.vstring() } == 'café'
+	unsafe {
+		bytes := malloc_noscan(4)
+		bytes[0] = `x`
+		bytes[1] = `y`
+		bytes[2] = 0
+		bytes[3] = `z`
+		text := bytes.vstring()
+		assert text == 'xy' && text.str == bytes
+		text.free()
+	}
+}

@@ -598,7 +598,8 @@ release unadopted buffers with `free`. Indexing an
 `&u8` for reads or writes requires `unsafe` and uses raw pointer offsets.
 Allocation failures reported by installed builtin code use CFabric's native
 panic path and format their diagnostic without allocating a V string.
-`vstring_with_len` can adopt a known `malloc_noscan` buffer within the
+`vstring` scans for the first NUL and respects the allocation size when it
+is known. Both `vstring` and `vstring_with_len` can adopt a known `malloc_noscan` buffer within the
 allocating function. It reuses that buffer when the requested length ends at
 its terminator. For borrowed pointers and chained `.clone()` calls it copies
 the requested bytes into application-owned storage. The caller retains the

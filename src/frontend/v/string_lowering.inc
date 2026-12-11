@@ -121,10 +121,41 @@ static VValue string_from_bytes(VParser *p, VValue pointer, VValue length, bool 
     return value;
 }
 
-static VValue vstring_with_len(VParser *p, VValue pointer, int at) {
-    if (!p->unsafe) cf_die(at, "V: vstring_with_len requires unsafe");
-    VValue length = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
-    expect(p, ')', "')' after vstring_with_len length");
+static VValue terminated_buffer_length(VParser *p, VValue pointer) {
+    guard_or_panic(p, pointer.wire, "nil V string buffer");
+    VValue limit = constant(p, VT_USIZE, (uint64_t)INT32_MAX + 1);
+    VValue capacity = limit;
+    if (pointer.buffer_capacity) {
+        capacity.wire = pointer.buffer_capacity - 1;
+    } else if (pointer.buffer_storage) {
+        VValue storage = {.type = VT_POINTER, .wire = pointer.buffer_storage - 1};
+        uint16_t slot = typed_slot(p, VT_USIZE);
+        uint32_t ready = label(p);
+        write_slot(p, slot, limit);
+        branch(p, OP_BRZ, storage.wire, ready);
+        VValue base = load_field(p, storage, &raw_buffer_address);
+        branch(p, OP_BRNZ, compare(p, CC_NE, pointer, base).wire, ready);
+        write_slot(p, slot, load_field(p, storage, &raw_buffer_capacity));
+        mark(p, ready);
+        capacity = read_slot(p, VT_USIZE, slot);
+    }
+    VValue fits = compare(p, CC_LT, capacity, limit);
+    capacity.wire = emit(p, OP_MUX, FLAG_PURE, 0, capacity.wire, limit.wire, fits.wire, 0);
+    pointer.type = VT_POINTER;
+    VValue args[] = {pointer, capacity};
+    VValue length = native_call(p, "strnlen", VT_USIZE, args, 2, 2);
+    guard_or_panic(p, compare(p, CC_LT, length, capacity).wire, "V string has no terminator within its buffer");
+    length.type = VT_INT;
+    return length;
+}
+
+static VValue vstring_from_pointer(VParser *p, VValue pointer, VToken method) {
+    int at = method.line;
+    bool sized = cf_str_eq(method.text, CF_STR_LIT("vstring_with_len"));
+    if (!p->unsafe) cf_die(at, "V: %.*s requires unsafe", CF_STR_FMT(method.text));
+    VValue length = sized ? coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false)
+                          : terminated_buffer_length(p, pointer);
+    expect(p, ')', "')' after vstring arguments");
     /* A chained clone copies the view. Its original buffer remains caller-owned. */
     return string_from_bytes(p, pointer, length, take_string_clone(p), false, at);
 }
