@@ -1079,3 +1079,16 @@ fn test_array_insert() {
 	rows.insert(0, [1, 2])
 	assert rows == [[1, 2], [3, 4]]
 }
+
+fn test_unsafe_scalar_pointer_indexing() {
+	mut values := [i64(10), i64(20), i64(30)]
+	unsafe {
+		pointer := &values[1]
+		back := -1
+		assert pointer[back] == i64(10)
+		assert &pointer[1] == &values[2]
+		pointer[1] = i64(45)
+		pointer[back] += i64(2)
+	}
+	assert values == [i64(12), i64(20), i64(45)]
+}

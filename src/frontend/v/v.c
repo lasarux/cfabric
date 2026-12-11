@@ -5055,17 +5055,24 @@ static VValue map_index(VParser *p, VValue map, int at) {
     return map_entry_value(p, map, key, optional, at);
 }
 
-static VValue byte_pointer_index(VParser *p, VValue pointer, int at) {
-    if (!p->unsafe) cf_die(at, "V: indexing a byte pointer requires unsafe");
+static VValue scalar_pointer_index(VParser *p, VValue pointer, int at) {
+    if (!p->unsafe) cf_die(at, "V: indexing a %s pointer requires unsafe",
+                           byte_pointer(pointer.type) ? "byte" : "scalar");
+    bool negative_literal = kind(p) == '-' && peek(p) == V_INTEGER;
     VValue index = expression(p, 1);
-    if (!integer_width(underlying(index.type))) cf_die(at, "V: byte pointer index must be an integer");
-    expect(p, ']', "']' after byte pointer index");
-    return (VValue){.type = VT_POINTER, .wire = op(p, OP_ADD, pointer.wire, index.wire)};
+    if (negative_literal) {
+        const Node *value = &g_cf.nodes[index.wire];
+        if (value->op == OP_CONST && g_cf.consts[value->imm] < 0)
+            cf_die(at, "V: negative pointer index");
+    }
+    expect(p, ']', "']' after pointer index");
+    return offset_scalar_pointer(p, pointer, index, OP_ADD, at);
 }
 
 static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
-    if (!gated && byte_pointer(collection.type))
-        return load_field(p, byte_pointer_index(p, collection, at), &(VField){.type = VT_BYTE});
+    if (!gated && scalar_pointer_target(collection.type))
+        return load_field(p, scalar_pointer_index(p, collection, at),
+                          &(VField){.type = single_pointer_target(collection.type)});
     VType target = array_pointer_target(collection.type);
     if (target) {
         if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
@@ -5152,9 +5159,8 @@ static VValue variable_address(VParser *p, int at) {
                 }
                 if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && take(p, '[')) {
                     if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
-                    VValue address = byte_pointer_index(p, value, member.line);
-                    address.type = typed_pointer_tag(VT_BYTE, 1, at);
-                    return address;
+                    value.type = typed_pointer_tag(VT_BYTE, 1, at);
+                    return scalar_pointer_index(p, value, member.line);
                 }
                 if (!record_type(value.type))
                     cf_die(member.line, "V: address-taking requires an inline struct field");
@@ -5179,6 +5185,7 @@ static VValue variable_address(VParser *p, int at) {
             value.writable = false;
             return value;
         }
+        if (scalar_pointer_target(value.type) && take(p, '[')) return scalar_pointer_index(p, value, at);
         bool indexed = kind(p) == '[';
         bool fixed_argument = indexed && p->pointer_argument_depth == p->depth && array_type(value.type) &&
                               array_of(value.type).length;
@@ -6364,8 +6371,10 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
     while (path->token.kind == '.' || path->token.kind == '[') {
         if (path->token.kind == '[') {
             if (map_type(type)) break;
-            if (!array_type(type) || !skip_group(path, '[', ']')) return VT_VOID;
-            type = array_of(type).element;
+            VType element = array_type(type) ? array_of(type).element :
+                            scalar_pointer_target(type) ? single_pointer_target(type) : VT_VOID;
+            if (!element || !skip_group(path, '[', ']')) return VT_VOID;
+            type = element;
         } else {
             VLexer after = *path;
             v_advance(&after);
@@ -6962,8 +6971,8 @@ static void assignment(VParser *p, VAssignment context) {
         const VLocal *local = index < 0 ? NULL : &p->locals[index];
         const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
         if (!local && !global) cf_die(name.line, "V: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        bool byte_write = local && paths[i].token.kind == '[' && byte_pointer(local->type);
-        if (local && !local->mutable && !byte_write)
+        bool pointer_write = local && paths[i].token.kind == '[' && scalar_pointer_target(local->type);
+        if (local && !local->mutable && !pointer_write)
             cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
         VField storage = {0};
         const VField *field = NULL;
@@ -6985,9 +6994,9 @@ static void assignment(VParser *p, VAssignment context) {
                 if (field) base = load_field(p, base, field);
                 field = &storage;
                 if (take(p, '[')) {
-                    if (byte_pointer(base.type)) {
-                        base = byte_pointer_index(p, base, name.line);
-                        storage = (VField){.type = VT_BYTE, .mutable = true};
+                    if (scalar_pointer_target(base.type)) {
+                        storage = (VField){.type = single_pointer_target(base.type), .mutable = true};
+                        base = scalar_pointer_index(p, base, name.line);
                         continue;
                     }
                     if (!array_type(base.type) || !base.writable)

@@ -832,3 +832,10 @@ V 0.5.3 (`3845720`) with `-cc clang -gc none` prints `[42]` for
 both the hexadecimal conversion and the width. The interpolation
 documentation defines `+` for decimal and floating-point values.
 CFabric diagnoses the combination.
+
+## Negative pointer indices depend on how the offset is written
+
+V 0.5.3 (`3845720`) with `-cc clang -gc none` rejects
+`unsafe { ptr[-1] }` as a negative index. Given `ptr := &values[1]`,
+`back := -1`, and the same allocation, `unsafe { ptr[back] }` reads
+the preceding element. The two forms use the same offset and address.
