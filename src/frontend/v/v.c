@@ -142,7 +142,7 @@ typedef struct {
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
     VType result_type, expected_enum, expected_integer, expected_record_reference, expected_branch;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
-    bool scanning_static, saving_static, array_scope_used, load_builtin_declarations;
+    bool scanning_static, saving_static, array_scope_used, load_builtin_declarations, short_record_argument;
 } VParser;
 
 typedef struct {
@@ -3856,14 +3856,17 @@ static VValue mutable_cell_argument(VParser *p, VType type, int at) {
     return address;
 }
 
-static VValue call_argument(VParser *p, VType type) {
+static VValue call_argument(VParser *p, VType type, bool short_record) {
     unsigned outer = p->pointer_argument_depth;
+    bool previous_short = p->short_record_argument;
     VType expected = p->expected_record_reference, target = single_pointer_target(type);
     p->pointer_argument_depth = c_pointer(type) ? p->depth + 1 : 0;
     p->expected_record_reference = record_type(target) ? underlying(target) : VT_VOID;
+    p->short_record_argument = short_record;
     VValue value = typed_expression(p, 1, type);
     p->pointer_argument_depth = outer;
     p->expected_record_reference = expected;
+    p->short_record_argument = previous_short;
     return value;
 }
 
@@ -3896,7 +3899,8 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
         bool reference = string_reference(type);
         VToken argument = token(p);
         int next = reference ? peek(p) : 0;
-        VValue value = call_argument(p, type);
+        bool short_record = argument.kind == '&' && !mutable && short_record_borrow(p, function, i, 0);
+        VValue value = call_argument(p, type, short_record);
         if (reference && underlying(value.type) == VT_STRING) {
             bool single = next == ',' || next == ')';
             if (argument.kind == V_STRING && single)
@@ -4399,7 +4403,7 @@ static bool foreign_byte_pointer(VType type) {
 static VValue foreign_argument(VParser *p, VType type, int at) {
     VValue address = foreign_record_address(p, type, at);
     if (address.type) return address;
-    VValue arg = call_argument(p, type);
+    VValue arg = call_argument(p, type, false);
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
     if (foreign_byte_pointer(type) && foreign_byte_pointer(arg.type)) arg.type = type;
@@ -4424,7 +4428,7 @@ static VValue foreign_call(VParser *p, VToken symbol) {
             if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C arguments");
             int at = line(p);
             VValue value = foreign_record_address(p, VT_VOID, at);
-            if (!value.type) value = call_argument(p, VT_POINTER);
+            if (!value.type) value = call_argument(p, VT_POINTER, false);
             value.type = underlying(value.type);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
             else if (value.type == VT_BOOL || narrow_integer(value.type)) value.type = VT_INT;
@@ -5086,8 +5090,11 @@ static VValue variable_address(VParser *p, int at) {
         bool indexed = kind(p) == '[';
         bool fixed_argument = indexed && p->pointer_argument_depth == p->depth && array_type(value.type) &&
                               array_of(value.type).length;
+        bool short_argument = p->short_record_argument && p->pointer_argument_depth == p->depth &&
+                              p->expected_record_reference == underlying(value.type) &&
+                              (kind(p) == ',' || kind(p) == ')');
         bool existing_reference = indexed ? p->locals[local].array_parameter || fixed_argument
-                                          : value.borrowed_array || value.addressable_record;
+                                          : value.borrowed_array || value.addressable_record || short_argument;
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
         if (take(p, '[')) return array_element_reference(p, value, at);

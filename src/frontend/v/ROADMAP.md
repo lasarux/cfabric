@@ -427,7 +427,8 @@ Unsafe code can take an element address in a scalar constant array.
 Those elements use one static allocation per constant, and `.len` reads
 the recorded length without building an array.
 Struct values also coerce to read-only reference parameters. A direct call
-can borrow the existing storage for field reads or checked forwarding.
+can borrow the existing storage for field reads or checked forwarding,
+including an explicit `&value` argument.
 Calls that might retain the reference use application-owned storage.
 Source-backed string methods such as `repeat` and
 `to_lower_ascii` receive the receiver's byte length and return a byte length

@@ -194,6 +194,18 @@ fn (counter &RowCounter) forward_count(row &Row) int {
 	return counter.count(row)
 }
 
+fn (row &Row) item_count() int {
+	return row.items.len
+}
+
+fn measure_row(extra int, row &Row) int {
+	return extra + row.items.len
+}
+
+fn (counter &RowCounter) measure(row &Row, extra int) int {
+	return counter.base + measure_row(extra, row) + row.item_count()
+}
+
 fn preserve_row(row &Row) &Row {
 	return row
 }
@@ -208,6 +220,7 @@ fn test_implicit_record_borrow() {
 	row := Row{items: [Counter{value: 7}, Counter{value: 11}]}
 	assert counter.count(row) == 12
 	assert counter.forward_count(row) == 12
+	assert counter.measure(&row, 3) == 17
 	first := new_row_reference(21)
 	second := new_row_reference(42)
 	assert first.items[0].value == 21 && second.items[0].value == 42

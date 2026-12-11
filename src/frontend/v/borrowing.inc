@@ -19,42 +19,92 @@ static bool uses_record_fields(VLexer path) {
     return path.token.kind != '(';
 }
 
-/* Prove a short borrow only for plain field reads and forwarding to
- * another known method on the same receiver. Everything else may escape. */
-static bool short_record_borrow(VParser *p, const VFunction *function, unsigned parameter, unsigned depth) {
-    if (!function || parameter >= function->param_count || depth == 16 ||
-        function->unsafe_call || parameter_is_mutable(function->mutable_params, parameter) ||
-        !record_type(single_pointer_target(function->params[parameter]))) return false;
-    CfStr name = function_parameter_name(function, parameter);
-    CfStr receiver = function->receiver ? function_parameter_name(function, 0) : (CfStr){0};
-    bool forwards = false, shadows_receiver = false;
-    VToken previous[4] = {0};
-    VLexer body = function->body;
+typedef struct {
+    VToken method, receiver;
+    unsigned parameter, braces, brackets;
+} VBorrowCall;
+
+static bool unshadowed_call_name(VLexer body, CfStr name, int following) {
     unsigned braces = 0;
     do {
         VToken token = body.token;
         v_advance(&body);
         if (token.kind == '{') braces++;
         if (token.kind == '}') braces--;
+        if (token.kind == V_NAME && cf_str_eq(token.text, name) && body.token.kind != following)
+            return false;
+    } while (braces && body.token.kind);
+    return true;
+}
+
+static int borrow_callee(VParser *p, const VFunction *function, VBorrowCall call) {
+    if (call.method.kind != V_NAME) return -1;
+    if (call.receiver.kind) {
+        if (!function->receiver || !cf_str_eq(call.receiver.text, function_parameter_name(function, 0)) ||
+            !unshadowed_call_name(function->body, call.receiver.text, '.')) return -1;
+        int module = method_module(function->receiver);
+        return module < 0 ? -1 : find_function(p, (uint16_t)module, call.method.text, function->receiver);
+    }
+    if (!unshadowed_call_name(function->body, call.method.text, '(')) return -1;
+    uint16_t module = p->program->files[function->file].module;
+    return find_function(p, module, call.method.text, VT_VOID);
+}
+
+static int borrow_receiver_method(VParser *p, VType type, VLexer path) {
+    if (path.token.kind != '.') return -1;
+    v_advance(&path);
+    VToken method = path.token;
+    v_advance(&path);
+    if (method.kind != V_NAME || path.token.kind != '(') return -1;
+    VType receiver = single_pointer_target(type);
+    int module = method_module(receiver);
+    return module < 0 ? -1 : find_function(p, (uint16_t)module, method.text, receiver);
+}
+
+/* Treat only field reads and forwarding to proven direct calls as short borrows. */
+static bool short_record_borrow(VParser *p, const VFunction *function, unsigned parameter, unsigned depth) {
+    if (!function || parameter >= function->param_count || depth == 16 ||
+        function->unsafe_call || parameter_is_mutable(function->mutable_params, parameter) ||
+        !record_type(single_pointer_target(function->params[parameter]))) return false;
+    CfStr name = function_parameter_name(function, parameter);
+    VToken previous[4] = {0};
+    VBorrowCall calls[V_MAX_DEPTH];
+    VLexer body = function->body;
+    unsigned braces = 0, brackets = 0, parens = 0;
+    do {
+        VToken token = body.token;
+        v_advance(&body);
+        if (token.kind == '{') braces++;
+        if (token.kind == '}') braces--;
+        if (token.kind == '[') brackets++;
+        if (token.kind == ']') brackets--;
+        if (token.kind == '(') {
+            if (parens == V_MAX_DEPTH) return false;
+            VToken receiver = previous[1].kind == '.' ? previous[2] : (VToken){0};
+            calls[parens++] = (VBorrowCall){.method = previous[0], .receiver = receiver,
+                                          .braces = braces, .brackets = brackets};
+        }
+        if (token.kind == ')' && parens) parens--;
+        VBorrowCall *call = parens ? &calls[parens - 1] : NULL;
+        bool argument = call && call->braces == braces && call->brackets == brackets;
+        if (token.kind == ',' && argument) call->parameter++;
         if (token.kind == V_UNSAFE || token.kind == V_INTERPOLATED_STRING) return false;
-        if (token.kind == V_NAME && receiver.len && cf_str_eq(token.text, receiver) && body.token.kind != '.')
-            shadows_receiver = true;
         if (token.kind == V_NAME && cf_str_eq(token.text, name)) {
             if (previous[0].kind == '&' || previous[0].kind == V_MUT) return false;
             if (!uses_record_fields(body)) {
-                if (!receiver.len || previous[0].kind != '(' || previous[1].kind != V_NAME ||
-                    previous[2].kind != '.' || !cf_str_eq(previous[3].text, receiver) ||
-                    (body.token.kind != ',' && body.token.kind != ')')) return false;
-                int module = method_module(function->receiver);
-                int callee = module < 0 ? -1 : find_function(p, (uint16_t)module, previous[1].text, function->receiver);
-                if (callee < 0 || !short_record_borrow(p, &functions[callee], 1, depth + 1)) return false;
-                forwards = true;
+                int callee = borrow_receiver_method(p, function->params[parameter], body);
+                unsigned index = 0;
+                if (callee < 0 && argument && (previous[0].kind == '(' || previous[0].kind == ',') &&
+                    (body.token.kind == ',' || body.token.kind == ')')) {
+                    callee = borrow_callee(p, function, *call);
+                    index = call->parameter + !!call->receiver.kind;
+                }
+                if (callee < 0 || !short_record_borrow(p, &functions[callee], index, depth + 1)) return false;
             }
         }
-        previous[3] = previous[2];
         previous[2] = previous[1];
         previous[1] = previous[0];
         previous[0] = token;
     } while (braces && body.token.kind);
-    return !forwards || !shadows_receiver;
+    return true;
 }
