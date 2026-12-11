@@ -7487,23 +7487,43 @@ static VValue prepend_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue append_field_binding(VParser *p, VValue base, int at) {
+static void append_array_path(VParser *p, VValue base, int at) {
+    VValue owner_binding = {0};
     for (;;) {
         if (take(p, '[')) {
             if (!array_type(base.type) || !base.writable)
                 cf_die(at, "V: indexed append requires a mutable array");
+            if (base.array_binding)
+                owner_binding = (VValue){.type = base.type, .wire = base.array_binding - 1};
             VValue index = subscript_expression(p, at);
             expect(p, ']', "']' after array index");
             check_index_bounds(p, base, index, at);
-            base = load_element(p, base, index);
-            continue;
+            VValue address = element_address(p, base, index);
+            VField element = {.type = array_of(base.type).element, .mutable = true};
+            base = load_field(p, address, &element);
+            if (!take(p, V_SHL)) continue;
+            if (array_of(base.type).length) cf_die(at, "V: cannot append to a fixed array");
+            if (!owner_binding.type) cf_die(at, "V: cannot append to borrowed array storage");
+            VValue item = typed_expression(p, 1, array_of(base.type).element);
+            VValue owner = array_binding_owner(p, owner_binding);
+            /* Other values may still hold the old element descriptor. */
+            VValue binding = allocate_linked(p, owner, constant(p, VT_USIZE, V_ARRAY_HEADER),
+                                             "cannot allocate V array header");
+            binding.type = base.type;
+            store_array_binding(p, binding, base, owner);
+            extend_array(p, binding, item, owner, WIRE_NONE, false, at);
+            store_field(p, address, &element, binding);
+            return;
         }
         if (!take(p, '.')) cf_die(at, "V: cannot append to borrowed array storage");
         VField field = mutable_field(p, base, expect(p, V_NAME, "an array field name"));
         if (take(p, V_SHL)) {
             if (array_of(field.type).length) cf_die(at, "V: cannot append to a fixed array");
             if (!field.array_binding) cf_die(at, "V: cannot append to borrowed array storage");
-            return record_at(p, base, field.type, field.offset);
+            VValue binding = record_at(p, base, field.type, field.offset);
+            VValue item = typed_expression(p, 1, array_of(binding.type).element);
+            extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, at);
+            return;
         }
         base = load_field(p, base, &field);
     }
@@ -7515,9 +7535,7 @@ static void append_array_statement(VParser *p) {
     VLocal *local = index < 0 ? NULL : &p->locals[index];
     if (local && !local->mutable) cf_die(name.line, "V: cannot append to immutable '%.*s'", CF_STR_FMT(name.text));
     if (local && (kind(p) == '.' || kind(p) == '[')) {
-        VValue binding = append_field_binding(p, local_value(p, index), name.line);
-        VValue item = typed_expression(p, 1, array_of(binding.type).element);
-        extend_array_binding(p, binding, item, array_binding_owner(p, binding), false, name.line);
+        append_array_path(p, local_value(p, index), name.line);
         return;
     }
     expect(p, V_SHL, "'<<' after array name");

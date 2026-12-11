@@ -1162,3 +1162,19 @@ fn test_dynamic_array_cast() {
 	buffer := ExportBuffer([u8(4), 8])
 	assert []u8(buffer) == [u8(4), 8]
 }
+
+fn append_sample(mut samples [][]int, value int) {
+	samples[0] << value
+}
+
+fn test_append_to_indexed_array() {
+	mut rows := [[]int{}, [9]]
+	append_sample(mut rows, 1)
+	before := rows[0]
+	append_sample(mut rows, 2)
+	assert rows == [[1, 2], [9]]
+	assert before == [1]
+	mut cube := [[[1]]]
+	cube[0][0] << 2
+	assert cube == [[[1, 2]]]
+}
