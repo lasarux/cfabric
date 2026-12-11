@@ -1884,6 +1884,7 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
         return constant(p, VT_NIL, 0);
     }
     VType before = p->expected_enum;
+    if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
@@ -2616,7 +2617,8 @@ static VValue array_literal(VParser *p, VType expected) {
     do {
         if (!kind(p)) cf_die(at, "V: unterminated array literal");
         int element_line = line(p);
-        VValue value = typed_expression(p, 1, element);
+        VType hint = !element && kind(p) == '.' ? p->expected_enum : element;
+        VValue value = typed_expression(p, 1, hint);
         if (!expected && array_items.count == base) element = value.type;
         collect_array_item(p, value, element, element_line);
         take(p, ',');

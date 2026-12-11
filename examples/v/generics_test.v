@@ -131,6 +131,12 @@ fn test_comptime_type_checks() {
 	assert classify[int](1) == 'other'
 }
 
+fn test_shorthand_enum_membership() {
+	mode := Mode.idle
+	assert mode in [.idle]
+	assert !(mode !in [.idle])
+}
+
 struct Row {
 	Counter
 	header string
