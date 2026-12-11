@@ -740,3 +740,36 @@ In the default C backend, `table_ref` copies the global `table` to an
 automatic local named `__ref_arg_0` and returns the address of that copy
 through `borrow`. The copy's lifetime ends when `table_ref` returns.
 CFabric borrows the constant directly from application storage.
+
+## Address-taking can discard a local struct's static storage
+
+V 0.5.3 (`3845720`) with `-cc clang -gc none` allocates a fresh
+`Cache` on each call to `count`. The two references differ and the second
+call starts the counter over at `1`.
+
+```v
+struct Cache {
+mut:
+	visits int
+}
+
+@[unsafe]
+fn count() &Cache {
+	mut static cache := Cache{visits: 1}
+	cache.visits++
+	return &cache
+}
+
+fn main() {
+	unsafe {
+		first := count()
+		second := count()
+		assert voidptr(first) == voidptr(second)
+		assert second.visits == 3
+	}
+}
+```
+
+In the generated C, `count` initializes a heap copy with `memdup` on
+every call. CFabric emits one instance in static storage and returns its
+address.

@@ -896,6 +896,7 @@ static bool is_int_zero(VValue value) {
 }
 
 static VValue normalize_register(VParser *p, VValue value);
+static bool c_abi_scalar(VType type);
 static bool c_abi_type(VType type);
 static int find_function(const VParser *p, uint16_t module, CfStr name, VType receiver);
 static int field_index(const VRecord *record, CfStr name);
@@ -7437,6 +7438,28 @@ static void assert_statement(VParser *p, int at) {
     mark(p, ok);
 }
 
+static void initialize_static_record(VType type, uint32_t offset, VStaticValue initial, int at) {
+    const VRecord *record = record_of(type);
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        VStaticValue member = initial.type ? array_constants.data[initial.first + i] : (VStaticValue){0};
+        VType base = underlying(field->type);
+        uint32_t address = offset + field->offset;
+        if (!member.type && field->default_expression)
+            cf_die(at, "V: static struct fields require constant defaults");
+        if (comptime_struct_type(base)) {
+            initialize_static_record(base, address, member, at);
+        } else if (c_abi_scalar(base) || c_pointer(base)) {
+            VScalar value = member.type ? member.value : field->initial;
+            if (!member.type && !field->has_default && enum_type(field->type))
+                value.integer = enum_members.data[alias_of(field->type)->enum_first].value;
+            initialize_scalar_storage(base, address, value);
+        } else {
+            cf_die(at, "V: unsupported static struct field type '%s'", type_name(field->type));
+        }
+    }
+}
+
 static uint32_t static_local_storage(VParser *p, VToken name, VStaticValue initial) {
     uint32_t core = (uint32_t)(p->core - g_cf.cores);
     const VField *field = p->comptime_field ? p->comptime_field->field : NULL;
@@ -7448,8 +7471,11 @@ static uint32_t static_local_storage(VParser *p, VToken name, VStaticValue initi
                                         static_locals.count + 1, sizeof(*data));
     if (!data) cf_die(name.line, "V: cannot collect static locals");
     static_locals.data = data;
-    uint32_t offset = reserve_global_storage(initial.type, cf_type_size(abi_type(initial.type)), name.line);
-    initialize_scalar_storage(underlying(initial.type), offset, initial.value);
+    bool record = record_type(initial.type);
+    uint32_t size = record ? record_of(initial.type)->size : cf_type_size(abi_type(initial.type));
+    uint32_t offset = reserve_global_storage(initial.type, size, name.line);
+    if (record) initialize_static_record(initial.type, offset, initial, name.line);
+    else initialize_scalar_storage(underlying(initial.type), offset, initial.value);
     data[static_locals.count++] = (VStaticLocal){name.text.ptr, field, core, offset};
     return offset;
 }
@@ -7470,11 +7496,13 @@ static void declare_static_local(VParser *p) {
     } else {
         initial = parse_static_value(p, name.text);
     }
-    if (!initial.type || callback_type(initial.type) || !c_abi_type(initial.type))
+    bool record = comptime_struct_type(initial.type);
+    if (!record && (!initial.type || callback_type(initial.type) || !c_abi_type(initial.type)))
         cf_die(name.line, "V: unsupported static local type '%s'", type_name(initial.type));
     uint32_t offset = static_local_storage(p, name, initial);
     uint16_t slot = add_local(p, name, initial.type, mutable);
     p->locals[slot].element_ref = true;
+    p->locals[slot].addressable_record = record;
     VValue address = {.type = VT_POINTER,
         .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
     write_slot(p, slot, address);

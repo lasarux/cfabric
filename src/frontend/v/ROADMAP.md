@@ -338,6 +338,8 @@ referenced record's lifetime.
 `T{}` and `$zero(T)` use the bound type's default values.
 `static` locals in unsafe code support scalar constants and nil typed
 references. Each generic specialization keeps its own storage.
+Static structs with scalar fields and constant defaults also use persistent
+storage. Taking their address preserves the same storage across calls.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.
