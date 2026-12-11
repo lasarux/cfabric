@@ -121,6 +121,7 @@ functions still emit native code directly. Declarations marked `@[c_extern]`
 and variadic declarations call separately linked C symbols.
 Missing C function declarations can resolve from the installed
 `vlib/builtin/cfns.c.v`. An explicit declaration takes precedence.
+`@[noalloc]` on a C declaration is accepted as metadata.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar fields, nested structs stored by value, and read-only

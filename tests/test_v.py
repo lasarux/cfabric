@@ -682,7 +682,7 @@ def test_vroot():
             ),
             "vcheckout/vlib/builtin/cfns.c.v": (
                 "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
-                "fn C.free(voidptr)\n"
+                "@[markused; noalloc]\nfn C.free(voidptr)\n"
             ),
         }
         for name, source in files.items():
