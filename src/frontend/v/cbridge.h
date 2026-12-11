@@ -3,6 +3,7 @@
 
 #include "cf_str.h"
 #include <stdio.h>
+#include <sys/types.h>
 
 void v_reset_header_bridges(void);
 void v_add_bridge_header(uint16_t file, const char *path, bool system, int line);
@@ -13,6 +14,8 @@ void v_use_bound_header_bridge(uint16_t file, uint16_t external, CfStr name, con
 void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line);
 size_t v_header_bridge_units(void);
 bool v_write_header_bridges(FILE *out, size_t unit);
+bool v_spawn_native_c(const char *source, const char *object, pid_t *pid);
+bool v_wait_native_c(pid_t pid);
 bool v_compile_native_c(const char *source, const char *object);
 
 typedef struct {

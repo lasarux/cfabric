@@ -103,7 +103,7 @@ void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initiali
 
 size_t v_header_bridge_units(void) { return unit_count; }
 
-bool v_compile_native_c(const char *source, const char *object) {
+bool v_spawn_native_c(const char *source, const char *object, pid_t *pid) {
     size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
     size_t flag_count, pkg_count;
     char *const *flags = v_source_cflags(&flag_count);
@@ -139,10 +139,18 @@ bool v_compile_native_c(const char *source, const char *object) {
     args[argc++] = (char *)source;
     args[argc++] = "-o";
     args[argc++] = (char *)object;
-    pid_t pid;
-    int error = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    int error = posix_spawnp(pid, args[0], NULL, NULL, args, environ);
     free(args);
-    return !error && cf_wait_child(pid);
+    return error == 0;
+}
+
+bool v_wait_native_c(pid_t pid) {
+    return cf_wait_child(pid);
+}
+
+bool v_compile_native_c(const char *source, const char *object) {
+    pid_t pid;
+    return v_spawn_native_c(source, object, &pid) && v_wait_native_c(pid);
 }
 
 enum { V_BRIDGE_TYPE_NAME = 32 };

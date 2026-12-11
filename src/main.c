@@ -739,28 +739,60 @@ static int merge_v_header_bridges(const char *path, size_t count) {
     args[argc++] = (char *)path;
     size_t first_object = argc;
     int result = 0;
-    for (size_t i = 0; i < count; i++) {
+    char **objects = calloc(count, sizeof(*objects));
+    if (!objects) cf_die(0, "cannot allocate V C header object paths");
+    size_t written = 0;
+    for (; written < count; written++) {
         char source[PATH_MAX + 32], object[PATH_MAX + 32];
-        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, i);
-        snprintf(object, sizeof(object), "%s/headers_%zu.o", directory, i);
+        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, written);
+        snprintf(object, sizeof(object), "%s/headers_%zu.o", directory, written);
         FILE *out = fopen(source, "w");
-        bool ok = out && v_write_header_bridges(out, i);
+        bool ok = out && v_write_header_bridges(out, written);
         if (out && fclose(out) != 0) ok = false;
         if (!ok) {
             fprintf(stderr, "cfabric: cannot write V C header bridge '%s'\n", source);
+            unlink(source);
             result = 1;
-        } else {
-            result = !v_compile_native_c(source, object);
-            if (result) fprintf(stderr, "cfabric: could not compile a V C header bridge\n");
-        }
-        unlink(source);
-        if (result) {
-            unlink(object);
             break;
         }
-        args[argc] = strdup(object);
-        if (!args[argc++]) cf_die(0, "cannot allocate V C header object path");
+        objects[written] = strdup(object);
+        if (!objects[written]) cf_die(0, "cannot allocate V C header object path");
     }
+    /* The bridge units are independent: compile them concurrently. */
+    enum { BRIDGE_JOBS = 8 };
+    pid_t pids[BRIDGE_JOBS];
+    size_t active = 0, next = 0;
+    while (result == 0 && (next < written || active)) {
+        while (result == 0 && next < written && active < BRIDGE_JOBS) {
+            char source[PATH_MAX + 32];
+            snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, next);
+            pid_t pid;
+            if (!v_spawn_native_c(source, objects[next], &pid)) result = 1;
+            else pids[active++] = pid;
+            next++;
+        }
+        if (active) {
+            if (!v_wait_native_c(pids[0])) result = 1;
+            memmove(pids, pids + 1, (active - 1) * sizeof(*pids));
+            active--;
+        }
+    }
+    while (active) {
+        v_wait_native_c(pids[0]);
+        memmove(pids, pids + 1, (active - 1) * sizeof(*pids));
+        active--;
+    }
+    for (size_t i = 0; i < written; i++) {
+        char source[PATH_MAX + 32];
+        snprintf(source, sizeof(source), "%s/headers_%zu.c", directory, i);
+        unlink(source);
+    }
+    if (result) fprintf(stderr, "cfabric: could not compile a V C header bridge\n");
+    for (size_t i = 0; i < written; i++) {
+        if (!objects[i]) continue;
+        args[argc++] = objects[i];
+    }
+    free(objects);
     size_t object_end = argc;
     if (!result) {
         args[argc++] = "-o";

@@ -38,6 +38,29 @@ typedef struct {
 } VManifestLiteral;
 
 typedef struct {
+    char *path;
+    char *source;
+    int file;
+} VBuiltinEntry;
+
+typedef struct {
+    CfStr name, receiver;
+    VLexer declaration;
+    int kind, file;
+    bool local;
+} VBuiltinMatch;
+
+typedef struct {
+    char *directory;
+    char **paths;
+    size_t path_count;
+    VBuiltinEntry *entries;
+    size_t entry_count, entry_capacity;
+    VBuiltinMatch *matches;
+    size_t match_count, match_capacity;
+} VBuiltinCache;
+
+typedef struct {
     char root[PATH_MAX];
     char vlib[PATH_MAX], vlib_project_root[PATH_MAX];
     char project_name[CF_IDENT_SIZE], base_url[PATH_MAX];
@@ -46,6 +69,7 @@ typedef struct {
     VModule modules[V_MAX_MODULES];
     VManifestLiteral *manifests;
     size_t manifest_count, manifest_capacity;
+    VBuiltinCache builtin;
     uint16_t file_count, module_count;
 } VProgram;
 
