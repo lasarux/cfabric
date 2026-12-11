@@ -24,6 +24,7 @@ CFabric lowers its flat 16-byte Circuit Netlist IR directly into Verilator- and 
   - `cf_q16_16_mul(int32_t a, int32_t b)` -> `int32_t` (`(int64_t)a * b >> 16`)
   - `cf_q15_sat_add(int16_t a, int16_t b)` -> `int16_t` (saturating clamp to `[-32768, 32767]`)
 - **Multi-cycle restoring divider (`ST_DIV`)**: `OP_SDIV`, `OP_UDIV`, `OP_SMOD`, and `OP_UMOD` share a sequential shift-subtract FSM state by default (shrinking `control_gcd` from 5808 to 672 LUTs on iCE40UP5K). Pass `--verilog-comb-div` to keep single-cycle combinational `/` and `%`.
+- **Analytical HLS schedule evaluation (`--timing`)**: `cf_timing_core_crit()` evaluates critical-path latency, estimated `Fmax` (MHz), and total work; when `--timing` is active and a narrow (`<= 16`-bit) core clears 100 MHz, combinational division is selected automatically, and `// CFabric HLS schedule: states=... crit=... fmax=...MHz work=... div=...` is emitted in the module header.
 - **Synthesis guards**: Simulation-only `$display("PRINTF=...")` statements are wrapped in `` `ifndef SYNTHESIS `` / `// synthesis translate_off` / `translate_on`.
 
 ## Verification

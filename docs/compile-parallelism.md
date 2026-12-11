@@ -159,7 +159,7 @@ what reproduces.
 
 Two more things Doom taught the implementation:
 
-* the code slice must be at least 512 KB (`tables.c` alone emits 378 KB) and the
+* the code slice must be at least 512 KB (historical peak when `tables.c` emitted 378 KB of init code; scalar `INIT_VALUE` pre-initialization in `data_arena` now eliminates that init code) and the
   data slice 256 KB (`r_plane.c` declares 134 KB of globals). Smaller values
   turned the real Doom link into a fallback, so those are the constants now;
 * the shimmed tree is what makes today's HEAD compile at all (bitfields in

@@ -76,11 +76,11 @@ Measured on doomgeneric:
 | | |
 |---|---|
 | TUs linked | **82** (80 engine + headless port + driver) |
-| code | 1,036,084 B |
-| data | 460,000 B |
-| cross-TU relocations patched | **3,034** |
+| code | **383,288 B** (originally 1,036,084 B before scalar `data_arena` pre-init, JIT `OP_GLOB_ADDR` folding, and cross-core epilogue sharing) |
+| data | 455,648 B |
+| cross-TU relocations patched | **5,787** |
 | undefined symbols | **0** |
-| link+compile time | ~0.12 s sequential for all 82 TUs on the host this table was collected on; `--jobs 4` links the same 82 TUs in **2.2×** less time (`--jobs 1` is the sequential path) |
+| link+compile time | ~0.08–0.10 s for all 82 TUs on the host this table was collected on; `--jobs 4` links the same 82 TUs in **2.2×** less time (`--jobs 1` is the sequential path) |
 
 With `--jobs 4` the same 82 TUs link in 71 ms instead of 158 ms, and the linked
 engine renders a **byte-identical** frame 90 with the shareware IWAD (see
