@@ -7620,7 +7620,8 @@ static bool comptime_flag(VParser *p, VToken name) {
     const char *platform = v_target_platform();
     CfStr flag = name.text;
     if (cf_str_eq(flag, CF_STR_LIT("test"))) return p->tests;
-    if (cf_str_eq(flag, CF_STR_LIT("prod"))) return v_has_define(flag);
+    if (cf_str_eq(flag, CF_STR_LIT("prod")) || cf_str_eq(flag, CF_STR_LIT("fast_math")))
+        return v_has_define(flag);
     if (cf_str_eq(flag, CF_STR_LIT("native"))) return true;
     if (cf_str_eq(flag, CF_STR_LIT("js")) || cf_str_eq(flag, CF_STR_LIT("js_node")) ||
         cf_str_eq(flag, CF_STR_LIT("js_browser")) || cf_str_eq(flag, CF_STR_LIT("js_freestanding"))) return false;
