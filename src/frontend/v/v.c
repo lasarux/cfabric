@@ -132,7 +132,7 @@ typedef struct {
     uint16_t exit_slot, array_owner_slot;
     VType exit_type;
     VValue array_scope;
-    int startup_core, exit_core;
+    int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
@@ -6801,22 +6801,6 @@ static VLabel *goto_label(VParser *p, VToken name) {
     return entry;
 }
 
-static void write_stderr(VParser *p, VValue text) {
-    bool windows = cf_target_windows();
-    VValue size = native_call(p, "strlen", TY_U64, &text, 1, 1);
-    if (windows) size.type = TY_U32;
-    VValue args[] = {constant(p, VT_INT, 2), text, size};
-    native_call(p, windows ? "_write" : "write", windows ? VT_INT : VT_I64, args, 3, 3);
-}
-
-static void failure_exit(VParser *p, const char *prefix, VValue detail) {
-    if (*prefix) write_stderr(p, string_constant(p, prefix));
-    write_stderr(p, detail);
-    write_stderr(p, string_constant(p, "\n"));
-    VValue failed = constant(p, VT_INT, 1);
-    exit_program(p, failed);
-}
-
 static void exit_statement(VParser *p) {
     VToken callee = expect(p, V_NAME, "a terminating call");
     bool panic = cf_str_eq(callee.text, CF_STR_LIT("panic"));
@@ -8624,6 +8608,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1, .exit_core = -1,
+                 .failure_core = -1,
                  .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX,
                  .exit_callbacks_offset = UINT32_MAX};
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
@@ -8696,6 +8681,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     p.bindings = 0;
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
+    lower_program_failure(&p);
     lower_program_exit(&p);
     wrap_entry(&p);
     v_check_output(&program, output_path);

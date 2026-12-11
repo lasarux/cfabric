@@ -70,6 +70,48 @@ static void exit_program(VParser *p, VValue status) {
     call(p, OP_CORE_CALL, p->exit_core, VT_VOID, &status, 1, 1);
 }
 
+static void failure_exit(VParser *p, const char *prefix, VValue detail) {
+    if (p->failure_core < 0) {
+        if (g_cf.core_count == MAX_CORES) cf_die(line(p), "V: too many functions for failure reporting");
+        p->failure_core = (int)g_cf.core_count++;
+        functions[p->failure_core] = (VFunction){0};
+        IPCore *core = &g_cf.cores[p->failure_core];
+        cf_reset_core(core);
+        strcpy(core->name, ".Lcf_v_failure");
+        core->is_static = true;
+        core->no_inline = true;
+        core->ret_type = abi_type(VT_VOID);
+        core->num_params = 2;
+        core->param_offset = cf_reserve_param_types(2);
+        g_cf.param_types[core->param_offset] = abi_type(VT_STRING);
+        g_cf.param_types[core->param_offset + 1] = abi_type(VT_STRING);
+    }
+    VValue args[] = {string_constant(p, prefix), detail};
+    call(p, OP_CORE_CALL, p->failure_core, VT_VOID, args, 2, 2);
+}
+
+static void write_stderr(VParser *p, VValue text) {
+    bool windows = cf_target_windows();
+    VValue size = native_call(p, "strlen", TY_U64, &text, 1, 1);
+    if (windows) size.type = TY_U32;
+    VValue args[] = {constant(p, VT_INT, 2), text, size};
+    native_call(p, windows ? "_write" : "write", windows ? VT_INT : VT_I64, args, 3, 3);
+}
+
+static void lower_program_failure(VParser *p) {
+    if (p->failure_core < 0) return;
+    p->core = &g_cf.cores[p->failure_core];
+    p->core->start_node = g_cf.node_count;
+    uint16_t prefix_slot = typed_slot(p, VT_STRING), detail_slot = typed_slot(p, VT_STRING);
+    write_stderr(p, read_slot(p, VT_STRING, prefix_slot));
+    write_stderr(p, read_slot(p, VT_STRING, detail_slot));
+    write_stderr(p, string_constant(p, "\n"));
+    exit_program(p, constant(p, VT_INT, 1));
+    emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    p->core->end_node = g_cf.node_count;
+    p->core->is_defined = true;
+}
+
 static void lower_program_exit(VParser *p) {
     if (p->exit_core < 0) return;
     p->core = &g_cf.cores[p->exit_core];
