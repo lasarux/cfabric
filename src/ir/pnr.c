@@ -1332,12 +1332,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         if (n->op == OP_FFLOP_RD) {
             int slot = n->imm;
             uint8_t preg = core->slots[slot].phys;
-            /* Only pin when the flop itself dies here.  A later read of the
-             * same flop needs the register intact, and the IA-32 encoder
-             * recycles input registers as scratch for two-address ops
-             * (imul a,b writes a) once this node is their last use. */
-            if (slot_last[slot] > (uint32_t)end_use) preg = REG_NONE;
-            if (preg != REG_SPILLED && preg != REG_NONE) {
+            /* Only pin when the flop itself dies here on 2-address targets
+             * (IA-32/x64 can overwrite input registers in-place).  3-address
+             * ARM64 and RV64 never clobber input operands on read. */
+            if (target_arch != ARCH_ARM64 && target_arch != ARCH_RV64 &&
+                slot_last[slot] > (uint32_t)end_use) preg = REG_NONE;
+            if (preg != REG_SPILLED && preg != REG_NONE && live_until[preg] <= i) {
                 bool clobbered = false;
                 for (uint32_t k = i + 1; k < end_use; k++) {
                     Node *kn = &g_cf.nodes[k];
