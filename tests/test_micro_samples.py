@@ -43,7 +43,11 @@ def main():
         v_path = f"/tmp/cf_micro_{fname.replace('.', '_')}.v"
 
         # 1. Native binary compilation & stdout check
-        r = run([CFABRIC, "-o", bin_path, src])
+        cmd = [CFABRIC]
+        if fname.endswith(".vala"):
+            cmd.append("--profile=libc")
+        cmd.extend(["-o", bin_path, src])
+        r = run(cmd)
         if r.returncode != 0:
             print(f"FAIL compile {fname}: {r.stderr}")
             sys.exit(1)
