@@ -4197,6 +4197,10 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
+    if (take(p, V_CT_FN)) {
+        CfStr name = p->core && !p->in_constant ? functions[p->core - g_cf.cores].name : CF_STR_LIT("");
+        return literal(p, v_store_string_text(name, tok.line));
+    }
     if (take(p, V_CT_ZERO)) {
         expect(p, '(', "'(' after $zero");
         VType type = parse_type(p);

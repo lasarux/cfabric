@@ -178,3 +178,15 @@ fn test_generic_default_values() {
 	assert zero_value[Defaults]().value == 5
 	assert zero_value[string]() == ''
 }
+
+const top_level_function_name = @FN
+
+fn generic_function_name[T]() string {
+	return @FN
+}
+
+fn test_function_name_literal() {
+	assert top_level_function_name == ''
+	assert @FN == 'test_function_name_literal'
+	assert generic_function_name[int]() == 'generic_function_name'
+}

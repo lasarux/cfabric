@@ -146,6 +146,9 @@ static void scan_token(VLexer *lex, unsigned depth) {
                !v_name_char((unsigned char)start[sizeof("@VEXEROOT") - 1])) {
         end = start + sizeof("@VEXEROOT") - 1;
         kind = V_CT_VEXEROOT;
+    } else if (*start == '@' && !strncmp(start, "@FN", 3) && !v_name_char((unsigned char)start[3])) {
+        end = start + 3;
+        kind = V_CT_FN;
     } else if (*start == '$' && v_name_char((unsigned char)start[1])) {
         end = start + 2;
         while (v_name_char((unsigned char)*end)) end++;

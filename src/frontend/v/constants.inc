@@ -695,6 +695,10 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry.type = VT_STRING;
         if (p->declaring_records || p->saving_static)
             entry.value.string = vexeroot_literal(p, literal_token.line);
+    } else if (!negative && !positive && take(p, V_CT_FN)) {
+        entry.type = VT_STRING;
+        if (p->declaring_records || p->saving_static)
+            entry.value.string = v_store_string_text(CF_STR_LIT(""), literal_token.line);
     } else if (!negative && !positive && take(p, V_RUNE)) {
         entry.type = VT_RUNE;
         entry.value.integer = v_rune_value(literal_token);
