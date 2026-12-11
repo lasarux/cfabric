@@ -10,7 +10,7 @@ typedef struct {
 typedef struct {
     CfStr name, receiver, owner;
     VType collection_receiver;
-    VLexer declaration;
+    VLexer declaration, parameters;
     VTypeParams type_params;
     VAttributes attrs;
     uint16_t file, module;
@@ -367,6 +367,7 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
         p->lex = generic.declaration;
         return false;
     }
+    generic.parameters = p->lex;
     if (attrs.export_name.len || (!has_receiver && !generic.owner.len &&
         (cf_str_eq(name.text, CF_STR_LIT("main")) || cf_str_eq(name.text, CF_STR_LIT("init")))))
         cf_die(name.line, "V: entry points and C exports cannot be generic");
@@ -394,6 +395,66 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     if (kind(p) != '{') cf_die(line(p), "V: expected a generic function body");
     skip_block(&p->lex);
     return true;
+}
+
+static VType inference_argument_type(VParser *p, VLexer argument) {
+    VToken value = argument.token;
+    v_advance(&argument);
+    VLexer path = argument;
+    if (value.kind == V_NAME && assignment_path(&argument) && (argument.token.kind == ',' || argument.token.kind == ')'))
+        return assignment_target_type(p, value, path);
+    if (argument.token.kind != ',' && argument.token.kind != ')') return VT_VOID;
+    switch (value.kind) {
+    case V_INTEGER: return VT_INT;
+    case V_FLOAT: return VT_F64;
+    case V_TRUE: case V_FALSE: return VT_BOOL;
+    case V_RUNE: return VT_RUNE;
+    case V_STRING: case V_INTERPOLATED_STRING: return VT_STRING;
+    default: return VT_VOID;
+    }
+}
+
+static void infer_call_bindings(VParser *p, const VGenericFunction *generic, VToken name, VTypeBindings *bindings) {
+    VLexer parameter = generic->parameters, argument = p->lex;
+    v_advance(&parameter);
+    if (generic->owner.len && argument.token.kind == '(') v_advance(&argument);
+    while (parameter.token.kind && parameter.token.kind != ')' && argument.token.kind && argument.token.kind != ')') {
+        if (parameter.token.kind == V_MUT) v_advance(&parameter);
+        unsigned count = 1;
+        v_advance(&parameter); /* Parameter name. */
+        while (parameter.token.kind == ',') {
+            v_advance(&parameter);
+            v_advance(&parameter);
+            count++;
+        }
+        int index = parameter.token.kind == V_NAME ? parameter_index(&bindings->params, parameter.token.text) : -1;
+        v_advance(&parameter);
+        if (parameter.token.kind != ',' && parameter.token.kind != ')') index = -1;
+        while (parameter.token.kind && parameter.token.kind != ',' && parameter.token.kind != ')') {
+            if (parameter.token.kind == '[') skip_group(&parameter, '[', ']');
+            else if (parameter.token.kind == '(') skip_group(&parameter, '(', ')');
+            else v_advance(&parameter);
+        }
+        for (unsigned i = 0; i < count; i++) {
+            if (argument.token.kind == V_MUT) v_advance(&argument);
+            if (index >= generic->receiver_params && !bindings->types[index])
+                bindings->types[index] = inference_argument_type(p, argument);
+            while (argument.token.kind && argument.token.kind != ',' && argument.token.kind != ')') {
+                if (argument.token.kind == '[') skip_group(&argument, '[', ']');
+                else if (argument.token.kind == '(') skip_group(&argument, '(', ')');
+                else if (argument.token.kind == '{') skip_group(&argument, '{', '}');
+                else v_advance(&argument);
+            }
+            if (argument.token.kind != ',') break;
+            v_advance(&argument);
+        }
+        if (parameter.token.kind != ',') break;
+        v_advance(&parameter);
+    }
+    for (uint8_t i = generic->receiver_params; i < bindings->params.count; i++) {
+        if (!bindings->types[i])
+            cf_die(name.line, "V: generic function '%.*s' requires type arguments", CF_STR_FMT(name.text));
+    }
 }
 
 static int specialize_qualified_function(VParser *p, uint16_t module, VToken name, VType receiver,
@@ -424,7 +485,7 @@ static int specialize_qualified_function(VParser *p, uint16_t module, VToken nam
     if (explicit_types) {
         parse_type_arguments(p, &bindings, generic->receiver_params);
     } else if (generic->receiver_params < bindings.params.count) {
-        cf_die(name.line, "V: generic function '%.*s' requires type arguments", CF_STR_FMT(name.text));
+        infer_call_bindings(p, generic, name, &bindings);
     }
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const VFunction *function = &functions[i];

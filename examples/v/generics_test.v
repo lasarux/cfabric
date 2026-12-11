@@ -19,6 +19,20 @@ fn (entry Pair[A, B]) replace[C](value C) Pair[A, C] {
 	return Pair[A, C]{ first: entry.first, second: identity[C](value) }
 }
 
+fn (entry Pair[A, B]) update[C](mut target C, replacement C) {
+	target = replacement
+}
+
+fn test_inferred_generic_calls() {
+	entry := score('inferred', 42)
+	assert identity(entry.first) == 'inferred'
+	assert identity(42) == 42
+	assert entry.replace(entry.second).second_value() == 42
+	mut target := score('before', 0)
+	entry.update(mut target, score('after', 43))
+	assert target.first == 'after' && target.second == 43
+}
+
 fn test_generic_struct_instances() {
 	entry := score('round one', 42)
 	assert entry.first == 'round one'

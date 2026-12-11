@@ -272,8 +272,10 @@ narrows that local in single-variant arms. Construction and matching require
 variant types that the frontend can distinguish, such as `string | Separator`.
 Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
-type arguments. Methods can use the concrete receiver's type arguments
-and declare additional ones, as shown in `examples/v/generics_test.v`.
+type arguments. A parameter declared directly as a type parameter can
+infer its type from a literal or a typed variable, field, or array element.
+Methods can use the concrete receiver's type arguments and declare
+additional ones, as shown in `examples/v/generics_test.v`.
 Sum-type constraints such as `[T Number]` limit specialization to the
 variants of the named sum, including variants of nested sums.
 Options structs use `@[params]` and can receive named fields or defaults.
