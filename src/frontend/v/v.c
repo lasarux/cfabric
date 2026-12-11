@@ -4800,7 +4800,8 @@ static VValue variable_address(VParser *p, int at) {
             address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(type))).wire + 1;
             return address;
         }
-        if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
+        if (underlying(p->locals[local].type) == VT_STRING && kind(p) != '.')
+            return address_string_local(p, (uint16_t)local, at);
         if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
             if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
             VValue address = scalar_local_address(p, &p->locals[local]);
@@ -4814,12 +4815,19 @@ static VValue variable_address(VParser *p, int at) {
             if (record_type(referenced)) {
                 guard_or_panic(p, value.wire, "cannot dereference a nil struct reference");
                 value.type = referenced;
-            } else if (!p->unsafe && !p->locals[local].addressable_record) {
+            } else if (!p->unsafe && !p->locals[local].addressable_record && underlying(value.type) != VT_STRING) {
                 cf_die(at, "V: taking a local struct or array address requires unsafe");
             }
             bool inline_array = false;
+            bool selected_field = false;
             while (take(p, '.')) {
                 VToken member = field_selector(p, "a field name after '.'");
+                if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && take(p, '[')) {
+                    if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
+                    VValue address = byte_pointer_index(p, value, member.line);
+                    address.type = typed_pointer_tag(VT_BYTE, 1, at);
+                    return address;
+                }
                 if (!record_type(value.type))
                     cf_die(member.line, "V: address-taking requires an inline struct field");
                 VField field;
@@ -4830,6 +4838,7 @@ static VValue variable_address(VParser *p, int at) {
                 if (field.array_binding) value = record_at(p, value, field.type, field.offset);
                 else if (array_type(field.type)) value = load_field(p, value, &field);
                 else value = record_at(p, value, field.type, field.offset);
+                selected_field = true;
             }
             if (inline_array && g_cf.main_core_id >= 0) {
                 VValue size = constant(p, VT_USIZE, V_ARRAY_HEADER);

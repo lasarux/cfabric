@@ -86,3 +86,14 @@ fn test_write_through_string_reference() {
 	unsafe { *reference = 'changed' }
 	assert text == 'changed' && text.len == 7
 }
+
+struct TextView {
+	text string
+}
+
+fn test_address_of_string_byte() {
+	text := 'hello'
+	view := TextView{text: text}
+	assert unsafe { *(&text.str[1]) } == u8(`e`)
+	assert unsafe { *(&view.text.str[2]) } == u8(`l`)
+}
