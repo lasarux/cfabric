@@ -367,6 +367,20 @@ fn test_infer_generic_collection_parameter() {
 	assert first_item(words) == 'report.txt'
 }
 
+fn optional_payload[T](value ?T) T {
+	return value or { T{} }
+}
+
+fn absent_payload[F](value F) int {
+	return optional_payload(F(none))
+}
+
+fn test_infer_generic_option_payload() {
+	value := ?int(7)
+	assert optional_payload(value) == 7
+	assert absent_payload(value) == 0
+}
+
 fn match_type[T](value T) string {
 	$match T.typ {
 		int { return 'integer' }

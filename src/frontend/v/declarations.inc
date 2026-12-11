@@ -622,6 +622,8 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
             v_advance(&parameter);
             count++;
         }
+        bool option = parameter.token.kind == '?';
+        if (option) v_advance(&parameter);
         bool reference = parameter.token.kind == '&';
         if (reference) v_advance(&parameter);
         bool map = parameter.token.kind == V_NAME && cf_str_eq(parameter.token.text, CF_STR_LIT("map"));
@@ -665,6 +667,8 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
             bool infer_key = key_index >= generic->receiver_params && !bindings->types[key_index];
             if (infer_value || infer_key) {
                 VNumericOperand actual = infer_argument(p, argument, depth);
+                if (option)
+                    actual.type = option_type(actual.type) ? record_of(actual.type)->fields[0].type : VT_VOID;
                 if (reference) actual.type = single_pointer_target(actual.type);
                 if (map) {
                     const VRecord *record = map_type(actual.type) ? record_of(actual.type) : NULL;
@@ -673,7 +677,7 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
                 }
                 for (unsigned level = 0; level < arrays; level++)
                     actual.type = array_type(actual.type) ? array_of(actual.type).element : VT_VOID;
-                if (infer_value && !reference && !arrays && !map && actual.constant &&
+                if (infer_value && !option && !reference && !arrays && !map && actual.constant &&
                     (actual.type == VT_INT || actual.type == VT_F64)) {
                     if (!literal_types[index] || actual.type == VT_F64) literal_types[index] = actual.type;
                 } else if (infer_value && !bindings->types[index]) {
