@@ -99,6 +99,23 @@ fn test_iterator_loops() {
 	assert count == 5
 }
 
+fn test_integer_range_types() {
+	mut count := 0
+	for image in u32(4_294_967_293) .. u32(4_294_967_295) {
+		assert image > u32(4_294_967_292)
+		count++
+	}
+	assert count == 2
+	mut sum := 0
+	for value in u8(1) .. 4 {
+		sum += int(value)
+	}
+	assert sum == 6
+	for _ in i64(0) .. -1 {
+		assert false
+	}
+}
+
 fn json_token(byte u8) int {
 	return match byte {
 		`"` { 1 }

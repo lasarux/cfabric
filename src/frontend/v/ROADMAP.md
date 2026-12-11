@@ -403,10 +403,11 @@ the receiver is done with it remains open.
 A `select` statement with one receive arm and an `else` arm polls the
 channel without blocking, including buffered values after close.
 On macOS and Linux, `spawn fn_name(args)` starts a detached worker for a
-named void function. Workers accept channels, strings, and scalar values.
+named void function. Workers accept channels, strings, scalar values, and
+structs composed of those values. String arguments are copied before launch.
 If a worker is still running when the application returns, process exit
-reclaims shared storage. Thread handles, joining, and composite worker
-arguments remain open.
+reclaims shared storage. Thread handles, joining, and worker arguments
+containing arrays or references remain open.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled

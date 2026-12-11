@@ -37,6 +37,36 @@ static uint16_t spawn_entry(int callee, int at) {
     return thunk;
 }
 
+static bool spawn_value_type(VType type) {
+    type = underlying(type);
+    if (channel_type(type) || enum_type(type) || c_abi_scalar(type) || type == VT_STRING) return true;
+    if (!record_type(type)) return false;
+    const VRecord *record = record_of(type);
+    if (record->is_sum || record->is_union || record->is_interface || record->is_map ||
+        record->module == V_C_NAMESPACE || record->has_array) return false;
+    for (uint32_t i = 0; i < record->field_count; i++)
+        if (!spawn_value_type(record->fields[i].type)) return false;
+    return true;
+}
+
+static uint32_t spawn_value_size(VType type) {
+    return record_type(type) ? (record_of(type)->size + 7u) & ~7u : 8;
+}
+
+static void store_spawn_value(VParser *p, VValue base, const VField *field, VValue value, int at) {
+    if (record_type(value.type)) {
+        const VRecord *record = record_of(value.type);
+        VValue output = record_at(p, base, value.type, field->offset);
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            const VField *member = &record->fields[i];
+            store_spawn_value(p, output, member, load_field(p, value, member), at);
+        }
+        return;
+    }
+    if (underlying(value.type) == VT_STRING) value = clone_string(p, value, at);
+    store_field(p, base, field, value);
+}
+
 static void spawn_statement(VParser *p, int at) {
     if ((g_cf.target_os != CF_OS_DARWIN && g_cf.target_os != CF_OS_LINUX) || g_cf.main_core_id < 0)
         cf_die(at, "V: spawn requires a macOS or Linux V application or test entry point");
@@ -63,10 +93,14 @@ static void spawn_statement(VParser *p, int at) {
     if (function->unsafe_call && !p->unsafe) cf_die(at, "V: spawning an unsafe function requires unsafe");
     report_deprecation(p, function, at);
     uint8_t count = function->param_count;
+    uint32_t size = 0;
     for (uint8_t i = 0; i < count; i++) {
-        VType type = underlying(function->params[i]);
-        if (!channel_type(type) && !enum_type(type) && !c_abi_scalar(type) && type != VT_STRING)
+        VType type = function->params[i];
+        if (!spawn_value_type(type))
             cf_die(at, "V: cannot pass a value of type '%s' to spawn", type_name(type));
+        uint32_t bytes = spawn_value_size(type);
+        if (bytes > INT32_MAX - size) cf_die(at, "V: spawn arguments are too large");
+        size += bytes;
     }
     expect(p, '(', "'(' after spawn function name");
     uint32_t first_arg = g_cf.node_count;
@@ -79,10 +113,12 @@ static void spawn_statement(VParser *p, int at) {
     if (p->workers_offset == UINT32_MAX) p->workers_offset = reserve_global_storage(VT_INT, 4, at);
     VValue nil = constant(p, VT_POINTER, 0), context = nil;
     if (count) {
-        context = allocate_bytes(p, constant(p, VT_USIZE, 8u * count), "cannot allocate V spawn arguments");
+        context = allocate_bytes(p, constant(p, VT_USIZE, size), "cannot allocate V spawn arguments");
+        uint32_t offset = 0;
         for (uint8_t i = 0; i < count; i++) {
-            if (underlying(args[i].type) == VT_STRING) args[i] = clone_string(p, args[i], at);
-            store_field(p, context, &(VField){.type = function->params[i], .offset = 8u * i}, args[i]);
+            VType type = function->params[i];
+            store_spawn_value(p, context, &(VField){.type = type, .offset = offset}, args[i], at);
+            offset += spawn_value_size(type);
         }
     }
     uint16_t thunk = spawn_entry(id, at);
@@ -106,10 +142,14 @@ static void lower_spawn_entry(VParser *p, VSpawnEntry entry) {
     p->core->start_node = g_cf.node_count;
     VValue context = read_slot(p, VT_POINTER, typed_slot(p, VT_POINTER));
     VValue args[MAX_CALL_ARGS];
-    for (uint8_t i = 0; i < function->param_count; i++)
-        args[i] = load_field(p, context, &(VField){.type = function->params[i], .offset = 8u * i});
-    if (function->param_count) native_call(p, "free", VT_VOID, &context, 1, 1);
+    uint32_t offset = 0;
+    for (uint8_t i = 0; i < function->param_count; i++) {
+        VType type = function->params[i];
+        args[i] = load_field(p, context, &(VField){.type = type, .offset = offset});
+        offset += spawn_value_size(type);
+    }
     invoke(p, OP_CORE_CALL, entry.callee, VT_VOID, args, function->param_count);
+    if (function->param_count) native_call(p, "free", VT_VOID, &context, 1, 1);
     count_worker(p, -1);
     VValue nil = constant(p, VT_POINTER, 0);
     emit(p, OP_RET, 0, 0, nil.wire, WIRE_NONE, WIRE_NONE, 0);

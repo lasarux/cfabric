@@ -44,6 +44,22 @@ fn test_spawn_channel() {
 	assert batch[0].items == [1, 2]
 }
 
+struct Job {
+	name string
+	done chan string
+}
+
+fn run_job(job Job, number int) {
+	job.done <- '${job.name} ${number}'
+}
+
+fn test_spawn_struct_value() {
+	done := chan string{}
+	spawn run_job(Job{name: 'job', done: done}, 42)
+	result := <-done
+	assert result == 'job 42'
+}
+
 fn test_poll_channel() {
 	queue := chan Tick{cap: 2}
 	select {

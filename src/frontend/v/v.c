@@ -5758,6 +5758,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 if (cf_str_eq(member.text, CF_STR_LIT("clone"))) {
                     method = find_method(p, value, member, false);
                     if (method < 0) {
+                        expect(p, ')', "')' after clone");
                         value = clone_string(p, value, member.line);
                         continue;
                     }
@@ -8066,6 +8067,7 @@ static void emit_iteration(VParser *p, VLoop *loop) {
         source = values;
     }
     VValue first, last;
+    VType counter_type = VT_INT;
     bool range = take(p, V_RANGE);
     if (mutable && (range || !array_type(source.type) || !source.writable))
         cf_die(at, "V: mutable iteration requires a mutable array or map");
@@ -8077,20 +8079,36 @@ static void emit_iteration(VParser *p, VLoop *loop) {
         if (index.kind) cf_die(index.line, "V: range loop cannot declare an index variable");
         first = source;
         last = expression(p, 1);
-        require_type(at, VT_INT, first);
-        require_type(at, VT_INT, last);
+        VType low = numeric_base(first.type), high = numeric_base(last.type);
+        unsigned low_width = integer_width(low), high_width = integer_width(high);
+        if (!low_width || !high_width) cf_die(at, "V: range loop bounds must be integers");
+        counter_type = first.type;
+        last.type = high == VT_USIZE ? VT_USIZE : VT_I64;
+        unsigned low_bits = low_width - !unsigned_integer(low);
+        unsigned high_bits = high_width - !unsigned_integer(high);
+        if (high_bits > low_bits) {
+            uint64_t max = (UINT64_C(1) << low_bits) - 1;
+            VValue bound = constant(p, VT_I64, (int64_t)max);
+            guard_or_panic(p, compare_integers(p, CC_LE, last, bound).wire, "V range upper bound overflows its counter");
+        }
     } else {
         first = constant(p, VT_INT, 0);
         last = collection_length(p, source, at);
     }
     VToken counter_name = range ? item : keys.type ? (VToken){0} : index;
     uint16_t counter = counter_name.kind && !cf_str_eq(counter_name.text, CF_STR_LIT("_")) ?
-                       add_local(p, counter_name, VT_INT, false) : slot(p);
+                       add_local(p, counter_name, counter_type, false) : typed_slot(p, counter_type);
     write_slot(p, counter, first);
     uint32_t head = label(p);
     mark(p, head);
-    VValue current = read_slot(p, VT_INT, counter);
-    VValue test = compare(p, CC_LT, current, last);
+    VValue current = read_slot(p, counter_type, counter);
+    VValue test;
+    if (range) {
+        current.type = underlying(counter_type) == VT_USIZE ? VT_USIZE : VT_I64;
+        test = compare_integers(p, CC_LT, current, last);
+    } else {
+        test = compare(p, CC_LT, current, last);
+    }
     branch(p, OP_BRZ, test.wire, loop->end);
     if (keys.type && !cf_str_eq(index.text, CF_STR_LIT("_")))
         store_local(p, index, false, load_element(p, keys, current));
@@ -8106,8 +8124,8 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     }
     block(p, NULL);
     mark(p, loop->step);
-    current = read_slot(p, VT_INT, counter);
-    write_slot(p, counter, int_op(p, OP_ADD, current, constant(p, VT_INT, 1)));
+    current = read_slot(p, underlying(counter_type), counter);
+    write_slot(p, counter, numeric_op(p, OP_ADD, current, constant(p, VT_INT, 1), at));
     jump(p, head);
 }
 

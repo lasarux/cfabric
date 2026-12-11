@@ -28,7 +28,6 @@ static VValue concatenate_strings(VParser *p, VValue left, VValue right, int at)
 }
 
 static VValue clone_string(VParser *p, VValue text, int at) {
-    expect(p, ')', "')' after clone");
     VValue length = collection_length(p, text, at);
     uint16_t result = typed_slot(p, VT_STRING);
     uint32_t done = label(p);
