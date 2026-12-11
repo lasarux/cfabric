@@ -247,7 +247,7 @@ static bool fold_f32_binop(uint8_t op, uint32_t ab, uint32_t bb, uint32_t *out) 
     case OP_FDIV: r = a / b; break;
     case OP_FMIN:
         r = a < b ? a : b;
-        if (r == 0.0f) {
+        if (a == 0.0f && b == 0.0f) {
             /* fmin(-0,+0) == -0: OR the sign bits. */
             uint32_t as = 0, bs = 0;
             memcpy(&as, &a, 4);
@@ -258,7 +258,7 @@ static bool fold_f32_binop(uint8_t op, uint32_t ab, uint32_t bb, uint32_t *out) 
         break;
     case OP_FMAX:
         r = a > b ? a : b;
-        if (r == 0.0f) {
+        if (a == 0.0f && b == 0.0f) {
             /* fmax(-0,+0) == +0: AND the sign bits. */
             uint32_t as = 0, bs = 0;
             memcpy(&as, &a, 4);
@@ -287,7 +287,7 @@ static bool fold_f64_binop(uint8_t op, uint64_t ab, uint64_t bb, uint64_t *out) 
     case OP_FDIV: r = a / b; break;
     case OP_FMIN:
         r = a < b ? a : b;
-        if (r == 0.0) {
+        if (a == 0.0 && b == 0.0) {
             uint64_t as = 0, bs = 0;
             memcpy(&as, &a, 8);
             memcpy(&bs, &b, 8);
@@ -297,7 +297,7 @@ static bool fold_f64_binop(uint8_t op, uint64_t ab, uint64_t bb, uint64_t *out) 
         break;
     case OP_FMAX:
         r = a > b ? a : b;
-        if (r == 0.0) {
+        if (a == 0.0 && b == 0.0) {
             uint64_t as = 0, bs = 0;
             memcpy(&as, &a, 8);
             memcpy(&bs, &b, 8);
