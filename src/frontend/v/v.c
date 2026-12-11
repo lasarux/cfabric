@@ -1893,6 +1893,25 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
                                                  b.wire, WIRE_NONE, 0)};
 }
 
+static VValue compare_integers(VParser *p, uint8_t cc, VValue a, VValue b) {
+    if (a.type != VT_USIZE && b.type != VT_USIZE) return compare(p, cc, a, b);
+
+    bool unsigned_left = a.type == VT_USIZE;
+    VValue other = unsigned_left ? b : a;
+    a.type = VT_USIZE;
+    VValue result = compare(p, cc, a, b);
+    if (unsigned_integer(other.type)) return result;
+    const Node *value = &g_cf.nodes[other.wire];
+    if (value->op == OP_CONST && g_cf.consts[value->imm] >= 0) return result;
+
+    /* A negative operand sorts below every unsigned value, even when its bits match. */
+    bool matches_negative = cc == CC_NE || (unsigned_left ? cc == CC_GT || cc == CC_GE
+                                                         : cc == CC_LT || cc == CC_LE);
+    VValue sign = compare(p, matches_negative ? CC_LT : CC_GE, other, constant(p, other.type, 0));
+    result.wire = op(p, matches_negative ? OP_OR : OP_AND, result.wire, sign.wire);
+    return result;
+}
+
 static VValue int_op(VParser *p, uint8_t code, VValue a, VValue b) {
     if (a.type == VT_USIZE || a.type == VT_RUNE) {
         if (code == OP_SDIV) code = OP_UDIV;
@@ -6047,10 +6066,11 @@ static VValue expression(VParser *p, int min_prec) {
                 if (c_pointer(lhs.type) && is_int_zero(rhs)) rhs.type = VT_NIL;
                 if (c_pointer(rhs.type) && is_int_zero(lhs)) lhs.type = VT_NIL;
             }
-            if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
-                lhs = coerce(p, VT_USIZE, lhs, tok.line, false);
-                rhs = coerce(p, VT_USIZE, rhs, tok.line, false);
-            } else if (((lhs.type == VT_I64 || rhs.type == VT_I64) &&
+            if ((lhs.type == VT_USIZE || rhs.type == VT_USIZE) && integer_width(lhs.type) && integer_width(rhs.type)) {
+                lhs = compare_integers(p, comparison(tok.kind), lhs, rhs);
+                continue;
+            }
+            if (((lhs.type == VT_I64 || rhs.type == VT_I64) &&
                         integer_width(lhs.type) && integer_width(rhs.type)) ||
                        rune_integer_pair(lhs.type, rhs.type)) {
                 lhs = coerce(p, VT_I64, lhs, tok.line, false);
@@ -7385,21 +7405,7 @@ static VValue compare_match_pattern(VParser *p, uint8_t cc, VValue subject, VVal
         return compare(p, cc, subject, pattern);
     }
 
-    /* Compare the full pattern value. Assignment conversions can truncate runes to bytes. */
-    if (subject.type != VT_USIZE && pattern.type != VT_USIZE)
-        return compare(p, cc, subject, pattern);
-
-    bool unsigned_subject = subject.type == VT_USIZE;
-    VValue other = unsigned_subject ? pattern : subject;
-    subject.type = VT_USIZE;
-    VValue result = compare(p, cc, subject, pattern);
-    if (unsigned_integer(other.type)) return result;
-
-    /* Unsigned comparison alone treats a negative signed operand as a large value. */
-    bool matches_negative = unsigned_subject ? cc == CC_GE : cc == CC_LE;
-    VValue sign = compare(p, matches_negative ? CC_LT : CC_GE, other, constant(p, other.type, 0));
-    result.wire = op(p, matches_negative ? OP_OR : OP_AND, result.wire, sign.wire);
-    return result;
+    return compare_integers(p, cc, subject, pattern);
 }
 
 static bool match_control(VParser *p, VJoin *join) {

@@ -74,6 +74,20 @@ fn signed_clock_millis(seconds i64, microseconds i32) i64 {
 	return i64(seconds * u64(1000) + microseconds / u64(1000))
 }
 
+fn check_mixed_integer_order(signed i64, unsigned u64) {
+	assert signed < unsigned && signed <= unsigned
+	assert unsigned > signed && unsigned >= signed
+	assert signed != unsigned && unsigned != signed
+	assert !(signed == unsigned) && !(unsigned == signed)
+}
+
+fn test_mixed_integer_comparisons() {
+	check_mixed_integer_order(-1, u64(0xffffffffffffffff))
+	check_mixed_integer_order(i64(0x7fffffffffffffff), u64(0x8000000000000000))
+	exponent := u64(1074)
+	assert exponent < 1023 + (64 - 11 - 1)
+}
+
 fn test_mixed_integer_arithmetic() {
 	assert signed_clock_millis(100, 200_000) == 100_200
 	assert signed_clock_millis(-1, -2_000) == -1002
