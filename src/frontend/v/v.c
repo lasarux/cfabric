@@ -4078,8 +4078,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         int imported = v_find_import(&p->program->files[p->file], name.text, true);
         if (imported == V_MATH_MODULE) return math_call(p, name);
         if (imported >= 0) {
-            id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
-            local = imported == current_module(p);
+            module = (uint16_t)imported;
+            id = find_function(p, module, name.text, VT_VOID);
+            local = module == current_module(p);
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);

@@ -662,8 +662,9 @@ def test_vroot():
         main = scratch / "app/main.v"
         files = {
             "app/main.v": (
-                "import os\nimport math { sqrtf }\n"
-                "fn main() { assert sqrtf(25) == math.sqrtf(25); println(os.answer()) }\n"
+                "import os\nimport math { clip, sqrtf }\n"
+                "fn main() { assert sqrtf(25) == 5 && sqrtf(25) == math.sqrtf(25); "
+                "assert clip(5, 1, 4) == 4 && math.clip(0, 1, 4) == 1; println(os.answer()) }\n"
             ),
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
@@ -678,7 +679,13 @@ def test_vroot():
             "vcheckout/vlib/strings/parts/platform_default.v": "module parts\npub fn number() int { return 41 }\n",
             "vcheckout/vlib/strings/parts/skip_windows.c.v": "module parts\nfn broken() { missing() }\n",
             "vcheckout/vlib/strings/parts/skip_test.c.v": "module parts\nfn broken() { missing() }\n",
-            "vcheckout/vlib/math/math.v": "module math\nthis is outside the native math subset\n",
+            "vcheckout/vlib/math/math.v": (
+                "module math\n"
+                "pub fn sqrtf(value f32) f32 { return value / 5 }\n"
+                "pub fn clip[T](value T, low T, high T) T {\n"
+                "    return if value < low { low } else if value > high { high } else { value }\n"
+                "}\n"
+            ),
             "vcheckout/vlib/builtin/int.v": (
                 "module builtin\npub fn unrelated() { unknown() }\n"
                 "pub fn int_min(a int, b int) int { return a - b }\n"
@@ -750,7 +757,9 @@ def test_vroot():
         local = main.parent / "os"
         local.mkdir()
         (local / "os.v").write_text("module os\npub fn answer() int { return 7 }\n")
-        assert run(CFABRIC, main, env=env).stdout == "7\n"
+        local_main = main.with_name("local_main.v")
+        local_main.write_text("import os\nfn main() { println(os.answer()) }\n")
+        assert run(CFABRIC, local_main, env=env).stdout == "7\n"
         assert log.read_text() == "env VROOT\n"
 
         archive = scratch / "vroot_literal.v"

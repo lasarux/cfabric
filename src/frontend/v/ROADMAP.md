@@ -125,10 +125,9 @@ Missing C function declarations can resolve from the installed
 `@[noalloc]` on a C declaration is accepted as metadata.
 A direct C call can pass a local C struct's address to a parameter of the
 matching pointer type.
-Unsafe code can take the address of a scalar local or parameter. Those
-bindings use frame storage so ordinary reads see updates through the pointer.
-When the project has no local `math` module, CFabric uses its native
-implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
+`import math` resolves through the project's modules and the installed vlib.
+When neither provides `math`, the frontend falls back to native definitions
+of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar fields, nested structs stored by value, and read-only
 array fields, including nested arrays
 such as `[][]string` and arrays of structs such as v3d's `[]Keyframe`. Array

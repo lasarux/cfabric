@@ -458,15 +458,19 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
     char full[PATH_MAX], canonical[PATH_MAX];
     resolve_local_module(program, name, full);
     if (!directory(full)) {
-        if (!strcmp(name, "math")) return V_MATH_MODULE;
+        bool math = !strcmp(name, "math");
         discover_vlib(program);
-        if (!program->vlib[0])
+        if (!program->vlib[0]) {
+            if (math) return V_MATH_MODULE;
             cf_die(line, "V: cannot find module '%s' (set VLIBROOT or VROOT, or put v on PATH)", name);
+        }
         strcpy(full, program->vlib);
         const char *module_root = program->vlib_project_root[0] ? program->vlib_project_root : program->vlib;
         resolve_components(module_root, name, full);
-        if (!directory(full))
+        if (!directory(full)) {
+            if (math) return V_MATH_MODULE;
             cf_die(line, "V: cannot find module '%s' in the project or '%s'", name, program->vlib);
+        }
     }
     if (!realpath(full, canonical)) cf_die(line, "V: cannot resolve module directory '%s': %s", full, strerror(errno));
     for (uint16_t i = 0; i < program->module_count; i++) {
