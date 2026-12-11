@@ -356,9 +356,9 @@ host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.
 A `rune` coerces to `u8` by retaining its low eight bits.
 When a call has no native implementation, the frontend looks for the
-requested function or scalar method in the installed `vlib/builtin`
-sources selected for the target. It registers individual declarations as
-they are needed. Source-backed string methods such as `repeat` and
+requested function or method in the installed `vlib/builtin` sources selected
+for the target. It loads concrete builtin structs and methods as needed.
+Source-backed string methods such as `repeat` and
 `to_lower_ascii` receive the receiver's byte length and return a byte length
 with string results, including results with embedded NULs.
 `ascii_str` and `repeat` preserve raw byte values and their

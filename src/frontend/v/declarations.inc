@@ -286,6 +286,7 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     if (attrs.noalloc && !foreign) cf_die(line(p), "V: noalloc is currently supported on C declarations");
     int function = -1;
     if (foreign) register_foreign(p, true, attrs.noreturn);
+    else if (kind(p) == V_STRUCT) register_record(p, public, attrs.params, attrs.noinit, attrs.pack);
     else function = register_function(p, public, attrs, 0);
     p->lex = saved;
     p->file = saved_file;
@@ -302,6 +303,14 @@ static int register_vlib_function(VParser *p, VType receiver, VToken name) {
     CfStr receiver_name = receiver ? cf_str_cstr(receiver == VT_USIZE ? "u64" : type_name(receiver)) : (CfStr){0};
     int file = v_find_builtin_function(p->program, name.text, receiver_name, local, &declaration);
     return file < 0 ? -1 : register_builtin_declaration(p, file, declaration, false);
+}
+
+static VRecord *register_vlib_record(VParser *p, VToken name) {
+    VLexer declaration;
+    int file = v_find_builtin_record(p->program, name.text, current_module(p) == V_BUILTIN_NAMESPACE, &declaration);
+    if (file < 0) return NULL;
+    register_builtin_declaration(p, file, declaration, false);
+    return find_record(V_BUILTIN_NAMESPACE, name.text);
 }
 
 static VForeign *register_vlib_foreign(VParser *p, VToken symbol) {

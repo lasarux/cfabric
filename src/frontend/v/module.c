@@ -564,7 +564,11 @@ static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver) {
     if (cf_str_eq(receiver, CF_STR_LIT("C"))) {
         if (!cf_str_eq(lex.token.text, receiver) || !take(&lex, V_NAME) || !take(&lex, '.')) return false;
     } else if (receiver.len) {
-        if (!take(&lex, '(') || !take(&lex, V_NAME) || !cf_str_eq(lex.token.text, receiver) ||
+        if (!take(&lex, '(')) return false;
+        take(&lex, V_MUT);
+        if (!take(&lex, V_NAME)) return false;
+        take(&lex, '&');
+        if (!cf_str_eq(lex.token.text, receiver) ||
             !take(&lex, V_NAME) || !take(&lex, ')')) return false;
     }
     return lex.token.kind == V_NAME && cf_str_eq(lex.token.text, name) &&
@@ -581,7 +585,7 @@ static void skip_builtin_group(VLexer *lex, int open, int close) {
 }
 
 static int find_builtin_in_file(VProgram *program, const char *path, const char *symbol, CfStr name,
-                                CfStr receiver, bool local, VLexer *declaration) {
+                                CfStr receiver, bool local, bool record, VLexer *declaration) {
     uint16_t id = 0;
     for (; id < program->file_count; id++) {
         const VFile *file = &program->files[id];
@@ -608,7 +612,11 @@ static int find_builtin_in_file(VProgram *program, const char *path, const char 
         VLexer start = lex;
         while (take(&lex, '@') && lex.token.kind == '[') skip_builtin_group(&lex, '[', ']');
         bool public = take(&lex, V_PUB);
-        if ((public || local) && matching_builtin_function(lex, name, receiver)) {
+        VLexer head = lex;
+        bool matches = record ? take(&head, V_STRUCT) && head.token.kind == V_NAME &&
+                                cf_str_eq(head.token.text, name) && take(&head, V_NAME) && head.token.kind == '{'
+                              : matching_builtin_function(head, name, receiver);
+        if ((public || local) && matches) {
             if (!loaded) {
                 if (id == V_MAX_FILES) cf_die(0, "V: too many source files");
                 program->file_count++;
@@ -681,8 +689,8 @@ static void free_source_list(VSourceFiles files) {
     free(files.data);
 }
 
-int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
-                            VLexer *declaration) {
+static int find_builtin_declaration(VProgram *program, CfStr name, CfStr receiver, bool local,
+                                    bool record, VLexer *declaration) {
     char symbol[CF_IDENT_SIZE];
     if (name.len >= sizeof(symbol)) return -1;
     cf_str_terminate(symbol, name);
@@ -698,10 +706,19 @@ int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool 
     /* More specialized source files override their common counterparts. */
     for (size_t i = files.count; i && found < 0; i--) {
         if (!overridden_default(files.data[i - 1], files.data, files.count))
-            found = find_builtin_in_file(program, files.data[i - 1], symbol, name, receiver, local, declaration);
+            found = find_builtin_in_file(program, files.data[i - 1], symbol, name, receiver, local, record, declaration);
     }
     free_source_list(files);
     return found;
+}
+
+int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
+                            VLexer *declaration) {
+    return find_builtin_declaration(program, name, receiver, local, false, declaration);
+}
+
+int v_find_builtin_record(VProgram *program, CfStr name, bool local, VLexer *declaration) {
+    return find_builtin_declaration(program, name, (CfStr){0}, local, true, declaration);
 }
 
 int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration) {
@@ -714,7 +731,7 @@ int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration
     join_path(directory, program->vlib, "builtin");
     join_path(path, directory, "cfns.c.v");
     if (!regular_file(path)) return -1;
-    return find_builtin_in_file(program, path, symbol, name, CF_STR_LIT("C"), true, declaration);
+    return find_builtin_in_file(program, path, symbol, name, CF_STR_LIT("C"), true, false, declaration);
 }
 
 static void load_directory(VProgram *program, uint16_t id) {

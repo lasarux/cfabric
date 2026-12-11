@@ -690,6 +690,12 @@ def test_vroot():
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
                 "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
                 "pub fn reject_allocation() { _memory_panic('malloc', -1) }\n"
+                "pub fn (value int) counter() CounterIterator { return CounterIterator{value: value} }\n"
+            ),
+            "vcheckout/vlib/builtin/iterator.v": (
+                "module builtin\nstruct Unsupported { value MissingType }\n"
+                "pub struct CounterIterator {\nmut:\nvalue int\n}\n"
+                "pub fn (mut counter CounterIterator) next() int { counter.value++; return counter.value }\n"
             ),
             "vcheckout/vlib/builtin/cfns.c.v": (
                 "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
@@ -766,6 +772,8 @@ fn main() {
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42
     assert total.test_scale(5) == 89
+    mut counter := total.counter()
+    assert counter.next() == 43 && counter.next() == 44
     directory := C.getcwd(0, 4096)
     assert directory != 0
     C.free(directory)

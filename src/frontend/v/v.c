@@ -2912,7 +2912,8 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
-static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line);
+static VValue record_init(VParser *p, VRecord *record, int end, int opening_line);
+static void layout_record(VParser *p, VRecord *record);
 
 static VValue initialize_field_default(VParser *p, const VRecord *owner, const VField *field) {
     VLexer after = p->lex;
@@ -3036,7 +3037,8 @@ static VValue default_value(VParser *p, VType type) {
     return constant(p, type, 0);
 }
 
-static VValue record_init(VParser *p, const VRecord *record, int end, int opening_line) {
+static VValue record_init(VParser *p, VRecord *record, int end, int opening_line) {
+    layout_record(p, record);
     if (record->is_tuple || record->is_map) cf_die(opening_line, "V: expected a struct type in literal");
     if (record->is_interface)
         cf_die(opening_line, "V: interface '%s' requires an implementing value", record->name);
@@ -3099,13 +3101,18 @@ static VRecord *accessible_record(VParser *p, uint16_t module, VToken name) {
     return record;
 }
 
+static VRecord *register_vlib_record(VParser *p, VToken name);
+
 static VRecord *unqualified_record(VParser *p, VToken name) {
     VRecord *record = find_record(current_module(p), name.text);
     if (record) return record;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) return accessible_record(p, (uint16_t)module, name);
     if (cf_str_eq(name.text, CF_STR_LIT("Error"))) return record_of(VT_RECORD_BASE);
-    return find_record(V_BUILTIN_NAMESPACE, name.text);
+    record = accessible_record(p, V_BUILTIN_NAMESPACE, name);
+    if (!record && name.text.len && isupper((unsigned char)name.text.ptr[0]))
+        record = register_vlib_record(p, name);
+    return record;
 }
 
 static int unqualified_generic_record(VParser *p, CfStr name) {
@@ -3140,7 +3147,6 @@ static bool type_application_followed_by(VLexer lex, int suffix) {
     return lex.token.kind == suffix;
 }
 
-static void layout_record(VParser *p, VRecord *record);
 
 static bool satisfies_type_constraint(VParser *p, VType constraint, VType actual, bool *visited) {
     if (!sum_type(constraint)) return constraint == actual;
@@ -3519,10 +3525,14 @@ static int method_module(VType type) {
     return record_type(type) ? record_of(type)->module : -1;
 }
 
+static int register_vlib_function(VParser *p, VType receiver, VToken name);
+
 static int find_method(VParser *p, VValue receiver, VToken name, bool required) {
     int module = method_module(receiver.type);
     int id = module < 0 ? -1 : find_function(p, (uint16_t)module, name.text, receiver.type);
     if (id < 0 && module >= 0) id = specialize_function(p, (uint16_t)module, name, receiver.type, false);
+    if (id < 0 && module == V_BUILTIN_NAMESPACE && record_type(receiver.type))
+        id = register_vlib_function(p, receiver.type, name);
     if (id < 0 && alias_type(receiver.type) && (record_type(receiver.type) || array_type(receiver.type))) {
         receiver.type = underlying(receiver.type);
         return find_method(p, receiver, name, required);
@@ -3652,7 +3662,7 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
     for (uint8_t i = first; i < fixed; i++) {
         VType type = params[i];
         bool mutable = parameter_is_mutable(mutable_params, i);
-        const VRecord *options = !mutable && i + 1 == count && record_type(type) &&
+        VRecord *options = !mutable && i + 1 == count && record_type(type) &&
             record_of(type)->params ? record_of(type) : NULL;
         if (i > first && !(options && kind(p) == ')')) expect(p, ',', "',' between arguments");
         int at = line(p);
@@ -3832,7 +3842,10 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
         VRecord *record = local ? unqualified_record(p, name) : accessible_record(p, module, name);
-        if (record) cast = record_tag(record);
+        if (record) {
+            if (record->module == V_BUILTIN_NAMESPACE) layout_record(p, record);
+            cast = record_tag(record);
+        }
     }
     return builtin_cast || alias_type(cast) || record_type(cast) ? cast : VT_VOID;
 }
@@ -4000,7 +4013,6 @@ static VValue compare_raw_bytes(VParser *p, int at) {
 
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
-static int register_vlib_function(VParser *p, VType receiver, VToken name);
 #include "process_lowering.inc"
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
@@ -4441,7 +4453,7 @@ static VValue operand(VParser *p) {
             if (take(p, '{')) {
                 VType type = host_c_record_type(symbol);
                 if (!type) cf_die(symbol.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(symbol.text));
-                const VRecord *record = record_of(type);
+                VRecord *record = record_of(type);
                 if (!record->opaque_c) return record_init(p, record, '}', symbol.line);
                 expect(p, '}', "'}' for an opaque C initializer");
                 return default_value(p, type);
@@ -5376,7 +5388,7 @@ static bool reference_type_followed_by(const VParser *p, int end) {
 static VValue new_record_reference(VParser *p, int at) {
     VType type = parse_type(p);
     if (!record_type(type)) cf_die(at, "V: a reference literal requires a struct");
-    const VRecord *record = record_of(type);
+    VRecord *record = record_of(type);
     expect(p, '{', "'{' after referenced struct type");
     VValue value = record_init(p, record, '}', at);
     value.type = type;
@@ -7467,7 +7479,7 @@ static VType parse_type(VParser *p) {
     if (bound) return bound;
     VType builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
-    const VRecord *record;
+    VRecord *record;
     if (take(p, '.')) {
         if (cf_str_eq(name.text, CF_STR_LIT("C"))) {
             VToken type = expect(p, V_NAME, "a C type name");
@@ -7493,6 +7505,7 @@ static VType parse_type(VParser *p) {
         record = unqualified_record(p, name);
     }
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
+    if (record->module == V_BUILTIN_NAMESPACE) layout_record(p, record);
     return record_tag(record);
 }
 
