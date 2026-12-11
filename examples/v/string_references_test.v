@@ -9,6 +9,17 @@ fn test_double_pointer_cast_for_c() {
 	assert unsafe { (&u8(tail[0]))[0] } == u8(`!`)
 }
 
+fn test_indexed_c_string_table() {
+	mut storage := [voidptr(0), voidptr(0)]
+	table := &&char(storage.data)
+	first := 'sample'
+	unsafe {
+		table[0] = &char(first.str)
+		assert voidptr(table[0]) == voidptr(first.str)
+		assert table[1] == nil
+	}
+}
+
 fn check_string_reference_order(first &string, same &string, second &string) {
 	assert first != same
 	assert first <= same && same >= first

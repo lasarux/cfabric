@@ -222,7 +222,7 @@ typedef struct {
 
 typedef struct {
     char name[CF_IDENT_SIZE + 4];
-    VType target;
+    VType target, pointee;
     uint8_t depth;
     bool c_typedef;
 } VPointerType;
@@ -864,12 +864,17 @@ static VType pointer_tag(VToken name_token, unsigned depth, bool opaque, VType t
         if (type->target == target && type->depth == depth && !strcmp(type->name, name))
             return (VType)(VT_POINTER_BASE + i);
     }
+    VType pointee = target;
+    if (depth == 2) {
+        bool c_string = !opaque && !target && cf_str_eq(name_token.text, CF_STR_LIT("char"));
+        pointee = c_string ? VT_C_STRING : pointer_tag(name_token, 1, opaque, target);
+    }
     if (pointer_types.count >= VT_CALLBACK_BASE - VT_POINTER_BASE) cf_die(name_token.line, "V: too many pointer types");
     VPointerType *data = cf_vec_reserve(pointer_types.data, &pointer_types.capacity, pointer_types.count + 1,
                                        sizeof(*data));
     if (!data) cf_die(name_token.line, "V: cannot allocate pointer types");
     pointer_types.data = data;
-    data[pointer_types.count] = (VPointerType){.target = target, .depth = (uint8_t)depth};
+    data[pointer_types.count] = (VPointerType){.target = target, .pointee = pointee, .depth = (uint8_t)depth};
     strcpy(data[pointer_types.count].name, name);
     return (VType)(VT_POINTER_BASE + pointer_types.count++);
 }
@@ -2083,8 +2088,10 @@ static uint8_t arith_op(int k) {
 }
 
 static VType scalar_pointer_target(VType type) {
-    VType target = underlying(single_pointer_target(type));
-    return target && c_abi_scalar(target) ? target : VT_VOID;
+    if (!pointer_type(type)) return VT_VOID;
+    VType pointee = pointer_types.data[underlying(type) - VT_POINTER_BASE].pointee;
+    VType target = underlying(pointee);
+    return target && (c_abi_scalar(target) || c_pointer(target)) ? pointee : VT_VOID;
 }
 
 static VValue offset_scalar_pointer(VParser *p, VValue pointer, VValue offset, uint8_t arithmetic, int at) {
@@ -5464,9 +5471,10 @@ static VValue scalar_pointer_index(VParser *p, VValue pointer, int at) {
 }
 
 static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
-    if (!gated && scalar_pointer_target(collection.type))
+    VType scalar = scalar_pointer_target(collection.type);
+    if (!gated && scalar)
         return load_field(p, scalar_pointer_index(p, collection, at),
-                          &(VField){.type = single_pointer_target(collection.type)});
+                          &(VField){.type = scalar});
     VType target = array_pointer_target(collection.type);
     if (target) {
         if (!p->unsafe) cf_die(at, "V: indexing an array pointer requires unsafe");
@@ -6892,8 +6900,7 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
                 if (!skip_group(path, '[', ']')) return VT_VOID;
                 continue;
             }
-            VType element = array_type(type) ? array_of(type).element :
-                            scalar_pointer_target(type) ? single_pointer_target(type) : VT_VOID;
+            VType element = array_type(type) ? array_of(type).element : scalar_pointer_target(type);
             if (!element || !skip_group(path, '[', ']')) return VT_VOID;
             type = element;
         } else {
@@ -7514,8 +7521,9 @@ static void assignment(VParser *p, VAssignment context) {
                 if (field) base = load_field(p, base, field);
                 field = &storage;
                 if (take(p, '[')) {
-                    if (scalar_pointer_target(base.type)) {
-                        storage = (VField){.type = single_pointer_target(base.type), .mutable = true};
+                    VType scalar = scalar_pointer_target(base.type);
+                    if (scalar) {
+                        storage = (VField){.type = scalar, .mutable = true};
                         base = scalar_pointer_index(p, base, name.line);
                         continue;
                     }
