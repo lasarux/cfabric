@@ -92,3 +92,16 @@ fn test_address_constant_elements() {
 	assert unsafe { *first } == 21
 	assert unsafe { *(&samples[0]) } == Duration(12)
 }
+
+fn test_scalar_pointer_arithmetic() {
+	base := lookup_address(1)
+	assert unsafe { *(base + 1) } == 34
+	assert unsafe { *(base - 1) } == 8
+	mut pointer := lookup_address(1)
+	unsafe {
+		pointer++
+		assert *pointer == 34
+		pointer -= 2
+		assert *pointer == 8
+	}
+}

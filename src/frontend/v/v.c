@@ -1919,12 +1919,20 @@ static uint8_t arith_op(int k) {
     }
 }
 
-static VValue offset_byte_pointer(VParser *p, VValue pointer, VValue offset, uint8_t arithmetic, int at) {
-    if (!p->unsafe) cf_die(at, "V: byte pointer arithmetic requires unsafe");
+static VType scalar_pointer_target(VType type) {
+    VType target = underlying(single_pointer_target(type));
+    return target && c_abi_scalar(target) ? target : VT_VOID;
+}
+
+static VValue offset_scalar_pointer(VParser *p, VValue pointer, VValue offset, uint8_t arithmetic, int at) {
+    const char *name = byte_pointer(pointer.type) ? "byte pointer" : "scalar pointer";
+    if (!p->unsafe) cf_die(at, "V: %s arithmetic requires unsafe", name);
     if (arithmetic != OP_ADD && arithmetic != OP_SUB)
-        cf_die(at, "V: byte pointer arithmetic requires addition or subtraction");
+        cf_die(at, "V: %s arithmetic requires addition or subtraction", name);
     if (!integer_width(underlying(offset.type)))
-        cf_die(at, "V: byte pointer offset must be an integer");
+        cf_die(at, "V: %s offset must be an integer", name);
+    uint32_t stride = cf_type_size(abi_type(scalar_pointer_target(pointer.type)));
+    if (stride != 1) offset.wire = op(p, OP_MUL, offset.wire, constant(p, VT_USIZE, stride).wire);
     return (VValue){.type = pointer.type, .wire = op(p, arithmetic, pointer.wire, offset.wire)};
 }
 
@@ -5972,8 +5980,8 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
             lhs = concatenate_strings(p, lhs, rhs, tok.line);
-        } else if ((tok.kind == '+' || tok.kind == '-') && byte_pointer(lhs.type)) {
-            lhs = offset_byte_pointer(p, lhs, rhs, arith_op(tok.kind), tok.line);
+        } else if ((tok.kind == '+' || tok.kind == '-') && scalar_pointer_target(lhs.type)) {
+            lhs = offset_scalar_pointer(p, lhs, rhs, arith_op(tok.kind), tok.line);
         } else if (prec == 3) {
             if (lhs.type == VT_NONE || rhs.type == VT_NONE) {
                 VValue option = lhs.type == VT_NONE ? rhs : lhs;
@@ -6323,7 +6331,7 @@ static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values,
 }
 
 static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t arithmetic, int at) {
-    if (byte_pointer(before.type)) return offset_byte_pointer(p, before, value, arithmetic, at);
+    if (scalar_pointer_target(before.type)) return offset_scalar_pointer(p, before, value, arithmetic, at);
     if (arithmetic == OP_ADD && underlying(before.type) == VT_STRING && underlying(value.type) == VT_STRING) {
         VValue result = concatenate_strings(p, before, value, at);
         result.type = before.type;

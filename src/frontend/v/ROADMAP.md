@@ -207,6 +207,7 @@ the underlying array of a named alias such as `strings.Builder`.
 Array `.data` exposes the backing pointer. Unsafe code can offset a byte
 pointer with `+`, `-`, `+=`, `-=`, `++`, or `--` and call `vmemmove`,
 `vmemcpy`, `vmemset`, or `vmemcmp` through the native C ABI.
+Arithmetic on typed scalar pointers scales the offset by the pointee size.
 Mutable dynamic array headers support bitwise flag updates such as
 `values.flags |= .noslices`.
 Unsafe `vbytes(len)` wraps a `voidptr` or `&u8` in a byte array without

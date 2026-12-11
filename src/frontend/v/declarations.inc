@@ -583,7 +583,7 @@ static VNumericOperand inference_expression(VParser *p, VLexer *argument, int mi
         rhs.type = numeric_base(rhs.type);
         VType type = VT_VOID;
         if (op == '+' && lhs.type == VT_STRING && rhs.type == VT_STRING) type = VT_STRING;
-        else if ((op == '+' || op == '-') && byte_pointer(lhs.type)) type = lhs.type;
+        else if ((op == '+' || op == '-') && scalar_pointer_target(lhs.type)) type = lhs.type;
         else if (lhs.type == array_flags_type ||
                  ((op == V_SHL || op == V_SHR || op == V_USHR) && integer_width(lhs.type)))
             type = lhs.type;
