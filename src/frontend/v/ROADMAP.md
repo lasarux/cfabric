@@ -265,6 +265,8 @@ Taking the address of an already borrowed array uses its existing header
 for reference comparisons.
 An element of an array parameter can be borrowed with `&values[index]`.
 The reference follows the lifetime of the caller's backing storage.
+Structs with a `next() ?T` method can drive `for` loops. The loop advances a
+private copy of the value until `next()` returns `none`.
 Struct aliases reuse the original layout and can call methods on the original
 type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
 Empty interfaces store a concrete type tag and an inline scalar or existing

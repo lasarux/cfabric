@@ -7007,6 +7007,37 @@ static void for_clause(VParser *p, VAssignment context) {
     else cf_die(line(p), "V: expected an assignment, update or call in the for clause");
 }
 
+static void emit_iterator_loop(VParser *p, VLoop *loop, VValue source, VToken index, VToken item, int at) {
+    VToken next = {.text = CF_STR_LIT("next"), .kind = V_NAME, .line = at};
+    int method = find_method(p, source, next, true);
+    const VFunction *function = &functions[method];
+    VType result = function->result;
+    if (function->param_count != 1 || !option_type(result) || function->inactive)
+        cf_die(at, "V: an iterator needs an active next() method returning an option");
+
+    /* A value iterator advances a private copy, even when the source is a local. */
+    VValue receiver = snapshot_record(p, source);
+    receiver.type = function->params[0];
+    uint16_t counter = WIRE_NONE;
+    if (index.kind && !cf_str_eq(index.text, CF_STR_LIT("_"))) {
+        counter = add_local(p, index, VT_INT, false);
+        write_slot(p, counter, constant(p, VT_INT, 0));
+    }
+    uint32_t head = label(p);
+    mark(p, head);
+    VValue option = invoke_function(p, method, &receiver, at);
+    branch(p, OP_BRZ, load_field(p, option, &sum_tag_field).wire, loop->end);
+    if (!cf_str_eq(item.text, CF_STR_LIT("_")))
+        store_local(p, item, false, load_field(p, option, &record_of(result)->fields[0]));
+    block(p, NULL);
+    mark(p, loop->step);
+    if (counter != WIRE_NONE) {
+        VValue current = read_slot(p, VT_INT, counter);
+        write_slot(p, counter, int_op(p, OP_ADD, current, constant(p, VT_INT, 1)));
+    }
+    jump(p, head);
+}
+
 static void emit_iteration(VParser *p, VLoop *loop) {
     bool mutable = take(p, V_MUT);
     VToken item = expect(p, V_NAME, "an iteration variable");
@@ -7033,6 +7064,10 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     bool range = take(p, V_RANGE);
     if (mutable && (range || !array_type(source.type) || !source.writable))
         cf_die(at, "V: mutable iteration requires a mutable array or map");
+    if (!range && record_type(source.type)) {
+        emit_iterator_loop(p, loop, source, index, item, at);
+        return;
+    }
     if (range) {
         if (index.kind) cf_die(index.line, "V: range loop cannot declare an index variable");
         first = source;

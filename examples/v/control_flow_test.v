@@ -65,6 +65,40 @@ fn checked_nonnegative(value int) int {
 	}
 }
 
+struct CountIterator {
+mut:
+	next_value int
+}
+
+fn (mut iterator CountIterator) next() ?int {
+	if iterator.next_value == 5 {
+		return none
+	}
+	iterator.next_value++
+	return iterator.next_value
+}
+
+fn test_iterator_loops() {
+	source := CountIterator{}
+	mut total := 0
+	for i, value in source {
+		assert i == value - 1
+		if i == 1 {
+			continue
+		}
+		if value == 4 {
+			break
+		}
+		total += value
+	}
+	assert total == 4 && source.next_value == 0
+	mut count := 0
+	for _ in source {
+		count++
+	}
+	assert count == 5
+}
+
 fn json_token(byte u8) int {
 	return match byte {
 		`"` { 1 }
