@@ -906,3 +906,30 @@ V 0.5.3 (`3845720`) formats the integer `5` as `05` with
 with an explicit decimal conversion, as in `${value:.3d}`, is rejected.
 `vlib/time/format.v` uses the implicit form for week numbers. CFabric
 accepts it and preserves the width and padding behavior.
+
+## Flag enum reflection changes the comparison for bit 31
+
+V 0.5.3 (`3845720`) with Clang on macOS ARM64 prints `2147483648`
+twice and then `false`. CFabric prints the same numbers and `true`.
+
+```v
+@[flag]
+enum Mode {
+	low = 0
+	high = 31
+}
+
+fn main() {
+	$for member in Mode.values {
+		if member.name == 'high' {
+			println(u64(u32(member.value)))
+			println(u64(u32(Mode.high)))
+			println(member.value == Mode.high)
+		}
+	}
+}
+```
+
+In the generated C comparison, V casts the reflected value to signed
+`int` and emits the other operand as the positive literal `2147483648`.
+CFabric compares both values in the enum's unsigned representation.
