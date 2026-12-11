@@ -78,3 +78,17 @@ fn test_mixed_integer_arithmetic() {
 	assert signed_clock_millis(100, 200_000) == 100_200
 	assert signed_clock_millis(-1, -2_000) == -1002
 }
+
+const lookup_numbers = [8, 21, 34]
+
+fn lookup_address(index int) &int {
+	return unsafe { &lookup_numbers[index] }
+}
+
+fn test_address_constant_elements() {
+	assert lookup_numbers.len == 3 && samples.len == 2
+	first := lookup_address(1)
+	assert voidptr(first) == voidptr(lookup_address(1))
+	assert unsafe { *first } == 21
+	assert unsafe { *(&samples[0]) } == Duration(12)
+}

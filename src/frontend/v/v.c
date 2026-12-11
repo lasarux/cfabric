@@ -305,7 +305,7 @@ typedef struct {
     VType type;
     uint16_t module, file, initializer_id, getter;
     uint32_t value_offset, state_offset;
-    uint32_t array_first, array_count;
+    uint32_t array_first, array_count, array_storage_plus_one;
     size_t aliased_constant;
     bool public, process_arguments, resolving, markused, untyped_float, array_repeated;
 } VConstant;
@@ -1729,6 +1729,7 @@ static VValue call(VParser *p, uint8_t code, int id, VType result,
 
 static VValue program_arguments(VParser *p);
 static VValue lower_static_value(VParser *p, VStaticValue value);
+static bool type_application_followed_by(VLexer lex, int suffix);
 static void initialize_fields(VParser *p, const VRecord *record, VValue value, size_t initialized);
 static VValue default_value(VParser *p, VType type);
 
@@ -1736,9 +1737,22 @@ static bool runtime_constant(const VConstant *value) {
     return value->initializer.kind || value->expression.token.kind;
 }
 
+static VValue constant_array_data(VParser *p, const VConstant *value, int at);
+
 static VValue constant_value(VParser *p, const VConstant *value) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->process_arguments) return program_arguments(p);
+    if (array_type(value->type) && !runtime_constant(value) && kind(p) == '.') {
+        VLexer after = p->lex;
+        v_advance(&after);
+        if (cf_str_eq(after.token.text, CF_STR_LIT("len"))) {
+            v_advance(&after);
+            if (after.token.kind != '(' && !type_application_followed_by(after, '(')) {
+                p->lex = after;
+                return constant(p, VT_INT, value->array_count);
+            }
+        }
+    }
     if (runtime_constant(value)) {
         VValue result = call(p, OP_CORE_CALL, value->getter, value->type, NULL, 0, 0);
         if (p->depth == p->pointer_argument_depth && p->expected_record_reference &&
@@ -5070,11 +5084,25 @@ static VValue variable_address(VParser *p, int at) {
         return address;
     }
     if (!p->unsafe) cf_die(at, "V: taking a global or constant address requires unsafe");
-    if (!global && kind(p) != '[' && kind(p) != '.') {
+    if (!global) {
         int imported = v_find_import(&p->program->files[p->file], name.text, true);
         const VConstant *value = unqualified_constant(p, name, imported);
         if (value && value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
-        if (value && runtime_constant(value) && record_type(value->type) && !borrows_array(value->type)) {
+        if (value && kind(p) == '[' && array_type(value->type) && !runtime_constant(value)) {
+            VType element = array_of(value->type).element;
+            VValue length = constant(p, VT_INT, value->array_count);
+            VValue data = constant_array_data(p, value, at);
+            expect(p, '[', "'[' after constant array");
+            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+            expect(p, ']', "']' after constant array index");
+            uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
+            uint16_t upper = compare(p, CC_LT, index, length).wire;
+            guard_or_panic(p, op(p, OP_AND, lower, upper), "constant array index out of range");
+            return (VValue){.type = typed_pointer_tag(element, 1, at),
+                            .wire = offset_elements(p, data.wire, index, element)};
+        }
+        if (value && kind(p) != '[' && kind(p) != '.' &&
+            runtime_constant(value) && record_type(value->type) && !borrows_array(value->type)) {
             VValue address = constant_value(p, value);
             address.type = typed_pointer_tag(value->type, 1, at);
             return address;

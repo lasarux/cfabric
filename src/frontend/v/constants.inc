@@ -962,3 +962,29 @@ static void resolve_constant(VParser *p, VConstant *value) {
     g_cf.diagnostic_file = path;
     p->depth--;
 }
+
+static VValue constant_array_data(VParser *p, const VConstant *value, int at) {
+    VType element = array_of(value->type).element, base = underlying(element);
+    if (!c_abi_scalar(base))
+        cf_die(at, "V: taking a constant array element address requires a scalar element type");
+    uint32_t offset;
+    if (value->array_storage_plus_one) {
+        offset = value->array_storage_plus_one - 1;
+    } else {
+        uint32_t stride = cf_type_size(abi_type(base));
+        if (value->array_count > DATA_ARENA_SIZE / stride)
+            cf_die(at, "V: constant array storage is too large");
+        uint32_t size = value->array_count * stride;
+        offset = reserve_global_storage(element, size ? size : stride, at);
+        for (uint32_t i = 0; i < value->array_count; i++) {
+            VStaticValue item = array_constants.data[value->array_first + (value->array_repeated ? 0 : i)];
+            VScalar initial = item.value;
+            if (!item.type && enum_type(element))
+                initial.integer = enum_members.data[alias_of(element)->enum_first].value;
+            initialize_scalar_storage(base, offset + i * stride, initial);
+        }
+        constants.data[value - constants.data].array_storage_plus_one = offset + 1;
+    }
+    return (VValue){.type = VT_POINTER,
+                    .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
+}

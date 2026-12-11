@@ -416,6 +416,9 @@ Builtin code can call into vlib modules already loaded by the program.
 A runtime struct constant can be passed directly to a read-only reference
 parameter. The reference uses the application's constant storage, including
 the backing of any collection fields.
+Unsafe code can take an element address in a scalar constant array.
+Those elements use one static allocation per constant, and `.len` reads
+the recorded length without building an array.
 Struct values also coerce to read-only reference parameters. A direct call
 can borrow the existing storage for field reads or checked forwarding.
 Calls that might retain the reference use application-owned storage.
