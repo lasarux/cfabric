@@ -2003,6 +2003,7 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
+static VType parse_pointer_target(VParser *p, unsigned depth);
 static void check_mutable_parameter(VType type, bool bound, int at);
 static VValue prefix(VParser *p);
 static VType option_tag(VParser *p, VType payload, int at);
@@ -5405,9 +5406,8 @@ static VValue new_record_reference(VParser *p, int at) {
 }
 
 static VValue cast_reference(VParser *p, int at) {
-    bool c_string = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("char"));
-    VType target = parse_type(p);
-    VType reference = c_string ? VT_C_STRING : typed_pointer_tag(target, 1, at);
+    VType reference = parse_pointer_target(p, 1);
+    VType target = single_pointer_target(reference);
     expect(p, '(', "'(' after reference type");
     VValue value = cast_operand(p, reference);
     expect(p, ')', "')' after reference operand");
@@ -7466,9 +7466,7 @@ static VCallback parse_callback_signature(VParser *p, CfStr *names, bool interfa
     return signature;
 }
 
-static VType parse_pointer_type(VParser *p) {
-    unsigned depth = take(p, V_AND) ? 2 : 1;
-    if (depth == 1) expect(p, '&', "'&' in pointer type");
+static VType parse_pointer_target(VParser *p, unsigned depth) {
     if (kind(p) == '[' || kind(p) == '?') {
         int at = line(p);
         return typed_pointer_tag(parse_type(p), depth, at);
@@ -7495,10 +7493,16 @@ static VType parse_pointer_type(VParser *p) {
     if (generic >= 0)
         return typed_pointer_tag(record_tag(specialize_record(p, generic, target, false)), depth, target.line);
     VType alias = module < 0 ? unqualified_alias(p, target) : accessible_alias(p, (uint16_t)module, target);
-    if (array_type(alias) || underlying(alias) == VT_STRING) return typed_pointer_tag(alias, depth, target.line);
+    if (alias) return typed_pointer_tag(alias, depth, target.line);
     VType record = record_name_type(p, module < 0 ? current_module(p) : (uint16_t)module, target);
     if (record) return typed_pointer_tag(record, depth, target.line);
     cf_die(target.line, "V: unsupported pointer target '%.*s'", CF_STR_FMT(target.text));
+}
+
+static VType parse_pointer_type(VParser *p) {
+    if (take(p, V_AND)) return parse_pointer_target(p, 2);
+    expect(p, '&', "'&' in pointer type");
+    return parse_pointer_target(p, 1);
 }
 
 static uint32_t fixed_array_length(VParser *p) {
