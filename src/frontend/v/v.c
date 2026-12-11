@@ -3557,7 +3557,9 @@ static VValue invoke_with_context(VParser *p, uint8_t op_code, int target, VType
         abi_args[abi_count++] = context;
     }
     VValue returned = call(p, op_code, target, indirect ? VT_VOID : type, abi_args, abi_count, abi_count);
-    return indirect ? result : returned;
+    VValue value = indirect ? result : returned;
+    value.writable = array_type(type) || map_type(type);
+    return value;
 }
 
 static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {

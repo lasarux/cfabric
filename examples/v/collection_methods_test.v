@@ -110,3 +110,15 @@ fn test_mutable_iteration_over_cloned_collections() {
 	}
 	assert table['first'] == 3
 }
+
+fn (entry &SeenValues) children() []&SeenValues {
+	return [entry]
+}
+
+fn test_mutable_iteration_over_returned_references() {
+	entry := &SeenValues{digits: 5}
+	for mut child in entry.children() {
+		child.digits += 2
+	}
+	assert entry.digits == 7
+}
