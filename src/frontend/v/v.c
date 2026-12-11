@@ -86,6 +86,7 @@ typedef struct {
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size;
     bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record;
+    bool array_parameter;
 } VLocal;
 
 typedef struct VLoop {
@@ -4828,18 +4829,20 @@ static VValue variable_address(VParser *p, int at) {
             value.writable = false;
             return value;
         }
-        bool existing_reference = value.borrowed_array && kind(p) != '[' && kind(p) != '.';
+        bool indexed = kind(p) == '[';
+        bool existing_reference = indexed ? p->locals[local].array_parameter : value.borrowed_array;
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
         if (take(p, '[')) {
-            if (!array_type(value.type) || underlying(array_of(value.type).element) != VT_BYTE)
-                cf_die(at, "V: taking a local array element address requires byte elements");
+            if (!array_type(value.type)) cf_die(at, "V: taking an indexed address requires an array");
+            VType element = array_of(value.type).element;
             VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
-            expect(p, ']', "']' after byte index");
+            expect(p, ']', "']' after array index");
             check_index_bounds(p, value, index, at);
             VValue address = element_address(p, value, index);
-            address.type = typed_pointer_tag(VT_BYTE, 1, at);
-            address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, value), index).wire + 1;
+            address.type = typed_pointer_tag(element, 1, at);
+            if (underlying(element) == VT_BYTE)
+                address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, value), index).wire + 1;
             return address;
         }
         if (array_type(value.type) && value.array_binding) value.wire = value.array_binding - 1;
@@ -8862,6 +8865,7 @@ static void lower_function(VParser *p, uint32_t id) {
             local->retained_record = retain;
         } else if (array_type(type)) {
             local->borrowed_array = borrowed;
+            local->array_parameter = true;
         } else if (base == VT_STRING) {
             init_string_local(p, index, value);
         } else if (uses_mutable_cell(type) && addressed_name(name)) {

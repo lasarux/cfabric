@@ -29,6 +29,10 @@ fn second_frame(frames []Keyframe) Keyframe {
 	return frames[1]
 }
 
+fn frame_at(frames []Keyframe, index int) &Keyframe {
+	return &frames[index]
+}
+
 fn invalidate(mut frame Keyframe) Keyframe {
 	frame.valid = false
 	return frame
@@ -39,6 +43,8 @@ fn test_record_array_elements() {
 	track := Track{frames: [first, invalidate(mut first), Keyframe{time: 5}]}
 	assert !first.valid && track.frames[0].valid && !track.frames[1].valid
 	assert second_frame(track.frames).position.y == 3
+	borrowed := frame_at(track.frames, 1)
+	assert borrowed.position.y == 3 && !borrowed.valid
 	assert track.frames[1..][1].time == 5
 	mut total := f64(0)
 	for frame in track.frames {

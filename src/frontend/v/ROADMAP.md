@@ -263,6 +263,8 @@ Named arrays can be borrowed method receivers. Array references such as
 `&[]u8` share the existing buffer and allow indexing in `unsafe` blocks.
 Taking the address of an already borrowed array uses its existing header
 for reference comparisons.
+An element of an array parameter can be borrowed with `&values[index]`.
+The reference follows the lifetime of the caller's backing storage.
 Struct aliases reuse the original layout and can call methods on the original
 type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
 Empty interfaces store a concrete type tag and an inline scalar or existing
