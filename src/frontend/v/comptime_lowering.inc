@@ -154,6 +154,35 @@ static bool comptime_implements(const VParser *p, VType type, VType interface) {
     return true;
 }
 
+static unsigned pointer_depth(VType type) {
+    unsigned depth = 0;
+    while (pointer_type(type)) {
+        const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+        depth += pointer->depth;
+        type = pointer->target;
+    }
+    return depth + (underlying(type) == VT_C_STRING);
+}
+
+static bool comptime_indirections(VParser *p, VType type) {
+    VToken relation = token(p);
+    if (relation.kind != V_EQ && relation.kind != V_NE && relation.kind != '<' && relation.kind != '>' &&
+        relation.kind != V_LE && relation.kind != V_GE)
+        cf_die(relation.line, "V: expected a pointer-depth comparison");
+    v_advance(&p->lex);
+    VStaticValue limit = parse_static_value(p, CF_STR_LIT("indirections"));
+    if (!integer_width(underlying(limit.type))) cf_die(relation.line, "V: expected an integer pointer depth");
+    int64_t actual = pointer_depth(type), expected = limit.value.integer;
+    switch (relation.kind) {
+    case V_EQ: return actual == expected;
+    case V_NE: return actual != expected;
+    case '<': return actual < expected;
+    case '>': return actual > expected;
+    case V_LE: return actual <= expected;
+    default: return actual >= expected;
+    }
+}
+
 static bool comptime_type_condition(VParser *p, VToken subject) {
     const VField *field = find_comptime_field(p, subject.text);
     VType type;
@@ -174,6 +203,7 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
     }
     if (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a compile-time type property");
+        if (cf_str_eq(member.text, CF_STR_LIT("indirections"))) return comptime_indirections(p, type);
         if (!cf_str_eq(member.text, CF_STR_LIT("unaliased_typ")))
             cf_die(member.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(member.text));
         type = comptime_base_type(type);

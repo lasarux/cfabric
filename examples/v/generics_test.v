@@ -230,6 +230,20 @@ fn zero_value[T]() T {
 	return $zero(T)
 }
 
+fn cast_value[T](value T) T {
+	return T(value)
+}
+
+fn indirections[T]() int {
+	$if T.indirections == 0 {
+		return 0
+	} $else $if T.indirections > 1 {
+		return 2
+	} $else {
+		return 1
+	}
+}
+
 fn test_generic_default_values() {
 	assert default_literal[Defaults]().value == 5
 	assert default_literal[int]() == 0
@@ -237,6 +251,11 @@ fn test_generic_default_values() {
 	assert default_literal[RequiredValue]().name == ''
 	assert zero_value[Defaults]().value == 5
 	assert zero_value[string]() == ''
+	assert cast_value[string]('text') == 'text'
+	assert cast_value[bool](true)
+	assert indirections[int]() == 0
+	assert indirections[&int]() == 1
+	assert indirections[&&int]() == 2
 }
 
 const top_level_function_name = @FN

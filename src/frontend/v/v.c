@@ -3792,7 +3792,7 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
                         cast == VT_POINTER || cast == VT_C_STRING || byte_pointer(cast) ||
-                        cast == VT_ERROR || floating(cast);
+                        cast == VT_STRING || cast == VT_BOOL || cast == VT_ERROR || floating(cast);
     if (!builtin_cast && !cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
