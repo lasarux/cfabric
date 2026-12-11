@@ -5061,17 +5061,23 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
 }
 
 static VValue array_element_reference(VParser *p, VValue array, int at) {
-    if (!array_type(array.type)) cf_die(at, "V: taking an indexed address requires an array");
-    VType element = array_of(array.type).element;
-    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
-    expect(p, ']', "']' after array index");
-    check_index_bounds(p, array, index, at);
-    VValue address = element_address(p, array, index);
-    if (array_type(element)) address = load_field(p, address, &(VField){.type = element});
-    address.type = typed_pointer_tag(element, 1, at);
-    if (underlying(element) == VT_BYTE)
-        address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, array), index).wire + 1;
-    return address;
+    for (;;) {
+        if (!array_type(array.type)) cf_die(at, "V: taking an indexed address requires an array");
+        VType element = array_of(array.type).element;
+        VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+        expect(p, ']', "']' after array index");
+        check_index_bounds(p, array, index, at);
+        VValue address = element_address(p, array, index);
+        if (array_type(element)) address = load_field(p, address, &(VField){.type = element});
+        if (take(p, '[')) {
+            array = address;
+            continue;
+        }
+        address.type = typed_pointer_tag(element, 1, at);
+        if (underlying(element) == VT_BYTE)
+            address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, array), index).wire + 1;
+        return address;
+    }
 }
 
 static VValue variable_address(VParser *p, int at) {

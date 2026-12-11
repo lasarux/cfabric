@@ -58,3 +58,9 @@ fn test_record_array_elements() {
 	assert keyframes[0].valid && keyframes[0].position.y == 3
 	assert second_frame(keyframes).time == 5 && !keyframes[1].valid
 }
+fn test_address_in_nested_array() {
+	mut rows := [[10, 20], [30, 40]]
+	source := [60, 70]
+	unsafe { vmemcpy(&rows[1][0], &source[0], source.len * int(sizeof(int))) }
+	assert rows == [[10, 20], [60, 70]]
+}
