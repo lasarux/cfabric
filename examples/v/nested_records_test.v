@@ -77,6 +77,14 @@ fn (mut item Item) increment() {
 	item.count++
 }
 
+fn (mut box Box) advance() {
+	box.item.increment()
+}
+
+fn (box &Box) item_count() int {
+	return box.item.count
+}
+
 fn make_box() Box {
 	return Box{
 		index: 3
@@ -107,6 +115,8 @@ fn test_embedded_records() {
 	assert value.marker && value.index == u8(3)
 	value.item.count++
 	assert value.Box.item.count == 41
+	value.advance()
+	assert value.item_count() == 42
 	assert value.msg() == '' && value.code() == 0
 }
 

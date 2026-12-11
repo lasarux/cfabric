@@ -4054,6 +4054,31 @@ static VType method_receiver_type(VType type) {
     return record_type(target) ? target : type;
 }
 
+typedef struct {
+    int function;
+    uint32_t offset;
+    unsigned depth;
+    bool ambiguous;
+} VEmbeddedMethod;
+
+static VEmbeddedMethod find_embedded_method(VParser *p, VType type, VToken name) {
+    VEmbeddedMethod best = {.function = -1};
+    const VRecord *record = record_of(type);
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        if (!field->embedded) continue;
+        int direct = find_method(p, (VValue){.type = field->type}, name, false);
+        VEmbeddedMethod method = direct >= 0 ? (VEmbeddedMethod){.function = direct} :
+                                find_embedded_method(p, field->type, name);
+        if (method.function < 0) continue;
+        method.offset += field->offset;
+        method.depth++;
+        if (best.function < 0 || method.depth < best.depth) best = method;
+        else if (method.depth == best.depth) best.ambiguous = true;
+    }
+    return best;
+}
+
 static bool arithmetic_method_name(int kind) {
     return kind == '+' || kind == '-' || kind == '*' || kind == '/' || kind == '%';
 }
@@ -6091,6 +6116,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                         check_field_access(p, owner, &field, member.line);
                         value = parse_callback_args(p, load_field(p, value, &field), member.line);
                         continue;
+                    }
+                    VEmbeddedMethod promoted = find_embedded_method(p, value.type, member);
+                    if (promoted.ambiguous)
+                        cf_die(member.line, "V: ambiguous embedded method '%.*s'", CF_STR_FMT(member.text));
+                    if (promoted.function >= 0) {
+                        method = promoted.function;
+                        VField receiver = {.type = functions[method].receiver, .offset = promoted.offset, .mutable = true};
+                        value = load_field(p, value, &receiver);
                     }
                 }
             }
