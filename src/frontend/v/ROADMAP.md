@@ -71,6 +71,8 @@ Assertions stop a failing run with exit status 1.
   successful branch. A direct `else` can access the error from a result.
 - An array or string index can use an `or` fallback or an `if` guard to
   handle an out-of-range index.
+- Runtime map literals evaluate key and value expressions in order. Later
+  entries whose keys evaluate to the same value replace earlier entries.
 - Option checks against `none` expose the payload to member access, local
   bindings, and typed arguments in guarded branches and short-circuit
   expressions.

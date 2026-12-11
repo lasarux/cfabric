@@ -108,3 +108,23 @@ fn test_map_index_updates() {
 	counts['missing'] -= 2
 	assert counts['missing'] == -2 && counts.len == 3
 }
+
+fn evaluated_key(value int) int {
+	return value
+}
+
+fn make_literal_map(value int) map[string][]int {
+	return {'first': [value], 'second': [value + 1]}
+}
+
+fn test_runtime_map_literals() {
+	rows := make_literal_map(41)
+	assert rows['first'] == [41] && rows['second'] == [42]
+	mut order := ''
+	for _, value in {1: 'first', 2: 'second'} {
+		order += value
+	}
+	assert order == 'firstsecond'
+	entries := {evaluated_key(1): 'first', 2: 'second', evaluated_key(1): 'changed'}
+	assert entries.len == 2 && entries[1] == 'changed' && entries[2] == 'second'
+}
