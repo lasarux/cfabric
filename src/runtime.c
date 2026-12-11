@@ -710,6 +710,7 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "readdir")  == 0) return (void *)(uintptr_t)&readdir;
     if (strcmp(name, "signal")   == 0) return (void *)(uintptr_t)&signal;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
+    if (strcmp(name, "atexit")   == 0) return (void *)(uintptr_t)&atexit;
     if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
 #if CF_FRONTEND_TS
     if (strncmp(name, "__cf_ts_", sizeof("__cf_ts_") - 1) == 0) {
