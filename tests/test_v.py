@@ -1614,6 +1614,24 @@ fn main() {{
         run(exe)
 
 
+def test_native_batches():
+    checks = "\n    assert value == 7" * 28
+    functions = "\n".join(
+        f"fn check_{i}(value int) int {{{checks}\n    return echo_value(value)\n}}"
+        for i in range(260)
+    )
+    calls = "\n".join(f"    assert check_{i}(7) == 7" for i in range(260))
+    with tempfile.TemporaryDirectory() as tmp:
+        path, exe = Path(tmp) / "batches.v", Path(tmp) / "batches"
+        path.write_text(
+            f"fn echo_value(value int) int {{ return value }}\n{functions}\n"
+            f"fn main() {{\n{calls}\n    println(7)\n}}\n"
+        )
+        assert run(CFABRIC, path).stdout == "7\n"
+        run(CFABRIC, "-o", exe, path)
+        assert run(exe).stdout == "7\n"
+
+
 def test_constant_initialization():
     source = """
 const saved = capture()
@@ -2692,6 +2710,7 @@ def main():
     test_record_table_growth()
     test_array_type_growth()
     test_large_record_fields()
+    test_native_batches()
     test_constant_initialization()
     test_program_arguments()
     test_instrumentation_attributes()

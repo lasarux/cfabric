@@ -8608,11 +8608,14 @@ static void register_builtin_array(void) {
                                .offset = V_ARRAY_ELEMENT_SIZE}, 0);
 }
 
+#include "native_batches.inc"
 #include "reachable.inc"
 
 void v_compile_pipeline(const char *source, const char *path) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
+    reset_native_batches();
+    memset(native_bodies, 0, sizeof(native_bodies));
     g_cf.str_used = 0;
     g_cf.diagnostic_file = path;
     if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
@@ -8708,7 +8711,13 @@ void v_compile_pipeline(const char *source, const char *path) {
     collect_c_header_bridges(&program);
     if (v_header_bridge_units() && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     cf_pkg_config_free(p.packages);
-    cf_codegen(start, parsed, cf_now_ns());
+    if (native_batches.count) {
+        save_native_batch(&p, true);
+        cf_codegen_object_batches(start, parsed, cf_now_ns(), load_native_batch, NULL);
+        reset_native_batches();
+    } else {
+        cf_codegen(start, parsed, cf_now_ns());
+    }
     g_cf.diagnostic_file = NULL;
     v_free_program(&program);
 }

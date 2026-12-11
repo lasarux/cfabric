@@ -69,6 +69,7 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
     int64_t opt_ns = 0, pnr_ns = 0, emit_ns = 0;
     bool arm = g_cf.target_arch == ARCH_ARM64;
     g_cf.object_ir_batched = true;
+    prepare_jit_unit_data();
     cf_fabric_write_enable();
     if (arm) cf_arm64_emit_start();
     else cf_x64_emit_start();
@@ -95,6 +96,9 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
     else cf_x64_emit_finish();
     cf_unit_transition(CF_UNIT_EMITTED);
     cf_fabric_exec_enable();
+    if (!cf_link_active() && !(g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_BARE_METAL)) &&
+        g_cf.target_arch == HOST_ARCH)
+        cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
     g_cf.compile_ns = cf_now_ns() - start;
     g_cf.parse_ns = parsed - start;
     g_cf.ir_gen_ns = lowered - parsed;

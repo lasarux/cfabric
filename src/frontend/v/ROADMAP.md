@@ -647,6 +647,11 @@ VTK's terminal backend uses C types and constants from system headers.
 
 ## Upstream tests
 
+Large V programs lower completed functions in batches so they can exceed
+the 16-bit IR node limit across the program. Individual functions and
+builds that request whole-program function collection still use the
+existing IR limit.
+
 Run the selected upstream fixtures from a V source checkout.
 
 ```sh

@@ -39,10 +39,12 @@ static void lower_reachable_bodies(VParser *p, uint32_t definitions) {
         if (!runtime_constant(value)) continue;
         lower_constant_getter(p, value);
         queue_called_bodies(&queue, &g_cf.cores[value->getter]);
+        save_native_batch(p, false);
     }
     for (uint32_t i = 0; i < queue.count; i++) {
         uint16_t id = queue.ids[i];
         lower_function(p, id);
         queue_called_bodies(&queue, &g_cf.cores[id]);
+        save_native_batch(p, false);
     }
 }
