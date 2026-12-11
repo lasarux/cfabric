@@ -59,6 +59,10 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
         if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
         if (arm) cf_arm64_emit_batch();
         else cf_x64_emit_batch();
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (core->state != CF_CORE_PRUNED && core->is_defined) core->state = CF_CORE_EMITTED;
+        }
         if (time_phases) {
             opt_ns += after_opt - before;
             pnr_ns += after_pnr - after_opt;
@@ -67,6 +71,7 @@ int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
     }
     if (arm) cf_arm64_emit_finish();
     else cf_x64_emit_finish();
+    cf_unit_transition(CF_UNIT_EMITTED);
     cf_fabric_exec_enable();
     g_cf.compile_ns = cf_now_ns() - start;
     g_cf.parse_ns = parsed - start;
@@ -99,6 +104,11 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     if (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
         g_cf.target_arch == ARCH_METAL) {
         cf_gpu_emit_source();
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (core->state != CF_CORE_PRUNED && core->is_defined) core->state = CF_CORE_EMITTED;
+        }
+        cf_unit_transition(CF_UNIT_EMITTED);
         g_cf.jit_len = 0;
         int64_t tg = cf_now_ns();
         g_cf.compile_ns = tg - start;
@@ -109,6 +119,11 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     if (g_cf.target_arch == ARCH_WASM) {
         cf_fabric_write_enable();
         cf_bitstream_emit_wasm();
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (core->state != CF_CORE_PRUNED && core->is_defined) core->state = CF_CORE_EMITTED;
+        }
+        cf_unit_transition(CF_UNIT_EMITTED);
         cf_fabric_exec_enable();
         int64_t tw = cf_now_ns();
         g_cf.compile_ns = tw - start;
@@ -145,6 +160,11 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
         } else {
             cf_bitstream_emit_x64();
         }
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (core->state != CF_CORE_PRUNED && core->is_defined) core->state = CF_CORE_EMITTED;
+        }
+        cf_unit_transition(CF_UNIT_EMITTED);
         if (!cf_link_active()) {
             cf_fabric_exec_enable();
             if (!(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH) {

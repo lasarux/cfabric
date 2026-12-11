@@ -235,13 +235,18 @@ void cf_reset_ir(void) {
     g_cf.object_ir_batched = false;
     g_cf.function_gc_prepared = false;
     g_cf.partial_object_ir = false;
+    cf_unit_transition(CF_UNIT_RESET);
     s_param_type_count = 0;
     s_body_param_count = 0;
     s_array_shapes = 0;
 }
 
 void cf_reset_core(IPCore *core) {
-    *core = (IPCore){.slots = core->slots, .slot_capacity = core->slot_capacity};
+    *core = (IPCore){
+        .slots = core->slots,
+        .slot_capacity = core->slot_capacity,
+        .state = CF_CORE_DECLARED
+    };
 }
 
 void cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value) {

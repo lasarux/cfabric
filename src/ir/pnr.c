@@ -1837,8 +1837,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 void cf_pnr_allocate(int target_arch) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (cf_core_has_body(core)) pnr_one_core(core, target_arch);
+        if (core->state == CF_CORE_PRUNED || !cf_core_has_body(core)) continue;
+        pnr_one_core(core, target_arch);
+        core->state = CF_CORE_ALLOCATED;
     }
+    cf_unit_transition(CF_UNIT_ALLOCATED);
 }
 
 /* The emitters use the same live operands and back-edges as PnR. */

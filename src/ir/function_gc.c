@@ -329,11 +329,16 @@ void cf_function_gc_prepare(bool c_initializers) {
     if (single) cf_function_gc_solve();
     if (s_discovering) return;
     const GcUnit *unit = &s_units[s_unit];
-    for (uint32_t id = 0; id < g_cf.core_count; id++)
-        if (!s_vertices[unit->first + id].live) g_cf.cores[id].is_defined = false;
+    for (uint32_t id = 0; id < g_cf.core_count; id++) {
+        if (!s_vertices[unit->first + id].live) {
+            g_cf.cores[id].is_defined = false;
+            g_cf.cores[id].state = CF_CORE_PRUNED;
+        }
+    }
     for (uint32_t id = 0; id < g_cf.global_count; id++)
         s_live_globals[id] = s_vertices[unit->globals + id].live;
     if (single) cf_function_gc_end();
+    cf_unit_transition(CF_UNIT_GC_PREPARED);
 }
 
 bool cf_function_gc_init_live(uint32_t offset) {

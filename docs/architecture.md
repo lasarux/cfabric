@@ -2,7 +2,7 @@
 
 ## 1. Pipeline Overview
 
-CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) toolchain running in linear passes over static `.bss` tables (**zero `malloc` in the compiler by default**; `--grow-buffers` opts into heap-grown text buffers for oversized input):
+CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) toolchain running in linear passes over static `.bss` tables (**zero `malloc` in the compiler by default**; `--grow-buffers` opts into heap-grown text buffers for oversized input), with explicit unit (`CFUnitState` on `CFState`) and per-core (`CFCoreState` on `IPCore`) lifecycle states tracking each stage:
 
 ```mermaid
 flowchart LR
@@ -27,7 +27,7 @@ flowchart LR
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/ir/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore`, and static `CFState g_cf` capacities. |
+| `src/ir/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore` (`CFCoreState`), and static `CFState g_cf` (`CFUnitState`) capacities and lifecycle helpers. |
 | `src/runtime.c` | W^X executable slab (`MAP_JIT` on macOS ARM64; `mprotect` on Linux ARM64, x86-64 & RV64), 16 MB data arena, monotonic timer, `longjmp` error trapping, and `dlsym` + `cf_add_symbol()` resolver. |
 | `src/frontend/c/c_lexer.c` | C99 tokenizer and preprocessor with static text buffers by default and opt-in heap growth. |
 | `src/frontend/c/c_virtual_headers.c` | Virtual standard and system headers with declarations derived from the host ABI. |

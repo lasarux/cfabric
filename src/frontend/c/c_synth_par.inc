@@ -401,6 +401,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     params[1] = make_type(TY_I64);
     params[2] = cf_ptr_to(make_type(TY_VOID));
     pc->is_defined = 1;
+    pc->state      = CF_CORE_SYNTHESIZED;
     pc->is_static  = 1;
 
     ps->core_id  = cid;

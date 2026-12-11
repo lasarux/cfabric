@@ -1200,11 +1200,13 @@ void cf_verilog_emit(int out_fd) {
     v_printf("// 2-Process Verilator-Clean FSMD (Combinational LUT/DSP/MUX + Clocked Flip-Flops)\n\n");
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        const IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->state == CF_CORE_PRUNED) continue;
         if (strcmp(core->name, "__cf_init_globals") == 0) continue;
         emit_verilog_core(core);
+        core->state = CF_CORE_EMITTED;
     }
+    cf_unit_transition(CF_UNIT_EMITTED);
     v_flush();
 }
 
@@ -1214,7 +1216,7 @@ void cf_verilog_emit_tb(int out_fd) {
     const IPCore *top = NULL;
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        if (!core->is_defined || core->state == CF_CORE_PRUNED) continue;
         if (strcmp(core->name, "__cf_init_globals") == 0) continue;
         if (core->hls_kernel) { top = core; break; }
         if (!top || strcmp(core->name, "main") == 0) top = core;

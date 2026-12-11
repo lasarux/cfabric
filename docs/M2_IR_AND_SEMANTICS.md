@@ -32,3 +32,7 @@
 
 ## 4. Tests
 - Added `tests/test_ir_invariants.py` covering signed vs unsigned div/mod, signed vs unsigned right shift, floating-point arithmetic/comparison, and unsigned wraparound.
+
+## 5. Compiler-Internal Lifecycle State Machines
+- **Translation-unit lifecycle (`CFUnitState` on `CFState.unit_state`)**: `CF_UNIT_RESET` -> `CF_UNIT_LEXED` -> `CF_UNIT_SYNTHESIZED` -> `CF_UNIT_GC_PREPARED` -> `CF_UNIT_OPTIMIZED` -> `CF_UNIT_ALLOCATED` -> `CF_UNIT_EMITTED`, updated via `cf_unit_transition()` across `builder.c`, `c_lexer.c`, `c_synth.c`, `function_gc.c`, `opt.c`, `pnr.c`, `codegen.c`, and `verilog.c`.
+- **Per-core lifecycle (`CFCoreState` on `IPCore.state`)**: `CF_CORE_DECLARED` -> `CF_CORE_SYNTHESIZED` -> `CF_CORE_LOCAL_CLEAN` (converged under `pass_const_and_sr`, re-dirtied via `cf_core_mark_dirty()`) -> `CF_CORE_OPTIMIZED` -> `CF_CORE_ALLOCATED` -> `CF_CORE_EMITTED`, with dead/unreachable cores marked `CF_CORE_PRUNED` and skipped in `opt.c`, `pnr.c`, and `verilog.c`.

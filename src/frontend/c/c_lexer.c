@@ -2924,6 +2924,7 @@ void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
     cf_embed_note_eof_file();
 #endif
     emit_tok(TOK_EOF, 0, eof_line, 0);
+    cf_unit_transition(CF_UNIT_LEXED);
 #ifdef CF_EMBED
     cf_embed_lexed();
 #endif

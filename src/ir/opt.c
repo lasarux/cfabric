@@ -2214,10 +2214,27 @@ void cf_opt_netlist(void) {
     for (uint32_t i = 0; i < g_cf.extern_count && !has_result_contracts; i++)
         has_result_contracts = g_cf.externs[i].nullability.returns_nonnull;
 
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        IPCore *core = &g_cf.cores[c];
+        if (core->state != CF_CORE_PRUNED && cf_core_has_body(core) &&
+            core->state == CF_CORE_DECLARED) {
+            core->state = CF_CORE_SYNTHESIZED;
+        }
+    }
+
+#define RUN_CAS_IF_DIRTY(cptr) do {                                           \
+    if ((cptr)->state != CF_CORE_LOCAL_CLEAN) {                               \
+        OPT_PASS(P_CAS, pass_const_and_sr((cptr)->start_node,                 \
+                                          (cptr)->end_node,                   \
+                                          (cptr)->num_params));               \
+        (cptr)->state = CF_CORE_LOCAL_CLEAN;                                  \
+    }                                                                         \
+} while (0)
+
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!cf_core_has_body(core)) continue;
+        if (core->state == CF_CORE_PRUNED || !cf_core_has_body(core)) continue;
         core->has_volatile_memory = false;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
             if (cf_mem_is_volatile(&g_cf.nodes[i])) {
@@ -2231,12 +2248,13 @@ void cf_opt_netlist(void) {
             continue;
         }
         OPT_PASS(P_NULL, pass_null_checks(core, has_result_contracts));
-        OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+        RUN_CAS_IF_DIRTY(core);
         if (!core->label_addresses) {
             bool sroa_ch = false;
             OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
             if (sroa_ch) {
-                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                cf_core_mark_dirty(core);
+                RUN_CAS_IF_DIRTY(core);
             }
         }
         if (core->label_addresses) {
@@ -2250,25 +2268,29 @@ void cf_opt_netlist(void) {
         bool tailed = false;
         OPT_PASS(P_TAIL, tailed = pass_tail_accum_loop(c));
         if (tailed) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
         }
         for (int it = 0; it < 4; it++) {
             bool conv = false;
             OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
+            OPT_PASS(P_SWT, pass_switch_tail_dup(core));
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
             if (!conv) break;
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
         }
         bool _idiom = false;
         OPT_PASS(P_IDIOM, _idiom = pass_recognize_bit_idioms(core));
         if (_idiom) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
         }
         bool _div = false;
         OPT_PASS(P_DIV, _div = pass_expand_const_div(core));
         if (_div) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
         }
         OPT_PASS(P_DSP, pass_dsp_fusion(core));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
@@ -2288,39 +2310,44 @@ void cf_opt_netlist(void) {
             OPT_PASS(P_INLINE, inlined = inline_into_core(c));
             if (inlined) {
                 any_inlined = true;
+                cf_core_mark_dirty(core);
                 if (core->has_checked_memory) {
                     OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                     continue;
                 }
-                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                RUN_CAS_IF_DIRTY(core);
                 bool sroa_ch = false;
                 OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
                 if (sroa_ch) {
-                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                    cf_core_mark_dirty(core);
+                    RUN_CAS_IF_DIRTY(core);
                 }
                 OPT_PASS(P_RANGE, pass_contract_ranges(core));
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
                     OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
-            OPT_PASS(P_IFC, conv = pass_if_convert(core));
+                    OPT_PASS(P_SWT, pass_switch_tail_dup(core));
+                    OPT_PASS(P_IFC, conv = pass_if_convert(core));
                     if (!conv) break;
-                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                    cf_core_mark_dirty(core);
+                    RUN_CAS_IF_DIRTY(core);
                 }
                 bool _idiom = false;
-        OPT_PASS(P_IDIOM, _idiom = pass_recognize_bit_idioms(core));
-        if (_idiom) {
-                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                OPT_PASS(P_IDIOM, _idiom = pass_recognize_bit_idioms(core));
+                if (_idiom) {
+                    cf_core_mark_dirty(core);
+                    RUN_CAS_IF_DIRTY(core);
                 }
                 bool _div = false;
-        OPT_PASS(P_DIV, _div = pass_expand_const_div(core));
-        if (_div) {
-                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                OPT_PASS(P_DIV, _div = pass_expand_const_div(core));
+                if (_div) {
+                    cf_core_mark_dirty(core);
+                    RUN_CAS_IF_DIRTY(core);
                 }
                 OPT_PASS(P_DSP, pass_dsp_fusion(core));
                 OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                 OPT_PASS(P_CFG, pass_cfg_peephole(core));
-        OPT_PASS(P_SWT, pass_switch_tail_dup(core));
+                OPT_PASS(P_SWT, pass_switch_tail_dup(core));
             }
         }
         if (!any_inlined) break;
@@ -2339,6 +2366,8 @@ void cf_opt_netlist(void) {
             if (strncmp(core->name, "__cf_par_", 9) == 0) continue;
             if (s_callsite_cnt[c] == 0 && !cf_function_gc_is_explicit_root(core->name)) {
                 core->start_node = core->end_node = 0;
+                core->is_defined = 0;
+                core->state = CF_CORE_PRUNED;
             }
         }
     }
@@ -2346,36 +2375,42 @@ void cf_opt_netlist(void) {
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!cf_core_has_body(core) || core->label_addresses ||
-            core->has_checked_memory || core->has_volatile_memory) continue;
+        if (core->state == CF_CORE_PRUNED || !cf_core_has_body(core) ||
+            core->label_addresses || core->has_checked_memory ||
+            core->has_volatile_memory) continue;
         bool _bsink = false;
         OPT_PASS(P_BSINK, _bsink = pass_branch_sink(core));
         if (_bsink) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         bool _lsfwd = false;
         OPT_PASS(P_LSFWD, _lsfwd = pass_loop_store_forward(core));
         if (_lsfwd) {
+            cf_core_mark_dirty(core);
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         bool licm = false;
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
             OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         bool _unroll = false;
         OPT_PASS(P_UNROLL, _unroll = pass_loop_unroll(core));
         if (_unroll) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         bool peeled = false;
         OPT_PASS(P_PEEL, peeled = pass_loop_entry_peel(core));
         if (peeled) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            cf_core_mark_dirty(core);
+            RUN_CAS_IF_DIRTY(core);
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
@@ -2384,6 +2419,15 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_SWT, pass_switch_tail_dup(core));
         OPT_PASS(P_TAILCALL, pass_sibling_tail_calls(core, c));
     }
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        IPCore *core = &g_cf.cores[c];
+        if (core->state != CF_CORE_PRUNED && cf_core_has_body(core)) {
+            core->state = CF_CORE_OPTIMIZED;
+        }
+    }
+    cf_unit_transition(CF_UNIT_OPTIMIZED);
+#undef RUN_CAS_IF_DIRTY
 
     if (trace) {
         fprintf(stderr, "[opt]");

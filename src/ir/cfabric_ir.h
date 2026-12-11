@@ -812,6 +812,7 @@ typedef struct {
     uint32_t name_literal;    /* String pool offset plus one for __func__. */
     uint8_t  num_params;
     uint8_t  is_defined;
+    uint8_t  state;            /* CFCoreState */
     uint8_t  has_calls;
     uint8_t  has_tail_call;    /* Contains OP_CORE_TAIL: the frame layout must
                                 * survive a bare branch back to body_offset, so
@@ -1004,6 +1005,7 @@ typedef struct {
     bool      function_gc_prepared;
     bool      partial_object_ir;
     bool      object_batching;   /* CF_OBJECT_JOBS requested on x86-64 */
+    uint8_t   unit_state;        /* CFUnitState */
 
     /* Error Trapping for libcfabric */
     int       lib_mode;
@@ -1075,6 +1077,36 @@ extern CFState *cf_embed_state;
 extern CFState g_cf;
 #define CF_PGO_TABLE(n) (n)
 #endif
+
+typedef enum {
+    CF_UNIT_RESET = 0,
+    CF_UNIT_LEXED,
+    CF_UNIT_SYNTHESIZED,
+    CF_UNIT_GC_PREPARED,
+    CF_UNIT_OPTIMIZED,
+    CF_UNIT_ALLOCATED,
+    CF_UNIT_EMITTED
+} CFUnitState;
+
+typedef enum {
+    CF_CORE_DECLARED = 0,
+    CF_CORE_SYNTHESIZED,   /* Dirty: needs local folding */
+    CF_CORE_LOCAL_CLEAN,   /* Converged under pass_const_and_sr */
+    CF_CORE_PRUNED,        /* Eliminated by function_gc */
+    CF_CORE_OPTIMIZED,     /* Finished all opt.c rounds */
+    CF_CORE_ALLOCATED,     /* Finished pnr.c */
+    CF_CORE_EMITTED        /* Machine code / Wasm / Verilog emitted */
+} CFCoreState;
+
+static inline void cf_unit_transition(CFUnitState next) {
+    g_cf.unit_state = (uint8_t)next;
+}
+
+static inline void cf_core_mark_dirty(IPCore *core) {
+    if (core && core->state != CF_CORE_PRUNED) {
+        core->state = CF_CORE_SYNTHESIZED;
+    }
+}
 
 /* Target data model.  The pointer width is selected by the ISA: every backend
  * except Xtensa is LP64 (8-byte pointers), and Xtensa is ILP32.  `long` is a

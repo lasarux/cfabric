@@ -2118,6 +2118,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
             g_cf.label_count = saved_labels;
             g_cf.str_used = saved_strings;
             s_cur_core->is_defined = 0;
+            s_cur_core->state = CF_CORE_PRUNED;
         } else if (batch_object) {
             save_object_ir(fb);
         }
@@ -2254,7 +2255,10 @@ static CF_NOINLINE bool synth_object_source_spans(void) {
     if (have_parent_ir) cf_arm64_object_source_span(0, s_func_body_count, true);
     for (uint32_t i = 0; i < s_func_body_count; i++) {
         const FuncBodyInfo *body = &s_func_bodies[i];
-        if (!body->reachable) g_cf.cores[body->core_id].is_defined = 0;
+        if (!body->reachable) {
+            g_cf.cores[body->core_id].is_defined = 0;
+            g_cf.cores[body->core_id].state = CF_CORE_PRUNED;
+        }
     }
     return true;
 }
@@ -2415,6 +2419,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                 c->num_params  = nparams;
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
+                c->state       = CF_CORE_SYNTHESIZED;
                 c->is_static  = internal;
                 c->private_abi = s_generated_source && internal && nparams &&
                                  cf_str_eq(pnames[0], CF_STR_LIT(CF_TFORTH_RESULT_LENGTH));
@@ -2687,6 +2692,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         sym_index_add(SYM_CORE, icid, name);
         ic->ret_type   = make_type(TY_VOID);
         ic->is_defined = 1;
+        ic->state      = CF_CORE_SYNTHESIZED;
         ic->start_node = g_cf.node_count;
         for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
@@ -2739,6 +2745,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
                 cf_synth_find_symbol(SYM_CORE, name) < 0 && cf_synth_find_symbol(SYM_GLOBAL, name) < 0;
         }
     }
+    cf_unit_transition(CF_UNIT_SYNTHESIZED);
 }
 
 #ifdef CF_EMBED
