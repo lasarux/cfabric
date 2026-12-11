@@ -140,14 +140,14 @@ typedef struct {
     VValue array_scope;
     int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
-    VType result_type, expected_enum, expected_integer, expected_record_reference;
+    VType result_type, expected_enum, expected_integer, expected_record_reference, expected_tuple;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_declarations;
 } VParser;
 
 typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
-    VType type;
+    VType type, expected_tuple;
     uint32_t offset;
     bool has_string_size, discard;
 } VJoin;
@@ -2004,6 +2004,7 @@ static uint8_t comparison(int k) {
 }
 
 static VValue expression(VParser *p, int min_prec);
+static VType tuple_tag(VParser *p, const VType *items, uint8_t count, int at);
 static VValue empty_array(VParser *p, VType type);
 static bool type_starts(int k);
 
@@ -2028,14 +2029,16 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
         v_advance(&p->lex);
         return constant(p, VT_NIL, 0);
     }
-    VType before = p->expected_enum, integer = p->expected_integer;
+    VType before = p->expected_enum, integer = p->expected_integer, tuple = p->expected_tuple;
     if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
     VType base = numeric_base(expected);
     p->expected_integer = wide_integer(base) ? base : VT_VOID;
+    p->expected_tuple = tuple_type(expected) ? expected : VT_VOID;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
     p->expected_integer = integer;
+    p->expected_tuple = tuple;
     return value;
 }
 
@@ -4554,7 +4557,7 @@ static VValue operand(VParser *p) {
     }
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_CT_MATCH) || take(p, V_UNSAFE)) {
-        VJoin join = {.slot = WIRE_NONE};
+        VJoin join = {.slot = WIRE_NONE, .expected_tuple = p->expected_tuple};
         bool terminates;
         if (tok.kind == V_IF) terminates = if_control(p, &join);
         else if (tok.kind == V_MATCH) terminates = match_control(p, &join);
@@ -6837,7 +6840,9 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
     VType payload = option_type(type) ? record_of(type)->fields[0].type : type;
     if (!tuple_type(payload)) return typed_expression(p, 1, type);
     const VRecord *tuple = record_of(payload);
-    VValue first = typed_expression(p, 1, tuple->fields[0].type);
+    int start = kind(p);
+    bool control = start == V_IF || start == V_MATCH || start == V_CT_IF || start == V_CT_MATCH || start == V_UNSAFE;
+    VValue first = typed_expression(p, 1, control ? payload : tuple->fields[0].type);
     if (kind(p) != ',') return first;
     VValue value = new_record(p, payload);
     store_field(p, value, &tuple->fields[0], coerce(p, tuple->fields[0].type, first, at, false));
@@ -6848,6 +6853,27 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
         store_field(p, value, field, coerce(p, field->type, item, at, false));
     }
     if (kind(p) == ',') cf_die(line(p), "V: too many tuple values");
+    return value;
+}
+
+static VValue branch_expression(VParser *p, const VJoin *join, int at) {
+    VType expected = tuple_type(join->type) ? join->type : join->expected_tuple;
+    if (expected) return tuple_expression(p, expected, at);
+    VValue items[V_MAX_TUPLE_ITEMS];
+    VType types[V_MAX_TUPLE_ITEMS];
+    uint8_t count = 0;
+    items[0] = expression(p, 1);
+    if (items[0].terminates || kind(p) != ',') return items[0];
+    do {
+        VValue item = count ? expression(p, 1) : items[0];
+        if (!item.type || item.terminates) cf_die(at, "V: tuple elements require a value");
+        types[count] = item.type;
+        items[count++] = record_type(item.type) ? snapshot_record(p, item) : item;
+        if (count == V_MAX_TUPLE_ITEMS && kind(p) == ',') cf_die(at, "V: too many tuple values");
+    } while (take(p, ','));
+    VValue value = new_record(p, tuple_tag(p, types, count, at));
+    const VRecord *tuple = record_of(value.type);
+    for (uint8_t i = 0; i < count; i++) store_field(p, value, &tuple->fields[i], items[i]);
     return value;
 }
 
@@ -6952,7 +6978,7 @@ static bool block(VParser *p, VJoin *join) {
                 v_advance(&path);
                 call_statement = assignment_path(&path) && path.token.kind == '(';
             }
-            VValue value = tuple_type(join->type) ? tuple_expression(p, join->type, at) : expression(p, 1);
+            VValue value = branch_expression(p, join, at);
             take(p, ';');
             if (value.terminates) {
                 terminates = true;
@@ -7817,16 +7843,7 @@ static uint32_t fixed_array_length(VParser *p) {
     return (uint32_t)length.value.integer;
 }
 
-static VType parse_tuple_type(VParser *p, int at) {
-    VType items[V_MAX_TUPLE_ITEMS];
-    uint8_t count = 0;
-    enter(p);
-    do {
-        if (count == V_MAX_TUPLE_ITEMS) cf_die(at, "V: too many types in return tuple");
-        items[count++] = parse_type(p);
-    } while (take(p, ',') && kind(p) != ')');
-    expect(p, ')', "')' after tuple types");
-    p->depth--;
+static VType tuple_tag(VParser *p, const VType *items, uint8_t count, int at) {
     if (count < 2) cf_die(at, "V: a return tuple needs at least two types");
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) {
         const VRecord *record = record_of(type);
@@ -7860,6 +7877,19 @@ static VType parse_tuple_type(VParser *p, int at) {
     memcpy(record->name + name_len, ")", 2);
     record->size = (record->size + record->alignment - 1) & ~(record->alignment - 1);
     return record->type;
+}
+
+static VType parse_tuple_type(VParser *p, int at) {
+    VType items[V_MAX_TUPLE_ITEMS];
+    uint8_t count = 0;
+    enter(p);
+    do {
+        if (count == V_MAX_TUPLE_ITEMS) cf_die(at, "V: too many types in return tuple");
+        items[count++] = parse_type(p);
+    } while (take(p, ',') && kind(p) != ')');
+    expect(p, ')', "')' after tuple types");
+    p->depth--;
+    return tuple_tag(p, items, count, at);
 }
 
 static VType parse_type(VParser *p) {

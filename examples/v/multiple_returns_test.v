@@ -60,3 +60,23 @@ fn test_tuple_fallback_values() {
 	}
 	assert count == args.len && args[1] == 'missing arguments'
 }
+
+fn select_span(large bool) (i64, int) {
+	return if large { 4_294_967_296, 2 } else { i64(1), 5 }
+}
+
+fn test_tuple_branch_values() {
+	start, length := select_span(true)
+	assert start == i64(4_294_967_296) && length == 2
+	small, small_len := select_span(false)
+	assert small == i64(1) && small_len == 5
+
+	flag := false
+	value, label := if flag { 4, 'four' } else { 5, 'five' }
+	assert value == 5 && label == 'five'
+	code, description := match value {
+		5 { 200, 'ok' }
+		else { 404, 'missing' }
+	}
+	assert code == 200 && description == 'ok'
+}
