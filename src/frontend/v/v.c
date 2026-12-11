@@ -2102,6 +2102,7 @@ static VValue address_string_local(VParser *p, uint16_t index, int at) {
     VValue current = load_field(p, storage, &(VField){.type = local->type});
     write_slot(p, index, allocate_string_reference(p, current, type, at));
     mark(p, ready);
+    if (local->string_size) write_string_size(p, local->string_size, (VValue){0});
     return read_slot(p, type, index);
 }
 
@@ -6151,18 +6152,21 @@ static void append_array_statement(VParser *p) {
     }
 }
 
-static void assign_option_pointer(VParser *p, int at) {
+static void assign_pointer(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: assignment through a pointer requires unsafe");
     VValue address = prefix(p);
     VType type = single_pointer_target(address.type);
-    if (!option_type(type)) cf_die(at, "V: assignment through a pointer currently requires an option reference");
-    expect(p, '=', "'=' after dereferenced option");
-    VValue value = typed_expression(p, 1, record_of(type)->fields[0].type);
-    if (value.type == VT_NONE) {
+    if (!type) cf_die(at, "V: assignment through a pointer requires a typed reference");
+    bool option = option_type(type);
+    expect(p, '=', "'=' after dereferenced value");
+    VType expected = option ? record_of(type)->fields[0].type : type;
+    VValue value = typed_expression(p, 1, expected);
+    guard_or_panic(p, address.wire, "cannot assign through a nil reference");
+    if (option && value.type == VT_NONE) {
         store_field(p, address, &sum_tag_field, constant(p, VT_INT, 0));
     } else {
         if (borrows_array(type)) cf_die(at, "V: cannot replace borrowed array storage");
-        copy_record(p, record_at(p, address, type, 0), coerce(p, type, value, at, false));
+        store_field(p, address, &(VField){.type = type}, coerce(p, type, value, at, false));
     }
 }
 
@@ -6173,7 +6177,7 @@ static void assignment(VParser *p, VAssignment context) {
         return;
     }
     if (take(p, '*')) {
-        assign_option_pointer(p, at);
+        assign_pointer(p, at);
         return;
     }
     VToken names[V_MAX_TUPLE_ITEMS];

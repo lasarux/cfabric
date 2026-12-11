@@ -130,3 +130,10 @@ fn test_record_field_equality() {
 	assert Row{items: [Counter{value: 2}]} == Row{items: [Counter{value: 2}]}
 	assert Row{items: [Counter{value: 2}]} != Row{items: [Counter{value: 9}]}
 }
+
+fn test_write_through_scalar_reference() {
+	mut value := Counter{value: 1}
+	reference := &value.value
+	unsafe { *reference = 42 }
+	assert value.value == 42
+}

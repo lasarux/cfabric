@@ -78,3 +78,11 @@ fn test_write_string_storage() {
 		text.free()
 	}
 }
+
+fn test_write_through_string_reference() {
+	start := 'ab'
+	mut text := start + 'cd'
+	reference := unsafe { &text }
+	unsafe { *reference = 'changed' }
+	assert text == 'changed' && text.len == 7
+}
