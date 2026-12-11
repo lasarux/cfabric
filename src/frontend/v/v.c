@@ -5417,8 +5417,9 @@ static VValue new_record_reference(VParser *p, int at) {
 }
 
 static VValue cast_reference(VParser *p, int at) {
+    bool c_string = kind(p) == V_NAME && cf_str_eq(token(p).text, CF_STR_LIT("char"));
     VType target = parse_type(p);
-    VType reference = typed_pointer_tag(target, 1, at);
+    VType reference = c_string ? VT_C_STRING : typed_pointer_tag(target, 1, at);
     expect(p, '(', "'(' after reference type");
     VValue value = expression(p, 1);
     expect(p, ')', "')' after reference operand");

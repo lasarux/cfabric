@@ -1,4 +1,5 @@
 fn C.strnlen(voidptr, uint) uint
+fn C.strlen(&char) uint
 
 fn byte_count(data &u8, length int) int {
 	assert C.strnlen(voidptr(data), uint(length + 1)) == uint(length)
@@ -47,6 +48,7 @@ fn test_legacy_c_pointer_aliases() {
 	source := c'abc'
 	assert first_byte(byteptr(source)) == 97
 	assert C.strnlen(charptr(byteptr(source)), 4) == 3
+	assert C.strlen(unsafe { &char(byteptr(source)) }) == 3
 	assert voidptr(byteptr(0)) == voidptr(0)
 }
 
