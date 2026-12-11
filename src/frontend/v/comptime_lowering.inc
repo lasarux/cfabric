@@ -87,7 +87,7 @@ static VValue comptime_field_value(VParser *p, VToken name) {
     cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
 }
 
-static VToken reflected_selector(const VParser *p, VLexer *lex) {
+static VToken reflected_selector(const VParser *p, VLexer *lex, const VField **declared) {
     VLexer after = *lex;
     if (after.token.kind != '$') return (VToken){0};
     int at = after.token.line;
@@ -104,12 +104,13 @@ static VToken reflected_selector(const VParser *p, VLexer *lex) {
     if (after.token.kind != ')') return (VToken){0};
     v_advance(&after);
     *lex = after;
+    if (declared) *declared = field;
     return (VToken){field->name, V_NAME, at};
 }
 
-static VToken field_selector(VParser *p, const char *what) {
+static VToken field_selector(VParser *p, const char *what, const VField **declared) {
     if (kind(p) != '$') return expect_member_name(p, what);
-    VToken member = reflected_selector(p, &p->lex);
+    VToken member = reflected_selector(p, &p->lex, declared);
     if (!member.kind) cf_die(line(p), "V: expected a compile-time field name in member selector");
     return member;
 }

@@ -9,6 +9,7 @@ static VValue callback_is_closure(VParser *p, VValue callback) {
 }
 
 static VValue foreign_callback_value(VParser *p, VValue callback) {
+    if (g_cf.nodes[callback.wire].op == OP_CORE_ADDR) return callback;
     VValue captured = callback_is_closure(p, callback);
     uint16_t plain = op(p, OP_LNOT, captured.wire, WIRE_NONE);
     guard_or_panic(p, plain, "a capturing V function cannot cross the C callback ABI");

@@ -21,6 +21,7 @@ typedef struct {
 typedef struct {
     char name[CF_IDENT_SIZE];
     char initializer[CF_IDENT_SIZE];
+    char (*arguments)[CF_IDENT_SIZE];
     uint16_t external, file;
     bool constant, address, c_typedef;
 } VBridge;
@@ -33,6 +34,7 @@ static bool linked_files[V_MAX_FILES];
 
 void v_reset_header_bridges(void) {
     for (size_t i = 0; i < directives.count; i++) free(directives.data[i].text);
+    for (size_t i = 0; i < bridges.count; i++) free(bridges.data[i].arguments);
     directives.count = bridges.count = unit_count = 0;
     memset(linked_files, 0, sizeof(linked_files));
 }
@@ -82,6 +84,15 @@ void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool cons
     VBridge *bridge = add_bridge(file, external, name, line);
     bridge->constant = constant;
     bridge->address = address;
+}
+
+void v_use_bound_header_bridge(uint16_t file, uint16_t external, CfStr name, const CfStr *arguments, int line) {
+    VBridge *bridge = add_bridge(file, external, name, line);
+    uint8_t count = g_cf.externs[external].num_params;
+    bridge->arguments = calloc(count, sizeof(*bridge->arguments));
+    if (!bridge->arguments) cf_die(line, "V: cannot allocate bound C callback arguments");
+    for (uint8_t i = 0; i < count; i++)
+        if (arguments[i].len) cf_str_terminate(bridge->arguments[i], arguments[i]);
 }
 
 void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line) {
@@ -198,7 +209,11 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     if (bridge->address) return fprintf(out, "&(%s);\n}\n", bridge->name) >= 0;
     if (bridge->constant) return fprintf(out, "(%s);\n}\n", bridge->name) >= 0;
     fprintf(out, "%s(", bridge->name);
-    for (uint8_t i = 0; i < external->num_params; i++) fprintf(out, "%sa%u", i ? ", " : "", i);
+    for (uint8_t i = 0; i < external->num_params; i++) {
+        if (i) fputs(", ", out);
+        if (bridge->arguments && bridge->arguments[i][0]) fputs(bridge->arguments[i], out);
+        else fprintf(out, "a%u", i);
+    }
     return fputs(");\n}\n", out) != EOF;
 }
 

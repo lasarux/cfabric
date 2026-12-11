@@ -175,6 +175,11 @@ static void interpolation_argument(VParser *p, VInterpolation *interpolation, VV
         }
     }
     if (narrow_integer(value.type)) value.type = VT_INT;
+    if (spec.precision && !spec.conversion && integer_width(value.type)) {
+        const char *point = memchr(spec.modifiers.ptr, '.', spec.modifiers.len);
+        spec.modifiers = cf_str_between(spec.modifiers.ptr, point);
+        spec.precision = false;
+    }
     const char *conversion;
     switch (value.type) {
     case VT_STRING: conversion = "s"; break;

@@ -89,6 +89,8 @@ fn test_record_interpolation() {
 fn test_numeric_interpolation_format() {
 	hours, minutes, seconds := 7, 8, 9
 	assert '${hours:02}:${minutes:02}:${seconds:02}' == '07:08:09'
+	zero := 0
+	assert '[${zero:.0}] [${hours:02.0}] [${hours:.3}]' == '[0] [07] [7]'
 	negative := -4
 	assert '[${negative:04}][${negative:-4}]' == '[-004][-4  ]'
 	denominator := 8.0

@@ -323,7 +323,7 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue reverse_array(VParser *p, VValue array, int at) {
+static VValue reverse_array(VParser *p, VValue array) {
     expect(p, ')', "')' after reverse");
     VType element = array_of(array.type).element;
     VValue length = array_length(p, array);

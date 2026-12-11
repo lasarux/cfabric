@@ -898,3 +898,11 @@ fn main() {
 CFabric preserves the array's immutability when it creates a slice.
 Mutable iteration over struct references in a slice can modify the
 referenced struct or rebind the loop variable locally.
+
+## Integer interpolation ignores precision without a conversion specifier
+
+V 0.5.3 (`3845720`) formats the integer `5` as `05` with
+`${value:02.0}` and as `5` with `${value:.3}`. The same precision
+with an explicit decimal conversion, as in `${value:.3d}`, is rejected.
+`vlib/time/format.v` uses the implicit form for week numbers. CFabric
+accepts it and preserves the width and padding behavior.

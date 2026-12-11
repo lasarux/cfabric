@@ -367,6 +367,10 @@ module helper
 const start = start_value()
 pub const enabled = true
 pub const fault = error('module fault')
+pub struct Secret {
+    value int
+}
+pub fn secret() Secret { return Secret{value: 42} }
 fn start_value() int {
     print('constant ')
     return 5
@@ -380,9 +384,17 @@ pub fn unused() {
         main = root / "main.v"
         main.write_text("""
 import helper
+fn reveal[T](secret T) int {
+    mut result := 0
+    $for field in T.fields {
+        result += secret.$(field.name)
+    }
+    return result
+}
 fn main() {
     assert C.CF_HELPER_TOKEN == 27
     assert helper.fault.msg() == 'module fault'
+    assert reveal(helper.secret()) == 42
     callback := helper.callback()
     if helper.enabled { println(callback()) }
 }
@@ -2641,9 +2653,15 @@ fn C.blend(Blend) f64
 fn C.get_blend() Blend
 fn C.default_blend(f32, i32) f64
 fn C.transform(fn (&u8) &u8) u8
+fn C.call_count(fn (uint) i32) i32
+fn C.count_native(uint) i32
 """)
         (root / "callbacks.h").write_text("""
+#include <stddef.h>
 typedef double (*Blend)(float, int32_t);
+typedef int32_t (*CountCallback)(size_t);
+static inline int32_t call_count(CountCallback callback) { return callback(42); }
+static inline int32_t count_native(size_t count) { return (int32_t)count; }
 static inline double blend(Blend callback) { return callback(1.25f, 40); }
 static inline double default_blend(float a, int32_t b) { return a + b; }
 static inline Blend get_blend(void) { return default_blend; }
@@ -2673,6 +2691,7 @@ fn main() {
     assert direct(f32(0.5), 4) == 4.5
     pointer_callback := fn (bytes &u8) &u8 { return unsafe { bytes + 1 } }
     assert C.transform(pointer_callback) == 42
+    assert C.call_count(C.count_native) == 42
 
     number := C.signal_number()
     previous := SignalHandler(C.SET_HANDLER(number, trap))

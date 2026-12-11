@@ -2259,8 +2259,8 @@ static int64_t enum_default_value(VType type) {
 static bool block(VParser *p, VJoin *join);
 static VValue comptime_field_value(VParser *p, VToken name);
 static VValue raw_string_literal(VParser *p, int at);
-static VToken reflected_selector(const VParser *p, VLexer *lex);
-static VToken field_selector(VParser *p, const char *what);
+static VToken reflected_selector(const VParser *p, VLexer *lex, const VField **declared);
+static VToken field_selector(VParser *p, const char *what, const VField **declared);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
 static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
@@ -3295,6 +3295,15 @@ static void check_field_access(VParser *p, const VRecord *record, const VField *
         cf_die(at, "V: field '%.*s' of '%s' is private", CF_STR_FMT(field->name), record->name);
 }
 
+static void check_reflected_field_access(VParser *p, const VRecord *record, const VField *field,
+                                         const VField *reflected, int at) {
+    if (reflected) {
+        int index = field_index(record, field->name);
+        if (index >= 0 && reflected == &record->fields[index]) return;
+    }
+    check_field_access(p, record, field, at);
+}
+
 static VValue record_init(VParser *p, VRecord *record, int end, int opening_line);
 static void layout_record(VParser *p, VRecord *record);
 
@@ -3873,7 +3882,7 @@ static VType declared_c_record_type(VParser *p, VToken name) {
             expect(p, ':', "':' before C record fields");
             continue;
         }
-        VToken field = field_selector(p, "a C record field");
+        VToken field = field_selector(p, "a C record field", NULL);
         if (!c_symbol(field.text)) cf_die(field.line, "V: invalid C record field name");
         VType type = parse_type(p);
         bool inline_array = array_type(type) && array_of(type).length;
@@ -4878,6 +4887,8 @@ static VValue foreign_intrinsic(VParser *p, const VForeign *function, const VVal
     return (VValue){0};
 }
 
+#include "cbridge_lowering.inc"
+
 static VValue foreign_call(VParser *p, VToken symbol) {
     VForeign *function = resolve_foreign_call(p, symbol);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
@@ -4909,7 +4920,8 @@ static VValue foreign_call(VParser *p, VToken symbol) {
     expect(p, ')', "')' after C arguments");
     VValue intrinsic = foreign_intrinsic(p, function, args);
     if (intrinsic.type) return intrinsic;
-    VValue value = call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
+    uint16_t external = bind_header_callbacks(p, function, args, symbol.line);
+    VValue value = call(p, OP_EXTERN_CALL, external, function->result, args, count, function->count);
     if (callback_type(value.type)) value = foreign_callback_value(p, value);
     return function->noreturn ? terminating_call(p, value) : value;
 }
@@ -5566,7 +5578,8 @@ static VValue variable_address(VParser *p, int at) {
             bool inline_array = false;
             bool selected_field = false;
             while (take(p, '.')) {
-                VToken member = field_selector(p, "a field name after '.'");
+                const VField *reflected = NULL;
+                VToken member = field_selector(p, "a field name after '.'", &reflected);
                 referenced = accessible_pointer_target(p, value.type, member.line);
                 if (record_type(referenced)) {
                     if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
@@ -5583,7 +5596,7 @@ static VValue variable_address(VParser *p, int at) {
                 VField field;
                 const VRecord *owner = select_field(record_of(value.type), member, &field);
                 if (!owner) cf_die(member.line, "V: unknown field '%.*s'", CF_STR_FMT(member.text));
-                check_field_access(p, owner, &field, member.line);
+                check_reflected_field_access(p, owner, &field, reflected, member.line);
                 inline_array = field.inline_array;
                 if (field.array_binding) value = record_at(p, value, field.type, field.offset);
                 else if (array_type(field.type)) value = load_field(p, value, &field);
@@ -5817,7 +5830,7 @@ static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
-static VValue reverse_array(VParser *p, VValue array, int at);
+static VValue reverse_array(VParser *p, VValue array);
 static VValue insert_array_elements(VParser *p, VValue array, int at);
 static VValue delete_array_elements(VParser *p, VValue array, VToken method);
 static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear);
@@ -5959,7 +5972,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             continue;
         }
         v_advance(&p->lex);
-        VToken member = field_selector(p, "a member name");
+        const VField *reflected = NULL;
+        VToken member = field_selector(p, "a member name", &reflected);
         value = narrow_option_member(p, value);
         value = narrow_variant_value(p, value, member.line);
         VType target = accessible_pointer_target(p, value.type, member.line);
@@ -6170,7 +6184,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("reverse"))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = reverse_array(p, value, member.line);
+                    value = reverse_array(p, value);
                     continue;
                 }
             }
@@ -6215,7 +6229,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     VField field;
                     const VRecord *owner = select_field(record_of(value.type), member, &field);
                     if (owner && callback_type(field.type)) {
-                        check_field_access(p, owner, &field, member.line);
+                        check_reflected_field_access(p, owner, &field, reflected, member.line);
                         value = parse_callback_args(p, load_field(p, value, &field), member.line);
                         continue;
                     }
@@ -6261,7 +6275,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             VField field;
             const VRecord *owner = select_field(record, member, &field);
             if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
-            check_field_access(p, owner, &field, member.line);
+            check_reflected_field_access(p, owner, &field, reflected, member.line);
             if (owner->is_union && !p->unsafe) {
                 warning_prefix(p, member.line);
                 fputs("reading a union field requires unsafe\n", stderr);
@@ -6929,7 +6943,7 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
             VLexer after = *path;
             v_advance(&after);
             VToken member = after.token;
-            if (member.kind == '$') member = reflected_selector(p, &after);
+            if (member.kind == '$') member = reflected_selector(p, &after, NULL);
             else v_advance(&after);
             if (!member.kind) break;
             if (after.token.kind == '(') break;
@@ -7560,7 +7574,7 @@ static void assignment(VParser *p, VAssignment context) {
                     continue;
                 }
                 expect(p, '.', "'.' before assigned field");
-                VToken member = field_selector(p, "an assigned field name");
+                VToken member = field_selector(p, "an assigned field name", NULL);
                 base = narrow_option_member(p, base);
                 retained_target |= record_type(single_pointer_target(base.type));
                 if (underlying(base.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && kind(p) == '[') {
@@ -9145,6 +9159,18 @@ static void collect_c_header_bridges(const VProgram *program) {
         check_header_bridge(program, file, function->line);
         v_use_header_bridge(file, function->id, function->name, function->constant, function->address, function->line);
     }
+    for (size_t i = 0; i < bound_header_calls.count; i++) {
+        const VBoundHeaderCall *binding = &bound_header_calls.data[i];
+        if (!referenced_foreign_calls[binding->external]) continue;
+        const VForeign *function = foreign_by_id(binding->original);
+        uint16_t file = function->header_file - 1;
+        CfStr arguments[MAX_CALL_ARGS] = {0};
+        for (uint8_t j = 0; j < function->count; j++) {
+            if (binding->callbacks[j]) arguments[j] = foreign_by_id(binding->callbacks[j] - 1)->name;
+        }
+        check_header_bridge(program, file, function->line);
+        v_use_bound_header_bridge(file, binding->external, function->name, arguments, function->line);
+    }
     for (size_t i = 0; i < globals.count; i++) {
         const VGlobal *global = &globals.data[i];
         if (!global->c_initializer.kind || !referenced_foreign_calls[global->c_address]) continue;
@@ -10594,6 +10620,7 @@ void v_compile_pipeline(const char *source, const char *path) {
                  .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX,
                  .exit_callbacks_offset = UINT32_MAX, .workers_offset = UINT32_MAX};
     spawn_entries.count = 0;
+    bound_header_calls.count = 0;
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     c_records.count = 0;
