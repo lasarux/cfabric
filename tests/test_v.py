@@ -1959,7 +1959,8 @@ fn buffer_ptr() voidptr {
 
 fn main() {
     assert buffer.len == 16 && buffer[0] == 0
-    C.memset(buffer_ptr(), 1, 8)
+    length := buffer.len / 2
+    C.memset(buffer_ptr(), 1, length)
     assert int(buffer[0]) == 0x01010101 && buffer[1] == 0
     assert buffer[1..3].len == 2
 }

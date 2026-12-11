@@ -3916,7 +3916,8 @@ static VValue foreign_argument(VParser *p, VType type, int at) {
     }
     VValue arg = typed_expression(p, 1, type);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
-    return coerce(p, type, arg, at, false);
+    bool integer_conversion = integer_width(underlying(type)) && integer_width(underlying(arg.type));
+    return coerce(p, type, arg, at, integer_conversion);
 }
 
 static VValue foreign_call(VParser *p, VToken symbol) {
@@ -6520,7 +6521,8 @@ static bool comptime_flag(VParser *p, VToken name) {
         cf_str_eq(flag, CF_STR_LIT("js_browser")) || cf_str_eq(flag, CF_STR_LIT("js_freestanding"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("cross")))
         return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
-    if (cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
+    if (cf_str_eq(flag, CF_STR_LIT("prealloc")) ||
+        cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
         cf_str_eq(flag, CF_STR_LIT("tinyc")) || cf_str_eq(flag, CF_STR_LIT("msvc")) ||
         cf_str_eq(flag, CF_STR_LIT("i386"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("x64")) || cf_str_eq(flag, CF_STR_LIT("little_endian"))) return true;
