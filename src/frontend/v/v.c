@@ -128,6 +128,7 @@ typedef struct {
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
+    unsigned pointer_argument_depth;
     uint32_t present_options;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     uint32_t exit_label;
@@ -3725,6 +3726,14 @@ static VValue mutable_cell_argument(VParser *p, VType type, int at) {
     return address;
 }
 
+static VValue call_argument(VParser *p, VType type) {
+    unsigned outer = p->pointer_argument_depth;
+    p->pointer_argument_depth = c_pointer(type) ? p->depth + 1 : 0;
+    VValue value = typed_expression(p, 1, type);
+    p->pointer_argument_depth = outer;
+    return value;
+}
+
 static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
                        bool variadic, VValue args[MAX_CALL_ARGS]) {
     uint8_t fixed = count - variadic;
@@ -3751,7 +3760,7 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         bool reference = string_reference(type);
         VToken argument = token(p);
         int next = reference ? peek(p) : 0;
-        VValue value = typed_expression(p, 1, type);
+        VValue value = call_argument(p, type);
         if (reference && underlying(value.type) == VT_STRING) {
             bool single = next == ',' || next == ')';
             if (argument.kind == V_STRING && single)
@@ -3892,13 +3901,21 @@ static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
 
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value);
 
+static VValue cast_operand(VParser *p, VType type) {
+    unsigned outer = p->pointer_argument_depth;
+    if (outer == p->depth && c_pointer(type)) p->pointer_argument_depth = p->depth + 1;
+    VValue value = expression(p, 1);
+    p->pointer_argument_depth = outer;
+    return value;
+}
+
 static VValue parse_cast(VParser *p, VToken name, VType type) {
     int64_t literal;
     if (take_wide_integer_literal(p, underlying(type), &literal)) {
         expect(p, ')', "')' after cast operand");
         return constant(p, type, literal);
     }
-    VValue value = expression(p, 1);
+    VValue value = cast_operand(p, type);
     expect(p, ')', "')' after cast operand");
     return coerce(p, type, value, name.line, true);
 }
@@ -4188,7 +4205,7 @@ static VValue foreign_record_address(VParser *p, VType expected, int at) {
 static VValue foreign_argument(VParser *p, VType type, int at) {
     VValue address = foreign_record_address(p, type, at);
     if (address.type) return address;
-    VValue arg = typed_expression(p, 1, type);
+    VValue arg = call_argument(p, type);
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
     bool integer_conversion = integer_width(underlying(type)) && integer_width(underlying(arg.type));
@@ -4212,7 +4229,7 @@ static VValue foreign_call(VParser *p, VToken symbol) {
             if (count == MAX_CALL_ARGS) cf_die(line(p), "V: too many C arguments");
             int at = line(p);
             VValue value = foreign_record_address(p, VT_VOID, at);
-            if (!value.type) value = expression(p, 1);
+            if (!value.type) value = call_argument(p, VT_POINTER);
             value.type = underlying(value.type);
             if (value.type == VT_F32) value = coerce(p, VT_F64, value, at, false);
             else if (value.type == VT_BOOL || narrow_integer(value.type)) value.type = VT_INT;
@@ -4805,7 +4822,9 @@ static VValue variable_address(VParser *p, int at) {
             return value;
         }
         bool indexed = kind(p) == '[';
-        bool existing_reference = indexed ? p->locals[local].array_parameter
+        bool fixed_argument = indexed && p->pointer_argument_depth == p->depth && array_type(value.type) &&
+                              array_of(value.type).length;
+        bool existing_reference = indexed ? p->locals[local].array_parameter || fixed_argument
                                           : value.borrowed_array || value.addressable_record;
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
@@ -5390,7 +5409,7 @@ static VValue cast_reference(VParser *p, int at) {
     VType target = parse_type(p);
     VType reference = c_string ? VT_C_STRING : typed_pointer_tag(target, 1, at);
     expect(p, '(', "'(' after reference type");
-    VValue value = expression(p, 1);
+    VValue value = cast_operand(p, reference);
     expect(p, ')', "')' after reference operand");
     if (!interface_type(target) || value.type == reference || value.type == VT_NIL)
         return coerce(p, reference, value, at, true);

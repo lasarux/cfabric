@@ -279,6 +279,8 @@ Taking the address of an already borrowed array uses its existing header
 for reference comparisons.
 An element of an array parameter can be borrowed with `&values[index]`.
 The reference follows the lifetime of the caller's backing storage.
+An element of a local fixed array can be borrowed as a pointer argument,
+including through an explicit pointer cast. The backing stays in the frame.
 Taking the address of a scalar local in a hosted application moves its cell
 to application-owned storage on first use, so a returned reference remains
 valid until the application exits.

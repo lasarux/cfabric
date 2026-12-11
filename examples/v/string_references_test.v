@@ -115,6 +115,13 @@ fn test_address_of_string_byte() {
 	assert unsafe { *(&view.text.str[2]) } == u8(`l`)
 }
 
+fn test_pass_fixed_array_element_address() {
+	data := [u8(97), 98, 0]!
+	assert first_byte(&data[1]) == 98
+	assert first_byte(byteptr(&data[0])) == 97
+	assert C.strlen(&char(&data[0])) == 2
+}
+
 fn retained_byte(value u8) &u8 {
 	return &value
 }
