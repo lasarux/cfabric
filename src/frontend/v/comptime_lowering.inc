@@ -192,6 +192,24 @@ static VType comptime_subject_type(VParser *p, VToken subject) {
     return type;
 }
 
+static VType comptime_type_property(VType type, VToken member) {
+    if (cf_str_eq(member.text, CF_STR_LIT("unaliased_typ"))) return comptime_base_type(type);
+    if (cf_str_eq(member.text, CF_STR_LIT("typ"))) return type;
+    if (!cf_str_eq(member.text, CF_STR_LIT("pointee_type")))
+        cf_die(member.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(member.text));
+    if (option_type(type)) type = record_of(type)->fields[0].type;
+    if (result_type(type)) type = result_payload_type(type);
+    if (underlying(type) == VT_C_STRING)
+        return builtin_type((VToken){.text = CF_STR_LIT("char")});
+    if (!pointer_type(type)) return VT_VOID;
+    VPointerType pointer = pointer_types.data[underlying(type) - VT_POINTER_BASE];
+    if (pointer.depth == 1) return pointer.target;
+    if (pointer.target) return typed_pointer_tag(pointer.target, pointer.depth - 1, member.line);
+    bool foreign = !strncmp(pointer.name + pointer.depth, "C.", 2);
+    VToken name = {.text = cf_str_cstr(pointer.name + pointer.depth + (foreign ? 2 : 0)), .line = member.line};
+    return pointer_tag(name, pointer.depth - 1, foreign, VT_VOID);
+}
+
 static bool comptime_type_condition(VParser *p, VToken subject) {
     const VField *field = find_comptime_field(p, subject.text);
     VType type;
@@ -200,18 +218,14 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
         VToken member = expect(p, V_NAME, "a compile-time field property");
         int flag = comptime_field_flag(field, member.text);
         if (flag >= 0) return flag;
-        if (cf_str_eq(member.text, CF_STR_LIT("unaliased_typ"))) type = comptime_base_type(field->type);
-        else if (cf_str_eq(member.text, CF_STR_LIT("typ"))) type = field->type;
-        else cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
+        type = comptime_type_property(field->type, member);
     } else {
         type = comptime_subject_type(p, subject);
     }
-    if (take(p, '.')) {
+    while (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a compile-time type property");
         if (cf_str_eq(member.text, CF_STR_LIT("indirections"))) return comptime_indirections(p, type);
-        if (!cf_str_eq(member.text, CF_STR_LIT("unaliased_typ")))
-            cf_die(member.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(member.text));
-        type = comptime_base_type(type);
+        type = comptime_type_property(type, member);
     }
     bool negate = take(p, V_NOT_IS);
     if (!negate) expect(p, V_IS, "'is' or '!is' in compile-time type check");
@@ -232,11 +246,9 @@ static VType comptime_match_subject(VParser *p) {
     VToken name = expect(p, V_NAME, "a compile-time match subject");
     const VField *field = find_comptime_field(p, name.text);
     VType type = field ? field->type : comptime_subject_type(p, name);
-    if (!take(p, '.')) return type;
-    VToken property = expect(p, V_NAME, "a compile-time type property");
-    if (cf_str_eq(property.text, CF_STR_LIT("unaliased_typ"))) return comptime_base_type(type);
-    if (cf_str_eq(property.text, CF_STR_LIT("typ"))) return type;
-    cf_die(property.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(property.text));
+    while (take(p, '.'))
+        type = comptime_type_property(type, expect(p, V_NAME, "a compile-time type property"));
+    return type;
 }
 
 static bool comptime_match(VParser *p, VJoin *join) {

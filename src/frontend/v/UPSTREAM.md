@@ -799,3 +799,28 @@ fn main() {
 
 In a pseudoterminal, the last call prints `0` even though the supplied
 descriptor is invalid. The test reuses the terminal's existing settings.
+
+## Compile-time `is` and `$match` can ignore `.pointee_type`
+
+On V 0.5.3 (`3845720`) with `-cc clang -gc none`, the type accessor below
+prints `true` and the compile-time condition prints `false`.
+
+```v
+fn matches[T](value T) bool {
+	$if T.pointee_type is int {
+		return true
+	} $else {
+		return false
+	}
+}
+
+fn main() {
+	number := 5
+	address := &number
+	println(typeof(address).pointee_type == typeof[int]().idx)
+	println(matches(address))
+}
+```
+
+`$match T.pointee_type` also skips the `int` arm for `T = &int`.
+CFabric selects the same pointee type in both compile-time constructs.

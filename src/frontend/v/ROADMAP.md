@@ -336,7 +336,8 @@ variants of the named sum, including variants of nested sums.
 Generic `$if` branches can compare bound types and local types with `is`
 and `!is`, check type groups such as `$array_dynamic`, and match a
 method interface. The `.unaliased_typ` property unwraps aliases while
-preserving enum types.
+preserving enum types. The `.pointee_type` property removes one pointer
+level in compile-time type tests and matches.
 Type-based `$match` accepts a generic type, a variable's type, or a reflected
 field type. It compiles the first matching arm and can yield a value.
 Compile-time loops over generic or concrete struct fields expose field

@@ -362,3 +362,22 @@ fn test_comptime_type_match() {
 	}
 	assert count == 2
 }
+
+fn classify_pointee[T]() string {
+	$if T.pointee_type is $interface {
+		return 'interface'
+	} $else $if T.pointee_type.pointee_type is int {
+		return 'pointer to int'
+	}
+	return $match T.pointee_type {
+		int { 'int' }
+		$else { 'other' }
+	}
+}
+
+fn test_comptime_pointee_type() {
+	assert classify_pointee[int]() == 'other'
+	assert classify_pointee[&int]() == 'int'
+	assert classify_pointee[&&int]() == 'pointer to int'
+	assert classify_pointee[&Counted]() == 'interface'
+}
