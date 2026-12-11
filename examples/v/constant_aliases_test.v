@@ -20,6 +20,17 @@ fn test_numeric_alias_constants() {
 	assert nanoseconds(samples[0]) == i64(12) && nanoseconds(samples[1]) == i64(-1000)
 }
 
+fn test_numeric_alias_operations() {
+    mut duration := microsecond
+    scale := i64(3)
+    assert nanoseconds(scale * duration) == 3000
+    assert duration > i64(1) && i64(1) < duration
+    duration += scale
+    assert nanoseconds(duration) == 1003
+    assert -duration == i64(-1003)
+    assert duration >> 1 == i64(501)
+}
+
 fn score(b bool) int {
 	return int(b) + int(!b) * 2
 }

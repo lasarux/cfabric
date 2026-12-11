@@ -648,6 +648,11 @@ static bool wide_integer(VType type) {
     return type == VT_I64 || type == VT_USIZE || type == VT_RUNE;
 }
 
+static VType numeric_base(VType type) {
+    VType base = underlying(type);
+    return !enum_type(type) && (integer_width(base) || floating(base)) ? base : type;
+}
+
 static bool vlib_scalar_receiver(VType type) {
     return type == VT_STRING || type == VT_BOOL || integer_width(type) || floating(type);
 }
@@ -929,6 +934,14 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (explicit && (alias_type(type) || alias_type(value.type))) {
         value.type = underlying(value.type);
         value = coerce(p, underlying(type), value, at, true);
+        value.type = type;
+        return value;
+    }
+    VType numeric_target = numeric_base(type), numeric_value = numeric_base(value.type);
+    if (!enum_type(type) && !enum_type(value.type) &&
+        (numeric_target != type || numeric_value != value.type)) {
+        value.type = numeric_value;
+        value = coerce(p, numeric_target, value, at, false);
         value.type = type;
         return value;
     }
@@ -1909,7 +1922,8 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     VType before = p->expected_enum, integer = p->expected_integer;
     if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
-    p->expected_integer = wide_integer(expected) ? expected : VT_VOID;
+    VType base = numeric_base(expected);
+    p->expected_integer = wide_integer(base) ? base : VT_VOID;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
     p->expected_integer = integer;
@@ -5343,6 +5357,7 @@ static VValue prefix(VParser *p) {
             return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
                                                          arg.wire, WIRE_NONE, WIRE_NONE, 0)};
         }
+        arg.type = numeric_base(arg.type);
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
         if (arg.type != VT_I64 && !(tok.kind == '~' && (integer_width(arg.type) || arg.type == array_flags_type)))
             require_type(tok.line, VT_INT, arg);
@@ -5447,11 +5462,15 @@ static VValue expression(VParser *p, int min_prec) {
             record_type(lhs.type) && lhs.writable)
             lhs = snapshot_record(p, lhs);
         bool typed_rhs = enum_type(lhs.type) ||
-            (wide_integer(lhs.type) && tok.kind != V_SHL && tok.kind != V_SHR && tok.kind != V_USHR);
+            (wide_integer(numeric_base(lhs.type)) && tok.kind != V_SHL && tok.kind != V_SHR && tok.kind != V_USHR);
         VValue rhs = typed_rhs ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (reference_comparison &&
             underlying(method_receiver_type(lhs.type)) == underlying(method_receiver_type(rhs.type)))
             comparison_method = find_comparison_method(p, lhs, tok);
+        if (comparison_method < 0 && tok.kind != V_IN && tok.kind != V_NOT_IN) {
+            lhs.type = numeric_base(lhs.type);
+            rhs.type = numeric_base(rhs.type);
+        }
         if (comparison_method >= 0) {
             lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
         } else if (array_type(lhs.type) && (tok.kind == V_EQ || tok.kind == V_NE)) {
@@ -5804,13 +5823,18 @@ static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t ari
         result.type = before.type;
         return result;
     }
-    if ((arithmetic == OP_SHL || arithmetic == OP_ASR || arithmetic == OP_LSR) &&
-        integer_width(before.type) && integer_width(value.type))
-        return numeric_op(p, arithmetic, before, value, at);
-    value = coerce(p, before.type, value, at, before.type == VT_RUNE && integer_width(value.type));
-    if (!floating(value.type) && !integer_width(value.type) && value.type != array_flags_type)
-        require_type(at, VT_INT, value);
-    return numeric_op(p, arithmetic, before, value, at);
+    VType type = before.type;
+    before.type = numeric_base(before.type);
+    value.type = numeric_base(value.type);
+    bool shift = arithmetic == OP_SHL || arithmetic == OP_ASR || arithmetic == OP_LSR;
+    if (!shift || !integer_width(before.type) || !integer_width(value.type)) {
+        value = coerce(p, before.type, value, at, before.type == VT_RUNE && integer_width(value.type));
+        if (!floating(value.type) && !integer_width(value.type) && value.type != array_flags_type)
+            require_type(at, VT_INT, value);
+    }
+    VValue result = numeric_op(p, arithmetic, before, value, at);
+    result.type = type;
+    return result;
 }
 
 static VField mutable_field(VParser *p, VValue base, VToken member);
