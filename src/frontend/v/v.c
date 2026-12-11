@@ -6115,8 +6115,18 @@ static bool assignment_start(const VParser *p) {
     if (kind(p) != V_NAME) return false;
     v_advance(&after);
     if (!assignment_path(&after)) return false;
+    if (after.token.kind == ',') {
+        do {
+            v_advance(&after);
+            if (after.token.kind == V_MUT) v_advance(&after);
+            if (after.token.kind != V_NAME) return false;
+            v_advance(&after);
+            if (!assignment_path(&after)) return false;
+        } while (after.token.kind == ',');
+        return after.token.kind == V_DECLARE || after.token.kind == '=';
+    }
     int next = after.token.kind;
-    return next == ',' || next == V_DECLARE || next == '=' || next == V_INC || next == V_DEC ||
+    return next == V_DECLARE || next == '=' || next == V_INC || next == V_DEC ||
            (next >= V_ADD_ASSIGN && next <= V_USHR_ASSIGN);
 }
 
@@ -6743,7 +6753,7 @@ static void return_result(VParser *p, VValue value, int at) {
     emit_return(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
 }
 
-static VValue return_expression(VParser *p, VType type, int at) {
+static VValue tuple_expression(VParser *p, VType type, int at) {
     VType payload = option_type(type) ? record_of(type)->fields[0].type : type;
     if (!tuple_type(payload)) return typed_expression(p, 1, type);
     const VRecord *tuple = record_of(payload);
@@ -6752,12 +6762,12 @@ static VValue return_expression(VParser *p, VType type, int at) {
     VValue value = new_record(p, payload);
     store_field(p, value, &tuple->fields[0], coerce(p, tuple->fields[0].type, first, at, false));
     for (uint8_t i = 1; i < tuple->field_count; i++) {
-        expect(p, ',', "',' between return values");
+        expect(p, ',', "',' between tuple values");
         const VField *field = &tuple->fields[i];
         VValue item = typed_expression(p, 1, field->type);
         store_field(p, value, field, coerce(p, field->type, item, at, false));
     }
-    if (kind(p) == ',') cf_die(line(p), "V: too many return values");
+    if (kind(p) == ',') cf_die(line(p), "V: too many tuple values");
     return value;
 }
 
@@ -6772,11 +6782,11 @@ static void return_statement(VParser *p, int at) {
     } else if (result_type(p->result_type)) {
         VType payload = result_payload_type(p->result_type);
         if (payload != VT_VOID || (kind(p) != '}' && kind(p) != ';' && line(p) == at))
-            value = return_expression(p, payload, at);
+            value = tuple_expression(p, payload, at);
         return_result(p, value, at);
         return;
     } else if (p->result_type != VT_VOID) {
-        value = coerce(p, p->result_type, return_expression(p, p->result_type, at), at, false);
+        value = coerce(p, p->result_type, tuple_expression(p, p->result_type, at), at, false);
         if (callback_type(value.type) && !p->core->is_static) value = foreign_callback_value(p, value);
         const VFunction *function = &functions[p->core - g_cf.cores];
         if (underlying(value.type) == VT_STRING && vlib_string_receiver(function->receiver, current_module(p))) {
@@ -6836,7 +6846,7 @@ static bool static_local_start(const VParser *p) {
 
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
-    case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
+    case V_IF: case V_MATCH: case V_CT_IF: case V_CT_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
@@ -6862,7 +6872,7 @@ static bool block(VParser *p, VJoin *join) {
                 v_advance(&path);
                 call_statement = assignment_path(&path) && path.token.kind == '(';
             }
-            VValue value = expression(p, 1);
+            VValue value = tuple_type(join->type) ? tuple_expression(p, join->type, at) : expression(p, 1);
             take(p, ';');
             if (value.terminates) {
                 terminates = true;

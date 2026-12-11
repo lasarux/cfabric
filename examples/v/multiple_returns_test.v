@@ -45,3 +45,18 @@ fn test_tuple_if_guards() {
 		panic(err.msg())
 	}
 }
+
+fn missing_args() !(int, []string) {
+	return error('missing arguments')
+}
+
+fn test_tuple_fallback_values() {
+	fallback := 9
+	start, end := find_span(false) or { fallback, 12 }
+	assert start == 9 && end == 12
+	count, args := missing_args() or {
+		first, second := 'desktop', err.msg()
+		2, [first, second]
+	}
+	assert count == args.len && args[1] == 'missing arguments'
+}
