@@ -95,6 +95,7 @@ fn check_descriptor_flags() {
 	assert C.lseek(fd, i64(0), C.SEEK_CUR) == 0
 	assert C.lseek(fd, i64(0), C.SEEK_SET) == 0
 	assert C.POLLNVAL != C.POLLHUP
+	assert C.SIGKILL != C.SIGHUP && C.SIGKILL > 0
 }
 
 $if macos || linux {
