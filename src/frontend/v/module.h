@@ -59,6 +59,7 @@ const char *v_library_root(VProgram *program);
 int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
                             VLexer *declaration);
 int v_find_builtin_record(VProgram *program, CfStr name, bool local, VLexer *declaration);
+int v_find_builtin_enum(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration);
 const char *v_host_platform(void);

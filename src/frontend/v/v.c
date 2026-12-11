@@ -142,7 +142,7 @@ typedef struct {
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
     VType result_type, expected_enum, expected_integer, expected_record_reference;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
-    bool scanning_static, saving_static, array_scope_used, load_builtin_constants;
+    bool scanning_static, saving_static, array_scope_used, load_builtin_declarations;
 } VParser;
 
 typedef struct {
@@ -1672,7 +1672,7 @@ static const VConstant *unqualified_constant(VParser *p, VToken name, int import
     bool local = current_module(p) == V_BUILTIN_NAMESPACE;
     value = find_constant(V_BUILTIN_NAMESPACE, name.text);
     if (value) return value->public || local ? value : NULL;
-    return p->load_builtin_constants ? register_vlib_constant(p, name, local) : NULL;
+    return p->load_builtin_declarations ? register_vlib_constant(p, name, local) : NULL;
 }
 
 static VConstant *constant_reference(VParser *p, CfStr qualifier, VToken name) {
@@ -3340,12 +3340,18 @@ static VType accessible_alias(VParser *p, uint16_t module, VToken name) {
     return type;
 }
 
+static VType register_vlib_enum(VParser *p, VToken name);
+
 static VType unqualified_alias(VParser *p, VToken name) {
     VType type = accessible_alias(p, current_module(p), name);
     if (type) return type;
     int module = v_find_import(&p->program->files[p->file], name.text, true);
     if (module >= 0) type = accessible_alias(p, (uint16_t)module, name);
-    return type ? type : accessible_alias(p, V_BUILTIN_NAMESPACE, name);
+    if (!type) type = accessible_alias(p, V_BUILTIN_NAMESPACE, name);
+    if (!type && p->load_builtin_declarations && !p->declaring_records &&
+        name.text.len && isupper((unsigned char)name.text.ptr[0]))
+        type = register_vlib_enum(p, name);
+    return type;
 }
 
 static bool declared_type(uint16_t module, CfStr name) {
@@ -9485,7 +9491,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
-    p.load_builtin_constants = true;
+    p.load_builtin_declarations = true;
     for (size_t i = 0; i < constants.count; i++) resolve_constant(&p, &constants.data[i]);
     prepare_constant_getters(&p);
     prepare_globals(&p);

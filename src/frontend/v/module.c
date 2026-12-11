@@ -634,7 +634,9 @@ static int find_builtin_in_file(VProgram *program, const char *path, const char 
         VLexer head = lex;
         bool matches = kind == V_FN ? matching_builtin_function(head, name, receiver)
             : take(&head, kind) && head.token.kind == V_NAME && cf_str_eq(head.token.text, name) &&
-              take(&head, V_NAME) && head.token.kind == (kind == V_STRUCT ? '{' : '=');
+              take(&head, V_NAME) &&
+              (kind == V_CONST ? head.token.kind == '=' : head.token.kind == '{' ||
+               (kind == V_ENUM && head.token.kind == V_AS));
         if ((public || local) && matches) {
             if (!loaded) {
                 if (id == V_MAX_FILES) cf_die(0, "V: too many source files");
@@ -742,6 +744,10 @@ int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool 
 
 int v_find_builtin_record(VProgram *program, CfStr name, bool local, VLexer *declaration) {
     return find_builtin_declaration(program, name, (CfStr){0}, local, V_STRUCT, declaration);
+}
+
+int v_find_builtin_enum(VProgram *program, CfStr name, bool local, VLexer *declaration) {
+    return find_builtin_declaration(program, name, (CfStr){0}, local, V_ENUM, declaration);
 }
 
 int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *declaration) {

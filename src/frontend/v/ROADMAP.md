@@ -394,8 +394,8 @@ vlib when available and uses its native definitions as a fallback.
 A `rune` coerces to `u8` by retaining its low eight bits.
 When a call has no native implementation, the frontend looks for the
 requested function or method in the installed `vlib/builtin` sources selected
-for the target. It loads concrete builtin structs, methods, and compile-time
-constants as needed. Private constants are available to builtin code.
+for the target. It loads builtin structs, enums, methods, and compile-time
+constants as needed. Private declarations are available to builtin code.
 Builtin code can call into vlib modules already loaded by the program.
 A runtime struct constant can be passed directly to a read-only reference
 parameter. The reference uses the application's constant storage, including

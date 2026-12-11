@@ -287,6 +287,12 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     int function = -1;
     if (foreign) register_foreign(p, true, attrs.noreturn);
     else if (kind(p) == V_STRUCT) register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.pack);
+    else if (take(p, V_ENUM)) {
+        bool declaring = p->declaring_records;
+        p->declaring_records = true;
+        register_enum(p, public);
+        p->declaring_records = declaring;
+    }
     else function = register_function(p, public, attrs, 0);
     p->lex = saved;
     p->file = saved_file;
@@ -311,6 +317,15 @@ static VRecord *register_vlib_record(VParser *p, VToken name) {
     if (file < 0) return NULL;
     register_builtin_declaration(p, file, declaration, false);
     return find_record(V_BUILTIN_NAMESPACE, name.text);
+}
+
+static VType register_vlib_enum(VParser *p, VToken name) {
+    VLexer declaration;
+    bool local = current_module(p) == V_BUILTIN_NAMESPACE;
+    int file = v_find_builtin_enum(p->program, name.text, local, &declaration);
+    if (file < 0) return VT_VOID;
+    register_builtin_declaration(p, file, declaration, false);
+    return find_alias(V_BUILTIN_NAMESPACE, name.text);
 }
 
 static VForeign *register_vlib_foreign(VParser *p, VToken symbol) {

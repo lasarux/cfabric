@@ -1080,7 +1080,14 @@ import unrelated
 pub const sample_space = internal_space
 const internal_space = 36 + adjustment
 const adjustment = 6
-pub fn (value u8) is_space() bool { return value == internal_space }
+enum ByteClass as u8 {
+    space
+    unknown
+}
+fn classify_byte(value u8, class ByteClass) bool {
+    return class == .space && value == internal_space
+}
+pub fn (value u8) is_space() bool { return classify_byte(value, .space) }
 pub fn (value string) to_lower_ascii() string { return value }
 pub fn (value string) to_upper_ascii() string {
     unsafe {
