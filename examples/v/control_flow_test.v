@@ -149,6 +149,18 @@ fn classify(value int) string {
 	return label
 }
 
+fn branch_hint_condition(mut calls []int, value bool) bool {
+	calls[0]++
+	return value
+}
+
+fn test_branch_hints() {
+	mut calls := [0]
+	assert _likely_(branch_hint_condition(mut calls, true))
+	assert !_unlikely_(branch_hint_condition(mut calls, false))
+	assert calls[0] == 2
+}
+
 fn test_loops() {
 	mut sum := 0
 	mut steps := 0

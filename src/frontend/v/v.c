@@ -4329,6 +4329,13 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
+    if (id < 0 && local &&
+        (cf_str_eq(name.text, CF_STR_LIT("_likely_")) || cf_str_eq(name.text, CF_STR_LIT("_unlikely_")))) {
+        VValue condition = typed_expression(p, 1, VT_BOOL);
+        require_type(name.line, VT_BOOL, condition);
+        expect(p, ')', "')' after branch hint condition");
+        return condition;
+    }
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("copy")))
         return copy_array_elements(p, name.line);
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
