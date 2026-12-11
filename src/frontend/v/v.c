@@ -5685,6 +5685,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 if (method >= 0) value.type = functions[method].receiver;
             }
             if (method < 0) find_method(p, value, member, true);
+            /* A reference can call a mutable method without rebinding the reference. */
+            if (record_type(target)) value.writable = true;
             value = parse_function_args(p, method, &value);
             if (functions[method].inactive) g_cf.node_count = first_operand;
         } else if (array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {

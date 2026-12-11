@@ -34,3 +34,29 @@ fn test_pointer_to_option() ! {
 	clear_rune(reference)
 	assert read_rune(reference) == none
 }
+
+struct Counter {
+mut:
+	value int
+}
+
+struct OptionalCounter {
+	counter ?&Counter
+}
+
+fn (mut counter Counter) increment() {
+	counter.value++
+}
+
+fn increment_through_reference(counter &Counter) {
+	counter.increment()
+}
+
+fn test_mutable_method_on_record_reference() {
+	counter := &Counter{}
+	container := OptionalCounter{ counter: counter }
+	reference := container.counter or { panic('missing counter') }
+	reference.increment()
+	increment_through_reference(reference)
+	assert counter.value == 2
+}
