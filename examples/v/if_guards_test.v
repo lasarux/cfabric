@@ -129,3 +129,14 @@ fn test_bind_checked_option_values() {
 		assert false
 	}
 }
+
+fn reads_value(reading &Reading, value int) bool {
+	return reading.value == value
+}
+
+fn test_pass_checked_option_payload() {
+	panel := Panel{reading: &Reading{value: 42}}
+	empty := Panel{}
+	assert panel.reading != none && reads_value(panel.reading, 42)
+	assert !(empty.reading != none && reads_value(empty.reading, 42))
+}

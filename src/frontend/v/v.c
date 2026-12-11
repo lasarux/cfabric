@@ -907,8 +907,10 @@ static VValue pack_record_error(VParser *p, VValue value, int at);
 static VValue foreign_callback_value(VParser *p, VValue value);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
 static VValue retain_record_storage(VParser *p, VValue value, int at);
+static VValue narrow_option_member(VParser *p, VValue value);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
+    if (option_type(value.type) && !option_type(type)) value = narrow_option_member(p, value);
     if (value.type == type) return value;
     if (underlying(type) == VT_ERROR) {
         if (value.type == VT_NONE) return constant(p, type, 0);
