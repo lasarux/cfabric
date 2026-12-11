@@ -2446,6 +2446,9 @@ def test_c_record_storage():
 #include <stdatomic.h>
 struct Embedded { uint8_t prefix; pthread_mutex_t mutex; uint32_t tail; atomic_uintptr_t flag; };
 struct SignedFields { int64_t wide; int32_t narrow; };
+static int32_t read_narrow(const void *value) {
+    return ((const struct SignedFields *)value)->narrow;
+}
 static int correct_layout(void *address, pthread_mutex_t *mutex, size_t size) {
     struct Embedded *value = address;
     return &value->mutex == mutex && size == sizeof(*value) && value->prefix == 7 && value->tail == 42;
@@ -2469,6 +2472,7 @@ fn C.pthread_mutex_init(&C.pthread_mutex_t, voidptr) int
 fn C.pthread_mutex_lock(&C.pthread_mutex_t) int
 fn C.pthread_mutex_unlock(&C.pthread_mutex_t) int
 fn C.pthread_mutex_destroy(&C.pthread_mutex_t) int
+fn C.read_narrow(voidptr) int
 
 struct C.SignedFields {
     wide i64
@@ -2486,6 +2490,7 @@ fn main() {
     value := Embedded{}
     signed := C.SignedFields{wide: u64(42), narrow: u64(17)}
     assert signed.wide == i64(42) && signed.narrow == 17
+    assert C.read_narrow(voidptr(&signed)) == 17
     unsafe {
         mutex := &value.mutex
         assert C.correct_layout(&value, mutex, usize(sizeof(Embedded))) == 1

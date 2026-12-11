@@ -879,3 +879,22 @@ V 0.5.3 (`3845720`) declares `tv_sec` and `tv_usec` as `u64` in
 assertions against `<sys/time.h>` confirm that the fields are a signed
 64-bit `long` and a signed 32-bit `int`, respectively. CFabric uses
 the native field widths and applies C integer conversion on initialization.
+
+## Mutable iteration over a slice can write to an immutable array
+
+V 0.5.3 (`3845720`) prints `23` in this program. Changing the loop's
+source to `values` gives the error that the array is immutable.
+
+```v
+fn main() {
+	values := [1, 2]
+	for mut item in values[1..] {
+		item = 23
+	}
+	println(values[1])
+}
+```
+
+CFabric preserves the array's immutability when it creates a slice.
+Mutable iteration over struct references in a slice can modify the
+referenced struct or rebind the loop variable locally.

@@ -151,6 +151,16 @@ fn test_mutable_record_factory_argument() {
 	assert increment_and_read(mut new_counter()) == 42
 }
 
+fn test_mutable_reference_iteration_over_slice() {
+	values := [&Counter{value: 1}, &Counter{value: 2}]
+	for mut value in values[1..] {
+		value.add(40)
+		value = &Counter{value: 99}
+		assert value.value == 99
+	}
+	assert values[0].value == 1 && values[1].value == 42
+}
+
 fn test_mutable_record_reference_method() {
 	mut counter := &Counter{value: 1}
 	alias := counter

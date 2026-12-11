@@ -82,6 +82,7 @@ typedef struct {
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
     uint32_t narrow_if_true, narrow_if_false;
     bool writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record, reference_result;
+    bool slice_view;
 } VValue;
 
 typedef struct {
@@ -1488,6 +1489,13 @@ static VAddressedName *addressed_name(CfStr name) {
     return NULL;
 }
 
+static bool retain_local_record(VType type, const VAddressedName *addressed) {
+    const VRecord *record = record_of(type);
+    return g_cf.main_core_id >= 0 &&
+           (record->heap || (addressed && (addressed->field ||
+                                          (addressed->explicit_address && record->module == V_C_NAMESPACE))));
+}
+
 static VValue scalar_local_address(VParser *p, const VLocal *local) {
     if (local->scalar_address_slot) return read_slot(p, VT_POINTER, local->scalar_address_slot - 1);
     return stack_value(p, VT_POINTER, local->scalar_offset - 1);
@@ -1576,7 +1584,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         p->array_scope_used = true;
         value = binding;
     } else if (record_type(value.type)) {
-        bool retain = g_cf.main_core_id >= 0 && (record_of(value.type)->heap || (addressed && addressed->field));
+        bool retain = retain_local_record(value.type, addressed);
         if (retain) value = retain_record_storage(p, value, name.line);
         else value = snapshot_record(p, value);
         p->locals[index].addressable_record = retain;
@@ -5209,6 +5217,7 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
     store_field(p, marker, &array_has_slices, constant(p, VT_BOOL, 1));
     mark(p, marked);
     result.writable = array.writable;
+    result.slice_view = true;
     init_array_owner(p, result, result.writable ? p->array_scope : constant(p, VT_POINTER, 0));
     if (result.writable) {
         result.array_binding = result.wire + 1;
@@ -8183,7 +8192,8 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     VValue first, last;
     VType counter_type = VT_INT;
     bool range = take(p, V_RANGE);
-    if (mutable && (range || !array_type(source.type) || !source.writable))
+    bool references = array_type(source.type) && record_type(single_pointer_target(array_of(source.type).element));
+    if (mutable && (range || !array_type(source.type) || (!source.writable && !(references && source.slice_view))))
         cf_die(at, "V: mutable iteration requires a mutable array or map");
     if (!range && record_type(source.type)) {
         emit_iterator_loop(p, loop, source, index, item, at);
@@ -8227,13 +8237,13 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     if (keys.type && !cf_str_eq(index.text, CF_STR_LIT("_")))
         store_local(p, index, false, load_element(p, keys, current));
     if (!range && !cf_str_eq(item.text, CF_STR_LIT("_"))) {
-        if (mutable) {
+        if (mutable && !references) {
             uint16_t element = add_local(p, item, VT_POINTER, true);
             p->locals[element].type = array_of(source.type).element;
             p->locals[element].element_ref = true;
             write_slot(p, element, element_address(p, source, current));
         } else {
-            store_local(p, item, false, load_element(p, source, current));
+            store_local(p, item, mutable, load_element(p, source, current));
         }
     }
     block(p, NULL);
@@ -10167,8 +10177,7 @@ static void lower_function(VParser *p, uint32_t id) {
         }
         if (record_type(type)) {
             VAddressedName *addressed = addressed_name(name);
-            bool retain = !borrowed && g_cf.main_core_id >= 0 &&
-                (record_of(type)->heap || (addressed && addressed->field));
+            bool retain = !borrowed && retain_local_record(type, addressed);
             if (!borrowed) {
                 value = retain ? retain_record_storage(p, value, line(p)) : snapshot_record(p, value);
                 write_slot(p, index, value);
