@@ -100,3 +100,18 @@ fn test_mutable_record_reference_method() {
 	increment(mut counter)
 	assert alias.value == 6
 }
+
+struct Holder {
+mut:
+	counter &Counter
+}
+
+fn test_mutable_record_reference_field() {
+	mut holder := Holder{counter: &Counter{value: 1}}
+	view := holder.counter
+	increment(mut holder.counter)
+	holder.counter.add(3)
+	assert view.value == 5
+	holder.counter.value = 42
+	assert view.value == 42
+}

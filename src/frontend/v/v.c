@@ -1135,8 +1135,9 @@ static VValue load_field(VParser *p, VValue base, const VField *field) {
     }
     uint16_t wire = emit(p, OP_MEM_LD, FLAG_PURE | flags(field->type), field_memory(field->type),
                          base.wire, WIRE_NONE, WIRE_NONE, (int32_t)field->offset);
+    bool reference = array_type(field->type) || record_type(single_pointer_target(field->type));
     VValue value = {.type = field->type, .wire = wire,
-                    .writable = array_type(field->type) && base.writable && field->mutable};
+                    .writable = reference && base.writable && field->mutable};
     if (underlying(field->type) == VT_STRING)
         value.string_address = record_at(p, base, VT_POINTER, field->offset).wire + 1;
     return value;
@@ -5775,6 +5776,7 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
             if (!member.kind) break;
             if (after.token.kind == '(') break;
             VField field;
+            type = method_receiver_type(type);
             if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
                 type = array_flags_type;
             } else {
@@ -5943,6 +5945,11 @@ static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, 
 }
 
 static VField mutable_field(VParser *p, VValue base, VToken member) {
+    VType target = method_receiver_type(base.type);
+    if (target != base.type) {
+        guard_or_panic(p, base.wire, "cannot dereference a nil struct reference");
+        base.type = target;
+    }
     if (!record_type(base.type)) cf_die(member.line, "V: field assignment requires a struct");
     const VRecord *record = record_of(base.type);
     VField field;
