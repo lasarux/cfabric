@@ -58,7 +58,7 @@ def main():
             print(f"FAIL verilog {fname}: {rv.stderr}")
             sys.exit(1)
         if has_verilator:
-            rl = run(["verilator", "--lint-only", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSED", "-Wno-WIDTH", "-Wno-MULTITOP", "-Wno-PINMISSING", v_path])
+            rl = run(["verilator", "--lint-only", "--timing", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSED", "-Wno-WIDTH", "-Wno-MULTITOP", "-Wno-PINMISSING", v_path])
             if rl.returncode != 0:
                 print(f"FAIL verilator lint {fname}: {rl.stderr}")
                 sys.exit(1)

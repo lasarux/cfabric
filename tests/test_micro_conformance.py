@@ -201,7 +201,7 @@ def main():
                             print(f"FAIL {name}: verilator sim missing {want_line!r} in:\n{r5.stdout}")
                             return 1
                 else:
-                    r4 = run(["verilator", "--lint-only", "--Wno-fatal", v_path])
+                    r4 = run(["verilator", "--lint-only", "--timing", "--Wno-fatal", v_path])
                     if r4.returncode != 0:
                         print(f"FAIL {name}: verilator lint failed: {r4.stderr}")
                         return 1
