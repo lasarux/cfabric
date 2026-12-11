@@ -269,14 +269,17 @@ Structs with a `next() ?T` method can drive `for` loops. The loop advances a
 private copy of the value until `next()` returns `none`.
 Struct aliases reuse the original layout and can call methods on the original
 type. The frontend accepts `vtk.Cell` as an alias of `render.Cell`.
-Empty interfaces store a concrete type tag and an inline scalar or existing
-pointer. They work in parameter, return, and option types, and support `is`,
-`!is`, and checked `as` expressions. Interfaces with methods accept pointers to
-structs with matching signatures and dispatch through native function pointers.
+Empty interfaces store a concrete type tag and an inline scalar or pointer.
+They work in parameter, return, and option types, and support `is`, `!is`,
+and checked `as` expressions. Interfaces with methods accept structs with
+matching signatures and dispatch through native function pointers.
+Converting a struct value to an interface copies it into application-owned
+storage. Nested managed arrays are copied to the same owner. Converting a
+struct pointer keeps the original receiver and its lifetime.
 Interfaces can embed other interfaces and convert to interfaces whose
 methods they provide. Converted values keep the concrete receiver.
-Mutable methods require a mutable interface receiver. Passing a struct by
-value, implicit smart casts, and interface fields still need support.
+Mutable methods require a mutable interface receiver. Implicit smart casts
+and interface fields still need support.
 Sum types store a tag and the active variant inline. A variant converts to
 its sum type at a typed parameter, field, or return, or through an explicit
 conversion such as `SeparatorOptions(',')`. A `match` on a local sum value

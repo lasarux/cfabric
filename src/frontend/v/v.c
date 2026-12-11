@@ -1276,8 +1276,19 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     return value;
 }
 
+static VValue retain_record_storage(VParser *p, VValue value, int at);
+
 static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
     if (interface_type(payload.type)) return project_interface(p, type, payload, at);
+    if (record_type(payload.type)) {
+        const VRecord *record = record_of(payload.type);
+        if (!record->is_map && !record->is_option && !record->is_sum && !record->is_tuple &&
+            record->type != VT_ARRAY_VIEW && record->module != V_C_NAMESPACE) {
+            VType pointer = typed_pointer_tag(payload.type, 1, at);
+            payload = retain_record_storage(p, payload, at);
+            payload.type = pointer;
+        }
+    }
     if (record_type(payload.type) || array_type(payload.type) || result_type(payload.type) ||
         payload.type == VT_VOID || payload.type == VT_NIL || payload.type == VT_NONE)
         cf_die(at, "V: interface '%s' requires a scalar or an existing pointer", type_name(type));
@@ -1451,7 +1462,6 @@ static VValue local_value(VParser *p, int index) {
 
 static VValue transfer_array_value(VParser *p, VValue value, VValue owner);
 static VValue application_allocations(VParser *p, int at);
-static VValue retain_record_storage(VParser *p, VValue value, int at);
 
 static void init_string_local(VParser *p, uint16_t index, VValue value) {
     uint32_t offset = reserve_stack(p, 8, 8);

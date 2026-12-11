@@ -61,6 +61,30 @@ fn test_interface_methods() {
 	assert counter.read() == 42
 }
 
+struct Samples {
+	values []int
+}
+
+fn (sample Samples) read() int {
+	return sample.values[0]
+}
+
+fn load_samples() !Reader {
+	return Samples{values: [42]}
+}
+
+fn test_value_interface() {
+	mut state := State{count: 2}
+	mut counter := Counter(state)
+	state.count = 8
+	counter.increase(40) or { panic(err.msg()) }
+	assert counter.read() == 42 && state.count == 8
+
+	sample := load_samples() or { panic(err.msg()) }
+	assert sample is Samples && sample.read() == 42
+	assert (sample as Samples).values[0] == 42
+}
+
 fn make_counter(state &State) &Counter {
 	return &Counter(state)
 }
