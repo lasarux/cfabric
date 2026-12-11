@@ -996,6 +996,9 @@ def test_interpolation():
 
 
 def test_exit_callbacks():
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "fn main() { panic(error_with_code('callback failed', 42)) }", check=False)
+    assert failed.returncode == 1 and failed.stderr == "V panic: callback failed; code: 42\n", failed
     source = EXAMPLES / "exit_callbacks.v"
     expected = "main second second first"
     with tempfile.TemporaryDirectory() as tmp:

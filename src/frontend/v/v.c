@@ -7008,6 +7008,7 @@ static void exit_statement(VParser *p) {
     bool panic = cf_str_eq(callee.text, CF_STR_LIT("panic"));
     expect(p, '(', "'('");
     VValue value = expression(p, 1);
+    if (panic && underlying(value.type) == VT_ERROR) value = error_string(p, value, callee.line);
     require_type(callee.line, panic ? VT_STRING : VT_INT, value);
     expect(p, ')', "')'");
     if (panic) failure_exit(p, "V panic: ", value);
