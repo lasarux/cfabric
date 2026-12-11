@@ -77,7 +77,7 @@ typedef struct {
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
-    uint32_t present_if_true, present_if_false;
+    uint32_t narrow_if_true, narrow_if_false;
     bool writable, terminates, shared_owner, borrowed_array, addressable_record;
 } VValue;
 
@@ -129,7 +129,7 @@ typedef struct {
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
     unsigned pointer_argument_depth, discard_expression_depth;
-    uint32_t present_options;
+    uint32_t narrowing;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     uint32_t exit_label;
     unsigned return_count;
@@ -4588,15 +4588,19 @@ static VValue interface_test(VParser *p, VValue value, VType target, VToken op) 
     return compare(p, op.kind == V_NOT_IS ? CC_NE : CC_EQ, tag, constant(p, VT_INT, interface_tag(target)));
 }
 
-static VValue interface_cast(VParser *p, VValue value, VToken op) {
-    VType target = parse_type(p);
-    VValue matches = interface_test(p, value, target, op);
-    guard_or_panic(p, matches.wire, "interface cast failed");
-    VField field = {.type = record_type(target) ? typed_pointer_tag(target, 1, op.line) : target, .offset = 8};
+static VValue interface_payload(VParser *p, VValue value, VType target, int at) {
+    VField field = {.type = record_type(target) ? typed_pointer_tag(target, 1, at) : target, .offset = 8};
     VValue cast = load_field(p, value, &field);
     if (underlying(value.type) == VT_ERROR) cast = error_inline_data(p, value, cast);
     cast.type = target;
     return cast;
+}
+
+static VValue interface_cast(VParser *p, VValue value, VToken op) {
+    VType target = parse_type(p);
+    VValue matches = interface_test(p, value, target, op);
+    guard_or_panic(p, matches.wire, "interface cast failed");
+    return interface_payload(p, value, target, op.line);
 }
 
 #include "byte_lowering.inc"
@@ -5093,7 +5097,7 @@ static VValue array_flags_member(VParser *p, VValue array) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-#include "option_narrowing.inc"
+#include "narrowing.inc"
 
 static bool discard_fallback_value(const VParser *p) {
     if (p->depth != p->discard_expression_depth || kind(p) != '{') return false;
@@ -5134,6 +5138,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         v_advance(&p->lex);
         VToken member = field_selector(p, "a member name");
         value = narrow_option_member(p, value);
+        value = narrow_interface_value(p, value, member.line);
         VType target = single_pointer_target(value.type);
         if (underlying(target) == VT_STRING) {
             value = load_field(p, value, &(VField){.type = target});
@@ -5401,7 +5406,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value = collection_length(p, value, member.line);
         }
     }
-    return value;
+    if (kind(p) == V_IS || kind(p) == V_NOT_IS) return value;
+    return narrow_interface_value(p, value, line(p));
 }
 
 static bool reference_type_followed_by(const VParser *p, int end) {
@@ -5500,7 +5506,7 @@ static VValue prefix(VParser *p) {
             require_type(tok.line, VT_BOOL, arg);
             return (VValue){.type = VT_BOOL, .wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0,
                                                          arg.wire, WIRE_NONE, WIRE_NONE, 0),
-                            .present_if_true = arg.present_if_false, .present_if_false = arg.present_if_true};
+                            .narrow_if_true = arg.narrow_if_false, .narrow_if_false = arg.narrow_if_true};
         }
         arg.type = numeric_base(arg.type);
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
@@ -5629,7 +5635,10 @@ static VValue expression(VParser *p, int min_prec) {
         }
         if (tok.kind == V_IS || tok.kind == V_NOT_IS) {
             VType target = parse_type(p);
+            uint32_t fact = save_narrowing((VNarrowing){.address = lhs.wire, .target = target}, tok.line);
             lhs = interface_test(p, lhs, target, tok);
+            if (tok.kind == V_IS) lhs.narrow_if_true = fact;
+            else lhs.narrow_if_false = fact;
             continue;
         }
         if (tok.kind == V_AND || tok.kind == V_OR) {
@@ -5639,19 +5648,19 @@ static VValue expression(VParser *p, int min_prec) {
             write_slot(p, result, lhs);
             bool and = tok.kind == V_AND;
             branch(p, and ? OP_BRZ : OP_BRNZ, lhs.wire, end);
-            uint32_t outer = p->present_options;
-            p->present_options = join_option_presence(outer, and ? lhs.present_if_true : lhs.present_if_false,
+            uint32_t outer = p->narrowing;
+            p->narrowing = join_narrowing(outer, and ? lhs.narrow_if_true : lhs.narrow_if_false,
                                                       tok.line);
             VValue rhs = expression(p, prec + 1);
-            p->present_options = outer;
+            p->narrowing = outer;
             require_type(tok.line, VT_BOOL, rhs);
             write_slot(p, result, rhs);
             mark(p, end);
-            uint32_t present = join_option_presence(and ? lhs.present_if_true : lhs.present_if_false,
-                                                     and ? rhs.present_if_true : rhs.present_if_false, tok.line);
+            uint32_t fact = join_narrowing(and ? lhs.narrow_if_true : lhs.narrow_if_false,
+                                           and ? rhs.narrow_if_true : rhs.narrow_if_false, tok.line);
             lhs = read_slot(p, VT_BOOL, result);
-            if (and) lhs.present_if_true = present;
-            else lhs.present_if_false = present;
+            if (and) lhs.narrow_if_true = fact;
+            else lhs.narrow_if_false = fact;
             continue;
         }
         bool reference_comparison = prec == 3 && record_type(single_pointer_target(lhs.type));
@@ -5695,9 +5704,9 @@ static VValue expression(VParser *p, int min_prec) {
                 if (option_type(option.type)) {
                     VValue tag = load_field(p, option, &sum_tag_field);
                     lhs = compare(p, comparison(tok.kind), tag, constant(p, VT_INT, 0));
-                    uint32_t present = save_option_presence((VOptionPresence){.address = option.wire}, tok.line);
-                    if (tok.kind == V_NE) lhs.present_if_true = present;
-                    else lhs.present_if_false = present;
+                    uint32_t present = save_narrowing((VNarrowing){.address = option.wire}, tok.line);
+                    if (tok.kind == V_NE) lhs.narrow_if_true = present;
+                    else lhs.narrow_if_false = present;
                 } else if (underlying(option.type) == VT_ERROR) {
                     lhs = compare(p, comparison(tok.kind), option, constant(p, VT_ERROR, 0));
                 } else {
@@ -6810,16 +6819,16 @@ static bool if_control(VParser *p, VJoin *join) {
     uint32_t end = label(p);
     bool terminates = true;
     int locals = p->local;
-    uint32_t outer = p->present_options;
+    uint32_t outer = p->narrowing;
     VValue error;
     do {
         uint32_t otherwise = label(p);
         VValue test = {0};
-        uint32_t previous = p->present_options;
+        uint32_t previous = p->narrowing;
         error = branch_if_false(p, otherwise, &test);
-        p->present_options = join_option_presence(previous, test.present_if_true, line(p));
+        p->narrowing = join_narrowing(previous, test.narrow_if_true, line(p));
         bool arm_terminates = block(p, join);
-        p->present_options = join_option_presence(previous, test.present_if_false, line(p));
+        p->narrowing = join_narrowing(previous, test.narrow_if_false, line(p));
         p->local = locals;
         terminates &= arm_terminates;
         if (!arm_terminates) jump(p, end);
@@ -6828,14 +6837,14 @@ static bool if_control(VParser *p, VJoin *join) {
             if (join) cf_die(line(p), "V: an if expression requires else");
             terminates = false;
             mark(p, end);
-            p->present_options = outer;
+            p->narrowing = outer;
             return terminates;
         }
     } while (take(p, V_IF));
     if (error.type) bind_error(p, error);
     terminates &= block(p, join);
     p->local = locals;
-    p->present_options = outer;
+    p->narrowing = outer;
     mark(p, end);
     return terminates;
 }
@@ -8996,7 +9005,7 @@ static void lower_program_init(VParser *p) {
 }
 
 static void lower_function(VParser *p, uint32_t id) {
-    option_presence.count = 0;
+    narrowing.count = 0;
     p->core = &g_cf.cores[id];
     p->core->start_node = g_cf.node_count;
     VFunction function = functions[id];

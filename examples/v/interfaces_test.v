@@ -49,6 +49,23 @@ fn test_empty_interface() {
 	assert ContextSlot{}.data == none
 }
 
+fn context_reference[T](context Context) ?&T {
+	if context is T {
+		return context
+	}
+	return none
+}
+
+fn test_interface_narrowing() {
+	state := &State{count: 42}
+	context := Context(state)
+	assert context is State && context.count == 42
+	assert (context_reference[State](context) or { panic('missing context') }) == state
+	assert context_reference[State](Context(7)) == none
+	count := Context(40)
+	assert count is int && count + 2 == 42
+}
+
 fn test_interface_methods() {
 	mut state := State{count: 2}
 	ref := unsafe { &state }

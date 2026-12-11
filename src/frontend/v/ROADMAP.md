@@ -301,8 +301,9 @@ storage. Nested managed arrays are copied to the same owner. Converting a
 struct pointer keeps the original receiver and its lifetime.
 Interfaces can embed other interfaces and convert to interfaces whose
 methods they provide. Converted values keep the concrete receiver.
-Mutable methods require a mutable interface receiver. Implicit smart casts
-and interface fields still need support.
+Mutable methods require a mutable interface receiver. Interface type tests
+narrow the checked value in guarded branches and short-circuit expressions.
+Interface fields still need support.
 Sum types store a tag and the active variant inline. A variant converts to
 its sum type at a typed parameter, field, or return, or through an explicit
 conversion such as `SeparatorOptions(',')`. A `match` on a local sum value
