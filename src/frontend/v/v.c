@@ -1190,6 +1190,10 @@ static const VField *interface_method_match(const VRecord *source, const VField 
     return match->type == method->type && match->mutable == method->mutable ? match : NULL;
 }
 
+static VField interface_method_safety(const VField *method) {
+    return (VField){.type = VT_BOOL, .offset = method->offset + 8};
+}
+
 static int implementation_method(const VParser *p, VType receiver, uint16_t module, const VField *method) {
     int id = find_function(p, module, method->name, receiver);
     if (id < 0) return -1;
@@ -1200,7 +1204,7 @@ static int implementation_method(const VParser *p, VType receiver, uint16_t modu
     if (function->result != signature->result || function->param_count != signature->count ||
         function->variadic != signature->variadic ||
         !same_parameter_mask(function->mutable_params, expected) ||
-        function->inactive || function->unsafe_call ||
+        function->inactive ||
         memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
         return -1;
     return id;
@@ -1217,6 +1221,8 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
         if (!match)
             cf_die(at, "V: '%s' does not implement %s.%.*s", original->name, target->name, CF_STR_FMT(method->name));
         store_field(p, value, method, load_field(p, source, match));
+        VField destination = interface_method_safety(method), source_safety = interface_method_safety(match);
+        store_field(p, value, &destination, load_field(p, source, &source_safety));
     }
     value.writable = source.writable;
     return value;
@@ -1241,6 +1247,8 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         VValue callable = {.type = method->type,
             .wire = emit(p, OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, id)};
         store_field(p, value, method, callable);
+        VField safety = interface_method_safety(method);
+        store_field(p, value, &safety, constant(p, VT_BOOL, functions[id].unsafe_call));
     }
     return value;
 }
@@ -3608,6 +3616,12 @@ static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
     parse_args(p, signature.params, 1, signature.count, signature.mutable_params, signature.variadic, args);
     VValue tag = load_field(p, receiver, &sum_tag_field);
     guard_or_panic(p, tag.wire, "cannot call a method on an empty interface");
+    if (!p->unsafe) {
+        VField safety = interface_method_safety(method);
+        VValue unsafe_call = load_field(p, receiver, &safety);
+        uint16_t valid = compare(p, CC_EQ, unsafe_call, constant(p, VT_BOOL, 0)).wire;
+        guard_or_panic(p, valid, "calling this interface implementation requires unsafe");
+    }
     VValue callable = load_field(p, receiver, method);
     return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
 }
@@ -7725,10 +7739,10 @@ static void add_interface_method(VRecord *record, VField method, int at) {
         previous->embedded &= method.embedded;
         return;
     }
-    if (record->size > INT32_MAX - 8u) cf_die(at, "V: interface layout is too large");
+    if (record->size > INT32_MAX - 16u) cf_die(at, "V: interface layout is too large");
     method.offset = record->size;
     add_field(record, method, at);
-    record->size += 8;
+    record->size += 16;
 }
 
 static void layout_interface(VParser *p, VRecord *record) {

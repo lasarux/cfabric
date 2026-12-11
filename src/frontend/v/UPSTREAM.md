@@ -1,5 +1,34 @@
 # Reference V compatibility notes
 
+## Interface calls can bypass an implementation's unsafe annotation
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `7` for this program
+with `v -gc none run main.v`.
+
+```v
+interface Reader {
+	read() int
+}
+
+struct Device {}
+
+@[unsafe]
+fn (d &Device) read() int {
+	return 7
+}
+
+fn main() {
+	device := &Device{}
+	value := Reader(device)
+	println(value.read())
+}
+```
+
+Calling `device.read()` directly requires an `unsafe` block. CFabric
+retains the implementation's annotation in the interface value and checks
+it at dispatch. For example, `rand` calls the interface's `free()` in an
+`unsafe` block when the concrete `WyRandRNG.free()` is annotated.
+
 ## Empty generic literals bypass required-field checks
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `0` for this program

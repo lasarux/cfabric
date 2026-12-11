@@ -72,3 +72,20 @@ fn test_interface_reference() {
 	assert state.count == 42
 	unsafe { C.free(counter) }
 }
+
+interface Reader {
+	read() int
+}
+
+struct Device {}
+
+@[unsafe]
+fn (device &Device) read() int {
+	return 7
+}
+
+fn test_unsafe_interface_method() {
+	device := &Device{}
+	value := Reader(device)
+	assert unsafe { value.read() } == 7
+}
