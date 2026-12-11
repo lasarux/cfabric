@@ -386,10 +386,15 @@ fn type_only() Dimensions {
 	return Dimensions{}
 }
 
+fn type_description[T](value T) string {
+	return '${T.name}'
+}
+
 fn test_typeof_name() {
 	assert typeof(type_only()).name == 'Dimensions'
 	assert typeof(2 + 5).name == 'int'
 	assert typeof(Count(7)).name == 'Count'
+	assert type_description(Count(7)) == 'Count'
 	mut types := []string{}
 	$for field in Dimensions.fields {
 		types << typeof(field.typ).name

@@ -4804,6 +4804,7 @@ static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
 static VValue copy_array_elements(VParser *p, int at);
 static VValue parse_typeof_name(VParser *p, int at);
+static VValue type_name_value(VParser *p, VType type, int at);
 #include "process_lowering.inc"
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
@@ -5216,6 +5217,14 @@ static VValue operand(VParser *p) {
         if (index < 0 && kind(p) == '.') {
             VValue field = comptime_field_value(p, tok);
             if (field.type) return field;
+            VType bound = bound_type(p, tok.text);
+            if (bound) {
+                v_advance(&p->lex);
+                VToken property = expect(p, V_NAME, "a compile-time type property");
+                if (!cf_str_eq(property.text, CF_STR_LIT("name")))
+                    cf_die(property.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(property.text));
+                return type_name_value(p, bound, property.line);
+            }
         }
         if (take(p, '(')) {
             if (index >= 0) return parse_callback_args(p, local_value(p, index), tok.line);
@@ -8490,6 +8499,18 @@ static CfPkgConfig *source_packages(VParser *p) {
 
 static VNumericOperand inference_expression(VParser *p, VLexer *argument, int min_prec, unsigned depth);
 
+static VValue type_name_value(VParser *p, VType type, int at) {
+    const char *name = type == VT_USIZE ? "u64" : type_name(type);
+    uint16_t module = alias_type(type) ? alias_of(type)->module
+        : record_type(type) ? record_of(type)->module : 0;
+    if (!module || module >= p->program->module_count) return string_constant(p, name);
+    CfStr prefix = p->program->modules[module].name;
+    char name_buffer[2 * CF_IDENT_SIZE + 2];
+    int length = snprintf(name_buffer, sizeof(name_buffer), "%.*s.%s", CF_STR_FMT(prefix), name);
+    if (length < 0 || (size_t)length >= sizeof(name_buffer)) cf_die(at, "V: type name is too long");
+    return string_constant(p, name_buffer);
+}
+
 static VValue parse_typeof_name(VParser *p, int at) {
     VType type = VT_VOID;
     if (kind(p) == V_NAME && peek(p) == '.' &&
@@ -8506,15 +8527,7 @@ static VValue parse_typeof_name(VParser *p, int at) {
     VToken property = expect(p, V_NAME, "a typeof property");
     if (!cf_str_eq(property.text, CF_STR_LIT("name")))
         cf_die(property.line, "V: unsupported typeof property '%.*s'", CF_STR_FMT(property.text));
-    const char *name = type == VT_USIZE ? "u64" : type_name(type);
-    uint16_t module = alias_type(type) ? alias_of(type)->module
-        : record_type(type) ? record_of(type)->module : 0;
-    if (!module || module >= p->program->module_count) return string_constant(p, name);
-    CfStr prefix = p->program->modules[module].name;
-    char name_buffer[2 * CF_IDENT_SIZE + 2];
-    int length = snprintf(name_buffer, sizeof(name_buffer), "%.*s.%s", CF_STR_FMT(prefix), name);
-    if (length < 0 || (size_t)length >= sizeof(name_buffer)) cf_die(at, "V: type name is too long");
-    return string_constant(p, name_buffer);
+    return type_name_value(p, type, at);
 }
 
 static bool comptime_condition(VParser *p, int min_prec) {
