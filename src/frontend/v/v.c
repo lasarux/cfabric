@@ -4340,14 +4340,41 @@ static VValue interpolate_enum(VParser *p, VValue value, int at) {
 static void interpolation_argument(VParser *p, VInterpolation *interpolation, VValue value, int at) {
     if (interpolation->count == MAX_CALL_ARGS)
         cf_die(at, "V: too many string interpolation parts for a native format call");
-    if (enum_type(value.type)) value = interpolate_enum(p, value, at);
+    bool reference = false;
+    if (enum_type(value.type)) {
+        value = interpolate_enum(p, value, at);
+    } else if (record_type(method_receiver_type(value.type)) || alias_type(value.type)) {
+        VValue receiver = value;
+        receiver.type = method_receiver_type(value.type);
+        VToken name = {.text = CF_STR_LIT("str"), .kind = V_NAME, .line = at};
+        int id = find_method(p, receiver, name, false);
+        if (id >= 0) {
+            const VFunction *method = &functions[id];
+            if (method->param_count != 1 || method->result != VT_STRING ||
+                parameter_is_mutable(method->mutable_params, 0) || method->inactive)
+                cf_die(at, "V: interpolation requires an active str() string method with a read-only receiver");
+            reference = receiver.type != value.type;
+            receiver.type = method->params[0];
+            if (reference) {
+                uint16_t result = typed_slot(p, VT_STRING);
+                uint32_t done = label(p);
+                write_slot(p, result, string_constant(p, "nil"));
+                branch(p, OP_BRZ, receiver.wire, done);
+                write_slot(p, result, invoke_function(p, id, &receiver, at));
+                mark(p, done);
+                value = read_slot(p, VT_STRING, result);
+            } else {
+                value = invoke_function(p, id, &receiver, at);
+            }
+        }
+    }
     value.type = underlying(value.type);
     if (value.type == VT_ERROR) value = error_string(p, value, at);
     if (narrow_integer(value.type)) value.type = VT_INT;
     if (value.type == VT_BOOL) value = bool_string(p, value);
     const char *format;
     switch (value.type) {
-    case VT_STRING: format = "%s"; break;
+    case VT_STRING: format = reference ? "&%s" : "%s"; break;
     case VT_INT: format = "%d"; break;
     case VT_RUNE: format = "%u"; break;
     case VT_I64: format = "%lld"; break;

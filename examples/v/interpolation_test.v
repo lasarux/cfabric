@@ -69,3 +69,19 @@ fn test_enum_interpolation() {
 	unknown := -3
 	assert describe(unsafe { TokenKind(unknown) }, .error) == 'token -3: error!'
 }
+
+struct ItemCount {
+	count int
+}
+
+fn (item &ItemCount) str() string {
+	return 'count=${item.count}'
+}
+
+fn test_record_interpolation() {
+	item := ItemCount{count: 42}
+	assert 'item ${item}' == 'item count=42'
+	assert 'item ${&ItemCount{count: 10}}' == 'item &count=10'
+	empty := unsafe { &ItemCount(nil) }
+	assert 'item ${empty}' == 'item &nil'
+}
