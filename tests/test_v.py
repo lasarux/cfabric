@@ -687,6 +687,9 @@ def test_vroot():
                 "    return if value < low { low } else if value > high { high } else { value }\n"
                 "}\n"
             ),
+            "vcheckout/vlib/math/bits/bits.v": "module bits\npub fn product() int { return 42 }\n",
+            "vcheckout/vlib/math/bits/bits.arm64.v": "module bits\npub fn product() int { return 1 }\n",
+            "vcheckout/vlib/math/bits/bits.amd64.v": "module bits\npub fn product() int { return 1 }\n",
             "vcheckout/vlib/builtin/int.v": (
                 "module builtin\npub fn unrelated() { unknown() }\n"
                 "pub fn int_min(a int, b int) int { return a - b }\n"
@@ -754,6 +757,9 @@ def test_vroot():
         exe = scratch / "probe"
         run(CFABRIC, "-o", exe, main, env=env)
         assert run(exe).stdout == "parts os 42\n"
+        bits_main = main.with_name("bits_main.v")
+        bits_main.write_text("import math.bits\nfn main() { println(bits.product()) }\n")
+        assert run(CFABRIC, bits_main, env=env).stdout == "42\n"
 
         del env["VROOT"]
         local = main.parent / "os"

@@ -452,7 +452,7 @@ int v_find_import(const VFile *file, CfStr name, bool member) {
     return -1;
 }
 
-static void load_directory(VProgram *program, uint16_t id);
+static void load_directory(VProgram *program, uint16_t id, bool portable_bits);
 
 static int loaded_module(const VProgram *program, const char *canonical) {
     for (uint16_t i = 0; i < program->module_count; i++)
@@ -468,6 +468,7 @@ static void resolve_vlib_module(VProgram *program, const char *name, char path[P
 
 static uint16_t load_import(VProgram *program, const char *name, int line) {
     char full[PATH_MAX], canonical[PATH_MAX];
+    bool portable_bits = false;
     resolve_local_module(program, name, full);
     if (!directory(full)) {
         bool math = !strcmp(name, "math");
@@ -481,6 +482,7 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
             if (math) return V_MATH_MODULE;
             cf_die(line, "V: cannot find module '%s' in the project or '%s'", name, program->vlib);
         }
+        portable_bits = !strcmp(name, "math.bits");
     }
     if (!realpath(full, canonical)) cf_die(line, "V: cannot resolve module directory '%s': %s", full, strerror(errno));
     int loaded = loaded_module(program, canonical);
@@ -490,7 +492,7 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
     /* Publish the module ID before following imports. All declarations are
      * registered after loading, so a cycle can reuse the same module ID. */
     program->modules[id] = (VModule){.directory = duplicate(canonical)};
-    load_directory(program, id);
+    load_directory(program, id, portable_bits);
     return id;
 }
 
@@ -832,13 +834,21 @@ int v_find_builtin_c_function(VProgram *program, CfStr name, VBuiltinCondition t
     return find_builtin_in_file(program, path, symbol, &search, declaration);
 }
 
-static void load_directory(VProgram *program, uint16_t id) {
+static void load_directory(VProgram *program, uint16_t id, bool portable_bits) {
     const char *path = program->modules[id].directory;
     DIR *dir = opendir(path);
     if (!dir) cf_die(0, "V: cannot open module directory '%s': %s", path, strerror(errno));
     VSourceFiles files = list_sources(path, dir);
     if (!files.count) cf_die(0, "V: no source files in module directory '%s'", path);
+    if (portable_bits) {
+        char standard[PATH_MAX];
+        join_path(standard, path, "bits.v");
+        portable_bits = regular_file(standard);
+    }
     for (size_t i = 0; i < files.count; i++) {
+        const char *name = strrchr(files.data[i], '/') + 1;
+        /* The installed bits module includes portable versions of its asm routines. */
+        if (portable_bits && (!strcmp(name, "bits.arm64.v") || !strcmp(name, "bits.amd64.v"))) continue;
         if (!overridden_default(files.data[i], files.data, files.count))
             load_file(program, id, files.data[i], NULL);
     }
@@ -853,7 +863,7 @@ void v_load_program(VProgram *program, const char *path, const char *source) {
     find_project_root(program->root, canonical);
     program->module_count = 1;
     program->modules[0] = (VModule){.directory = duplicate(canonical)};
-    if (grouped) load_directory(program, 0);
+    if (grouped) load_directory(program, 0, false);
     else load_file(program, 0, path, source);
 }
 
