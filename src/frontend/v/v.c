@@ -5446,7 +5446,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
-                (cf_str_eq(member.text, CF_STR_LIT("pop")) || cf_str_eq(member.text, CF_STR_LIT("first")) ||
+                (cf_str_eq(member.text, CF_STR_LIT("delete_last")) ||
+                 cf_str_eq(member.text, CF_STR_LIT("pop")) || cf_str_eq(member.text, CF_STR_LIT("first")) ||
                  cf_str_eq(member.text, CF_STR_LIT("last")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {

@@ -219,7 +219,7 @@ static VValue insert_array_elements(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static void shrink_array(VParser *p, VValue array, VValue size) {
+static void shrink_array(VParser *p, VValue array, VValue size, bool clear_last) {
     uint32_t done = label(p), empty = label(p), unshared = label(p);
     VValue flags = array_flags(p, array);
     branch_if_array_unshared(p, array, flags, unshared);
@@ -232,6 +232,11 @@ static void shrink_array(VParser *p, VValue array, VValue size) {
     detach_empty_array(p, array, flags);
     jump(p, done);
     mark(p, unshared);
+    if (clear_last) {
+        VValue bytes = constant(p, VT_USIZE, element_stride(array_of(array.type).element));
+        VValue clear[] = {element_address(p, array, size), constant(p, VT_INT, 0), bytes};
+        native_call(p, "memset", VT_POINTER, clear, 3, 3);
+    }
     store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, size);
     mark(p, done);
 }
@@ -307,7 +312,7 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     array.wire = array.array_binding - 1;
     uint32_t done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_GE, size, array_length(p, array)).wire, done);
-    shrink_array(p, array, size);
+    shrink_array(p, array, size, false);
     mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
@@ -315,9 +320,10 @@ static VValue trim_array(VParser *p, VValue array, int at) {
 static VValue array_end(VParser *p, VValue array, VToken method) {
     expect(p, ')', "')' after array method");
     bool pop = cf_str_eq(method.text, CF_STR_LIT("pop"));
+    bool delete_last = cf_str_eq(method.text, CF_STR_LIT("delete_last"));
     bool first = cf_str_eq(method.text, CF_STR_LIT("first"));
-    if (pop) {
-        array = array_method_binding(p, array, "pop", method.line);
+    if (pop || delete_last) {
+        array = array_method_binding(p, array, pop ? "pop" : "delete_last", method.line);
     } else {
         VType target = array_pointer_target(array.type);
         if (target) {
@@ -327,13 +333,17 @@ static VValue array_end(VParser *p, VValue array, VToken method) {
     }
     VValue length = array_length(p, array);
     VValue zero = constant(p, VT_INT, 0);
-    const char *empty = pop ? "array.pop: array is empty" :
+    const char *empty = pop ? "array.pop: array is empty" : delete_last ? "array.delete_last: array is empty" :
                         first ? "array.first: array is empty" : "array.last: array is empty";
     guard_or_panic(p, compare(p, CC_GT, length, zero).wire, empty);
     VValue index = first ? zero : int_op(p, OP_SUB, length, constant(p, VT_INT, 1));
+    if (delete_last) {
+        shrink_array(p, array, index, true);
+        return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+    }
     VValue item = load_element(p, array, index);
     if (record_type(item.type)) item = snapshot_record(p, item);
-    if (pop) shrink_array(p, array, index);
+    if (pop) shrink_array(p, array, index, false);
     item.writable = false;
     return item;
 }

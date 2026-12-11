@@ -1053,6 +1053,14 @@ fn test_array_delete() {
 	values.delete_many(1, 2)
 	assert values == [1, 5] && values.cap == 2
 	assert view == [1, 3, 4, 5]
+
+	mut bytes := []u8{len: 3, cap: 8, init: u8(index + 1)}
+	bytes.delete_last()
+	assert bytes.len == 2 && bytes.cap == 8
+	assert unsafe { (&u8(bytes.data))[2] == 0 }
+	alias := unsafe { bytes[..] }
+	bytes.delete_last()
+	assert bytes == [u8(1)] && alias == [u8(1), 2]
 }
 
 fn test_array_insert() {

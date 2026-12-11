@@ -224,6 +224,9 @@ Both panic on an empty array.
 `pop()` returns the last element and shortens a mutable dynamic array.
 Existing slices retain their contents when the array detaches. Popping
 an empty array raises a runtime diagnostic.
+`delete_last()` removes the last element and clears its former slot when
+the storage is unique. It preserves any existing slices and rejects an empty
+array.
 `ensure_cap(n)` reserves at least `n` elements and `grow_cap(n)` reserves at
 least the current capacity plus `n`. Both preserve the array length, update
 the live header through typed array references, and retain the old
