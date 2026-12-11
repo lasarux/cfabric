@@ -773,3 +773,24 @@ fn main() {
 In the generated C, `count` initializes a heap copy with `memdup` on
 every call. CFabric emits one instance in static storage and returns its
 address.
+
+## `termios.set_state` applies settings to descriptor zero
+
+On macOS ARM64, V 0.5.3 (`3845720`) implements
+`vlib/term/termios/termios_darwin.c.v:set_state(fd, new_state)` by
+calling `tcsetattr(0, C.TCSANOW, ...)`. The Linux implementation uses
+the same hardcoded descriptor.
+
+```v
+import term.termios
+
+fn main() {
+	mut original := termios.Termios{}
+	assert termios.tcgetattr(0, mut original) == 0
+	assert termios.tcsetattr(-1, C.TCSANOW, mut original) == -1
+	println(termios.set_state(-1, original))
+}
+```
+
+In a pseudoterminal, the last call prints `0` even though the supplied
+descriptor is invalid. The test reuses the terminal's existing settings.
