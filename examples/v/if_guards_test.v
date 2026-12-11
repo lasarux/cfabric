@@ -140,3 +140,11 @@ fn test_pass_checked_option_payload() {
 	assert panel.reading != none && reads_value(panel.reading, 42)
 	assert !(empty.reading != none && reads_value(empty.reading, 42))
 }
+
+fn test_assign_checked_option_member() {
+	mut panel := Panel{reading: &Reading{value: 7}}
+	if panel.reading != none {
+		panel.reading.value = panel.reading.value + 35
+	}
+	assert panel.reading != none && panel.reading.value == 42
+}

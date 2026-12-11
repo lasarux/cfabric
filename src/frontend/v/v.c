@@ -6157,6 +6157,7 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
             if (!member.kind) break;
             if (after.token.kind == '(') break;
             VField field;
+            if (option_type(type)) type = record_of(type)->fields[0].type;
             type = method_receiver_type(type);
             if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
                 type = array_flags_type;
@@ -6650,6 +6651,7 @@ static void assignment(VParser *p, VAssignment context) {
                 }
                 expect(p, '.', "'.' before assigned field");
                 VToken member = field_selector(p, "an assigned field name");
+                base = narrow_option_member(p, base);
                 retained_target |= record_type(single_pointer_target(base.type));
                 if (underlying(base.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && kind(p) == '[') {
                     base.type = typed_pointer_tag(VT_BYTE, 1, member.line);
