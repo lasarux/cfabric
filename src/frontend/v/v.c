@@ -355,7 +355,7 @@ static CF_VEC(VLiteralField) literal_fields;
 static CF_VEC(VGenericRecord) generic_records;
 typedef struct {
     CfStr name;
-    bool field, explicit_address;
+    bool field, explicit_address, foreign_address;
 } VAddressedName;
 
 static CF_VEC(VAddressedName) addressed_names;
@@ -1503,7 +1503,7 @@ static VAddressedName *addressed_name(CfStr name) {
 static bool retain_local_record(VType type, const VAddressedName *addressed) {
     const VRecord *record = record_of(type);
     return g_cf.main_core_id >= 0 &&
-           (record->heap || (addressed && (addressed->field ||
+           (record->heap || (addressed && (addressed->field || addressed->foreign_address ||
                                           (addressed->explicit_address && record->module == V_C_NAMESPACE))));
 }
 
@@ -5834,10 +5834,8 @@ static void detach_empty_array(VParser *p, VValue array, VValue flags) {
 }
 
 static VValue clear_array(VParser *p, VValue array, int at) {
-    if (!array.writable || !array.array_binding || array_of(array.type).length)
-        cf_die(at, "V: clear requires a mutable dynamic array");
+    array = array_method_binding(p, array, "clear", at);
     expect(p, ')', "')' after clear");
-    array.wire = array.array_binding - 1;
     VValue flags = array_flags(p, array);
     uint32_t finish = label(p);
     branch_if_array_unshared(p, array, flags, finish);
@@ -6111,7 +6109,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && (clear || cf_str_eq(member.text, CF_STR_LIT("trim")))) {
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                (clear || cf_str_eq(member.text, CF_STR_LIT("trim")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = clear ? clear_array(p, value, member.line) : trim_array(p, value, member.line);
@@ -9834,12 +9833,26 @@ static VType option_tag(VParser *p, VType payload, int at) {
 
 static unsigned inspect_function_body(VLexer lex) {
     unsigned depth = 0, count = 0;
+    unsigned parens = 0, foreign_parens = 0;
+    VToken previous[3] = {0};
     addressed_names.count = 0;
     do {
         if (lex.token.kind == '{') depth++;
         if (lex.token.kind == '}') depth--;
+        if (lex.token.kind == '(') {
+            parens++;
+            if (!foreign_parens && previous[0].kind == V_NAME && previous[1].kind == '.' &&
+                previous[2].kind == V_NAME && cf_str_eq(previous[2].text, CF_STR_LIT("C")))
+                foreign_parens = parens;
+        } else if (lex.token.kind == ')' && parens) {
+            if (parens == foreign_parens) foreign_parens = 0;
+            parens--;
+        }
         bool defer = lex.token.kind == V_DEFER;
         bool address = lex.token.kind == '&', mut_argument = lex.token.kind == V_MUT;
+        previous[2] = previous[1];
+        previous[1] = previous[0];
+        previous[0] = lex.token;
         v_advance(&lex);
         if (defer && lex.token.kind == '(') count++;
         if ((address || mut_argument) && lex.token.kind == V_NAME) {
@@ -9851,13 +9864,15 @@ static unsigned inspect_function_body(VLexer lex) {
             if (known) {
                 known->field |= field;
                 known->explicit_address |= address;
+                known->foreign_address |= address && foreign_parens;
                 continue;
             }
             VAddressedName *names = cf_vec_reserve(addressed_names.data, &addressed_names.capacity,
                                                   addressed_names.count + 1, sizeof(*names));
             if (!names) cf_die(lex.token.line, "V: cannot collect address-taken locals");
             addressed_names.data = names;
-            names[addressed_names.count++] = (VAddressedName){lex.token.text, field, address};
+            names[addressed_names.count++] = (VAddressedName){.name = lex.token.text, .field = field,
+                .explicit_address = address, .foreign_address = address && foreign_parens};
         }
     } while (depth);
     return count;

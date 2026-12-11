@@ -311,13 +311,11 @@ static VValue delete_array_elements(VParser *p, VValue array, VToken method) {
 }
 
 static VValue trim_array(VParser *p, VValue array, int at) {
-    if (!array.writable || !array.array_binding || array_of(array.type).length)
-        cf_die(at, "V: trim requires a mutable dynamic array");
+    array = array_method_binding(p, array, "trim", at);
     VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
     expect(p, ')', "')' after trim");
     VValue zero = constant(p, VT_INT, 0);
     guard_or_panic(p, compare(p, CC_GE, size, zero).wire, "negative array trim length");
-    array.wire = array.array_binding - 1;
     uint32_t done = label(p);
     branch(p, OP_BRNZ, compare(p, CC_GE, size, array_length(p, array)).wire, done);
     shrink_array(p, array, size, false);

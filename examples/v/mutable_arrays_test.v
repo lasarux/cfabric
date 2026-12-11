@@ -1104,3 +1104,11 @@ fn test_wide_array_subscripts() {
 	assert (values[u64(0x100000000)] or { -1 }) == -1
 	assert (values[i64(-0x100000000)] or { -1 }) == -1
 }
+fn test_clear_and_trim_array_reference() {
+	mut values := ['first', 'second']
+	mut reference := unsafe { &values }
+	reference.trim(1)
+	assert values == ['first']
+	reference.clear()
+	assert values.len == 0
+}

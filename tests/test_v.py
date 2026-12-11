@@ -2483,6 +2483,10 @@ struct C.SignedFields {
     wide i64
     narrow i32
 }
+struct NativeFields {
+    wide i64
+    narrow i32
+}
 const native_answer = C.CF_NATIVE_ANSWER
 
 struct Embedded {
@@ -2497,6 +2501,8 @@ fn main() {
     signed := C.SignedFields{wide: u64(42), narrow: u64(17)}
     assert signed.wide == i64(42) && signed.narrow == 17
     assert C.read_narrow(voidptr(&signed)) == 17
+    native := NativeFields{wide: i64(42), narrow: 23}
+    assert C.read_narrow(voidptr(&native)) == 23
     assert native_answer == 42 && C.CF_NATIVE_NEGATIVE == i64(-9000000000)
     unsafe {
         mutex := &value.mutex
