@@ -5922,9 +5922,13 @@ static VValue prefix(VParser *p) {
             guard_or_panic(p, valid, "cannot dereference a nil array reference");
             return snapshot_array(p, record_at(p, address, underlying(target), 0));
         }
+        if (record_type(target)) {
+            guard_or_panic(p, address.wire, "cannot dereference a nil struct reference");
+            return snapshot_record(p, record_at(p, address, target, 0));
+        }
         if (address.borrowed_array && array_type(address.type))
             return record_at(p, address, underlying(address.type), 0);
-        cf_die(tok.line, "V: dereferencing requires an array, string, or option reference");
+        cf_die(tok.line, "V: dereferencing requires a typed reference");
     }
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {

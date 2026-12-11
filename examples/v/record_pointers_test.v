@@ -94,6 +94,26 @@ fn test_address_through_record_reference_field() {
 	assert &view.source.links[0] != link
 }
 
+struct WordPair {
+mut:
+	low  u64
+	high u64
+}
+
+const words = [u64(0), u64(5), u64(9)]
+
+fn test_record_reference_dereference() {
+	index := u32(1)
+	mut pair := unsafe { *(&WordPair(&words[index])) }
+	assert pair.low == 5 && pair.high == 9
+	pair.low = 11
+	assert words[index] == 5
+
+	reference := &WordPair{low: 2, high: 3}
+	copied := *reference
+	assert copied.low == 2 && copied.high == 3
+}
+
 struct Counter {
 mut:
 	value int

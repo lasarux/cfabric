@@ -1361,7 +1361,7 @@ fn main() {
         "fn main() { mut bytes := [u8(1)]\n_ = *bytes }",
         check=False,
     )
-    assert failed.returncode and "dereferencing requires an array, string, or option reference" in failed.stderr, failed
+    assert failed.returncode and "dereferencing requires a typed reference" in failed.stderr, failed
     for action, diagnostic in (
         ("bytes.len = 1", "assigning an array length requires unsafe"),
         ("unsafe { bytes.len += 1 }", "array length out of capacity"),
