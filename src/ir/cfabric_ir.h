@@ -1198,6 +1198,12 @@ static inline bool cf_bulk_mem_ok(void) {
            g_cf.target_arch == ARCH_RV64;
 }
 
+static inline bool cf_jit_preinit_scalars(void) {
+    if (g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL | CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))
+        return false;
+    return g_cf.target_arch == HOST_ARCH;
+}
+
 static inline uint32_t cf_global_definition(uint32_t id) {
     while (g_cf.globals[id].replacement) id = g_cf.globals[id].replacement - 1;
     return id;

@@ -1236,6 +1236,23 @@ static void a_jit_addr(uint32_t rd, uint64_t addr) {
     a_mov_imm64(rd, addr);
 }
 
+static int32_t a_jit_fold_addr(uint32_t rd, uint32_t data_off) {
+    uint64_t addr = (uint64_t)(uintptr_t)cf_jit_data_ptr() + data_off;
+#ifndef CF_EMBED
+    uint64_t pc = (uint64_t)(uintptr_t)(g_cf.jit_buf + s_off);
+    int64_t page_delta = (int64_t)(addr & ~4095ULL) - (int64_t)(pc & ~4095ULL);
+    if (page_delta >= -0x80000000LL && page_delta <= 0x7FFFF000LL) {
+        int64_t imm_pages = page_delta >> 12;
+        uint32_t immlo = (uint32_t)(imm_pages & 3LL);
+        uint32_t immhi = (uint32_t)((imm_pages >> 2) & 0x7FFFFLL);
+        emit32(0x90000000u | (immlo << 29) | (immhi << 5) | rd);
+        return (int32_t)(addr & 4095ULL);
+    }
+#endif
+    a_mov_imm64(rd, addr);
+    return 0;
+}
+
 static void arm64_emit_link_call(ExternFn *ef) {
     if (!ef->resolved_addr) {
         ef->resolved_addr = cf_link_lookup(ef->name);
@@ -1565,6 +1582,8 @@ static void emit_one_core_arm64(IPCore *core) {
     uint8_t last_emitted_op = OP_NOP;
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    bool jit_glob_fold = !object && !is_bm && !(g_cf.cli_flags & CLI_HOSTED);
+    bool fold_glob = object || jit_glob_fold;
     uint32_t core_fp_start  = s_fp_pool_cnt;
     uint32_t core_fix_start = s_fix_cnt;
 
@@ -1575,7 +1594,7 @@ static void emit_one_core_arm64(IPCore *core) {
         s_cinc_cmp[k]       = WIRE_NONE;
         s_inv_cinc_cmp[k]   = WIRE_NONE;
         s_cmp_flags_only[k] = 0;
-        if (object) s_glob_fold_gid[k] = UINT32_MAX;
+        if (fold_glob) s_glob_fold_gid[k] = UINT32_MAX;
     }
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         const Node *kn = &g_cf.nodes[k];
@@ -1587,19 +1606,27 @@ static void emit_one_core_arm64(IPCore *core) {
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         const Node *kn = &g_cf.nodes[k];
         if (kn->flags & FLAG_DEAD) continue;
-        if (object && (kn->op == OP_MEM_LD || kn->op == OP_MEM_ST) && kn->in1 == WIRE_NONE &&
+        if (fold_glob && (kn->op == OP_MEM_LD || kn->op == OP_MEM_ST) && kn->in1 == WIRE_NONE &&
             kn->imm == 0 && kn->in0 != WIRE_NONE && kn->in0 >= core->start_node &&
             kn->in2 != kn->in0 && s_core_wire_uses[kn->in0] == 1) {
             const Node *gn = &g_cf.nodes[kn->in0];
             if (gn->op == OP_GLOB_ADDR && !(gn->flags & FLAG_DEAD)) {
-                uint32_t gid = global_id_at_offset((uint32_t)gn->imm);
-                const GlobalVar *gv = &g_cf.globals[gid];
-                uint32_t align = gv->alignment ? (uint32_t)gv->alignment : cf_type_align(gv->type);
                 uint32_t width = cf_mem_width(MEM_AUX_KIND(kn->aux));
-                if (!gv->thread_local && (gv->is_static || gv->visibility > VIS_DEFAULT) &&
-                    align >= width) {
-                    s_glob_fold_gid[kn->in0] = gid;
-                    s_glob_fold_gid[k] = gid;
+                if (object) {
+                    uint32_t gid = global_id_at_offset((uint32_t)gn->imm);
+                    const GlobalVar *gv = &g_cf.globals[gid];
+                    uint32_t align = gv->alignment ? (uint32_t)gv->alignment : cf_type_align(gv->type);
+                    if (!gv->thread_local && (gv->is_static || gv->visibility > VIS_DEFAULT) &&
+                        align >= width) {
+                        s_glob_fold_gid[kn->in0] = gid;
+                        s_glob_fold_gid[k] = gid;
+                    }
+                } else {
+                    uint64_t addr = (uint64_t)(uintptr_t)cf_jit_data_ptr() + (uint32_t)gn->imm;
+                    if ((addr & (uint64_t)(width - 1u)) == 0) {
+                        s_glob_fold_gid[kn->in0] = (uint32_t)gn->imm;
+                        s_glob_fold_gid[k] = (uint32_t)gn->imm;
+                    }
                 }
             }
         }
@@ -2378,7 +2405,7 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_GLOB_ADDR: {
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) break; /* folded into MEM_LD/ST */
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) break; /* folded into MEM_LD/ST */
             uint32_t rd = dst_int_reg(n, 8);
             if (object) {
                 a_reloc(rd, RELOC_GLOBAL, global_id_at_offset((uint32_t)n->imm));
@@ -2531,18 +2558,23 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_MEM_LD: {
             uint8_t mk = MEM_AUX_KIND(n->aux);
             uint8_t sc = MEM_AUX_SCALE(n->aux);
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) {
-                uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
-                                 (mk == MEM_I16 || mk == MEM_U16) ? 1u :
-                                 (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
-                a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) {
+                int32_t fold_off = 0;
+                if (object) {
+                    uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                     (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                     (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                    a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+                } else {
+                    fold_off = a_jit_fold_addr(16u, s_glob_fold_gid[i]);
+                }
                 if (mk == MEM_F32 || mk == MEM_F64) {
                     uint32_t dd = dst_fp_reg(n, 0);
-                    emit_arm_mem_op(false, mk, dd, 16u, WIRE_NONE, 0, 0);
+                    emit_arm_mem_op(false, mk, dd, 16u, WIRE_NONE, 0, fold_off);
                     store_fp_dst(n, dd);
                 } else {
                     uint32_t rd = dst_int_reg(n, 8);
-                    emit_arm_mem_op(false, mk, rd, 16u, WIRE_NONE, 0, 0);
+                    emit_arm_mem_op(false, mk, rd, 16u, WIRE_NONE, 0, fold_off);
                     store_int_dst(n, rd);
                 }
                 break;
@@ -2556,7 +2588,7 @@ static void emit_one_core_arm64(IPCore *core) {
                                          ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                                          : (n2->in0 == n->in0);
                     if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && same_base && !cf_mem_is_volatile(n2) &&
-                        !(object && s_glob_fold_gid[j] != UINT32_MAX) &&
+                        !(fold_glob && s_glob_fold_gid[j] != UINT32_MAX) &&
                         MEM_AUX_KIND(n2->aux) == mk &&
                         n->reg != REG_NONE && n->reg != REG_SPILLED &&
                         n2->reg != REG_NONE && n2->reg != REG_SPILLED) {
@@ -2601,10 +2633,8 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_MEM_ST: {
             uint8_t mk = MEM_AUX_KIND(n->aux);
             uint8_t sc = MEM_AUX_SCALE(n->aux);
-            if (object && s_glob_fold_gid[i] != UINT32_MAX) {
-                uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
-                                 (mk == MEM_I16 || mk == MEM_U16) ? 1u :
-                                 (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+            if (fold_glob && s_glob_fold_gid[i] != UINT32_MAX) {
+                int32_t fold_off = 0;
                 uint32_t val_r;
                 if (mk == MEM_F32 || mk == MEM_F64) {
                     val_r = load_fp_op(n->in2, 0);
@@ -2615,8 +2645,15 @@ static void emit_one_core_arm64(IPCore *core) {
                 } else {
                     val_r = load_int_op(n->in2, 7);
                 }
-                a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
-                emit_arm_mem_op(true, mk, val_r, 16u, WIRE_NONE, 0, 0);
+                if (object) {
+                    uint32_t shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                     (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                     (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                    a_reloc(shift, RELOC_GLOBAL_LDST, s_glob_fold_gid[i]);
+                } else {
+                    fold_off = a_jit_fold_addr(16u, s_glob_fold_gid[i]);
+                }
+                emit_arm_mem_op(true, mk, val_r, 16u, WIRE_NONE, 0, fold_off);
                 break;
             }
             if (n->in1 == WIRE_NONE && !cf_mem_is_volatile(n) &&
@@ -2631,7 +2668,7 @@ static void emit_one_core_arm64(IPCore *core) {
                         ((s_arm_frame_fold[i] || s_arm_frame_fold[j])
                              ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
                              : (n2->in0 == n->in0)) &&
-                        !(object && s_glob_fold_gid[j] != UINT32_MAX) && same_kind) {
+                        !(fold_glob && s_glob_fold_gid[j] != UINT32_MAX) && same_kind) {
                         int64_t stride = (mk == MEM_I64 || mk == MEM_F64) ? 8 : 4;
                         int64_t o1 = s_arm_frame_fold[i] ? (int64_t)s_arm_frame_off[i] : (int64_t)n->imm;
                         int64_t o2 = s_arm_frame_fold[j] ? (int64_t)s_arm_frame_off[j] : (int64_t)n2->imm;

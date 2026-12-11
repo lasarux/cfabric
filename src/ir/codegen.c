@@ -31,6 +31,28 @@ static void prepare_jit_unit_data(void) {
     if (g_cf.str_used) memcpy(g_cf.jit_unit_data + globals, g_cf.str_pool, g_cf.str_used);
 }
 
+static void apply_scalar_global_inits(void) {
+    if (!cf_jit_preinit_scalars() || g_cf.global_init_count == 0) return;
+    uint8_t *base = cf_jit_data_ptr();
+    if (!base) return;
+    for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+        const GlobalInit *init = &g_cf.global_inits[i];
+        if (init->sym_kind != INIT_VALUE) continue;
+        if (!cf_function_gc_init_live(init->data_off)) continue;
+        uint8_t *dst = base + init->data_off;
+        switch (init->mem_kind) {
+        case MEM_I8: case MEM_U8:
+            { uint8_t v = (uint8_t)init->val; memcpy(dst, &v, 1); break; }
+        case MEM_I16: case MEM_U16:
+            { uint16_t v = (uint16_t)init->val; memcpy(dst, &v, 2); break; }
+        case MEM_I32: case MEM_U32: case MEM_F32:
+            { uint32_t v = (uint32_t)init->val; memcpy(dst, &v, 4); break; }
+        default:
+            { uint64_t v = (uint64_t)init->val; memcpy(dst, &v, 8); break; }
+        }
+    }
+}
+
 void cf_discard_jit_unit_data(void) {
     if (!g_cf.jit_unit_data) return;
     JitUnitData *unit = s_jit_units;
@@ -137,6 +159,7 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
 
     if (!(g_cf.cli_flags & CLI_VERILOG)) {
         prepare_jit_unit_data();
+        apply_scalar_global_inits();
         if (trace_step) fprintf(stderr, "[step] emit\n");
         cf_fabric_write_enable();
         if (g_cf.target_arch == ARCH_ARM64) {

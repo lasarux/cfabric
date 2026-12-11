@@ -2680,8 +2680,20 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
 
     cf_function_gc_prepare(true);
 
+    bool preinit_scalars = cf_jit_preinit_scalars();
+    uint32_t dynamic_inits = 0;
+    if (preinit_scalars) {
+        for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+            const GlobalInit *init = &g_cf.global_inits[i];
+            if (init->sym_kind != INIT_VALUE && cf_function_gc_init_live(init->data_off))
+                dynamic_inits++;
+        }
+    } else {
+        dynamic_inits = g_cf.global_init_count;
+    }
+
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
-    if (g_cf.global_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
+    if (dynamic_inits > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
         !cf_function_gc_discovering()) {
         if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
@@ -2696,6 +2708,7 @@ void cf_synth_program(bool check_overflow, bool generated_source) {
         ic->start_node = g_cf.node_count;
         for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
             const GlobalInit *init = &g_cf.global_inits[i];
+            if (preinit_scalars && init->sym_kind == INIT_VALUE) continue;
             if (!cf_function_gc_init_live(init->data_off)) continue;
             uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)init->data_off);
