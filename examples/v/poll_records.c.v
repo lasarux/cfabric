@@ -20,6 +20,8 @@ fn C.write(int, &char, u64) i64
 fn C.close(int) int
 fn C.poll(voidptr, u32, int) int
 fn C.ioctl(int, u64, ...voidptr) int
+fn C.open(&char, int, ...int) int
+fn C.fcntl(int, int, ...int) int
 @[c_extern]
 fn C.stat(&char, &C.stat) int
 
@@ -72,8 +74,19 @@ fn check_stat_record() {
 	assert status.st_nlink > 0 && status.st_mtime > 0
 }
 
+fn check_descriptor_flags() {
+	fd := C.open(c'/dev/null', C.O_RDONLY | C.O_CLOEXEC)
+	assert fd >= 0
+	defer { C.close(fd) }
+	assert C.fcntl(fd, C.F_GETFD) & C.FD_CLOEXEC != 0
+	assert C.fcntl(fd, C.F_SETFD, 0) == 0
+	assert C.fcntl(fd, C.F_GETFD) & C.FD_CLOEXEC == 0
+	assert C.POLLNVAL != C.POLLHUP
+}
+
 fn main() {
 	check_poll_records()
 	check_window_size_record()
 	check_stat_record()
+	check_descriptor_flags()
 }
