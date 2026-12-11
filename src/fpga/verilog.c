@@ -234,6 +234,40 @@ static void compute_core_widths(const IPCore *core, uint8_t *param_bits, uint8_t
             }
             s_v_bits[i] = w;
             s_v_uns[i]  = u;
+            /* Widen loop-carried FFLOPs compared against wider wires or >8-bit immediates */
+            if ((n->op == OP_CMP || n->op == OP_BR_CMP) &&
+                n->in0 != WIRE_NONE && n->in1 != WIRE_NONE) {
+                uint16_t ops[2] = { n->in0, n->in1 };
+                for (int side = 0; side < 2; side++) {
+                    uint16_t wself = ops[side], wother = ops[1 - side];
+                    const Node *nself = &g_cf.nodes[wself];
+                    if (nself->op == OP_FFLOP_RD && g_cf.node_bits[wself] == 0 &&
+                        nself->imm >= 0 && (uint16_t)nself->imm < core->num_locals &&
+                        s_v_bits[wother] > s_ff_bits[nself->imm]) {
+                        s_ff_bits[nself->imm] = s_v_bits[wother];
+                    }
+                }
+            } else if ((n->op == OP_CMP_IMM || n->op == OP_BR_CMP_IMM) && n->in0 != WIRE_NONE) {
+                int64_t cmp_k = (n->op == OP_BR_CMP_IMM) ? (int64_t)n->next : (int64_t)n->imm;
+                uint8_t cb = v_const_bits(cmp_k);
+                if (cb > 8u) {
+                    uint16_t cur = n->in0;
+                    for (int hop = 0; hop < 16 && cur != WIRE_NONE && cur >= start; hop++) {
+                        const Node *cn = &g_cf.nodes[cur];
+                        if (cn->op == OP_FFLOP_RD && g_cf.node_bits[cur] == 0 &&
+                            cn->imm >= 0 && (uint16_t)cn->imm < core->num_locals) {
+                            uint8_t want = (cb < 32u) ? 32u : cb;
+                            if (want > s_ff_bits[cn->imm]) s_ff_bits[cn->imm] = want;
+                            break;
+                        }
+                        if (cn->op == OP_COPY || cn->op == OP_ADD_IMM || cn->op == OP_SUB_IMM) {
+                            cur = cn->in0;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
             if (n->op == OP_FFLOP_WR && n->imm >= 0 && (uint16_t)n->imm < core->num_locals && n->in0 != WIRE_NONE) {
                 uint8_t fw = s_v_bits[n->in0];
                 if (fw > s_ff_bits[n->imm]) {
@@ -461,8 +495,13 @@ static void emit_verilog_core(const IPCore *core) {
     v_printf("    reg ");
     v_emit_decl_type(ret_bits, ret_uns);
     v_printf(" next_result;\n");
+    bool fast_stream = use_stream && core->hls_pipeline_ii == 1;
     if (use_stream) {
-        v_printf("    assign in_ready  = (state == ST_IDLE);\n");
+        if (fast_stream) {
+            v_printf("    assign in_ready  = (state == ST_IDLE) || (state == ST_DONE && out_ready);\n");
+        } else {
+            v_printf("    assign in_ready  = (state == ST_IDLE);\n");
+        }
         v_printf("    assign out_valid = (state == ST_DONE);\n");
     }
     if (use_local_bram) {
@@ -1086,7 +1125,20 @@ static void emit_verilog_core(const IPCore *core) {
     }
     v_printf("            ST_DONE: begin\n");
     if (use_stream) {
-        v_printf("                if (out_ready) next_state = ST_IDLE;\n");
+        if (fast_stream) {
+            v_printf("                if (out_ready) begin\n");
+            v_printf("                    if (in_valid) begin\n");
+            for (uint8_t p = 0; p < core->num_params; p++) {
+                v_printf("                        next_ff_%u = arg%u;\n", (unsigned)p, (unsigned)p);
+            }
+            v_printf("                        next_state = ST_BB1;\n");
+            v_printf("                    end else begin\n");
+            v_printf("                        next_state = ST_IDLE;\n");
+            v_printf("                    end\n");
+            v_printf("                end\n");
+        } else {
+            v_printf("                if (out_ready) next_state = ST_IDLE;\n");
+        }
     } else {
         v_printf("                if (!start) next_state = ST_IDLE;\n");
     }

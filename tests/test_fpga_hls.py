@@ -130,6 +130,20 @@ KERNELS = [
         """,
         "51",
     ),
+    (
+        "pipeline_sum_sq200",
+        """
+        #include <stdio.h>
+        #pragma cf hls pipeline II=1
+        int main(void) {
+            int s = 0;
+            for (int i = 0; i < 200; i++) s += i * i;
+            printf("%d\\n", s);
+            return 0;
+        }
+        """,
+        "2646700",
+    ),
 ]
 
 
@@ -283,7 +297,7 @@ MICRO_HLS_KERNELS = [
         }
         """,
         "42",
-        ["// CFabric HLS: pipeline II=1", "in_valid", "in_ready", "out_valid", "out_ready"],
+        ["// CFabric HLS: pipeline II=1", "in_valid", "in_ready", "out_valid", "out_ready", "(state == ST_DONE && out_ready)"],
     ),
 ]
 
