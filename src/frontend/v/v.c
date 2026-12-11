@@ -3324,8 +3324,14 @@ static VType c_alias_type(VParser *p, VToken name) {
 
 static VType host_c_record_type(VToken name) {
     if (g_cf.target_arch != HOST_ARCH || strcmp(v_target_platform(), v_host_platform())) return VT_VOID;
-#define V_C_FIELD(tag, member, v_type) { .name = CF_STR_INIT(#member), .offset = offsetof(struct tag, member), \
-                                        .type = v_type, .public = true, .mutable = true }
+#define V_C_FIELD_NAMED(label, tag, member, v_type) { .name = CF_STR_INIT(label), .offset = offsetof(struct tag, member), \
+                                                     .type = v_type, .public = true, .mutable = true }
+#define V_C_FIELD(tag, member, v_type) V_C_FIELD_NAMED(#member, tag, member, v_type)
+#define V_C_INT_FIELD(tag, member) V_C_FIELD_NAMED(#member, tag, member, _Generic(((struct tag *)0)->member, \
+    signed char: VT_I8, unsigned char: VT_BYTE, short: VT_I16, unsigned short: VT_U16, \
+    int: VT_INT, unsigned int: VT_RUNE, long: sizeof(long) == 8 ? VT_I64 : VT_INT, \
+    unsigned long: sizeof(unsigned long) == 8 ? VT_USIZE : VT_RUNE, \
+    long long: VT_I64, unsigned long long: VT_USIZE))
     static const VField pollfd[] = {
         V_C_FIELD(pollfd, fd, VT_INT), V_C_FIELD(pollfd, events, VT_I16), V_C_FIELD(pollfd, revents, VT_I16),
     };
@@ -3344,12 +3350,21 @@ static VType host_c_record_type(VToken name) {
         V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
         V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
     };
+    static const VField stat[] = {
+        V_C_INT_FIELD(stat, st_dev), V_C_INT_FIELD(stat, st_ino), V_C_INT_FIELD(stat, st_mode),
+        V_C_INT_FIELD(stat, st_nlink), V_C_INT_FIELD(stat, st_uid), V_C_INT_FIELD(stat, st_gid),
+        V_C_INT_FIELD(stat, st_rdev), V_C_INT_FIELD(stat, st_size), V_C_INT_FIELD(stat, st_blksize),
+        V_C_INT_FIELD(stat, st_blocks), V_C_INT_FIELD(stat, st_atime), V_C_INT_FIELD(stat, st_mtime),
+        V_C_INT_FIELD(stat, st_ctime),
+    };
 #ifdef __APPLE__
     static const VField mach_timebase_info[] = {
         V_C_FIELD(mach_timebase_info, numer, VT_RUNE), V_C_FIELD(mach_timebase_info, denom, VT_RUNE),
     };
 #endif
+#undef V_C_INT_FIELD
 #undef V_C_FIELD
+#undef V_C_FIELD_NAMED
 #define V_C_LAYOUT(type) {CF_STR_INIT(#type), sizeof(type), _Alignof(type), NULL, 0}
 #define V_C_RECORD(name, type, fields) {CF_STR_INIT(#name), sizeof(type), _Alignof(type), fields, \
                                         sizeof(fields) / sizeof(*fields)}
@@ -3360,7 +3375,7 @@ static VType host_c_record_type(VToken name) {
         const VField *fields;
         size_t field_count;
     } layouts[] = {
-        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(tm), V_C_STRUCT(winsize),
+        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(tm), V_C_STRUCT(winsize), V_C_STRUCT(stat),
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),

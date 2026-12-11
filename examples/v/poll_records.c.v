@@ -20,6 +20,8 @@ fn C.write(int, &char, u64) i64
 fn C.close(int) int
 fn C.poll(voidptr, u32, int) int
 fn C.ioctl(int, u64, ...voidptr) int
+@[c_extern]
+fn C.stat(&char, &C.stat) int
 
 struct PollSet {
 	entries [2]C.pollfd
@@ -63,7 +65,15 @@ fn check_window_size_record() {
 	assert size.ws_col == 120
 }
 
+fn check_stat_record() {
+	status := C.stat{}
+	assert C.stat(c'.', &status) == 0
+	assert u32(status.st_mode) & 0o170000 == 0o040000
+	assert status.st_nlink > 0 && status.st_mtime > 0
+}
+
 fn main() {
 	check_poll_records()
 	check_window_size_record()
+	check_stat_record()
 }
