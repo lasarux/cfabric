@@ -4111,9 +4111,12 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
             bool single = next == ',' || next == ')';
             if (argument.kind == V_STRING && single)
                 cf_die(at, "V: a string literal cannot be passed by reference");
-            if (value.string_binding == V_STRING_MEMBER)
-                cf_die(at, "V: passing a string field or array element by reference is unsupported");
-            if (value.string_binding) {
+            if (value.string_binding == V_STRING_MEMBER) {
+                if (!value.string_address || !short_string_borrow(function, i))
+                    cf_die(at, "V: a string field or array element needs a short borrowing parameter");
+                value.wire = value.string_address - 1;
+                value.type = type;
+            } else if (value.string_binding) {
                 value = address_string_local(p, value.string_binding - 1, at);
             } else {
                 const VGlobal *global = argument.kind == V_NAME && single

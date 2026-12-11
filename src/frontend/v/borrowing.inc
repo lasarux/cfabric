@@ -108,3 +108,33 @@ static bool short_record_borrow(VParser *p, const VFunction *function, unsigned 
     } while (braces && body.token.kind);
     return true;
 }
+
+static bool borrow_comparison(int token) {
+    return token == V_EQ || token == V_NE || token == '<' || token == '>' || token == V_LE || token == V_GE;
+}
+
+/* A comparison uses a string reference only for the duration of the call. */
+static bool short_string_borrow(const VFunction *function, unsigned parameter) {
+    if (!function || function->unsafe_call) return false;
+    CfStr name = function_parameter_name(function, parameter);
+    VLexer body = function->body;
+    int previous = 0;
+    unsigned braces = 0;
+    do {
+        VToken token = body.token;
+        v_advance(&body);
+        if (token.kind == '{') braces++;
+        if (token.kind == '}') braces--;
+        if (token.kind == V_UNSAFE || token.kind == V_INTERPOLATED_STRING) return false;
+        if (token.kind == V_NAME && cf_str_eq(token.text, name)) {
+            int next = body.token.kind;
+            bool left = borrow_comparison(next) && previous != '&' && previous != V_MUT;
+            bool boundary = next == '{' || next == '}' || next == ',' || next == ')' || next == ']' ||
+                            next == ';' || next == V_AND || next == V_OR;
+            bool right = borrow_comparison(previous) && boundary;
+            if (!left && !right) return false;
+        }
+        previous = token.kind;
+    } while (braces && body.token.kind);
+    return true;
+}

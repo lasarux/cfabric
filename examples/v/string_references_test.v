@@ -62,6 +62,18 @@ fn test_string_reference_arguments() {
 	assert with_optional_borrow(false) == 'after'
 }
 
+struct CompareLabel {
+	text string
+}
+
+fn test_pass_string_members_to_compare() {
+	values := ['alpha', 'bravo']
+	label := CompareLabel{text: 'bravo'}
+	assert compare_strings(values[0], label.text) == -1
+	assert compare_strings(label.text, values[0]) == 1
+	assert compare_strings(values[1], label.text) == 0
+}
+
 fn string_length(data string) int {
 	return data.len
 }
