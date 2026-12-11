@@ -4922,7 +4922,17 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 }
 
 static VValue sort_array(VParser *p, VValue array, int at);
-static VValue array_predicate(VParser *p, VValue array, VToken member);
+typedef enum { V_PREDICATE_NONE, V_PREDICATE_FILTER, V_PREDICATE_COUNT, V_PREDICATE_ANY, V_PREDICATE_ALL } VPredicate;
+
+static VPredicate array_predicate_kind(CfStr name) {
+    if (cf_str_eq(name, CF_STR_LIT("filter"))) return V_PREDICATE_FILTER;
+    if (cf_str_eq(name, CF_STR_LIT("count"))) return V_PREDICATE_COUNT;
+    if (cf_str_eq(name, CF_STR_LIT("any"))) return V_PREDICATE_ANY;
+    if (cf_str_eq(name, CF_STR_LIT("all"))) return V_PREDICATE_ALL;
+    return V_PREDICATE_NONE;
+}
+
+static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicate mode);
 static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
@@ -5158,11 +5168,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) &&
-                (cf_str_eq(member.text, CF_STR_LIT("filter")) || cf_str_eq(member.text, CF_STR_LIT("count")))) {
+            VPredicate predicate = array_type(value.type) ? array_predicate_kind(member.text) : V_PREDICATE_NONE;
+            if (method < 0 && predicate) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = array_predicate(p, value, member);
+                    value = array_predicate(p, value, member, predicate);
                     continue;
                 }
             }
@@ -6021,20 +6031,22 @@ static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue
     extend_array(p, binding, item, owner, owned.wire, prepend, at);
 }
 
-static VValue array_predicate(VParser *p, VValue array, VToken member) {
+static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicate mode) {
     int at = member.line;
     VType element = array_of(array.type).element;
-    bool counting = cf_str_eq(member.text, CF_STR_LIT("count"));
+    bool filter = mode == V_PREDICATE_FILTER, count = mode == V_PREDICATE_COUNT;
+    bool all = mode == V_PREDICATE_ALL;
+    VType scalar = count ? VT_INT : VT_BOOL;
     VValue result = {0};
     uint16_t matches = WIRE_NONE;
-    if (counting) {
-        matches = typed_slot(p, VT_INT);
-        write_slot(p, matches, constant(p, VT_INT, 0));
-    } else {
+    if (filter) {
         VType type = array_tag(element, 0, at);
         result = stack_value(p, type, reserve_stack(p, V_ARRAY_HEADER, 8));
         store_array_binding(p, result, empty_array(p, type), p->array_scope);
         p->array_scope_used = true;
+    } else {
+        matches = typed_slot(p, scalar);
+        write_slot(p, matches, constant(p, scalar, all));
     }
     VValue length = array_length(p, array);
     uint16_t counter = slot(p), pass = typed_slot(p, VT_BOOL);
@@ -6096,12 +6108,14 @@ static VValue array_predicate(VParser *p, VValue array, VToken member) {
         jump(p, evaluate);
     }
     mark(p, accept);
-    branch(p, OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
-    if (counting) {
-        VValue count = read_slot(p, VT_INT, matches);
-        write_slot(p, matches, int_op(p, OP_ADD, count, constant(p, VT_INT, 1)));
-    } else {
+    branch(p, all ? OP_BRNZ : OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
+    if (filter) {
         extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
+    } else if (count) {
+        VValue previous = read_slot(p, VT_INT, matches);
+        write_slot(p, matches, int_op(p, OP_ADD, previous, constant(p, VT_INT, 1)));
+    } else {
+        write_slot(p, matches, constant(p, VT_BOOL, !all));
     }
     mark(p, step);
     index = read_slot(p, VT_INT, counter);
@@ -6110,7 +6124,7 @@ static VValue array_predicate(VParser *p, VValue array, VToken member) {
     mark(p, setup);
     jump(p, callback ? evaluate : head);
     mark(p, done);
-    return counting ? read_slot(p, VT_INT, matches) : result;
+    return filter ? result : read_slot(p, scalar, matches);
 }
 
 static VValue prepend_array(VParser *p, VValue array, int at) {

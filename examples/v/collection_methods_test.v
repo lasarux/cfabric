@@ -50,3 +50,23 @@ fn test_array_count() {
 	assert [4, 7, 1].count(it == 2) == 0
 	assert []int{}.count(it > 0) == 0
 }
+
+struct SeenValues {
+mut:
+	digits int
+}
+
+fn accepted_value(mut seen SeenValues, value int) bool {
+	seen.digits = seen.digits * 10 + value
+	return value == 1
+}
+
+fn test_array_quantifiers() {
+	mut seen := SeenValues{}
+	assert [1, 9].any(accepted_value(mut seen, it)) && seen.digits == 19
+	seen.digits = 0
+	assert ![2, 9].all(accepted_value(mut seen, it)) && seen.digits == 29
+	assert [1, 1].all(it == 1)
+	assert ![1, 1].any(it == 2)
+	assert []int{}.all(it > 0) && ![]int{}.any(it > 0)
+}

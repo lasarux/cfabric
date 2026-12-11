@@ -641,3 +641,25 @@ fn main() {
 
 Changing the literal to a dynamic array builds and runs. CFabric reads
 both endpoints using the fixed array's element type and length.
+
+## Array predicates evaluate differently across backends
+
+On V 0.5.3 (`3845720`) on macOS ARM64, the default C backend evaluates
+every predicate in `array.any` and `array.all`. The `-b fastc` backend
+stops after the first match for `any` and the first rejection for `all`.
+
+```v
+fn matches(value int) bool {
+	println(value)
+	return value == 1
+}
+
+fn main() {
+	println([1, 9].any(matches(it)))
+	println([0, 9].all(matches(it)))
+}
+```
+
+Using `-cc clang -gc none`, the default backend prints `9` in both calls.
+Adding `-b fastc` omits both prints. CFabric follows the default backend's
+predicate evaluation order.
