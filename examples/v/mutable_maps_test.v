@@ -172,3 +172,14 @@ fn test_map_reserve() {
 	}
 	assert order == 'firstsecond'
 }
+
+fn test_map_equality() {
+	rows := {'a': [1, 2], 'b': [3]}
+	reordered := {'b': [3], 'a': [1, 2]}
+	assert rows == reordered
+	assert rows != {'a': [1, 2], 'c': [3]}
+	assert rows != {'a': [1, 2], 'b': [5]}
+	assert rows != {'a': [1, 2]}
+	assert Table{columns: rows} == Table{columns: reordered}
+	assert Table{} == Table{}
+}

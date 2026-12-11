@@ -6529,12 +6529,46 @@ static VValue prefix(VParser *p) {
 
 static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at);
 
+static VValue map_equality(VParser *p, VValue lhs, VValue rhs, int at) {
+    const VRecord *record = record_of(lhs.type);
+    VValue keys = load_field(p, lhs, &record->fields[0]);
+    VValue other_keys = load_field(p, rhs, &record->fields[0]);
+    VValue length = array_length(p, keys), other_length = array_length(p, other_keys);
+    uint16_t result = typed_slot(p, VT_BOOL);
+    uint32_t done = label(p), next = label(p), equal = label(p);
+    VValue zero = constant(p, VT_INT, 0);
+    write_slot(p, result, constant(p, VT_BOOL, false));
+    branch(p, OP_BRNZ, compare(p, CC_NE, length, other_length).wire, done);
+    VValue values = load_field(p, lhs, &record->fields[1]);
+    VValue other_values = load_field(p, rhs, &record->fields[1]);
+    uint16_t cursor = typed_slot(p, VT_INT);
+    write_slot(p, cursor, zero);
+    mark(p, next);
+    VValue index = read_slot(p, VT_INT, cursor);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, equal);
+    VValue other_index = array_index_of(p, load_element(p, keys, index), other_keys);
+    branch(p, OP_BRNZ, compare(p, CC_LT, other_index, zero).wire, done);
+    VValue a = load_element(p, values, index), b = load_element(p, other_values, other_index);
+    branch(p, OP_BRZ, field_equality(p, a, b, at).wire, done);
+    write_slot(p, cursor, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
+    jump(p, next);
+    mark(p, equal);
+    write_slot(p, result, constant(p, VT_BOOL, true));
+    mark(p, done);
+    return read_slot(p, VT_BOOL, result);
+}
+
 static VValue record_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     rhs = coerce(p, lhs.type, rhs, at, false);
     const VRecord *record = record_of(lhs.type);
-    if (record->is_union || record->is_interface || record->is_map || record->type == VT_ARRAY_VIEW)
+    if (record->is_union || record->is_interface || record->type == VT_ARRAY_VIEW)
         cf_die(at, "V: unsupported comparison of %s", type_name(lhs.type));
     enter(p);
+    if (record->is_map) {
+        VValue result = map_equality(p, lhs, rhs, at);
+        p->depth--;
+        return result;
+    }
     uint16_t result = typed_slot(p, VT_BOOL);
     uint32_t done = label(p);
     VValue no = constant(p, VT_BOOL, false), yes = constant(p, VT_BOOL, true);
