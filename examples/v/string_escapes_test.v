@@ -75,3 +75,18 @@ fn test_bytes_and_runes() {
 	assert text[1] == `\t` && ` ` == text[2]
 	assert is_arg_space(`\n`)
 }
+
+fn key_matches(key int, code rune) bool {
+	return key == code && code == key
+}
+
+fn key_before(key int, code rune) bool {
+	return key < code && code > key
+}
+
+fn test_compare_signed_integer_and_rune() {
+	assert key_matches(115, `s`)
+	assert key_before(-1, `s`)
+	assert key_before(2147483647, code_point(u64(0x80000000)))
+	assert !key_matches(-1, code_point(u64(0xffffffff)))
+}

@@ -5794,8 +5794,9 @@ static VValue expression(VParser *p, int min_prec) {
             if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
                 lhs = coerce(p, VT_USIZE, lhs, tok.line, false);
                 rhs = coerce(p, VT_USIZE, rhs, tok.line, false);
-            } else if ((lhs.type == VT_I64 || rhs.type == VT_I64) &&
-                       !floating(lhs.type) && !floating(rhs.type)) {
+            } else if ((lhs.type == VT_I64 || rhs.type == VT_I64 ||
+                        lhs.type == VT_RUNE || rhs.type == VT_RUNE) &&
+                       integer_width(lhs.type) && integer_width(rhs.type)) {
                 lhs = coerce(p, VT_I64, lhs, tok.line, false);
                 rhs = coerce(p, VT_I64, rhs, tok.line, false);
             } else if (c_pointer(lhs.type) && c_pointer(rhs.type) && lhs.type != rhs.type) {
@@ -5811,10 +5812,6 @@ static VValue expression(VParser *p, int min_prec) {
                 lhs = coerce(p, VT_INT, lhs, tok.line, false);
             if (lhs.type == VT_INT && narrow_integer(rhs.type))
                 rhs = coerce(p, VT_INT, rhs, tok.line, false);
-            if (lhs.type == VT_RUNE && (rhs.type == VT_INT || rhs.type == VT_BYTE || rhs.type == VT_U16))
-                rhs = coerce(p, VT_RUNE, rhs, tok.line, false);
-            if ((lhs.type == VT_INT || lhs.type == VT_BYTE || lhs.type == VT_U16) && rhs.type == VT_RUNE)
-                lhs = coerce(p, VT_RUNE, lhs, tok.line, false);
             require_type(tok.line, lhs.type, rhs);
             if (lhs.type == VT_VOID || array_type(lhs.type) || record_type(lhs.type) ||
                 ((lhs.type == VT_BOOL || c_pointer(lhs.type)) && tok.kind != V_EQ && tok.kind != V_NE))
