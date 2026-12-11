@@ -206,7 +206,8 @@ Mutable dynamic array headers support bitwise flag updates such as
 Unsafe `vbytes(len)` wraps a `voidptr` or `&u8` in a byte array without
 copying. The caller manages the backing memory. Returning the view or
 storing it in a struct preserves the backing pointer. `clone()` copies its
-elements into owned storage.
+elements into owned storage. A mutable loop can iterate directly over a
+cloned array or map. Cloned references still point to the original records.
 Array `.offset` reports the byte distance from the backing buffer's start.
 Nested slices accumulate the offset, and a copy into fresh storage resets it.
 `clear()` keeps the capacity of an unshared array. It detaches a slice or

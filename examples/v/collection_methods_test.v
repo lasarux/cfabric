@@ -86,3 +86,27 @@ fn test_mutable_iteration_over_filtered_array() {
 	}
 	assert records[0].digits == 1 && records[1].digits == 42
 }
+
+fn test_mutable_iteration_over_cloned_collections() {
+	values := [SeenValues{digits: 1}, SeenValues{digits: 2}]
+	mut total := 0
+	for mut value in values.clone() {
+		value.digits += 10
+		total += value.digits
+	}
+	assert total == 23 && values[0].digits == 1
+
+	records := [&SeenValues{digits: 1}, &SeenValues{digits: 2}]
+	for mut record in records.clone() {
+		record.digits += 10
+	}
+	assert records[0].digits == 11 && records[1].digits == 12
+
+	mut table := map[string]int{}
+	table['first'] = 3
+	for _, mut value in table.clone() {
+		value += 4
+		assert value == 7
+	}
+	assert table['first'] == 3
+}

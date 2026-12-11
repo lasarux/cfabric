@@ -5404,6 +5404,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     expect(p, ')', "')' after clone");
                     value = copy_array_value(p, value, p->array_scope, false);
                     p->array_scope_used = true;
+                    value.writable = true;
                     continue;
                 }
             }
