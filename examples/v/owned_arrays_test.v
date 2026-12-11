@@ -5,6 +5,35 @@ struct Packet {
 	labels [][]string
 }
 
+struct PacketSlot {
+mut:
+	packet ?Packet
+}
+
+@[heap]
+struct PacketStore {
+mut:
+	slot PacketSlot
+}
+
+fn (mut store PacketStore) set_packet(last u8) {
+	mut slot := PacketSlot{}
+	mut bytes := [u8(1), 2]
+	bytes << last
+	slot.packet = Packet{bytes: bytes}
+	store.slot = slot
+}
+
+fn test_replace_nested_array_storage() {
+	mut store := &PacketStore{}
+	store.set_packet(42)
+	first := store.slot.packet or { panic('missing first packet') }
+	store.set_packet(7)
+	second := store.slot.packet or { panic('missing second packet') }
+	assert first.bytes == [u8(1), 2, 42]
+	assert second.bytes == [u8(1), 2, 7]
+}
+
 fn load_bytes(name string) ![]u8 {
 	if name == '' {
 		return error('missing name')

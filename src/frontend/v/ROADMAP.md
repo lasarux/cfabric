@@ -150,6 +150,9 @@ to options, results, and calls through V function values. Mutable arrays
 support indexed writes. A `mut` array parameter or slice borrows the caller's
 elements, so writes are visible to the caller. Returning recursively nested
 array types still needs support.
+Replacing a struct or option that contains arrays copies its active arrays
+into the current function's storage for local targets, or into application
+storage when the target is retained or borrowed from another function.
 The internal `array` type used by `os.write_file_array` borrows the
 backing data of a dynamic array and exposes its length, capacity, and
 native element size.

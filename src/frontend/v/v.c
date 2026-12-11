@@ -86,7 +86,7 @@ typedef struct {
     VType type;
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size, scalar_address_slot;
-    bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record;
+    bool mutable, element_ref, borrowed_array, array_binding, addressable_record;
     bool array_parameter;
 } VLocal;
 
@@ -1519,7 +1519,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         bool retain = g_cf.main_core_id >= 0 && (record_of(value.type)->heap || (addressed && addressed->field));
         if (retain) value = retain_record_storage(p, value, name.line);
         else value = snapshot_record(p, value);
-        p->locals[index].addressable_record = p->locals[index].retained_record = retain;
+        p->locals[index].addressable_record = retain;
     }
     if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0) {
         p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
@@ -6260,6 +6260,7 @@ static void assignment(VParser *p, VAssignment context) {
         const VField *field = NULL;
         VValue base = {0};
         bool array_length_target = false;
+        bool retained_target = !local || local->addressable_record || local->element_ref || local->borrowed_array;
         if (global) {
             if (global->c_initializer.kind) cf_die(name.line, "V: use a C-initialized global by address");
             if (array_type(global->type) || has_path)
@@ -6292,6 +6293,7 @@ static void assignment(VParser *p, VAssignment context) {
                 }
                 expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
+                retained_target |= record_type(single_pointer_target(base.type));
                 if (underlying(base.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && kind(p) == '[') {
                     base.type = typed_pointer_tag(VT_BYTE, 1, member.line);
                     field = NULL;
@@ -6334,8 +6336,6 @@ static void assignment(VParser *p, VAssignment context) {
         VType stored = field && field->inline_array ? array_of(target).element : target;
         bool map = map_type(target);
         bool local_array = array_type(target) && !field && !local->borrowed_array;
-        if (!map && !local_array && borrows_array(stored))
-            cf_die(oper.line, "V: cannot replace borrowed array storage");
         if (arithmetic) {
             if (map) cf_die(oper.line, "V: a map assignment requires '='");
             VValue before = field && (!local || has_path) ? load_field(p, base, field) : local_value(p, index);
@@ -6345,6 +6345,12 @@ static void assignment(VParser *p, VAssignment context) {
             if (map) {
                 VValue current = field ? load_field(p, base, field) : local_value(p, index);
                 value = transfer_array_value(p, value, map_allocation_owner(p, current));
+            } else if (!local_array && borrows_array(stored)) {
+                if (retained_target && g_cf.main_core_id < 0)
+                    cf_die(oper.line, "V: replacing borrowed array storage requires an application entry point");
+                VValue owner = retained_target ? application_allocations(p, oper.line) : p->array_scope;
+                if (!retained_target) p->array_scope_used = true;
+                value = transfer_array_value(p, value, owner);
             }
         }
         if (array_length_target) {
@@ -6358,8 +6364,6 @@ static void assignment(VParser *p, VAssignment context) {
                 write_string_size(p, local->string_size, value);
         }
         else if (record_type(value.type)) {
-            if (local->retained_record && borrows_array(value.type))
-                value = transfer_array_value(p, value, application_allocations(p, oper.line));
             copy_record(p, local_value(p, index), value);
         }
         else {
@@ -8888,7 +8892,6 @@ static void lower_function(VParser *p, uint32_t id) {
                 write_slot(p, index, value);
             }
             local->addressable_record = borrowed || retain;
-            local->retained_record = retain;
         } else if (array_type(type)) {
             local->borrowed_array = borrowed;
             local->array_parameter = true;

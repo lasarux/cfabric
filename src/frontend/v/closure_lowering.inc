@@ -100,7 +100,7 @@ static void bind_closure_captures(VParser *p, const VFunction *function) {
         uint16_t local = add_local(p, name, capture->type, capture->mutable);
         write_slot(p, local, record_at(p, context, VT_POINTER, capture->offset));
         VLocal *binding = &p->locals[local];
-        binding->retained_record = binding->addressable_record = record_type(capture->type);
+        binding->addressable_record = record_type(capture->type);
         binding->array_binding = capture->array_binding;
         binding->element_ref = !binding->addressable_record && !binding->array_binding;
     }
