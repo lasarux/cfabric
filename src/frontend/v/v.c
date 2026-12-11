@@ -671,6 +671,12 @@ static VType numeric_base(VType type) {
     return !enum_type(type) && (integer_width(base) || floating(base)) ? base : type;
 }
 
+static bool rune_integer_pair(VType a, VType b) {
+    a = numeric_base(a);
+    b = numeric_base(b);
+    return (a == VT_RUNE && integer_width(b)) || (b == VT_RUNE && integer_width(a));
+}
+
 static bool vlib_scalar_receiver(VType type) {
     return type == VT_STRING || type == VT_BOOL || integer_width(type) || floating(type);
 }
@@ -5762,7 +5768,8 @@ static VValue expression(VParser *p, int min_prec) {
             if (!array_type(rhs.type) || array_type(array_of(rhs.type).element) ||
                 record_type(array_of(rhs.type).element))
                 cf_die(tok.line, "V: membership requires an array with scalar elements");
-            lhs = coerce(p, array_of(rhs.type).element, lhs, tok.line, false);
+            VType element = array_of(rhs.type).element;
+            if (!rune_integer_pair(lhs.type, element)) lhs = coerce(p, element, lhs, tok.line, false);
             VValue index = array_index_of(p, lhs, rhs);
             lhs = compare(p, tok.kind == V_NOT_IN ? CC_LT : CC_GE, index, constant(p, VT_INT, 0));
         } else if (tok.kind == '+' && underlying(lhs.type) == VT_STRING && underlying(rhs.type) == VT_STRING) {
@@ -5794,9 +5801,9 @@ static VValue expression(VParser *p, int min_prec) {
             if (lhs.type == VT_USIZE || rhs.type == VT_USIZE) {
                 lhs = coerce(p, VT_USIZE, lhs, tok.line, false);
                 rhs = coerce(p, VT_USIZE, rhs, tok.line, false);
-            } else if ((lhs.type == VT_I64 || rhs.type == VT_I64 ||
-                        lhs.type == VT_RUNE || rhs.type == VT_RUNE) &&
-                       integer_width(lhs.type) && integer_width(rhs.type)) {
+            } else if (((lhs.type == VT_I64 || rhs.type == VT_I64) &&
+                        integer_width(lhs.type) && integer_width(rhs.type)) ||
+                       rune_integer_pair(lhs.type, rhs.type)) {
                 lhs = coerce(p, VT_I64, lhs, tok.line, false);
                 rhs = coerce(p, VT_I64, rhs, tok.line, false);
             } else if (c_pointer(lhs.type) && c_pointer(rhs.type) && lhs.type != rhs.type) {

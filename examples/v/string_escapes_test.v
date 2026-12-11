@@ -90,3 +90,23 @@ fn test_compare_signed_integer_and_rune() {
 	assert key_before(2147483647, code_point(u64(0x80000000)))
 	assert !key_matches(-1, code_point(u64(0xffffffff)))
 }
+
+fn is_control_key(key rune) bool {
+	return key !in [8, 9, 10, 13]
+}
+
+fn rune_in_ints(code rune, keys []int) bool {
+	return code in keys
+}
+
+fn int_in_runes(key int, code rune) bool {
+	return key in [code]
+}
+
+fn test_rune_integer_membership() {
+	assert !is_control_key(`\t`)
+	assert is_control_key(`a`)
+	assert rune_in_ints(`a`, [97])
+	assert !rune_in_ints(code_point(u64(0xffffffff)), [-1])
+	assert !int_in_runes(-1, code_point(u64(0xffffffff)))
+}
