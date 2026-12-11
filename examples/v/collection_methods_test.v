@@ -51,6 +51,21 @@ fn test_array_count() {
 	assert []int{}.count(it > 0) == 0
 }
 
+fn key_label(entry Entry) string {
+	return 'key ${entry.score}'
+}
+
+fn test_array_map() {
+	entries := [Entry{score: 4}, Entry{score: 9}]
+	assert entries.map(it.score) == [4, 9]
+	assert entries.map(key_label).join(', ') == 'key 4, key 9'
+	assert []Entry{}.map(key_label).len == 0
+	fixed := [1, 2]!.map(it + 3)
+	assert fixed == [4, 5]!
+	assert [1, 2].map([it, it * 2]) == [[1, 2], [2, 4]]
+	assert [1, 2].map(Entry{score: it}).map(it.score) == [1, 2]
+}
+
 struct SeenValues {
 mut:
 	digits int

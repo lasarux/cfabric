@@ -5307,17 +5307,20 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
 }
 
 static VValue sort_array(VParser *p, VValue array, int at);
-typedef enum { V_PREDICATE_NONE, V_PREDICATE_FILTER, V_PREDICATE_COUNT, V_PREDICATE_ANY, V_PREDICATE_ALL } VPredicate;
+typedef enum {
+    V_ARRAY_OP_NONE, V_ARRAY_OP_FILTER, V_ARRAY_OP_COUNT, V_ARRAY_OP_ANY, V_ARRAY_OP_ALL, V_ARRAY_OP_MAP
+} VArrayOperation;
 
-static VPredicate array_predicate_kind(CfStr name) {
-    if (cf_str_eq(name, CF_STR_LIT("filter"))) return V_PREDICATE_FILTER;
-    if (cf_str_eq(name, CF_STR_LIT("count"))) return V_PREDICATE_COUNT;
-    if (cf_str_eq(name, CF_STR_LIT("any"))) return V_PREDICATE_ANY;
-    if (cf_str_eq(name, CF_STR_LIT("all"))) return V_PREDICATE_ALL;
-    return V_PREDICATE_NONE;
+static VArrayOperation array_operation_kind(CfStr name) {
+    if (cf_str_eq(name, CF_STR_LIT("filter"))) return V_ARRAY_OP_FILTER;
+    if (cf_str_eq(name, CF_STR_LIT("count"))) return V_ARRAY_OP_COUNT;
+    if (cf_str_eq(name, CF_STR_LIT("any"))) return V_ARRAY_OP_ANY;
+    if (cf_str_eq(name, CF_STR_LIT("all"))) return V_ARRAY_OP_ALL;
+    if (cf_str_eq(name, CF_STR_LIT("map"))) return V_ARRAY_OP_MAP;
+    return V_ARRAY_OP_NONE;
 }
 
-static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicate mode);
+static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOperation mode);
 static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
@@ -5573,11 +5576,11 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            VPredicate predicate = array_type(value.type) ? array_predicate_kind(member.text) : V_PREDICATE_NONE;
-            if (method < 0 && predicate) {
+            VArrayOperation operation = array_type(value.type) ? array_operation_kind(member.text) : V_ARRAY_OP_NONE;
+            if (method < 0 && operation) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = array_predicate(p, value, member, predicate);
+                    value = array_operation(p, value, member, operation);
                     continue;
                 }
             }
@@ -6614,11 +6617,12 @@ static void extend_array_binding(VParser *p, VValue binding, VValue item, VValue
     extend_array(p, binding, item, owner, owned.wire, prepend, at);
 }
 
-static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicate mode) {
+static VValue array_operation(VParser *p, VValue array, VToken member, VArrayOperation mode) {
     int at = member.line;
     VType element = array_of(array.type).element;
-    bool filter = mode == V_PREDICATE_FILTER, count = mode == V_PREDICATE_COUNT;
-    bool all = mode == V_PREDICATE_ALL;
+    bool filter = mode == V_ARRAY_OP_FILTER, count = mode == V_ARRAY_OP_COUNT;
+    bool all = mode == V_ARRAY_OP_ALL;
+    bool map = mode == V_ARRAY_OP_MAP;
     VType scalar = count ? VT_INT : VT_BOOL;
     VValue result = {0};
     uint16_t matches = WIRE_NONE;
@@ -6628,15 +6632,16 @@ static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicat
         store_array_binding(p, result, empty_array(p, type), p->array_scope);
         result.writable = true;
         p->array_scope_used = true;
-    } else {
+    } else if (!map) {
         matches = typed_slot(p, scalar);
         write_slot(p, matches, constant(p, scalar, all));
     }
     VValue length = array_length(p, array);
-    uint16_t counter = slot(p), pass = typed_slot(p, VT_BOOL);
+    uint16_t counter = slot(p);
     write_slot(p, counter, constant(p, VT_INT, 0));
     uint32_t setup = label(p), head = label(p), evaluate = label(p), test = label(p);
     uint32_t accept = label(p), step = label(p), done = label(p);
+    uint32_t initialize = map ? label(p) : head;
     jump(p, setup);
 
     mark(p, head);
@@ -6653,61 +6658,90 @@ static VValue array_predicate(VParser *p, VValue array, VToken member, VPredicat
     else write_slot(p, it, item);
     jump(p, test);
 
-    /* A callback expression runs before the loop. A Boolean expression
-     * runs after each element has been bound to it. */
+    /* A callback expression runs before the loop. An expression using it
+     * runs after each element has been bound. */
     mark(p, evaluate);
     uint32_t first = g_cf.node_count;
-    VValue predicate = expression(p, 1);
-    expect(p, ')', "')' after array predicate");
+    VValue operation = expression(p, 1);
+    expect(p, ')', "')' after array operation");
     p->local = saved;
-    bool callback = callback_type(predicate.type);
+    bool callback = callback_type(operation.type);
+    VType output = callback ? callback_of(operation.type)->result : operation.type;
+    uint32_t fixed = array_of(array.type).length;
+    VType mapped_type = map ? array_tag(output, fixed, at) : VT_VOID;
+    uint16_t pass = typed_slot(p, map ? output : VT_BOOL);
+    uint16_t mapped = map ? typed_slot(p, mapped_type) : WIRE_NONE;
     uint16_t callable = WIRE_NONE;
     if (callback) {
-        const VCallback *signature = callback_of(predicate.type);
+        const VCallback *signature = callback_of(operation.type);
         if (signature->count != 1 || signature->variadic || has_mutable_parameters(signature->mutable_params) ||
-            signature->result != VT_BOOL || underlying(signature->params[0]) != underlying(element))
-            cf_die(at, "V: %.*s requires a function of one array element returning bool", CF_STR_FMT(member.text));
+            (!map && output != VT_BOOL) || underlying(signature->params[0]) != underlying(element))
+            cf_die(at, "V: %.*s requires a function of one array element%s", CF_STR_FMT(member.text),
+                   map ? "" : " returning bool");
         for (uint32_t i = first; i < g_cf.node_count; i++) {
             const Node *node = &g_cf.nodes[i];
             if (node->op == OP_FFLOP_RD && node->imm == it)
                 cf_die(at, "V: a %.*s callback expression cannot refer to 'it'", CF_STR_FMT(member.text));
         }
-        callable = typed_slot(p, predicate.type);
-        write_slot(p, callable, predicate);
-        jump(p, head);
+        callable = typed_slot(p, operation.type);
+        write_slot(p, callable, operation);
+        jump(p, initialize);
     } else {
-        require_type(at, VT_BOOL, predicate);
-        write_slot(p, pass, predicate);
+        if (!map) require_type(at, VT_BOOL, operation);
+        write_slot(p, pass, operation);
         jump(p, accept);
     }
 
     mark(p, test);
     if (callback) {
-        predicate = read_slot(p, predicate.type, callable);
-        uint16_t valid = compare(p, CC_NE, predicate, constant(p, VT_POINTER, 0)).wire;
+        operation = read_slot(p, operation.type, callable);
+        uint16_t valid = compare(p, CC_NE, operation, constant(p, VT_POINTER, 0)).wire;
         guard_or_panic(p, valid, "cannot call a nil function");
         item = local_value(p, it);
-        write_slot(p, pass, invoke_v_callback(p, predicate, VT_BOOL, &item, 1));
+        write_slot(p, pass, invoke_v_callback(p, operation, output, &item, 1));
     } else {
         jump(p, evaluate);
     }
     mark(p, accept);
-    branch(p, all ? OP_BRNZ : OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
-    if (filter) {
-        extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
-    } else if (count) {
-        VValue previous = read_slot(p, VT_INT, matches);
-        write_slot(p, matches, int_op(p, OP_ADD, previous, constant(p, VT_INT, 1)));
+    if (map) {
+        VValue value = read_slot(p, output, pass);
+        if (borrows_array(output)) {
+            value = transfer_array_value(p, value, p->array_scope);
+            p->array_scope_used = true;
+        }
+        VValue address = element_address(p, read_slot(p, mapped_type, mapped), read_slot(p, VT_INT, counter));
+        store_field(p, address, &(VField){.type = output}, value);
     } else {
-        write_slot(p, matches, constant(p, VT_BOOL, !all));
+        branch(p, all ? OP_BRNZ : OP_BRZ, read_slot(p, VT_BOOL, pass).wire, step);
+        if (filter) {
+            extend_array_binding(p, result, local_value(p, it), p->array_scope, false, at);
+        } else if (count) {
+            VValue previous = read_slot(p, VT_INT, matches);
+            write_slot(p, matches, int_op(p, OP_ADD, previous, constant(p, VT_INT, 1)));
+        } else {
+            write_slot(p, matches, constant(p, VT_BOOL, !all));
+        }
     }
     mark(p, step);
     index = read_slot(p, VT_INT, counter);
     write_slot(p, counter, int_op(p, OP_ADD, index, constant(p, VT_INT, 1)));
     jump(p, head);
     mark(p, setup);
-    jump(p, callback ? evaluate : head);
+    jump(p, callback ? evaluate : initialize);
+    if (map) {
+        mark(p, initialize);
+        result = fixed ? reserve_array_literal(p, mapped_type, fixed)
+                       : allocate_array(p, mapped_type, length, length, p->array_scope);
+        p->array_scope_used |= !fixed;
+        write_slot(p, mapped, result);
+        jump(p, head);
+    }
     mark(p, done);
+    if (map) {
+        result = read_slot(p, mapped_type, mapped);
+        result.writable = true;
+        return result;
+    }
     return filter ? result : read_slot(p, scalar, matches);
 }
 
