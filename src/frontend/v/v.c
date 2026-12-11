@@ -23,6 +23,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <termios.h>
 #include <time.h>
 #include <sys/ioctl.h>
@@ -3371,6 +3372,9 @@ static VType host_c_record_type(VToken name) {
     static const VField timespec[] = {
         V_C_FIELD(timespec, tv_sec, VT_I64), V_C_FIELD(timespec, tv_nsec, VT_I64),
     };
+    static const VField timeval[] = {
+        V_C_INT_FIELD(timeval, tv_sec), V_C_INT_FIELD(timeval, tv_usec),
+    };
     static const VField tm[] = {
         V_C_FIELD(tm, tm_sec, VT_INT), V_C_FIELD(tm, tm_min, VT_INT), V_C_FIELD(tm, tm_hour, VT_INT),
         V_C_FIELD(tm, tm_mday, VT_INT), V_C_FIELD(tm, tm_mon, VT_INT), V_C_FIELD(tm, tm_year, VT_INT),
@@ -3408,7 +3412,8 @@ static VType host_c_record_type(VToken name) {
         const VField *fields;
         size_t field_count;
     } layouts[] = {
-        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(tm), V_C_STRUCT(winsize), V_C_STRUCT(stat),
+        V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(timeval), V_C_STRUCT(tm), V_C_STRUCT(winsize),
+        V_C_STRUCT(stat),
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),

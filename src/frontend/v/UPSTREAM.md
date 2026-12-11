@@ -687,3 +687,27 @@ fn main() {
 
 CFabric applies the presence check to the right operand and skips that
 operand when the option is absent.
+
+## `time.C.timeval` declares widths that differ from the Darwin C ABI
+
+V 0.5.3 (`3845720`) declares both fields as `u64` in
+`vlib/time/time.c.v`. On macOS ARM64, the C headers define `tv_sec` as
+a signed 8-byte integer and `tv_usec` as a signed 4-byte integer.
+
+```v
+import time
+
+fn main() {
+	stamp := C.timeval{}
+	println(typeof(stamp.tv_sec).name)
+	println(typeof(stamp.tv_usec).name)
+	println(sizeof(stamp.tv_usec))
+	assert time.ticks() > 0
+}
+```
+
+With `v -cc clang -gc none run`, this prints `u64`, `u64`, and `8`.
+A C probe using `<sys/time.h>` reports `sizeof(stamp.tv_usec) == 4`.
+The generated C can still call `gettimeofday` correctly because it uses
+the system's `struct timeval`. CFabric uses the host headers for both the
+layout and the integer loads.

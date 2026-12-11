@@ -1,3 +1,10 @@
+#include <sys/time.h>
+#include <time.h>
+
+$if macos {
+	#include <mach/mach_time.h>
+}
+
 struct C.timespec {
 pub mut:
 	tv_sec  i64
@@ -13,8 +20,21 @@ pub mut:
 	tm_yday i32
 }
 
+$if macos {
+	struct C.timeval {
+		tv_sec  i64
+		tv_usec int
+	}
+} $else {
+	struct C.timeval {
+		tv_sec  i64
+		tv_usec i64
+	}
+}
+
 fn C.clock_gettime(i32, &C.timespec) i32
 fn C.timegm(&C.tm) i64
+fn C.gettimeofday(&C.timeval, voidptr) int
 
 fn read_clock(clock_id i32) C.timespec {
 	stamp := C.timespec{}
@@ -56,6 +76,10 @@ $if macos {
 }
 
 fn main() {
+	wall := C.timeval{}
+	assert C.gettimeofday(&wall, 0) == 0
+	assert wall.tv_sec > 0
+	assert wall.tv_usec >= 0 && wall.tv_usec < 1_000_000
 	monotonic := read_clock(C.CLOCK_MONOTONIC)
 	realtime := read_clock(C.CLOCK_REALTIME)
 	assert monotonic.tv_sec >= i64(0)
