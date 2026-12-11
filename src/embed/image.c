@@ -377,7 +377,7 @@ static uint32_t add_adapter(bool entry, CfAbiSig sig, uint8_t kind, uint32_t tar
 
 static CfAbiSig core_sig(uint32_t id) {
     const IPCore *core = &g_cf.cores[id];
-    CfAbiSig sig = {core->ret_type, &g_cf.param_types[core->param_offset], core->num_params, core->num_params};
+    CfAbiSig sig = {core->ret_type, &g_cf.param_types[core->param_offset], core->num_params, core->num_params, false};
     return sig;
 }
 

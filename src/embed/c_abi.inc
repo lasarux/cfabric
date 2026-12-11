@@ -40,7 +40,7 @@ uint32_t cf_embed_abi_call(uint32_t index, CfAbiSig *sig, uint8_t *target_kind, 
 }
 
 static bool embed_abi_wanted(CType ret, const CType *ptys, uint8_t nargs) {
-    CfAbiSig sig = {ret, ptys, nargs, nargs};
+    CfAbiSig sig = {ret, ptys, nargs, nargs, false};
     return cf_abi_sig_has_aggregate(&sig);
 }
 
@@ -119,7 +119,7 @@ static ExprVal embed_abi_call(uint8_t target_kind, uint32_t target, uint16_t fn_
 static ExprVal embed_abi_variadic_core_call(uint32_t cid, const CType *ptys, const uint16_t *wires, uint8_t nargs,
                                             uint32_t line) {
     const IPCore *core = &g_cf.cores[cid];
-    CfAbiSig fixed = {core->ret_type, ptys, core->num_params, core->num_params};
+    CfAbiSig fixed = {core->ret_type, ptys, core->num_params, core->num_params, false};
     if (cf_abi_sig_has_aggregate(&fixed))
         cf_die((int)line, "'%s': struct or union variadic arguments to a variadic function with a struct or "
                           "union parameter or result are not supported", core->name);
@@ -179,7 +179,7 @@ static uint16_t embed_va_bump(LVal lv, uint32_t bytes) {
 }
 
 static ExprVal embed_va_arg_aggregate(LVal lv, CType type, uint32_t line) {
-    CfAbiSig sig = {type, NULL, 0, 0};
+    CfAbiSig sig = {type, NULL, 0, 0, false};
     cf_abi_validate(&sig, (int)line, "va_arg");
     CfAbiVaLayout l;
     cf_abi_va_layout(type, &l);

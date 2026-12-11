@@ -174,7 +174,7 @@ static uint16_t enum_values(VParser *p, uint16_t id, const VRecord *record) {
 }
 
 void vala_emit_enum_types(VParser *p) {
-    if (vala_posix_profile()) return;
+    if (vala_posix_profile() || (g_cf.cli_flags & CLI_VERILOG)) return;
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         VRecord *record = &p->unit->records[id];
         if (record->binding_source || record->no_type_id ||
@@ -1082,6 +1082,7 @@ static void emit_value_callback(VParser *p, unsigned kind) {
 }
 
 void vala_emit_gtypes(VParser *p) {
+    if (g_cf.cli_flags & CLI_VERILOG) return;
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         const VRecord *record = &p->unit->records[id];
         if ((!record->gobject && !record->fundamental) || record->foreign) continue;

@@ -5,7 +5,7 @@ project('cfabric', 'c',
   meson_version: '>=1.3.0',
   default_options: [
     'c_std=c99,c11',
-    'warning_level=1',
+    'warning_level=2',
   ],
 )
 
@@ -48,10 +48,6 @@ if host_os in ['linux', 'android']
   c_args += '-D_GNU_SOURCE'
 endif
 c_args += cc.get_supported_arguments(
-  '-Wno-unused-parameter',
-  '-Wno-sign-compare',
-  '-Wno-unused-but-set-variable',
-  '-Wno-unused-value',
   '-Wno-format-truncation',
   '-Wno-stringop-truncation',
 )
