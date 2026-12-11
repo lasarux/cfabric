@@ -255,16 +255,14 @@ static void register_directive(VParser *p) {
     v_advance(&p->lex);
     bool insert = cf_str_eq(directive, CF_STR_LIT("insert"));
     if (insert || cf_str_eq(directive, CF_STR_LIT("include"))) {
-        if (!p->declaring_records) register_c_header(p, text, at, insert);
+        register_c_header(p, text, at, insert);
         return;
     }
     if (define) {
-        if (!p->declaring_records) {
-            if (strspn(text.ptr, " \t") >= text.len)
-                cf_die(at, "V: expected a C macro name after #define");
-            v_add_bridge_define(p->file, text, at);
-            p->bridge_context = true;
-        }
+        if (strspn(text.ptr, " \t") >= text.len)
+            cf_die(at, "V: expected a C macro name after #define");
+        v_add_bridge_define(p->file, text, at);
+        p->bridge_context = true;
         return;
     }
     if (cf_str_eq(directive, CF_STR_LIT("pkgconfig"))) {

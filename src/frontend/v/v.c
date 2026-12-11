@@ -378,6 +378,14 @@ static const char *output_path;
 static bool cli_input, cli_object;
 static CF_VEC(char *) link_artifacts;
 static CF_VEC(char *) source_cflags;
+typedef struct {
+    CfStr name;
+    VLexer body;
+    VType type;
+    uint16_t file;
+    bool c_typedef, resolving;
+} VCRecordDeclaration;
+static CF_VEC(VCRecordDeclaration) c_records;
 
 void v_set_output_path(const char *path, bool object) {
     output_path = path;
@@ -3618,12 +3626,82 @@ static VType host_c_record_type(VToken name) {
     return VT_VOID;
 }
 
-static VType accessible_pointer_target(VType type, int at) {
+static bool c_symbol(CfStr name);
+
+static VType declared_c_record_type(VParser *p, VToken name) {
+    VType known = host_c_record_type(name);
+    if (known) return known;
+    if (g_cf.target_arch != HOST_ARCH || strcmp(v_target_platform(), v_host_platform())) return VT_VOID;
+    size_t index = 0;
+    while (index < c_records.count && !cf_str_eq(name.text, c_records.data[index].name)) index++;
+    if (index == c_records.count) return VT_VOID;
+    VCRecordDeclaration declaration = c_records.data[index];
+    if (declaration.type) return declaration.type;
+    if (declaration.resolving) cf_die(name.line, "V: recursive C record layout");
+    c_records.data[index].resolving = true;
+
+    VLexer saved = p->lex;
+    uint16_t saved_file = p->file;
+    p->file = declaration.file;
+    p->lex = declaration.body;
+    expect(p, '{', "'{' before C record fields");
+    VRecord *record = add_record(name.line);
+    record->module = V_C_NAMESPACE;
+    record->public = true;
+    snprintf(record->name, sizeof(record->name), "C.%.*s", CF_STR_FMT(name.text));
+    bool mutable = false;
+    while (!take(p, '}')) {
+        if (take(p, V_PUB) || kind(p) == V_MUT) {
+            mutable = take(p, V_MUT);
+            expect(p, ':', "':' before C record fields");
+            continue;
+        }
+        VToken field = field_selector(p, "a C record field");
+        if (!c_symbol(field.text)) cf_die(field.line, "V: invalid C record field name");
+        VType type = parse_type(p);
+        bool inline_array = array_type(type) && array_of(type).length;
+        if (array_type(type) && !inline_array)
+            cf_die(field.line, "V: C record array fields need a fixed length");
+        add_field(record, (VField){.name = field.text, .type = type, .public = true, .mutable = mutable,
+                                   .inline_array = inline_array}, field.line);
+    }
+    p->lex = saved;
+    p->file = saved_file;
+    uint32_t count = record->field_count;
+    VCLayoutField *fields = count ? calloc(count, sizeof(*fields)) : NULL;
+    if (count && !fields) cf_die(name.line, "V: cannot collect C record field layouts");
+    for (uint32_t i = 0; i < count; i++) {
+        const VField *field = &record->fields[i];
+        uint32_t size = element_stride(field->type);
+        if (field->inline_array) {
+            VArrayType array = array_of(field->type);
+            uint64_t bytes = (uint64_t)array.length * element_stride(array.element);
+            if (bytes > INT32_MAX) cf_die(name.line, "V: C record field is too large");
+            size = (uint32_t)bytes;
+        }
+        fields[i] = (VCLayoutField){.name = field->name, .size = size};
+    }
+    uint32_t alignment;
+    if (!v_probe_c_record(declaration.file, name.text, declaration.c_typedef, fields, count,
+                          &record->size, &alignment) || alignment > 16)
+        cf_die(name.line, "V: cannot resolve host layout for '%s'", record->name);
+    for (uint32_t i = 0; i < count; i++) record->fields[i].offset = fields[i].offset;
+    free(fields);
+    record->alignment = alignment;
+    record->opaque_c = !count;
+    record->laid_out = true;
+    c_records.data[index].type = record->type;
+    c_records.data[index].resolving = false;
+    return record->type;
+}
+
+static VType accessible_pointer_target(VParser *p, VType type, int at) {
     VType target = single_pointer_target(type);
     if (target || !pointer_type(type)) return target;
     const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
     if (pointer->depth != 1 || strncmp(pointer->name, "&C.", 3)) return VT_VOID;
-    target = host_c_record_type((VToken){cf_str_cstr(pointer->name + 3), V_NAME, at});
+    VToken name = {cf_str_cstr(pointer->name + 3), V_NAME, at};
+    target = declared_c_record_type(p, name);
     return target && !record_of(target)->opaque_c ? target : VT_VOID;
 }
 
@@ -4758,7 +4836,7 @@ static VValue operand(VParser *p) {
         }
         if (cf_str_eq(tok.text, CF_STR_LIT("C")) && take(p, '.')) {
             VToken symbol = expect(p, V_NAME, "a C symbol name");
-            VType type = kind(p) == '{' ? host_c_record_type(symbol) : VT_VOID;
+            VType type = kind(p) == '{' ? declared_c_record_type(p, symbol) : VT_VOID;
             if (type) {
                 expect(p, '{', "'{' after C struct type");
                 VRecord *record = record_of(type);
@@ -5207,7 +5285,7 @@ static VValue variable_address(VParser *p, int at) {
         }
         VValue value = local_value(p, local);
         if (kind(p) == '.') {
-            VType referenced = accessible_pointer_target(value.type, at);
+            VType referenced = accessible_pointer_target(p, value.type, at);
             if (!record_type(referenced) && !p->unsafe && !p->locals[local].addressable_record &&
                 underlying(value.type) != VT_STRING) {
                 cf_die(at, "V: taking a local struct or array address requires unsafe");
@@ -5216,7 +5294,7 @@ static VValue variable_address(VParser *p, int at) {
             bool selected_field = false;
             while (take(p, '.')) {
                 VToken member = field_selector(p, "a field name after '.'");
-                referenced = accessible_pointer_target(value.type, member.line);
+                referenced = accessible_pointer_target(p, value.type, member.line);
                 if (record_type(referenced)) {
                     if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
                     guard_or_panic(p, value.wire, "cannot dereference a nil struct reference");
@@ -5572,7 +5650,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         VToken member = field_selector(p, "a member name");
         value = narrow_option_member(p, value);
         value = narrow_variant_value(p, value, member.line);
-        VType target = accessible_pointer_target(value.type, member.line);
+        VType target = accessible_pointer_target(p, value.type, member.line);
         if (underlying(target) == VT_STRING) {
             value = read_string_reference(p, value, target);
         } else if (array_type(target) && kind(p) != '(' && !type_application_followed_by(p->lex, '(')) {
@@ -8414,7 +8492,7 @@ static VType parse_type(VParser *p) {
             VToken type = expect(p, V_NAME, "a C type name");
             VType alias = c_alias_type(p, type);
             if (alias) return alias;
-            VType record = host_c_record_type(type);
+            VType record = declared_c_record_type(p, type);
             if (record) return record;
             cf_die(type.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(type.text));
         }
@@ -9026,12 +9104,18 @@ static void register_foreign_record(VParser *p, bool c_typedef) {
     VToken name = expect(p, V_NAME, "a foreign type name");
     if (!c_symbol(name.text)) cf_die(name.line, "V: invalid foreign type name");
     if (kind(p) != '{') cf_die(line(p), "V: expected '{' after foreign type name");
-    if (p->declaring_records && c_typedef) {
-        VType pointer = pointer_tag(name, 1, true, VT_VOID);
-        pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
+    if (p->declaring_records) {
+        if (c_typedef) {
+            VType pointer = pointer_tag(name, 1, true, VT_VOID);
+            pointer_types.data[pointer - VT_POINTER_BASE].c_typedef = true;
+        }
+        VCRecordDeclaration *data = cf_vec_reserve(c_records.data, &c_records.capacity,
+                                                  c_records.count + 1, sizeof(*data));
+        if (!data) cf_die(name.line, "V: cannot collect C record declarations");
+        c_records.data = data;
+        data[c_records.count++] = (VCRecordDeclaration){.name = name.text, .body = p->lex,
+                                                        .file = p->file, .c_typedef = c_typedef};
     }
-    /* A declaration makes the C type visible behind a pointer. Native
-     * storage for known C records uses the layout supplied by host headers. */
     skip_block(&p->lex);
 }
 
@@ -10015,6 +10099,7 @@ void v_compile_pipeline(const char *source, const char *path) {
                  .exit_callbacks_offset = UINT32_MAX};
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
+    c_records.count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
     register_builtin_array();

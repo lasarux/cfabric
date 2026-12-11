@@ -2,6 +2,13 @@
 #include "cf_vec.h"
 #include "cfabric_ir.h"
 #include "module.h"
+#include "frontend.h"
+#include "pkgconfig/pkgconfig.h"
+#include "util.h"
+
+#include <spawn.h>
+
+extern char **environ;
 
 typedef enum { V_QUOTED_HEADER, V_SYSTEM_HEADER, V_DEFINE, V_INSERT } VDirectiveKind;
 
@@ -85,6 +92,48 @@ void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initiali
 
 size_t v_header_bridge_units(void) { return unit_count; }
 
+bool v_compile_native_c(const char *source, const char *object) {
+    size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
+    size_t flag_count, pkg_count;
+    char *const *flags = v_source_cflags(&flag_count);
+    char *const *pkg_flags = cf_pkg_config_cflags(g_cf.packages, &pkg_count);
+    char **args = calloc(12 + includes * 2 + defines + flag_count + pkg_count, sizeof(*args));
+    if (!args) cf_die(0, "cannot allocate V C header compiler arguments");
+    size_t argc = 0;
+    args[argc++] = "cc";
+    args[argc++] = "-std=gnu99";
+    args[argc++] = "-Werror=implicit-function-declaration";
+    args[argc++] = "-fPIC";
+#ifdef __APPLE__
+    if (g_cf.target_arch == ARCH_X64) {
+        args[argc++] = "-arch";
+        args[argc++] = "x86_64";
+    }
+#endif
+    for (size_t i = 0; i < includes; i++) {
+        args[argc++] = "-I";
+        args[argc++] = g_cf.inc_dirs[i];
+    }
+    char definitions[sizeof(g_cf.cli_defs_name) / sizeof(*g_cf.cli_defs_name)]
+                    [sizeof(*g_cf.cli_defs_name) + sizeof(*g_cf.cli_defs_val) + 4];
+    for (size_t i = 0; i < defines; i++) {
+        snprintf(definitions[i], sizeof(definitions[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
+        args[argc++] = definitions[i];
+    }
+    if (pkg_count) memcpy(args + argc, pkg_flags, pkg_count * sizeof(*args));
+    argc += pkg_count;
+    if (flag_count) memcpy(args + argc, flags, flag_count * sizeof(*args));
+    argc += flag_count;
+    args[argc++] = "-c";
+    args[argc++] = (char *)source;
+    args[argc++] = "-o";
+    args[argc++] = (char *)object;
+    pid_t pid;
+    int error = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    free(args);
+    return !error && cf_wait_child(pid);
+}
+
 enum { V_BRIDGE_TYPE_NAME = 32 };
 
 static const char *bridge_type(CType type, char name[V_BRIDGE_TYPE_NAME]) {
@@ -157,16 +206,13 @@ static bool write_insert(FILE *out, const char *path) {
     return ok;
 }
 
-bool v_write_header_bridges(FILE *out, size_t unit) {
-    uint16_t file = units[unit];
+static void standard_headers(FILE *out) {
     /* V's hosted C preamble exposes these standard declarations. */
     fputs("#include <stdint.h>\n#include <signal.h>\n"
           "#ifndef _WIN32\n#include <termios.h>\n#include <unistd.h>\n#endif\n", out);
-    for (size_t i = 0; i < bridges.count; i++) {
-        if (bridges.data[i].file != file || !bridges.data[i].initializer[0]) continue;
-        fputs("#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n", out);
-        break;
-    }
+}
+
+static bool write_directives(FILE *out, uint16_t file) {
     for (size_t i = 0; i < directives.count; i++) {
         const VDirective *directive = &directives.data[i];
         if (directive->file != file) continue;
@@ -179,6 +225,18 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
             break;
         }
     }
+    return !ferror(out);
+}
+
+bool v_write_header_bridges(FILE *out, size_t unit) {
+    uint16_t file = units[unit];
+    standard_headers(out);
+    for (size_t i = 0; i < bridges.count; i++) {
+        if (bridges.data[i].file != file || !bridges.data[i].initializer[0]) continue;
+        fputs("#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n", out);
+        break;
+    }
+    if (!write_directives(out, file)) return false;
     if (g_cf.fn_sig_count) {
         bool *used = calloc(g_cf.fn_sig_count + 1, sizeof(*used));
         if (!used) return false;
@@ -198,4 +256,53 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
     for (size_t i = 0; i < bridges.count; i++)
         if (bridges.data[i].file == file && !write_bridge(out, &bridges.data[i])) return false;
     return !ferror(out);
+}
+
+typedef struct {
+    uint16_t file;
+    CfStr name;
+    bool c_typedef;
+    VCLayoutField *fields;
+    size_t count;
+    uint32_t *size, *alignment;
+} VCRecordProbe;
+
+static bool write_c_layout(FILE *out, void *data) {
+    const VCRecordProbe *probe = data;
+    standard_headers(out);
+    if (!write_directives(out, probe->file) ||
+        fputs("#include <stddef.h>\n"
+              "#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", out) == EOF ||
+        !cf_c_probe_begin(out)) return false;
+    fprintf(out, "\nCF_U32(sizeof(%s%.*s)),CF_U32(_Alignof(%s%.*s)),\n",
+            probe->c_typedef ? "" : "struct ", CF_STR_FMT(probe->name),
+            probe->c_typedef ? "" : "struct ", CF_STR_FMT(probe->name));
+    for (size_t i = 0; i < probe->count; i++) {
+        CfStr field = probe->fields[i].name;
+        const char *prefix = probe->c_typedef ? "" : "struct ";
+        fprintf(out, "CF_U32(offsetof(%s%.*s,%.*s)),CF_U32(sizeof(((%s%.*s*)0)->%.*s)),\n",
+                prefix, CF_STR_FMT(probe->name), CF_STR_FMT(field),
+                prefix, CF_STR_FMT(probe->name), CF_STR_FMT(field));
+    }
+    return fputs("};\n", out) != EOF;
+}
+
+static bool read_c_layout(FILE *in, void *data) {
+    VCRecordProbe *probe = data;
+    if (!cf_c_probe_u32(in, probe->size) || !cf_c_probe_u32(in, probe->alignment) ||
+        !*probe->size || *probe->size > INT32_MAX || !*probe->alignment ||
+        (*probe->alignment & (*probe->alignment - 1))) return false;
+    for (size_t i = 0; i < probe->count; i++) {
+        VCLayoutField *field = &probe->fields[i];
+        uint32_t size;
+        if (!cf_c_probe_u32(in, &field->offset) || !cf_c_probe_u32(in, &size) ||
+            size != field->size || size > *probe->size || field->offset > *probe->size - size) return false;
+    }
+    return true;
+}
+
+bool v_probe_c_record(uint16_t file, CfStr name, bool c_typedef, VCLayoutField *fields, size_t count,
+                      uint32_t *size, uint32_t *alignment) {
+    VCRecordProbe probe = {file, name, c_typedef, fields, count, size, alignment};
+    return cf_c_probe(&probe, write_c_layout, read_c_layout, v_compile_native_c);
 }

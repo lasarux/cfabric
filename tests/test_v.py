@@ -2493,6 +2493,36 @@ fn main() {
         run(CFABRIC, "-o", exe, source)
         run(exe)
 
+        (root / "layout_probe.h").write_text("""
+#include <stdint.h>
+typedef struct { uint64_t hidden; uint32_t count; } CFTestRecord;
+static CFTestRecord *touch_record(CFTestRecord *record) {
+    if (record->hidden != 0) return 0;
+    record->count = 431;
+    return record;
+}
+""")
+        probe = root / "probe.c.v"
+        probe.write_text("""
+#include "@DIR/layout_probe.h"
+@[typedef]
+struct C.CFTestRecord {
+    count u32
+}
+fn C.touch_record(&C.CFTestRecord) &C.CFTestRecord
+struct Envelope {
+    payload C.CFTestRecord
+}
+fn main() {
+    mut envelope := Envelope{}
+    assert sizeof(C.CFTestRecord) == 16
+    address := unsafe { C.touch_record(&envelope.payload) }
+    assert address != unsafe { nil }
+    assert address.count == 431 && envelope.payload.count == 431
+}
+""")
+        run(CFABRIC, probe)
+
         for fixture in ("poll_records.c.v", "clock_records.c.v"):
             source = EXAMPLES / fixture
             run(CFABRIC, source)

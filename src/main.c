@@ -650,47 +650,6 @@ static int merge_vala_header_bridges(const char *path) {
 #endif
 
 #if CF_FRONTEND_V
-static int compile_v_header_bridge(const char *source, const char *object) {
-    size_t includes = g_cf.inc_dir_count, defines = g_cf.cli_def_count;
-    size_t flag_count, pkg_count;
-    char *const *flags = v_source_cflags(&flag_count);
-    char *const *pkg_flags = cf_pkg_config_cflags(g_cf.packages, &pkg_count);
-    char **args = calloc(12 + includes * 2 + defines + flag_count + pkg_count, sizeof(*args));
-    if (!args) cf_die(0, "cannot allocate V C header compiler arguments");
-    size_t argc = 0;
-    args[argc++] = "cc";
-    args[argc++] = "-std=gnu99";
-    args[argc++] = "-Werror=implicit-function-declaration";
-    args[argc++] = "-fPIC";
-#ifdef __APPLE__
-    if (g_cf.target_arch == ARCH_X64) {
-        args[argc++] = "-arch";
-        args[argc++] = "x86_64";
-    }
-#endif
-    for (size_t i = 0; i < includes; i++) {
-        args[argc++] = "-I";
-        args[argc++] = g_cf.inc_dirs[i];
-    }
-    char definitions[sizeof(g_cf.cli_defs_name) / sizeof(*g_cf.cli_defs_name)]
-                    [sizeof(*g_cf.cli_defs_name) + sizeof(*g_cf.cli_defs_val) + 4];
-    for (size_t i = 0; i < defines; i++) {
-        snprintf(definitions[i], sizeof(definitions[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
-        args[argc++] = definitions[i];
-    }
-    if (pkg_count) memcpy(args + argc, pkg_flags, pkg_count * sizeof(*args));
-    argc += pkg_count;
-    if (flag_count) memcpy(args + argc, flags, flag_count * sizeof(*args));
-    argc += flag_count;
-    args[argc++] = "-c";
-    args[argc++] = (char *)source;
-    args[argc++] = "-o";
-    args[argc++] = (char *)object;
-    int result = run_cc(args, "compile a V C header bridge");
-    free(args);
-    return result;
-}
-
 static char *const *v_cflags_for_link(char *const *inputs, size_t count, size_t *flags) {
     for (size_t i = 0; i < count; i++)
         if (inputs[i][0] == '/' && source_suffix(inputs[i], ".c")) return v_source_cflags(flags);
@@ -791,7 +750,8 @@ static int merge_v_header_bridges(const char *path, size_t count) {
             fprintf(stderr, "cfabric: cannot write V C header bridge '%s'\n", source);
             result = 1;
         } else {
-            result = compile_v_header_bridge(source, object);
+            result = !v_compile_native_c(source, object);
+            if (result) fprintf(stderr, "cfabric: could not compile a V C header bridge\n");
         }
         unlink(source);
         if (result) {

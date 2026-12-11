@@ -12,5 +12,14 @@ void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool cons
 void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line);
 size_t v_header_bridge_units(void);
 bool v_write_header_bridges(FILE *out, size_t unit);
+bool v_compile_native_c(const char *source, const char *object);
+
+typedef struct {
+    CfStr name;
+    uint32_t size, offset;
+} VCLayoutField;
+
+bool v_probe_c_record(uint16_t file, CfStr name, bool c_typedef, VCLayoutField *fields, size_t count,
+                      uint32_t *size, uint32_t *alignment);
 
 #endif

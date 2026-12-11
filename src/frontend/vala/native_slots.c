@@ -29,11 +29,6 @@ static size_t header_bridge_count, header_bridge_capacity;
 static VHeaderValue *header_values;
 static size_t header_value_count, header_value_capacity;
 
-static const unsigned char marker[] = {
-    0x43, 0x46, 0x56, 0x41, 0x4c, 0x41, 0x9b, 0xf2,
-    0x6d, 0x38, 0xa5, 0x75, 0xce, 0xe9, 0x19, 0x07,
-};
-
 static bool identifier(CfStr name) {
     if (!name.len) return false;
     for (size_t i = 0; i < name.len; i++) {
@@ -78,13 +73,6 @@ static CfStr class_name(const VRecord *record, char *buffer) {
     return count < 0 || count >= CF_IDENT_SIZE ? (CfStr){0} : cf_str(buffer, (size_t)count);
 }
 
-static bool start_probe_array(FILE *file) {
-    if (fputs("const unsigned char cfabric_vala_probe[] = {\n", file) == EOF) return false;
-    for (size_t i = 0; i < sizeof(marker); i++)
-        if (fprintf(file, "%u,", (unsigned)marker[i]) < 0) return false;
-    return true;
-}
-
 static bool write_slots(FILE *file, void *data) {
     VParser *p = data;
     if (fputs("#include <stddef.h>\n", file) == EOF) return false;
@@ -106,7 +94,7 @@ static bool write_slots(FILE *file, void *data) {
     }
     if (fputs("#define CF_SLOT(T,M) offsetof(T,M) & 255, (offsetof(T,M)>>8) & 255, "
               "(offsetof(T,M)>>16) & 255, (offsetof(T,M)>>24) & 255\n", file) == EOF ||
-        !start_probe_array(file)) return false;
+        !cf_c_probe_begin(file)) return false;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *method = &p->unit->functions[i];
         if (!method->native_slot_needed || method->native_offset) continue;
@@ -302,19 +290,6 @@ bool vala_compile_header_bridges(const char *source, const char *object) {
     return ok && compile_native_c(source, object, true);
 }
 
-static bool find_probe_array(FILE *file) {
-    size_t matched = 0;
-    int byte;
-    while ((byte = fgetc(file)) != EOF) {
-        if (byte == marker[matched]) {
-            if (++matched == sizeof(marker)) return true;
-        } else {
-            matched = byte == marker[0];
-        }
-    }
-    return false;
-}
-
 static bool read_slots(FILE *file, void *data) {
     VParser *p = data;
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
@@ -330,35 +305,13 @@ static bool read_slots(FILE *file, void *data) {
     return true;
 }
 
+static bool compile_probe(const char *source, const char *object) {
+    return compile_native_c(source, object, false);
+}
+
 static bool run_probe(void *data, bool (*write)(FILE *, void *), bool (*read)(FILE *, void *)) {
-    if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
-        return false;
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
-    char directory[PATH_MAX];
-    int length = snprintf(directory, sizeof(directory), "%s/cfabric-vala-XXXXXX", tmp);
-    if (length < 0 || (size_t)length >= sizeof(directory) || !mkdtemp(directory))
-        return false;
-    char source[PATH_MAX + 16], object[PATH_MAX + 16];
-    snprintf(source, sizeof(source), "%s/layout.c", directory);
-    snprintf(object, sizeof(object), "%s/layout.o", directory);
-    /* Read compiler-evaluated values from the object without executing code. */
-    FILE *file = fopen(source, "w");
-    bool ok = false;
-    if (file) {
-        ok = write(file, data);
-        if (fclose(file)) ok = false;
-    }
-    if (ok) ok = compile_native_c(source, object, false);
-    if (ok) {
-        file = fopen(object, "rb");
-        ok = file && find_probe_array(file) && read(file, data);
-        if (file) fclose(file);
-    }
-    unlink(source);
-    unlink(object);
-    rmdir(directory);
-    return ok;
+    if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return false;
+    return cf_c_probe(data, write, read, compile_probe);
 }
 
 void vala_prepare_native_slots(VParser *p) {
@@ -402,7 +355,7 @@ static bool write_record_layout(FILE *file, void *data) {
     if (!c_record_name(type) ||
         fputs("#include <stddef.h>\n", file) == EOF || !headers(file, record->c_header) ||
         fputs("#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", file) == EOF ||
-        !start_probe_array(file)) return false;
+        !cf_c_probe_begin(file)) return false;
     if (fprintf(file, "CF_U32(sizeof(%.*s)),CF_U32(_Alignof(%.*s)),\n",
                 CF_STR_FMT(type), CF_STR_FMT(type)) < 0) return false;
     for (uint32_t i = 0; i < record->field_count; i++) {
@@ -415,27 +368,16 @@ static bool write_record_layout(FILE *file, void *data) {
     return fputs("};\n", file) != EOF;
 }
 
-static bool probe_u32(FILE *file, uint32_t *value) {
-    uint32_t result = 0;
-    for (unsigned shift = 0; shift < 32; shift += 8) {
-        int byte = fgetc(file);
-        if (byte == EOF) return false;
-        result |= (uint32_t)byte << shift;
-    }
-    *value = result;
-    return true;
-}
-
 static bool read_record_layout(FILE *file, void *data) {
     RecordProbe *probe = data;
     VRecord *record = probe->record;
-    if (!probe_u32(file, &record->size) || !probe_u32(file, &record->align) ||
+    if (!cf_c_probe_u32(file, &record->size) || !cf_c_probe_u32(file, &record->align) ||
         !record->size || record->size > INT32_MAX || !record->align ||
         (record->align & (record->align - 1))) return false;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &probe->parser->unit->fields[record->first_field + i];
         uint32_t size, offset;
-        if (!probe_u32(file, &offset) || !probe_u32(file, &size) ||
+        if (!cf_c_probe_u32(file, &offset) || !cf_c_probe_u32(file, &size) ||
             size != vala_size(probe->parser, field->type) ||
             size > record->size || offset > record->size - size) return false;
         if (record->parent != V_NO_RECORD && field->offset != offset) return false;
@@ -460,7 +402,7 @@ static bool write_constant(FILE *file, void *data) {
     const ConstantProbe *probe = data;
     if (!identifier(probe->name) ||
         fputs("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n", file) == EOF ||
-        !headers(file, probe->header) || !start_probe_array(file)) return false;
+        !headers(file, probe->header) || !cf_c_probe_begin(file)) return false;
     for (unsigned shift = 0; shift < 64; shift += 8)
         if (fprintf(file, "((unsigned long long)(%.*s) >> %u) & 255,\n",
                     CF_STR_FMT(probe->name), shift) < 0) return false;
@@ -491,8 +433,7 @@ static bool write_string_constant(FILE *file, void *data) {
     const ConstantProbe *probe = data;
     if (!identifier(probe->name) || !headers(file, probe->header) ||
         fputs("const char cfabric_vala_probe[] = \"", file) == EOF) return false;
-    for (size_t i = 0; i < sizeof(marker); i++)
-        if (fprintf(file, "\\%03o", (unsigned)marker[i]) < 0) return false;
+    if (!cf_c_probe_marker(file, true)) return false;
     return fprintf(file, "\" %.*s;\n", CF_STR_FMT(probe->name)) >= 0;
 }
 
