@@ -128,6 +128,14 @@ fn test_range_membership() {
 	assert u32(4_294_967_293) in i64(4_294_967_292) .. u32(4_294_967_295)
 }
 
+fn test_for_initializer_with_unsafe_block() {
+	mut count := 0
+	for index := unsafe { 1 }; index < 3; index++ {
+		count += index
+	}
+	assert count == 3
+}
+
 fn json_token(byte u8) int {
 	return match byte {
 		`"` { 1 }

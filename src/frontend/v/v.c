@@ -952,7 +952,7 @@ static int find_function(const VParser *p, uint16_t module, CfStr name, VType re
 static int field_index(const VRecord *record, CfStr name);
 static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
-static VValue pack_interface(VParser *p, VType type, VValue value, int at);
+static VValue pack_interface(VParser *p, VType type, VValue value, int at, bool borrow);
 static VValue pack_record_error(VParser *p, VValue value, int at);
 static VValue foreign_callback_value(VParser *p, VValue value);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
@@ -997,15 +997,14 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (pointer_type(type) && pointer_type(value.type)) {
         const VPointerType *expected = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
         const VPointerType *actual = &pointer_types.data[underlying(value.type) - VT_POINTER_BASE];
-        if (expected->target && expected->depth == actual->depth &&
-            underlying(expected->target) == underlying(actual->target)) {
+        if (expected->pointee && underlying(expected->pointee) == underlying(actual->pointee)) {
             value.type = type;
             return value;
         }
     }
     if (option_type(type)) return pack_option(p, type, value, at);
     if (sum_type(type)) return pack_sum(p, type, value, at);
-    if (interface_type(type)) return pack_interface(p, type, value, at);
+    if (interface_type(type)) return pack_interface(p, type, value, at, false);
     if (callback_type(type) &&
         (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
          (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
@@ -1363,14 +1362,14 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     return value;
 }
 
-static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
+static VValue pack_interface(VParser *p, VType type, VValue payload, int at, bool borrow) {
     if (interface_type(payload.type)) return project_interface(p, type, payload, at);
     if (record_type(payload.type)) {
         const VRecord *record = record_of(payload.type);
         if (!record->is_map && !record->is_option && !record->is_sum && !record->is_tuple &&
             record->type != VT_ARRAY_VIEW && record->module != V_C_NAMESPACE) {
             VType pointer = typed_pointer_tag(payload.type, 1, at);
-            payload = retain_record_storage(p, payload, at);
+            if (!borrow) payload = retain_record_storage(p, payload, at);
             payload.type = pointer;
         }
     }
@@ -4343,7 +4342,13 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
                 value = retain_record_storage(p, value, at);
             value.type = type;
         }
-        args[i] = coerce(p, type, value, at, false);
+        if (mutable && interface_type(type) && record_type(value.type) && !interface_type(value.type) && value.writable) {
+            if (!value.stable_record && !short_record_borrow(p, function, i, 0))
+                cf_die(at, "V: mutable interface conversion requires a stable record or a short borrowing parameter");
+            args[i] = pack_interface(p, type, value, at, true);
+        } else {
+            args[i] = coerce(p, type, value, at, false);
+        }
         if (mutable) {
             if (!args[i].writable && !(record_type(type) && value.reference_result))
                 cf_die(at, "V: mut argument must be a mutable variable or a struct reference returned by a call");
@@ -8287,6 +8292,10 @@ static bool c_for_header(VLexer lex) {
         case '[': brackets++; break;
         case ']': if (brackets) brackets--; break;
         case ';': if (!parens && !brackets) return true; break;
+        case V_UNSAFE:
+            v_advance(&lex);
+            if (lex.token.kind == '{' && !skip_group(&lex, '{', '}')) return false;
+            continue;
         case '{': if (!parens && !brackets) return false; break;
         }
         v_advance(&lex);

@@ -67,11 +67,20 @@ static int borrow_receiver_method(VParser *p, VType type, VLexer path) {
     return module < 0 ? -1 : find_function(p, (uint16_t)module, method.text, receiver);
 }
 
+static bool interpolation_mentions(CfStr text, CfStr name) {
+    if (text.len < name.len) return false;
+    for (size_t i = 0; i <= text.len - name.len; i++)
+        if (!memcmp(text.ptr + i, name.ptr, name.len)) return true;
+    return false;
+}
+
 /* Treat only field reads and forwarding to proven direct calls as short borrows. */
 static bool short_record_borrow(VParser *p, const VFunction *function, unsigned parameter, unsigned depth) {
-    if (!function || parameter >= function->param_count || depth == 16 ||
-        function->unsafe_call || parameter_is_mutable(function->mutable_params, parameter) ||
-        !record_type(single_pointer_target(function->params[parameter]))) return false;
+    if (!function || parameter >= function->param_count || depth == 16 || function->unsafe_call) return false;
+    bool mutable = parameter_is_mutable(function->mutable_params, parameter);
+    bool interface = mutable && interface_type(function->params[parameter]);
+    VType target = single_pointer_target(function->params[parameter]);
+    if (!interface && (mutable || !record_type(target))) return false;
     CfStr name = function_parameter_name(function, parameter);
     VToken previous[4] = {0};
     VBorrowCall calls[V_MAX_DEPTH];
@@ -94,13 +103,24 @@ static bool short_record_borrow(VParser *p, const VFunction *function, unsigned 
         VBorrowCall *call = parens ? &calls[parens - 1] : NULL;
         bool argument = call && call->braces == braces && call->brackets == brackets;
         if (token.kind == ',' && argument) call->parameter++;
-        if (token.kind == V_UNSAFE || token.kind == V_INTERPOLATED_STRING) return false;
+        if (token.kind == V_UNSAFE ||
+            (token.kind == V_INTERPOLATED_STRING && interpolation_mentions(token.text, name))) return false;
         if (token.kind == V_NAME && cf_str_eq(token.text, name)) {
-            if (previous[0].kind == '&' || previous[0].kind == V_MUT) return false;
-            if (!uses_record_fields(body, single_pointer_target(function->params[parameter]))) {
-                int callee = borrow_receiver_method(p, function->params[parameter], body);
+            int before = previous[0].kind;
+            if (before == '&' || (!interface && before == V_MUT)) return false;
+            bool direct_method = false;
+            if (interface && body.token.kind == '.') {
+                VLexer member = body;
+                v_advance(&member);
+                int index = field_index(record_of(function->params[parameter]), member.token.text);
+                v_advance(&member);
+                direct_method = index >= 0 && member.token.kind == '(';
+            }
+            if (!direct_method && (interface || !uses_record_fields(body, target))) {
+                int callee = interface ? -1 : borrow_receiver_method(p, function->params[parameter], body);
                 unsigned index = 0;
-                if (callee < 0 && argument && (previous[0].kind == '(' || previous[0].kind == ',') &&
+                int separator = interface && before == V_MUT ? previous[1].kind : before;
+                if (callee < 0 && argument && (separator == '(' || separator == ',') &&
                     (body.token.kind == ',' || body.token.kind == ')')) {
                     callee = borrow_callee(p, function, *call);
                     index = call->parameter + !!call->receiver.kind;

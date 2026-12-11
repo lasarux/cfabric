@@ -176,3 +176,34 @@ fn test_read_only_receiver_implements_mutable_interface() {
 	direct := read_source(mut concrete, mut buffer) or { panic(err.msg()) }
 	assert direct == 1 && buffer[0] == 17
 }
+
+interface CounterOutput {
+mut:
+	add(int)
+}
+
+struct CountWriter {
+mut:
+	total int
+}
+
+fn (mut writer CountWriter) add(value int) {
+	writer.total += value
+}
+
+fn write_value(mut output CounterOutput, value int) {
+	output.add(value)
+}
+
+fn write_through(mut output CounterOutput) {
+	value := 42
+	label := 'amount ${value}'
+	assert label == 'amount 42'
+	write_value(mut output, value)
+}
+
+fn test_mutable_value_as_short_interface_argument() {
+	mut writer := CountWriter{}
+	write_through(mut writer)
+	assert writer.total == 42
+}
