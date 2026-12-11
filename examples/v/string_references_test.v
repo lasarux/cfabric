@@ -100,6 +100,17 @@ fn test_pass_string_reference_by_value() {
 	assert string_length(keep_string(&text)) == 5
 }
 
+fn test_shorten_string_length() {
+	mut number := '42.0'
+	original := number
+	unsafe { number.len -= 2 }
+	assert number == '42' && number.len == 2
+	assert original == '42.0' && original.len == 4
+	assert unsafe { number.str[2] } == 0
+	unsafe { number.len = 0 }
+	assert number == ''
+}
+
 fn first_byte(pointer byteptr) u8 {
 	return unsafe { pointer[0] }
 }

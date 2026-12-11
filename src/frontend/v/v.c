@@ -7661,6 +7661,27 @@ static VValue borrow_local_array_element(VParser *p) {
     return array_element_reference(p, local_value(p, local), at);
 }
 
+static bool assign_string_length(VParser *p, int index, VLexer path, VToken oper, uint8_t arithmetic, VValue value) {
+    if (underlying(p->locals[index].type) != VT_STRING || path.token.kind != '.') return false;
+    v_advance(&path);
+    if (!cf_str_eq(path.token.text, CF_STR_LIT("len"))) return false;
+    v_advance(&path);
+    if (path.token.text.ptr != oper.text.ptr) return false;
+    if (!p->unsafe) cf_die(oper.line, "V: assigning a string length requires unsafe");
+    VValue text = local_value(p, index);
+    VValue length = collection_length(p, text, oper.line);
+    VValue size = arithmetic ? updated_value(p, length, value, arithmetic, oper.line)
+                             : coerce(p, VT_INT, value, oper.line, false);
+    VValue zero = constant(p, VT_INT, 0);
+    uint16_t nonnegative = compare(p, CC_GE, size, zero).wire;
+    uint16_t fits = compare(p, CC_LE, size, length).wire;
+    guard_or_panic(p, op(p, OP_AND, nonnegative, fits), "V string length exceeds its original bounds");
+    VValue shortened = slice_string(p, text, zero, size, length, false, oper.line);
+    store_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = text.type}, shortened);
+    if (p->locals[index].string_size) write_string_size(p, p->locals[index].string_size, shortened);
+    return true;
+}
+
 static void assignment(VParser *p, VAssignment context) {
     int at = line(p);
     if (cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
@@ -7754,6 +7775,7 @@ static void assignment(VParser *p, VAssignment context) {
         bool pointer_write = local && paths[i].token.kind == '[' && scalar_pointer_target(local->type);
         if (local && !local->mutable && !pointer_write)
             cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
+        if (local && assign_string_length(p, index, paths[i], oper, arithmetic, value)) continue;
         VField storage = {0};
         const VField *field = NULL;
         VValue base = {0};
