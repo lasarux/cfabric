@@ -129,7 +129,7 @@ typedef struct {
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
-    unsigned pointer_argument_depth, discard_expression_depth;
+    unsigned pointer_argument_depth, discard_expression_depth, expected_branch_depth;
     uint32_t narrowing;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     uint32_t exit_label;
@@ -140,14 +140,14 @@ typedef struct {
     VValue array_scope;
     int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
-    VType result_type, expected_enum, expected_integer, expected_record_reference, expected_tuple;
+    VType result_type, expected_enum, expected_integer, expected_record_reference, expected_branch;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_declarations;
 } VParser;
 
 typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
-    VType type, expected_tuple;
+    VType type, expected;
     uint32_t offset;
     bool has_string_size, discard;
 } VJoin;
@@ -2029,16 +2029,19 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
         v_advance(&p->lex);
         return constant(p, VT_NIL, 0);
     }
-    VType before = p->expected_enum, integer = p->expected_integer, tuple = p->expected_tuple;
+    VType before = p->expected_enum, integer = p->expected_integer, branch = p->expected_branch;
+    unsigned branch_depth = p->expected_branch_depth;
     if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
     VType base = numeric_base(expected);
     p->expected_integer = wide_integer(base) ? base : VT_VOID;
-    p->expected_tuple = tuple_type(expected) ? expected : VT_VOID;
+    p->expected_branch = tuple_type(expected) || option_type(expected) ? expected : VT_VOID;
+    p->expected_branch_depth = p->depth + 1;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
     p->expected_integer = integer;
-    p->expected_tuple = tuple;
+    p->expected_branch = branch;
+    p->expected_branch_depth = branch_depth;
     return value;
 }
 
@@ -2854,6 +2857,7 @@ static VValue join_value(VParser *p, VJoin join) {
 
 static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
     if (join->type == VT_VOID) {
+        if (option_type(join->expected)) value = coerce(p, join->expected, value, at, false);
         join->type = value.type;
         if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
@@ -4520,7 +4524,8 @@ static VValue operand(VParser *p) {
         return constant(p, p->expected_enum, find_enum_member(p->expected_enum, member));
     }
     if (take(p, '(')) {
-        VValue value = expression(p, 1);
+        VValue value = p->expected_branch && p->expected_branch_depth == p->depth
+            ? typed_expression(p, 1, p->expected_branch) : expression(p, 1);
         expect(p, ')', "')'");
         return value;
     }
@@ -4557,7 +4562,8 @@ static VValue operand(VParser *p) {
     }
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
     if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_CT_MATCH) || take(p, V_UNSAFE)) {
-        VJoin join = {.slot = WIRE_NONE, .expected_tuple = p->expected_tuple};
+        VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
+        VJoin join = {.slot = WIRE_NONE, .expected = expected};
         bool terminates;
         if (tok.kind == V_IF) terminates = if_control(p, &join);
         else if (tok.kind == V_MATCH) terminates = match_control(p, &join);
@@ -6857,8 +6863,9 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
 }
 
 static VValue branch_expression(VParser *p, const VJoin *join, int at) {
-    VType expected = tuple_type(join->type) ? join->type : join->expected_tuple;
-    if (expected) return tuple_expression(p, expected, at);
+    VType expected = tuple_type(join->type) ? join->type : join->expected;
+    if (tuple_type(expected)) return tuple_expression(p, expected, at);
+    if (option_type(expected)) return typed_expression(p, 1, expected);
     VValue items[V_MAX_TUPLE_ITEMS];
     VType types[V_MAX_TUPLE_ITEMS];
     uint8_t count = 0;

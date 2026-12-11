@@ -89,3 +89,29 @@ fn test_rune_field_defaults() {
 	assert delimiter(delim: 0) == 0
 	assert LineOptions{}.separator == 233
 }
+
+struct AvailableCode {
+	value int
+}
+
+fn select_code(code &AvailableCode, enabled bool) ?&AvailableCode {
+	return if enabled { code } else { none }
+}
+
+fn select_number(mode int) ?i64 {
+	return (match mode {
+		0 { none }
+		1 { i64(4_294_967_296) }
+		else { if mode > 1 { i64(42) } else { none } }
+	})
+}
+
+fn test_optional_branch_values() {
+	code := &AvailableCode{value: 42}
+	assert (select_code(code, true) or { panic('missing code') }).value == 42
+	assert select_code(code, false) == none
+	assert select_number(0) == none
+	assert (select_number(1) or { i64(0) }) == i64(4_294_967_296)
+	assert (select_number(2) or { i64(0) }) == i64(42)
+	assert select_number(-1) == none
+}
