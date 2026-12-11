@@ -426,53 +426,117 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
     return true;
 }
 
-static VType inference_argument_type(VParser *p, VLexer argument) {
-    bool address = argument.token.kind == '&';
-    bool dereference = argument.token.kind == '*';
-    if (address || dereference) v_advance(&argument);
-    VToken value = argument.token;
-    v_advance(&argument);
-    if (value.kind == V_NAME) {
-        VType type = assignment_target_type(p, value, &argument);
-        if (argument.token.kind == ',' || argument.token.kind == ')') {
-            if (dereference) return single_pointer_target(type);
-            return address && type ? typed_pointer_tag(type, 1, value.line) : type;
+static VNumericOperand inference_expression(VParser *p, VLexer *argument, int min_prec, unsigned depth);
+
+static VType inference_named_operand(VParser *p, VToken name, VLexer *argument) {
+    VType type = assignment_target_type(p, name, argument);
+    const VFile *scope = &p->program->files[p->file];
+    int imported = v_find_import(scope, name.text, true);
+    if (argument->token.kind == '.') {
+        v_advance(argument);
+        VToken member = argument->token;
+        v_advance(argument);
+        int module;
+        VType receiver = VT_VOID;
+        if (type) {
+            receiver = method_receiver_type(type);
+            module = method_module(receiver);
+        } else {
+            module = v_find_import(scope, name.text, false);
         }
-        if (address || dereference) return VT_VOID;
-        if (argument.token.kind == '.') {
-            v_advance(&argument);
-            VToken method = argument.token;
-            v_advance(&argument);
-            if (argument.token.kind != '(' || !skip_group(&argument, '(', ')') ||
-                (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
-            VType receiver = method_receiver_type(type);
-            int module = method_module(receiver);
-            int id = module < 0 ? -1 : find_function(p, (uint16_t)module, method.text, receiver);
-            return id < 0 ? VT_VOID : functions[id].result;
+        if (argument->token.kind != '(') {
+            const VConstant *value = receiver ? NULL : accessible_constant(p, module, member);
+            return value ? value->type : VT_VOID;
         }
-        if (argument.token.kind == '(' && skip_group(&argument, '(', ')') &&
-            (argument.token.kind == ',' || argument.token.kind == ')')) {
-            if (callback_type(type)) return callback_of(type)->result;
-            if (type) return VT_VOID;
-            uint16_t module = current_module(p);
-            VType cast = call_cast_type(p, value, module);
-            if (cast) return cast;
-            int id = find_function(p, module, value.text, VT_VOID);
-            int imported = v_find_import(&p->program->files[p->file], value.text, true);
-            if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, value.text, VT_VOID);
-            return id < 0 ? VT_VOID : functions[id].result;
-        }
-        return VT_VOID;
+        if (!skip_group(argument, '(', ')') || module < 0) return VT_VOID;
+        int id = find_function(p, (uint16_t)module, member.text, receiver);
+        return id < 0 ? VT_VOID : functions[id].result;
     }
-    if (address || dereference || (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
+    if (argument->token.kind == '(') {
+        if (!skip_group(argument, '(', ')')) return VT_VOID;
+        if (callback_type(type)) return callback_of(type)->result;
+        if (type) return VT_VOID;
+        uint16_t module = current_module(p);
+        VType cast = call_cast_type(p, name, module);
+        if (cast) return cast;
+        int id = find_function(p, module, name.text, VT_VOID);
+        if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, name.text, VT_VOID);
+        return id < 0 ? VT_VOID : functions[id].result;
+    }
+    if (!type) {
+        const VConstant *value = unqualified_constant(p, name, imported);
+        if (value) return value->type;
+    }
+    return type;
+}
+
+static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned depth) {
+    VToken value = argument->token;
+    v_advance(argument);
     switch (value.kind) {
-    case V_INTEGER: return VT_INT;
-    case V_FLOAT: return VT_F64;
-    case V_TRUE: case V_FALSE: return VT_BOOL;
-    case V_RUNE: return VT_RUNE;
-    case V_STRING: case V_INTERPOLATED_STRING: return VT_STRING;
-    default: return VT_VOID;
+    case '(': {
+        VNumericOperand inner = inference_expression(p, argument, 1, depth + 1);
+        if (argument->token.kind != ')') return (VNumericOperand){0};
+        v_advance(argument);
+        return inner;
     }
+    case '&': case '*': case '!': case '-': case '~': {
+        VNumericOperand inner = inference_expression(p, argument, 6, depth + 1);
+        if (!inner.type) return inner;
+        switch (value.kind) {
+        case '&': return (VNumericOperand){.type = typed_pointer_tag(inner.type, 1, value.line)};
+        case '*': return (VNumericOperand){.type = single_pointer_target(inner.type)};
+        case '!': return (VNumericOperand){.type = VT_BOOL};
+        case '-': if (inner.constant && inner.type == VT_INT) inner.integer = -inner.integer; break;
+        default: inner.constant = false; break;
+        }
+        inner.type = numeric_base(inner.type);
+        return inner;
+    }
+    case V_NAME: return (VNumericOperand){.type = inference_named_operand(p, value, argument)};
+    case V_INTEGER: {
+        int64_t integer = signed_integer_literal(value, false, VT_USIZE);
+        return (VNumericOperand){VT_INT, (uint64_t)integer <= INT32_MAX, integer};
+    }
+    case V_FLOAT: return (VNumericOperand){VT_F64, true, 0};
+    case V_TRUE: case V_FALSE: return (VNumericOperand){.type = VT_BOOL};
+    case V_RUNE: return (VNumericOperand){.type = VT_RUNE};
+    case V_STRING: case V_INTERPOLATED_STRING: return (VNumericOperand){.type = VT_STRING};
+    default: return (VNumericOperand){0};
+    }
+}
+
+static VNumericOperand inference_expression(VParser *p, VLexer *argument, int min_prec, unsigned depth) {
+    if (depth >= V_MAX_DEPTH) return (VNumericOperand){0};
+    VNumericOperand lhs = inference_operand(p, argument, depth);
+    for (int prec; (prec = precedence(argument->token.kind)) >= min_prec;) {
+        int op = argument->token.kind;
+        if (op == V_ARROW || op == V_IS || op == V_NOT_IS) return (VNumericOperand){0};
+        v_advance(argument);
+        VNumericOperand rhs = inference_expression(p, argument, prec + 1, depth + 1);
+        if (!lhs.type || !rhs.type) return (VNumericOperand){0};
+        if (prec <= 3) {
+            lhs = (VNumericOperand){.type = VT_BOOL};
+            continue;
+        }
+        lhs.type = numeric_base(lhs.type);
+        rhs.type = numeric_base(rhs.type);
+        VType type = VT_VOID;
+        if (op == '+' && lhs.type == VT_STRING && rhs.type == VT_STRING) type = VT_STRING;
+        else if ((op == '+' || op == '-') && byte_pointer(lhs.type)) type = lhs.type;
+        else if (lhs.type == array_flags_type ||
+                 ((op == V_SHL || op == V_SHR || op == V_USHR) && integer_width(lhs.type)))
+            type = lhs.type;
+        else if ((integer_width(lhs.type) || floating(lhs.type)) &&
+                 (integer_width(rhs.type) || floating(rhs.type))) type = common_numeric_type(lhs, rhs);
+        lhs = (VNumericOperand){.type = type};
+    }
+    return lhs;
+}
+
+static VType inference_argument_type(VParser *p, VLexer argument) {
+    VNumericOperand value = inference_expression(p, &argument, 1, 0);
+    return argument.token.kind == ',' || argument.token.kind == ')' ? value.type : VT_VOID;
 }
 
 static void infer_call_bindings(VParser *p, const VGenericFunction *generic, VToken name, VTypeBindings *bindings) {

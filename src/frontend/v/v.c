@@ -1880,24 +1880,40 @@ static VValue offset_byte_pointer(VParser *p, VValue pointer, VValue offset, uin
     return (VValue){.type = pointer.type, .wire = op(p, arithmetic, pointer.wire, offset.wire)};
 }
 
-static VType numeric_width(VValue a, VValue b) {
-    if (a.type == VT_F64 && !(b.type == VT_F32 && g_cf.nodes[a.wire].op == OP_CONST)) return VT_F64;
-    if (b.type == VT_F64 && !(a.type == VT_F32 && g_cf.nodes[b.wire].op == OP_CONST)) return VT_F64;
+typedef struct {
+    VType type;
+    bool constant;
+    int64_t integer;
+} VNumericOperand;
+
+static VType common_numeric_type(VNumericOperand a, VNumericOperand b) {
+    if (a.type == VT_F64 && !(b.type == VT_F32 && a.constant)) return VT_F64;
+    if (b.type == VT_F64 && !(a.type == VT_F32 && b.constant)) return VT_F64;
     if (a.type == VT_F32 || b.type == VT_F32) return VT_F32;
     if (a.type == VT_USIZE || b.type == VT_USIZE) return VT_USIZE;
     if (a.type == VT_I64 || b.type == VT_I64) return VT_I64;
     if (a.type == VT_RUNE || b.type == VT_RUNE) return VT_RUNE;
     if (a.type == b.type && narrow_integer(a.type)) return a.type;
     if (narrow_integer(b.type)) {
-        VValue swap = a;
+        VNumericOperand swap = a;
         a = b;
         b = swap;
     }
-    if (narrow_integer(a.type) && b.type == VT_INT && g_cf.nodes[b.wire].op == OP_CONST) {
-        int64_t n = g_cf.consts[g_cf.nodes[b.wire].imm];
-        if (fits_narrow_integer(a.type, n, false)) return a.type;
-    }
+    if (narrow_integer(a.type) && b.type == VT_INT && b.constant &&
+        fits_narrow_integer(a.type, b.integer, false)) return a.type;
     return VT_INT;
+}
+
+static VNumericOperand numeric_operand(VValue value) {
+    if (value.wire == WIRE_NONE) return (VNumericOperand){.type = value.type};
+    const Node *node = &g_cf.nodes[value.wire];
+    bool immediate = node->op == OP_CONST;
+    return (VNumericOperand){value.type, immediate,
+                            immediate && value.type == VT_INT ? g_cf.consts[node->imm] : 0};
+}
+
+static VType numeric_width(VValue a, VValue b) {
+    return common_numeric_type(numeric_operand(a), numeric_operand(b));
 }
 
 static VValue float_op(VParser *p, uint8_t code, VValue a, uint16_t b) {

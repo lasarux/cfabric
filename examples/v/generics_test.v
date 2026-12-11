@@ -312,3 +312,20 @@ fn test_assign_reflected_field() {
 	set_dimension(mut dimensions, 'label', 0)
 	assert dimensions.width == 4 && dimensions.height == 42 && dimensions.label == 'frame'
 }
+
+const window_border = 2
+
+fn lower_value[T](first T, second T) T {
+	return if first < second { first } else { second }
+}
+
+fn test_infer_generic_expression_type() {
+	dimensions := Dimensions{width: 7, height: 4}
+	assert identity(dimensions.width - 1 + window_border) == 8
+	assert identity((dimensions.width - window_border) * dimensions.height) == 20
+	assert identity(10 + 0.5) == 10.5
+	assert identity(u8(6) * 2) == u8(12)
+	assert identity('V' + '!') == 'V!'
+	assert lower_value(lower_value(dimensions.width - 1, dimensions.height),
+		dimensions.width - window_border) == 4
+}
