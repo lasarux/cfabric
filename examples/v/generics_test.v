@@ -381,6 +381,22 @@ fn test_infer_generic_option_payload() {
 	assert absent_payload(value) == 0
 }
 
+fn type_only() Dimensions {
+	panic('typeof evaluated its operand')
+	return Dimensions{}
+}
+
+fn test_typeof_name() {
+	assert typeof(type_only()).name == 'Dimensions'
+	assert typeof(2 + 5).name == 'int'
+	assert typeof(Count(7)).name == 'Count'
+	mut types := []string{}
+	$for field in Dimensions.fields {
+		types << typeof(field.typ).name
+	}
+	assert types == ['int', 'int', 'string']
+}
+
 fn match_type[T](value T) string {
 	$match T.typ {
 		int { return 'integer' }
