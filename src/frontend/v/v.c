@@ -5874,6 +5874,7 @@ static VValue reverse_array(VParser *p, VValue array);
 static VValue insert_array_elements(VParser *p, VValue array, int at);
 static VValue delete_array_elements(VParser *p, VValue array, VToken method);
 static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear);
+static VValue reserve_map_entries(VParser *p, VValue map, int at);
 static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at);
 
 static VValue array_method_binding(VParser *p, VValue array, const char *method, int at) {
@@ -6171,10 +6172,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             bool clear = cf_str_eq(member.text, CF_STR_LIT("clear"));
-            if (method < 0 && map_type(value.type) && (clear || cf_str_eq(member.text, CF_STR_LIT("delete")))) {
+            bool reserve_map = cf_str_eq(member.text, CF_STR_LIT("reserve"));
+            if (method < 0 && map_type(value.type) &&
+                (reserve_map || clear || cf_str_eq(member.text, CF_STR_LIT("delete")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = remove_map_entries(p, value, member, clear);
+                    value = reserve_map ? reserve_map_entries(p, value, member.line)
+                                        : remove_map_entries(p, value, member, clear);
                     continue;
                 }
             }
@@ -7059,6 +7063,26 @@ static VValue map_allocation_owner(VParser *p, VValue map) {
     /* Maps can borrow storage owned by a caller or the whole application. */
     owner.shared_owner = true;
     return owner;
+}
+
+static VValue reserve_map_entries(VParser *p, VValue map, int at) {
+    if (!map.writable) cf_die(at, "V: reserve requires a mutable map");
+    VValue requested = coerce(p, TY_U32, typed_expression(p, 1, TY_U32), at, false);
+    expect(p, ')', "')' after map capacity");
+    guard_or_panic(p, compare(p, CC_LE, requested, constant(p, TY_U32, INT32_MAX)).wire,
+                   "map capacity is too large");
+    VValue capacity = coerce(p, VT_INT, requested, at, true);
+    const VRecord *record = record_of(map.type);
+    VValue keys = load_field(p, map, &record->fields[0]);
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LE, capacity, array_capacity(p, keys)).wire, done);
+    VValue values = load_field(p, map, &record->fields[1]);
+    VValue length = array_length(p, keys);
+    VValue owner = map_allocation_owner(p, map);
+    store_field(p, map, &record->fields[0], copy_array_storage(p, keys, length, capacity, owner));
+    store_field(p, map, &record->fields[1], copy_array_storage(p, values, length, capacity, owner));
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static void insert_map_entry(VParser *p, VValue map, VValue keys, VValue values, VValue owner,

@@ -151,3 +151,24 @@ fn test_map_delete() {
 	table.columns['again'] = [5]
 	assert table.columns['again'] == [5]
 }
+
+fn reserve_columns(mut columns map[string][]int, capacity u32) {
+	columns.reserve(capacity)
+}
+
+fn test_map_reserve() {
+	mut table := Table{}
+	table.columns.reserve(4)
+	assert table.columns.len == 0
+	table.columns['first'] = [1, 2]
+	reserve_columns(mut table.columns, 32)
+	table.columns.reserve(0)
+	table.columns['second'] = [3]
+	assert table.columns.len == 2
+	assert table.columns['first'] == [1, 2] && table.columns['second'] == [3]
+	mut order := ''
+	for key, _ in table.columns {
+		order += key
+	}
+	assert order == 'firstsecond'
+}
