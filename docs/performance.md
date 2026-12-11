@@ -611,6 +611,48 @@ done
 git worktree remove "$bench_dir/main"
 ```
 
+### 6.7 V frontend: VTK Calc
+
+VTK Calc (`app/calc.v` in [`trufae/vtk`](https://github.com/trufae/vtk)) is a
+five-line `main` that imports the VTK toolkit, so one build lowers VTK plus the
+V standard library it uses. It is a useful stress test for the native V
+frontend because almost all of the work is in the frontend, not in the ARM64
+bitstream.
+
+Measured on macOS ARM64 with V 0.5.3 (`3845720`, the reference version the V
+frontend targets) and vtk `main` (`218811a`). Each command built an executable
+with default flags; runs were interleaved and the first two of each were
+discarded.
+
+| | median of 10 | vs reference V in the same session |
+|---|---:|---:|
+| cfabric, before | 6.73 s | 1.48× slower |
+| cfabric, after | 1.13 s | 2.42× faster |
+
+Reference V's own absolute time drifted between 2.7 s and 4.5 s across sessions
+on this host, so only the same-session ratios are comparable. The in-process
+phase split after the work is `lex 0.12 s · synth 0.28 s · opt 0.20 s ·
+pnr 0.03 s · emit 0.04 s`; the rest is the external C compiler and linker.
+
+Three changes, found by sampling the compile and measuring the child processes:
+
+1. **Builtin declaration cache.** Every unqualified name re-listed
+   `vlib/builtin` and re-read its files from disk, freeing the ones that did not
+   match so the next lookup read them again. The sorted file list and each
+   file's text now live for the whole program, and searches are memoized by
+   `(kind, name, receiver, local)`. Synth fell from 4.6 s to 0.45 s.
+2. **Concurrent header-bridge compiles.** The independent C bridge units were
+   compiled one clang invocation at a time; up to eight now run concurrently
+   before they are merged.
+3. **Overlapped link-source compiles.** The vlib C sources handed to the final
+   link were compiled after everything else. `stbi.c` alone takes 633 ms, so
+   they are now started in the background as soon as V lowering finishes,
+   overlapping code generation and the bridge compiles, and the resulting
+   objects are substituted at link time.
+
+`tests/test_v.py` passes, and the `--app-info` output of the cfabric- and
+V-built binaries is identical.
+
 ---
 
 ## 7. WebAssembly Baseline (clang wasm32 vs native clang)

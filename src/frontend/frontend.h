@@ -64,6 +64,10 @@ bool v_is_source_directory(const char *path);
 void v_set_output_path(const char *path, bool object);
 char *const *v_link_artifacts(size_t *count);
 char *const *v_source_cflags(size_t *count);
+void v_start_link_source_compiles(void);
+bool v_wait_link_source_compiles(void);
+const char *v_link_source_object(const char *source);
+void v_cleanup_link_source_compiles(void);
 void v_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_FRONTEND_TS

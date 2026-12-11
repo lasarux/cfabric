@@ -936,6 +936,7 @@ static int link_hosted(char *const base[], const char *dir) {
     char *const *v_inputs = NULL;
     char *const *v_flags = NULL;
 #if CF_FRONTEND_V
+    v_wait_link_source_compiles();
     v_inputs = v_link_artifacts(&artifacts);
     v_flags = v_cflags_for_link(v_inputs, artifacts, &cflags);
 #endif
@@ -959,13 +960,21 @@ static int link_hosted(char *const base[], const char *dir) {
     while (first_lib < argc && strcmp(base[first_lib], "-lm")) first_lib++;
     memcpy(args, base, first_lib * sizeof(*args));
     if (cflags) memcpy(args + first_lib, v_flags, cflags * sizeof(*args));
-    if (artifacts) memcpy(args + first_lib + cflags, v_inputs, artifacts * sizeof(*args));
+    if (artifacts) {
+        for (size_t i = 0; i < artifacts; i++) {
+            const char *object = v_link_source_object(v_inputs[i]);
+            args[first_lib + cflags + i] = (char *)(object ? object : v_inputs[i]);
+        }
+    }
     memcpy(args + first_lib + cflags + artifacts, base + first_lib, (argc - first_lib) * sizeof(*args));
     argc += cflags + artifacts;
     native_root_flags(args + argc, roots);
     if (count) memcpy(args + argc + roots, libs, count * sizeof(*args));
     if (ts_archive[0]) args[argc + roots + count] = ts_archive;
     int rc = run_cc(args, "link executable");
+#if CF_FRONTEND_V
+    v_cleanup_link_source_compiles();
+#endif
     if (ts_archive[0]) unlink(ts_archive);
     for (unsigned i = 0; i < roots; i++) free(args[argc + i]);
     free(args);

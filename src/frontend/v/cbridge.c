@@ -7,6 +7,7 @@
 #include "util.h"
 
 #include <spawn.h>
+#include <unistd.h>
 
 extern char **environ;
 
@@ -151,6 +152,97 @@ bool v_wait_native_c(pid_t pid) {
 bool v_compile_native_c(const char *source, const char *object) {
     pid_t pid;
     return v_spawn_native_c(source, object, &pid) && v_wait_native_c(pid);
+}
+
+typedef struct {
+    char *source, *object;
+    pid_t pid;
+    bool ok;
+} VLinkSourceCompile;
+
+static CF_VEC(VLinkSourceCompile) link_source_compiles;
+
+static bool ends_with(const char *text, const char *end) {
+    size_t length = strlen(text), tail = strlen(end);
+    return length >= tail && !strcmp(text + length - tail, end);
+}
+
+void v_start_link_source_compiles(void) {
+    size_t count;
+    char *const *artifacts = v_link_artifacts(&count);
+    size_t flags;
+    char *const *cflags = v_source_cflags(&flags);
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    for (size_t i = 0; i < count; i++) {
+        const char *source = artifacts[i];
+        if (source[0] != '/' || !ends_with(source, ".c")) continue;
+        bool seen = false;
+        for (size_t j = 0; j < link_source_compiles.count; j++)
+            if (!strcmp(link_source_compiles.data[j].source, source)) { seen = true; break; }
+        if (seen) continue;
+        char pattern[PATH_MAX], object[PATH_MAX];
+        if (snprintf(pattern, sizeof(pattern), "%s/cfabric-vcs-XXXXXX", tmp) >= (int)sizeof(pattern)) continue;
+        int fd = mkstemp(pattern);
+        if (fd < 0) continue;
+        close(fd);
+        snprintf(object, sizeof(object), "%s", pattern);
+        char **args = calloc(8 + flags, sizeof(*args));
+        if (!args) cf_die(0, "cannot allocate V C link source arguments");
+        size_t argc = 0;
+        args[argc++] = "cc";
+        args[argc++] = "-c";
+        args[argc++] = (char *)source;
+        args[argc++] = "-o";
+        args[argc++] = object;
+        for (size_t f = 0; f < flags; f++) args[argc++] = cflags[f];
+#ifdef __APPLE__
+        if (g_cf.target_arch == ARCH_X64) {
+            args[argc++] = "-arch";
+            args[argc++] = "x86_64";
+        }
+#endif
+        pid_t pid;
+        int error = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+        free(args);
+        if (error) { unlink(object); continue; }
+        VLinkSourceCompile *data = cf_vec_reserve(link_source_compiles.data, &link_source_compiles.capacity,
+                                                  link_source_compiles.count + 1, sizeof(*data));
+        if (!data) cf_die(0, "V: cannot track compiled C link sources");
+        link_source_compiles.data = data;
+        data[link_source_compiles.count++] = (VLinkSourceCompile){
+            .source = strdup(source), .object = strdup(object), .pid = pid,
+        };
+    }
+}
+
+bool v_wait_link_source_compiles(void) {
+    bool all = true;
+    for (size_t i = 0; i < link_source_compiles.count; i++) {
+        VLinkSourceCompile *compile = &link_source_compiles.data[i];
+        if (compile->pid > 0) {
+            compile->ok = cf_wait_child(compile->pid);
+            compile->pid = 0;
+        }
+        if (!compile->ok) all = false;
+    }
+    return all;
+}
+
+const char *v_link_source_object(const char *source) {
+    for (size_t i = 0; i < link_source_compiles.count; i++)
+        if (link_source_compiles.data[i].ok && !strcmp(link_source_compiles.data[i].source, source))
+            return link_source_compiles.data[i].object;
+    return NULL;
+}
+
+void v_cleanup_link_source_compiles(void) {
+    for (size_t i = 0; i < link_source_compiles.count; i++) {
+        unlink(link_source_compiles.data[i].object);
+        free(link_source_compiles.data[i].source);
+        free(link_source_compiles.data[i].object);
+    }
+    link_source_compiles.count = 0;
 }
 
 enum { V_BRIDGE_TYPE_NAME = 32 };

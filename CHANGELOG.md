@@ -37,6 +37,16 @@ All notable changes to CFabric are recorded here. The format follows
   bounded to the target's signed range. Covered by a `div_const` case in
   `tests/test_8086_emu.py` and `tests/test_pdp11_emu.py`.
 
+### Changed
+
+- **V frontend build time**: builtin declaration lookup now caches the
+  `vlib/builtin` file list and source text and memoizes searches, the
+  independent C header-bridge units compile concurrently, and vlib C link
+  sources are compiled in the background during code generation and
+  substituted as objects at link time. Building VTK Calc on macOS ARM64 fell
+  from 6.73 s to 1.13 s (median of 10), 2.42× faster than reference V 0.5.3 in
+  the same session. See [`docs/performance.md` §6.7](docs/performance.md#67-v-frontend-vtk-calc).
+
 ### Added
 
 - **Digital PDP-11 target (`--arch=pdp11`)**
