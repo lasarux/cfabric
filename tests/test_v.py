@@ -664,7 +664,8 @@ def test_vroot():
             "app/main.v": (
                 "import os\nimport math { clip, sqrtf }\n"
                 "fn main() { assert sqrtf(25) == 5 && sqrtf(25) == math.sqrtf(25); "
-                "assert clip(5, 1, 4) == 4 && math.clip(0, 1, 4) == 1; println(os.answer()) }\n"
+                "assert clip(5, 1, 4) == 4 && math.clip(0, 1, 4) == 1; "
+                "assert os.answer().test_import() == 84; println(os.answer()) }\n"
             ),
             "vcheckout/vlib/os/os.v": (
                 "module os\nimport strings.parts\npub fn answer() int { return parts.number() }\n"
@@ -692,8 +693,9 @@ def test_vroot():
                 "pub fn int_max(a int, b int) int { return a + b }\n"
             ),
             "vcheckout/vlib/builtin/extra.v": (
-                "module builtin\nfn twice(value int) int { return value * 2 }\n"
+                "module builtin\nimport strings.parts as details\nfn twice(value int) int { return value * 2 }\n"
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
+                "pub fn (value int) test_import() int { return value + details.number() }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
                 "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
                 "pub fn reject_allocation() { _memory_panic('malloc', -1) }\n"

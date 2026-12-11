@@ -454,6 +454,18 @@ int v_find_import(const VFile *file, CfStr name, bool member) {
 
 static void load_directory(VProgram *program, uint16_t id);
 
+static int loaded_module(const VProgram *program, const char *canonical) {
+    for (uint16_t i = 0; i < program->module_count; i++)
+        if (!strcmp(program->modules[i].directory, canonical)) return i;
+    return -1;
+}
+
+static void resolve_vlib_module(VProgram *program, const char *name, char path[PATH_MAX]) {
+    const char *root = program->vlib_project_root[0] ? program->vlib_project_root : program->vlib;
+    strcpy(path, program->vlib);
+    resolve_components(root, name, path);
+}
+
 static uint16_t load_import(VProgram *program, const char *name, int line) {
     char full[PATH_MAX], canonical[PATH_MAX];
     resolve_local_module(program, name, full);
@@ -464,18 +476,15 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
             if (math) return V_MATH_MODULE;
             cf_die(line, "V: cannot find module '%s' (set VLIBROOT or VROOT, or put v on PATH)", name);
         }
-        strcpy(full, program->vlib);
-        const char *module_root = program->vlib_project_root[0] ? program->vlib_project_root : program->vlib;
-        resolve_components(module_root, name, full);
+        resolve_vlib_module(program, name, full);
         if (!directory(full)) {
             if (math) return V_MATH_MODULE;
             cf_die(line, "V: cannot find module '%s' in the project or '%s'", name, program->vlib);
         }
     }
     if (!realpath(full, canonical)) cf_die(line, "V: cannot resolve module directory '%s': %s", full, strerror(errno));
-    for (uint16_t i = 0; i < program->module_count; i++) {
-        if (!strcmp(program->modules[i].directory, canonical)) return i;
-    }
+    int loaded = loaded_module(program, canonical);
+    if (loaded >= 0) return (uint16_t)loaded;
     if (program->module_count == V_MAX_MODULES) cf_die(line, "V: too many modules");
     uint16_t id = program->module_count++;
     /* Publish the module ID before following imports. All declarations are
@@ -483,6 +492,12 @@ static uint16_t load_import(VProgram *program, const char *name, int line) {
     program->modules[id] = (VModule){.directory = duplicate(canonical)};
     load_directory(program, id);
     return id;
+}
+
+static int loaded_builtin_import(VProgram *program, const char *name) {
+    char full[PATH_MAX], canonical[PATH_MAX];
+    resolve_vlib_module(program, name, full);
+    return realpath(full, canonical) ? loaded_module(program, canonical) : -1;
 }
 
 static void add_import(VFile *file, VToken name, uint16_t module, bool member) {
@@ -495,7 +510,7 @@ static void add_import(VFile *file, VToken name, uint16_t module, bool member) {
     file->imports[file->import_count++] = (VImport){name.text, module, member};
 }
 
-static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
+static void read_imports(VProgram *program, VFile *file, VLexer *lex, bool load) {
     while (take(lex, V_IMPORT)) {
         char name[CF_IDENT_SIZE] = "";
         size_t used = 0;
@@ -512,15 +527,15 @@ static void read_imports(VProgram *program, VFile *file, VLexer *lex) {
             v_advance(lex);
             local = expect(lex, V_NAME, "an import alias");
         }
-        uint16_t module = load_import(program, name, first.line);
+        int module = load ? load_import(program, name, first.line) : loaded_builtin_import(program, name);
         g_cf.diagnostic_file = file->path;
-        add_import(file, local, module, false);
+        if (module >= 0) add_import(file, local, (uint16_t)module, false);
         if (take(lex, '{')) {
             do {
                 VToken symbol = expect(lex, V_NAME, "an imported member name");
                 if (cf_str_eq(symbol.text, CF_STR_LIT("_")))
                     cf_die(symbol.line, "V: expected a named member in the import list");
-                add_import(file, symbol, module, true);
+                if (module >= 0) add_import(file, symbol, (uint16_t)module, true);
             } while (take(lex, ',') && lex->token.kind != '}');
             expect(lex, '}', "'}' after imported members");
         }
@@ -559,7 +574,7 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
     if (module->name.len && !cf_str_eq(name, module->name))
         cf_die(1, "V: directory contains both module '%.*s' and '%.*s'", CF_STR_FMT(module->name), CF_STR_FMT(name));
     module->name = name;
-    read_imports(program, file, &lex);
+    read_imports(program, file, &lex, true);
     file->declarations = lex;
 }
 
@@ -626,6 +641,10 @@ static int find_builtin_in_file(VProgram *program, const char *path, const char 
                 program->file_count++;
                 program->files[id] = (VFile){.path = duplicate(path), .owned_source = source,
                                               .module = V_BUILTIN_NAMESPACE};
+                VLexer header = {.next = source, .token.line = 1};
+                v_advance(&header);
+                if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
+                read_imports(program, &program->files[id], &header, false);
             }
             *declaration = start;
             found = id;

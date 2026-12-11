@@ -389,6 +389,7 @@ A `rune` coerces to `u8` by retaining its low eight bits.
 When a call has no native implementation, the frontend looks for the
 requested function or method in the installed `vlib/builtin` sources selected
 for the target. It loads concrete builtin structs and methods as needed.
+Those declarations can call into vlib modules already loaded by the program.
 Source-backed string methods such as `repeat` and
 `to_lower_ascii` receive the receiver's byte length and return a byte length
 with string results, including results with embedded NULs.
