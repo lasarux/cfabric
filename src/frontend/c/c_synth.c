@@ -1968,6 +1968,9 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
             if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_KERNEL, NULL)) {
                 s_cur_core->hls_kernel = 1;
             }
+            if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_STREAM, NULL)) {
+                s_cur_core->hls_stream = 1;
+            }
             uint16_t ii_val = 0;
             if (cf_hls_pragma_take(fn_line, CF_HLS_PRAGMA_PIPELINE, &ii_val)) {
                 s_cur_core->hls_pipeline_ii = (uint8_t)(ii_val ? ii_val : 1u);

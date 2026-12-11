@@ -137,6 +137,8 @@ void micro_emit_hls_directive(MicroBuf *out, const char *attr, size_t len) {
     if ((kwlen == 2 && strncmp(kw, "hw", 2) == 0) ||
         (kwlen == 6 && strncmp(kw, "kernel", 6) == 0)) {
         mb_puts(out, "#pragma cf hls kernel\n");
+    } else if (kwlen == 6 && strncmp(kw, "stream", 6) == 0) {
+        mb_puts(out, "#pragma cf hls stream\n");
     } else if (kwlen == 8 && strncmp(kw, "pipeline", 8) == 0) {
         mb_printf(out, "#pragma cf hls pipeline %d\n", has_val && val > 0 ? val : 1);
     } else if (kwlen == 6 && strncmp(kw, "unroll", 6) == 0) {

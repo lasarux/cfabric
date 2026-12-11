@@ -234,6 +234,7 @@ enum CfTargetOs {
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
 #endif
 #define CLI_VERILOG_COMB_DIV (1u << 23) /* --verilog: keep single-cycle combinational / and % */
+#define CLI_VERILOG_STREAM   (1u << 24) /* --verilog: emit in_valid/in_ready/out_valid/out_ready */
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 #define CLI_GC_FUNCTIONS  (1u << 25) /* discard functions unreachable from output roots */
@@ -853,6 +854,7 @@ typedef struct {
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
     uint32_t par_unroll_end;
     uint8_t  hls_kernel;                 /* #pragma cf hls kernel / #[hw] */
+    uint8_t  hls_stream;                 /* #pragma cf hls stream / #[stream] */
     uint8_t  hls_ret_bits;               /* Return bitwidth 1..64 (0 = unspecified) */
     uint8_t  hls_ret_unsigned;           /* 1 if unsigned return type */
     uint8_t  hls_pipeline_ii;            /* #pragma cf hls pipeline II */
@@ -1702,7 +1704,8 @@ enum CfHlsPragmaKind {
     CF_HLS_PRAGMA_NONE = 0,
     CF_HLS_PRAGMA_KERNEL,
     CF_HLS_PRAGMA_PIPELINE,
-    CF_HLS_PRAGMA_UNROLL
+    CF_HLS_PRAGMA_UNROLL,
+    CF_HLS_PRAGMA_STREAM
 };
 void     cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value);
 bool     cf_hls_pragma_take(uint32_t max_line, uint8_t kind, uint16_t *out_value);

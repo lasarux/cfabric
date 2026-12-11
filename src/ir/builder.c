@@ -238,7 +238,6 @@ void cf_reset_ir(void) {
     s_param_type_count = 0;
     s_body_param_count = 0;
     s_array_shapes = 0;
-    cf_hls_pragma_take(UINT32_MAX, CF_HLS_PRAGMA_NONE, NULL);
 }
 
 void cf_reset_core(IPCore *core) {

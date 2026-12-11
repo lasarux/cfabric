@@ -1756,6 +1756,8 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                         }
                         if (kwlen == 6 && memcmp(kw, "kernel", 6) == 0) {
                             cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_KERNEL, val);
+                        } else if (kwlen == 6 && memcmp(kw, "stream", 6) == 0) {
+                            cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_STREAM, 1u);
                         } else if (kwlen == 8 && memcmp(kw, "pipeline", 8) == 0) {
                             cf_hls_pragma_add((uint32_t)line, CF_HLS_PRAGMA_PIPELINE, val ? val : 1u);
                         } else if (kwlen == 6 && memcmp(kw, "unroll", 6) == 0) {
@@ -2893,6 +2895,7 @@ static void concat_string_tokens(void) {
 }
 
 void cf_lex_and_preprocess(const char *src, bool use_cli_defines) {
+    cf_hls_pragma_take(UINT32_MAX, CF_HLS_PRAGMA_NONE, NULL);
     preprocess_source(src, use_cli_defines);
 #ifdef CF_EMBED
     uint32_t first_map_index = 0;

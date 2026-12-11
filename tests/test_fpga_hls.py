@@ -113,6 +113,23 @@ KERNELS = [
         """,
         "-82",
     ),
+    (
+        "local_bram_fir",
+        """
+        #include <stdio.h>
+        #include <stdint.h>
+        int main(void) {
+            int16_t taps[4] = {2, 3, 5, 7};
+            int32_t acc = 0;
+            for (int i = 0; i < 4; i++) {
+                acc += (int32_t)(i + 1) * (int32_t)taps[i];
+            }
+            printf("%d\\n", acc);
+            return 0;
+        }
+        """,
+        "51",
+    ),
 ]
 
 
@@ -249,6 +266,24 @@ MICRO_HLS_KERNELS = [
         """,
         "20",
         ["module main", "signed [31:0] result"],
+    ),
+    (
+        "rust_stream_i16",
+        ".rs",
+        """
+        #[hw]
+        #[stream]
+        #[pipeline(1)]
+        fn stream_mac(a: i16, b: i16) -> i32 {
+            return a * b;
+        }
+        fn main() {
+            let r: i32 = stream_mac(6, 7);
+            println!("{}", r);
+        }
+        """,
+        "42",
+        ["// CFabric HLS: pipeline II=1", "in_valid", "in_ready", "out_valid", "out_ready"],
     ),
 ]
 
