@@ -3585,8 +3585,18 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         }
         if (function->borrow_receiver) args[0].type = function->params[0];
     }
-    parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
-               function->mutable_params, function->variadic, args);
+    bool stderr_print = !receiver && function->param_count == 1 && function->params[0] == VT_STRING &&
+        p->program->files[function->file].module == V_BUILTIN_NAMESPACE &&
+        (cf_str_eq(function->name, CF_STR_LIT("eprint")) || cf_str_eq(function->name, CF_STR_LIT("eprintln")));
+    if (stderr_print) {
+        VValue value = expression(p, 1);
+        if (underlying(value.type) == VT_ERROR) value = error_string(p, value, at);
+        args[0] = coerce(p, VT_STRING, value, at, false);
+        expect(p, ')', "')' after print argument");
+    } else {
+        parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
+                   function->mutable_params, function->variadic, args);
+    }
     VValue value = invoke_function(p, id, args, at);
     /* A disabled call still checks its arguments, including their types. */
     if (function->inactive) {
