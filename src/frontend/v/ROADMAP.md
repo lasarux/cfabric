@@ -88,6 +88,8 @@ Numeric interpolation accepts width and padding such as `${hour:02}` and
 floating-point precision such as `${value:.3f}`.
 Interpolated enums use their member names or a custom `str()` method.
 An enum value without a declared member is formatted as a decimal integer.
+`Enum.from(value)` checks integer values and member names, returning a result.
+`Enum.from_string(name)` returns an option.
 Interpolated `IError` values use their message and append a positive error code.
 `+` and `+=` concatenate strings into one allocation and preserve embedded
 NUL bytes when the operand lengths are tracked.

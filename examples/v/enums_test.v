@@ -69,6 +69,19 @@ fn test_enum_backing_type() {
     assert count == 2
 }
 
+fn test_checked_enum_conversions() {
+	assert (Mode.from(i64(5)) or { panic(err.msg()) }) == Mode.running
+	assert (Mode.from('stopped') or { panic(err.msg()) }) == Mode.stopped
+	assert (Mode.from_string('idle') or { panic('missing mode') }) == Mode.idle
+	assert Mode.from_string('Idle') == none
+	assert (WideState.from(i64(-2147483649)) or { panic(err.msg()) }) == WideState.first
+	too_large := i64(4294967301)
+	assert (Mode.from(too_large) or {
+		assert err.msg() == 'invalid value'
+		Mode.idle
+	}) == Mode.idle
+}
+
 struct ModeSlot {
 mut:
     value Mode

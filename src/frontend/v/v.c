@@ -3879,6 +3879,45 @@ static int find_static_method(VParser *p, uint16_t module, VToken owner, VToken 
     return id;
 }
 
+static VValue convert_enum_member(VParser *p, VType type, bool option, int at) {
+    expect(p, '(', "'(' after enum conversion");
+    VValue input = expression(p, 1);
+    expect(p, ')', "')' after enum conversion argument");
+    bool string = underlying(input.type) == VT_STRING;
+    if (!string && (option || !integer_width(numeric_base(input.type))))
+        cf_die(at, "V: enum conversion requires %s", option ? "a string" : "an integer or a string");
+    if (string) input.type = VT_STRING;
+    else input = coerce(p, VT_USIZE, input, at, true);
+
+    VValue result = option ? new_record(p, option_tag(p, type, at)) : new_result(p, result_tag(type, at));
+    const VNamedType *enumeration = alias_of(type);
+    uint32_t matched = label(p), done = label(p);
+    for (size_t i = 0; i < enumeration->enum_count; i++) {
+        const VEnumMember *member = &enum_members.data[enumeration->enum_first + i];
+        VValue expected = string ? literal(p, v_store_string_text(member->name, at))
+                                : constant(p, VT_USIZE, member->value);
+        uint32_t next = label(p);
+        branch(p, OP_BRZ, compare(p, CC_EQ, input, expected).wire, next);
+        VValue value = constant(p, type, member->value);
+        if (option) store_field(p, result, &record_of(result.type)->fields[0], value);
+        else store_result_payload(p, result, value);
+        jump(p, matched);
+        mark(p, next);
+    }
+    if (option) {
+        store_field(p, result, &sum_tag_field, constant(p, VT_INT, 0));
+    } else {
+        VValue error = message_error(p, string_constant(p, "invalid value"), constant(p, VT_INT, 0), at);
+        store_field(p, result, &result_error_field, error);
+    }
+    jump(p, done);
+    mark(p, matched);
+    if (option) store_field(p, result, &sum_tag_field, constant(p, VT_INT, 1));
+    else store_field(p, result, &result_error_field, constant(p, VT_ERROR, 0));
+    mark(p, done);
+    return result;
+}
+
 static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
     VToken name = expect_member_name(p, "a type member name");
     bool generic = type_application_followed_by(p->lex, '(');
@@ -3893,6 +3932,11 @@ static VValue parse_type_member(VParser *p, uint16_t module, VToken owner) {
     }
     int id = find_static_method(p, module, owner, name, generic);
     if (id < 0) {
+        bool from_string = cf_str_eq(name.text, CF_STR_LIT("from_string"));
+        if (kind(p) == '(' && enum_type(type) && (from_string || cf_str_eq(name.text, CF_STR_LIT("from")))) {
+            accessible_alias(p, module, owner);
+            return convert_enum_member(p, type, from_string, name.line);
+        }
         if (enum_type(type) && !call) find_enum_member(type, name);
         cf_die(name.line, "V: unknown static method '%.*s.%.*s'", CF_STR_FMT(owner.text), CF_STR_FMT(name.text));
     }
