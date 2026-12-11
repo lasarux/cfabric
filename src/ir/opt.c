@@ -658,94 +658,110 @@ typedef struct {
 
 static CF_SCRATCH(uint32_t, s_flop_epoch, MAX_LOCALS);
 
-static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) {
+static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, uint16_t num_locals) {
     uint32_t bb_start = start;
+    uint16_t nloc = num_locals < MAX_LOCALS ? num_locals : MAX_LOCALS;
 
     /* Pre-count label uses & positions for Cross-BB Dominating Load-CSE */
+    bool has_label = false;
+    bool has_fflop_wr = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         s_val_width[i] = 0;
-        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_LABEL) {
             s_opt_lbl_uses[n->imm] = n->aux ? 2 : 0;
+            has_label = true;
+        } else if (n->op == OP_FFLOP_WR) {
+            has_fflop_wr = true;
         }
     }
-    for (uint32_t i = start; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if (!(n->flags & FLAG_DEAD) &&
-            (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
-             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP)) {
-            s_opt_lbl_uses[n->imm]++;
-        } else if (!(n->flags & FLAG_DEAD) && n->op == OP_SWITCH_TBL) {
-            uint32_t tid = (uint32_t)n->imm;
-            s_opt_lbl_uses[g_cf.switch_tables[tid].default_lbl]++;
-            uint32_t off = g_cf.switch_tables[tid].entry_offset;
-            uint32_t cnt = g_cf.switch_tables[tid].count;
-            for (uint32_t k = 0; k < cnt; k++) s_opt_lbl_uses[g_cf.switch_labels[off + k]]++;
+    if (has_label) {
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
+                n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
+                s_opt_lbl_uses[n->imm]++;
+            } else if (n->op == OP_SWITCH_TBL) {
+                uint32_t tid = (uint32_t)n->imm;
+                s_opt_lbl_uses[g_cf.switch_tables[tid].default_lbl]++;
+                uint32_t off = g_cf.switch_tables[tid].entry_offset;
+                uint32_t cnt = g_cf.switch_tables[tid].count;
+                for (uint32_t k = 0; k < cnt; k++) s_opt_lbl_uses[g_cf.switch_labels[off + k]]++;
+            }
         }
     }
 
     /* Infer guaranteed value widths of non-parameter Flip-Flop slots from all writers */
     uint8_t slot_width[MAX_LOCALS];
     uint8_t slot_saw_wr[MAX_LOCALS];
-    memset(slot_saw_wr, 0, sizeof(slot_saw_wr));
-    for (uint16_t s = 0; s < MAX_LOCALS; s++) {
-        slot_width[s] = (s >= num_params) ? VW_ALL : 0;
-    }
-    for (int pass = 0; pass < 2; pass++) {
-        uint8_t prev_slot_width[MAX_LOCALS];
-        if (pass > 0) {
-            memcpy(prev_slot_width, slot_width, sizeof(slot_width));
-            for (uint16_t s = num_params; s < MAX_LOCALS; s++) {
-                slot_width[s] = slot_saw_wr[s] ? VW_ALL : 0;
-            }
+    if (nloc > 0) {
+        memset(slot_saw_wr, 0, nloc);
+        for (uint16_t s = 0; s < nloc; s++) {
+            slot_width[s] = (s >= num_params) ? VW_ALL : 0;
         }
-        for (uint32_t i = start; i < end; i++) {
-            const Node *n = &g_cf.nodes[i];
-            if ((n->flags & FLAG_DEAD) || n->op != OP_FFLOP_WR) continue;
-            int32_t s = n->imm;
-            if (s < (int32_t)num_params || s >= MAX_LOCALS) continue;
-            slot_saw_wr[s] = 1;
-            uint16_t w = resolve_copy(n->in0);
-            uint8_t ww = 0;
-            if (w != WIRE_NONE) {
-                const Node *wn = &g_cf.nodes[w];
-                if (!(wn->flags & FLAG_FLOAT)) {
-                    if (wn->op == OP_FFLOP_RD && wn->imm >= 0 && wn->imm < MAX_LOCALS) {
-                        ww = (pass == 0) ? VW_ALL : prev_slot_width[wn->imm];
-                    } else {
-                        ww = opt_eval_width(w, slot_width);
-                        if (ww == 0) {
-                            /* Before main pass, s_val_width is empty; derive from node op directly */
-                            switch (wn->op) {
-                            case OP_CONST:   ww = vw_from_const(g_cf.consts[wn->imm]); break;
-                            case OP_MEM_LD:  ww = vw_from_mem_kind(MEM_AUX_KIND(wn->aux)); break;
-                            case OP_UXTB:    ww = VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32; break;
-                            case OP_SXTB:    ww = VW_I8 | VW_I16 | VW_I32; break;
-                            case OP_UXTH:    ww = VW_U16 | VW_U32 | VW_I32; break;
-                            case OP_SXTH:    ww = VW_I16 | VW_I32; break;
-                            case OP_UXTW:    ww = VW_U32; break;
-                            case OP_SXTW:    ww = VW_I32; break;
-                            case OP_AND_IMM: ww = vw_from_mask((uint64_t)g_cf.consts[wn->imm]); break;
-                            case OP_LSR_IMM: ww = opt_eval_width(w, slot_width); break;
-                            case OP_CMP: case OP_CMP_IMM: case OP_FCMP: case OP_LNOT:
-                            case OP_POPCNT: case OP_CTZ: case OP_CLZ:
-                                ww = VW_ALL; break;
-                            case OP_AND: {
-                                int64_t mc = 0;
-                                if (is_int_const(wn->in1, &mc)) ww = vw_from_mask((uint64_t)mc);
-                                else if (is_int_const(wn->in0, &mc)) ww = vw_from_mask((uint64_t)mc);
-                                break;
-                            }
-                            default: break;
+    }
+    if (has_fflop_wr && nloc > num_params) {
+        for (int pass = 0; pass < 2; pass++) {
+            uint8_t prev_slot_width[MAX_LOCALS];
+            bool saw_rd_wr = false;
+            if (pass > 0) {
+                memcpy(prev_slot_width, slot_width, nloc);
+                for (uint16_t s = num_params; s < nloc; s++) {
+                    slot_width[s] = slot_saw_wr[s] ? VW_ALL : 0;
+                }
+            }
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || n->op != OP_FFLOP_WR) continue;
+                int32_t s = n->imm;
+                if (s < (int32_t)num_params || s >= (int32_t)nloc) continue;
+                slot_saw_wr[s] = 1;
+                uint16_t w = resolve_copy(n->in0);
+                uint8_t ww = 0;
+                if (w != WIRE_NONE) {
+                    const Node *wn = &g_cf.nodes[w];
+                    if (!(wn->flags & FLAG_FLOAT)) {
+                        if (wn->op == OP_FFLOP_RD && wn->imm >= 0 && wn->imm < (int32_t)nloc) {
+                            saw_rd_wr = true;
+                            ww = (pass == 0) ? VW_ALL : prev_slot_width[wn->imm];
+                        } else {
+                            ww = opt_eval_width(w, slot_width);
+                            if (ww == 0) {
+                                /* Before main pass, s_val_width is empty; derive from node op directly */
+                                switch (wn->op) {
+                                case OP_CONST:   ww = vw_from_const(g_cf.consts[wn->imm]); break;
+                                case OP_MEM_LD:  ww = vw_from_mem_kind(MEM_AUX_KIND(wn->aux)); break;
+                                case OP_UXTB:    ww = VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32; break;
+                                case OP_SXTB:    ww = VW_I8 | VW_I16 | VW_I32; break;
+                                case OP_UXTH:    ww = VW_U16 | VW_U32 | VW_I32; break;
+                                case OP_SXTH:    ww = VW_I16 | VW_I32; break;
+                                case OP_UXTW:    ww = VW_U32; break;
+                                case OP_SXTW:    ww = VW_I32; break;
+                                case OP_AND_IMM: ww = vw_from_mask((uint64_t)g_cf.consts[wn->imm]); break;
+                                case OP_LSR_IMM: ww = opt_eval_width(w, slot_width); break;
+                                case OP_CMP: case OP_CMP_IMM: case OP_FCMP: case OP_LNOT:
+                                case OP_POPCNT: case OP_CTZ: case OP_CLZ:
+                                    ww = VW_ALL; break;
+                                case OP_AND: {
+                                    int64_t mc = 0;
+                                    if (is_int_const(wn->in1, &mc)) ww = vw_from_mask((uint64_t)mc);
+                                    else if (is_int_const(wn->in0, &mc)) ww = vw_from_mask((uint64_t)mc);
+                                    break;
+                                }
+                                default: break;
+                                }
                             }
                         }
                     }
                 }
+                slot_width[s] &= ww;
             }
-            slot_width[s] &= ww;
+            if (pass == 0 && !saw_rd_wr) break;
         }
     }
-    for (uint16_t s = num_params; s < MAX_LOCALS; s++) {
+    for (uint16_t s = num_params; s < nloc; s++) {
         if (!slot_saw_wr[s]) slot_width[s] = 0;
     }
 
@@ -773,7 +789,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
      * with many basic blocks. */
     uint32_t *flop_epoch = s_flop_epoch;
     uint32_t cur_epoch = 1;
-    memset(flop_epoch, 0, MAX_LOCALS * sizeof(*flop_epoch));
+    if (nloc > 0) memset(flop_epoch, 0, nloc * sizeof(*flop_epoch));
 
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
@@ -2226,7 +2242,8 @@ void cf_opt_netlist(void) {
     if ((cptr)->state != CF_CORE_LOCAL_CLEAN) {                               \
         OPT_PASS(P_CAS, pass_const_and_sr((cptr)->start_node,                 \
                                           (cptr)->end_node,                   \
-                                          (cptr)->num_params));               \
+                                          (cptr)->num_params,                 \
+                                          (cptr)->num_locals));               \
         (cptr)->state = CF_CORE_LOCAL_CLEAN;                                  \
     }                                                                         \
 } while (0)
