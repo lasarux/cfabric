@@ -508,6 +508,9 @@ The host headers also supply the layout and field offsets for
 `C.pollfd`, `C.timespec`, `C.timeval`, `C.tm`, `C.winsize`, and `C.stat`.
 V can initialize them, store them in arrays, and read fields written by C.
 Darwin builds also use the host layout for `C.mach_timebase_info_data_t`.
+On macOS and glibc, `&C.termios(value)` can borrow a V struct inside
+`unsafe` after checking its field offsets, widths, and alignment against
+the host's terminal record.
 `@[cinit]` can declare foreign global storage initialized by a C macro,
 such as `PTHREAD_MUTEX_INITIALIZER`. V accesses this storage through a
 pointer. The host C compiler supplies its layout and initializer.

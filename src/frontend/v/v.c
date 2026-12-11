@@ -3414,6 +3414,16 @@ static VType host_c_record_type(VToken name) {
         V_C_FIELD(winsize, ws_row, VT_U16), V_C_FIELD(winsize, ws_col, VT_U16),
         V_C_FIELD(winsize, ws_xpixel, VT_U16), V_C_FIELD(winsize, ws_ypixel, VT_U16),
     };
+#if defined(__APPLE__) || defined(__GLIBC__)
+    static const VField termios[] = {
+        V_C_INT_FIELD(termios, c_iflag), V_C_INT_FIELD(termios, c_oflag),
+        V_C_INT_FIELD(termios, c_cflag), V_C_INT_FIELD(termios, c_lflag),
+#if defined(__linux__)
+        V_C_INT_FIELD(termios, c_line),
+#endif
+        V_C_INT_FIELD(termios, c_ispeed), V_C_INT_FIELD(termios, c_ospeed),
+    };
+#endif
     static const VField stat[] = {
         V_C_INT_FIELD(stat, st_dev), V_C_INT_FIELD(stat, st_ino), V_C_INT_FIELD(stat, st_mode),
         V_C_INT_FIELD(stat, st_nlink), V_C_INT_FIELD(stat, st_uid), V_C_INT_FIELD(stat, st_gid),
@@ -3441,6 +3451,9 @@ static VType host_c_record_type(VToken name) {
     } layouts[] = {
         V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(timeval), V_C_STRUCT(tm), V_C_STRUCT(winsize),
         V_C_STRUCT(stat),
+#if defined(__APPLE__) || defined(__GLIBC__)
+        V_C_STRUCT(termios),
+#endif
         V_C_LAYOUT(pthread_mutex_t), V_C_LAYOUT(pthread_mutexattr_t),
         V_C_LAYOUT(pthread_cond_t), V_C_LAYOUT(pthread_condattr_t),
         V_C_LAYOUT(pthread_rwlock_t), V_C_LAYOUT(pthread_rwlockattr_t),
@@ -3464,6 +3477,13 @@ static VType host_c_record_type(VToken name) {
                             .opaque_c = !layouts[i].field_count};
         snprintf(record->name, sizeof(record->name), "C.%.*s", CF_STR_FMT(name.text));
         for (size_t j = 0; j < layouts[i].field_count; j++) add_field(record, layouts[i].fields[j], name.line);
+#if defined(__APPLE__) || defined(__GLIBC__)
+        if (layouts[i].fields == termios) {
+            VType controls = array_tag(VT_BYTE, sizeof(((struct termios *)0)->c_cc), name.line);
+            add_field(record, (VField){.name = CF_STR_INIT("c_cc"), .offset = offsetof(struct termios, c_cc),
+                                       .type = controls, .public = true, .mutable = true, .inline_array = true}, name.line);
+        }
+#endif
         return record->type;
     }
     return VT_VOID;
@@ -5564,12 +5584,44 @@ static VValue new_record_reference(VParser *p, int at) {
     return storage;
 }
 
+static bool c_record_layout_matches(const VRecord *source, const VRecord *target) {
+    if (source->size != target->size || source->alignment < target->alignment ||
+        source->field_count != target->field_count) return false;
+    for (uint32_t i = 0; i < target->field_count; i++) {
+        const VField *expected = &target->fields[i];
+        int index = field_index(source, expected->name);
+        if (index < 0) return false;
+        const VField *actual = &source->fields[index];
+        if (actual->offset != expected->offset || actual->inline_array != expected->inline_array) return false;
+        VType a = underlying(actual->type), b = underlying(expected->type);
+        if (actual->inline_array) {
+            VArrayType left = array_of(a), right = array_of(b);
+            if (left.length != right.length) return false;
+            a = underlying(left.element);
+            b = underlying(right.element);
+        }
+        if (a != b && (!integer_width(a) || integer_width(a) != integer_width(b))) return false;
+    }
+    return true;
+}
+
 static VValue cast_reference(VParser *p, int at) {
     VType reference = parse_pointer_target(p, 1);
     VType target = single_pointer_target(reference);
     expect(p, '(', "'(' after reference type");
     VValue value = cast_operand(p, reference);
     expect(p, ')', "')' after reference operand");
+    if (pointer_type(reference) && record_type(value.type)) {
+        const char *name = pointer_types.data[underlying(reference) - VT_POINTER_BASE].name;
+        if (!strncmp(name, "&C.", 3)) {
+            VType layout = host_c_record_type((VToken){cf_str_cstr(name + 3), V_NAME, at});
+            if (!p->unsafe) cf_die(at, "V: casting a struct to a C reference requires unsafe");
+            if (!layout || !c_record_layout_matches(record_of(value.type), record_of(layout)))
+                cf_die(at, "V: '%s' does not match the host layout of '%s'", type_name(value.type), name + 1);
+            value.type = reference;
+            return value;
+        }
+    }
     if (!interface_type(target) || value.type == reference || value.type == VT_NIL)
         return coerce(p, reference, value, at, true);
 

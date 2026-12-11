@@ -1,6 +1,7 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 struct C.pollfd {
@@ -92,9 +93,54 @@ fn check_descriptor_flags() {
 	assert C.POLLNVAL != C.POLLHUP
 }
 
+$if macos || linux {
+	$if macos {
+		const control_count = 20
+		type TerminalFlag = u64
+
+		struct TerminalState {
+		mut:
+			c_iflag TerminalFlag
+			c_oflag TerminalFlag
+			c_cflag TerminalFlag
+			c_lflag TerminalFlag
+			c_cc [control_count]u8
+			c_ispeed TerminalFlag
+			c_ospeed TerminalFlag
+		}
+	} $else {
+		const control_count = 32
+		type TerminalFlag = u32
+
+		struct TerminalState {
+		mut:
+			c_iflag TerminalFlag
+			c_oflag TerminalFlag
+			c_cflag TerminalFlag
+			c_lflag TerminalFlag
+			c_line  u8
+			c_cc [control_count]u8
+			c_ispeed TerminalFlag
+			c_ospeed TerminalFlag
+		}
+	}
+
+	fn C.cfmakeraw(&C.termios)
+
+	fn check_terminal_layout() {
+		mut raw := TerminalState{c_lflag: TerminalFlag(C.ECHO)}
+		unsafe { C.cfmakeraw(&C.termios(raw)) }
+		assert raw.c_lflag == TerminalFlag(0)
+		assert raw.c_cc[C.VMIN] == 1
+	}
+}
+
 fn main() {
 	check_poll_records()
 	check_window_size_record()
 	check_stat_record()
 	check_descriptor_flags()
+	$if macos || linux {
+		check_terminal_layout()
+	}
 }
