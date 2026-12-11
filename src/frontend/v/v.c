@@ -7,6 +7,7 @@
 #include "pkgconfig/pkgconfig.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -3549,6 +3550,7 @@ static VType host_c_record_type(VToken name) {
         V_C_INT_FIELD(stat, st_blocks), V_C_INT_FIELD(stat, st_atime), V_C_INT_FIELD(stat, st_mtime),
         V_C_INT_FIELD(stat, st_ctime),
     };
+    static const VField dirent[] = { V_C_INT_FIELD(dirent, d_ino) };
 #ifdef __APPLE__
     static const VField mach_timebase_info[] = {
         V_C_FIELD(mach_timebase_info, numer, VT_RUNE), V_C_FIELD(mach_timebase_info, denom, VT_RUNE),
@@ -3568,7 +3570,7 @@ static VType host_c_record_type(VToken name) {
         size_t field_count;
     } layouts[] = {
         V_C_STRUCT(pollfd), V_C_STRUCT(timespec), V_C_STRUCT(timeval), V_C_STRUCT(tm), V_C_STRUCT(winsize),
-        V_C_STRUCT(stat),
+        V_C_STRUCT(stat), V_C_STRUCT(dirent),
 #if defined(__APPLE__) || defined(__GLIBC__)
         V_C_STRUCT(termios),
 #endif
@@ -3595,6 +3597,11 @@ static VType host_c_record_type(VToken name) {
                             .opaque_c = !layouts[i].field_count};
         snprintf(record->name, sizeof(record->name), "C.%.*s", CF_STR_FMT(name.text));
         for (size_t j = 0; j < layouts[i].field_count; j++) add_field(record, layouts[i].fields[j], name.line);
+        if (layouts[i].fields == dirent) {
+            VType bytes = array_tag(VT_BYTE, sizeof(((struct dirent *)0)->d_name), name.line);
+            add_field(record, (VField){.name = CF_STR_INIT("d_name"), .offset = offsetof(struct dirent, d_name),
+                                       .type = bytes, .public = true, .mutable = true, .inline_array = true}, name.line);
+        }
 #if defined(__APPLE__) || defined(__GLIBC__)
         if (layouts[i].fields == termios) {
             VType controls = array_tag(VT_BYTE, sizeof(((struct termios *)0)->c_cc), name.line);
@@ -3605,6 +3612,15 @@ static VType host_c_record_type(VToken name) {
         return record->type;
     }
     return VT_VOID;
+}
+
+static VType accessible_pointer_target(VType type, int at) {
+    VType target = single_pointer_target(type);
+    if (target || !pointer_type(type)) return target;
+    const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+    if (pointer->depth != 1 || strncmp(pointer->name, "&C.", 3)) return VT_VOID;
+    target = host_c_record_type((VToken){cf_str_cstr(pointer->name + 3), V_NAME, at});
+    return target && !record_of(target)->opaque_c ? target : VT_VOID;
 }
 
 static VValue bool_string(VParser *p, VValue value) {
@@ -5152,7 +5168,7 @@ static VValue variable_address(VParser *p, int at) {
         }
         VValue value = local_value(p, local);
         if (kind(p) == '.') {
-            VType referenced = single_pointer_target(value.type);
+            VType referenced = accessible_pointer_target(value.type, at);
             if (!record_type(referenced) && !p->unsafe && !p->locals[local].addressable_record &&
                 underlying(value.type) != VT_STRING) {
                 cf_die(at, "V: taking a local struct or array address requires unsafe");
@@ -5161,7 +5177,7 @@ static VValue variable_address(VParser *p, int at) {
             bool selected_field = false;
             while (take(p, '.')) {
                 VToken member = field_selector(p, "a field name after '.'");
-                referenced = single_pointer_target(value.type);
+                referenced = accessible_pointer_target(value.type, member.line);
                 if (record_type(referenced)) {
                     if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
                     guard_or_panic(p, value.wire, "cannot dereference a nil struct reference");
@@ -5515,7 +5531,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         VToken member = field_selector(p, "a member name");
         value = narrow_option_member(p, value);
         value = narrow_variant_value(p, value, member.line);
-        VType target = single_pointer_target(value.type);
+        VType target = accessible_pointer_target(value.type, member.line);
         if (underlying(target) == VT_STRING) {
             value = read_string_reference(p, value, target);
         } else if (array_type(target) && kind(p) != '(' && !type_application_followed_by(p->lex, '(')) {

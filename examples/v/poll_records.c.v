@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -26,6 +27,9 @@ fn C.poll(voidptr, u32, int) int
 fn C.ioctl(int, u64, ...voidptr) int
 fn C.open(&char, int, ...int) int
 fn C.fcntl(int, int, ...int) int
+fn C.opendir(&char) voidptr
+fn C.readdir(voidptr) &C.dirent
+fn C.closedir(voidptr) int
 @[c_extern]
 fn C.stat(&char, &C.stat) int
 
@@ -140,11 +144,26 @@ $if macos || linux {
 	}
 }
 
+fn check_directory_entry() {
+	directory := C.opendir(c'.')
+	assert directory != unsafe { nil }
+	defer { C.closedir(directory) }
+	for {
+		entry := C.readdir(directory)
+		assert entry != unsafe { nil }
+		if entry.d_name[0] == `.` && entry.d_name[1] == 0 {
+			assert C.strlen(&entry.d_name[0]) == 1
+			return
+		}
+	}
+}
+
 fn main() {
 	check_poll_records()
 	check_window_size_record()
 	check_stat_record()
 	check_descriptor_flags()
+	check_directory_entry()
 	$if macos || linux {
 		check_terminal_layout()
 	}
