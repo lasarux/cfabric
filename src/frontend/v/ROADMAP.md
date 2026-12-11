@@ -320,10 +320,13 @@ and a conditional trace function.
 Platform conditions and C directives recognize the OS names used by module
 file selection, including `dragonfly`, `termux`, and `solaris`. Each
 condition evaluates against the compilation target.
-Function values can reference named functions or noncapturing function
-literals. Native callback signatures preserve `mut` parameters and require
-matching `mut` arguments at the call site. Function-valued fields can default
-to noncapturing literals and can be called directly on the struct.
+Function values can reference named functions and function literals. A
+capturing literal snapshots its variables into application-owned storage.
+A `mut` capture can change its private value across calls. Native callback
+signatures preserve `mut` parameters and require matching `mut` arguments
+at the call site. C callbacks use noncapturing functions. Function-valued
+fields can default to noncapturing literals and can be called directly on
+the struct.
 Variadic V functions and methods receive their final `...T` parameter as an
 array. Calls can supply individual elements or forward an array with
 `...values`.

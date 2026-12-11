@@ -137,7 +137,8 @@ fn main() {
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
         assert run(CFABRIC, flow, env=env).stdout == "45\nwithin range\n"
         assert run(CFABRIC, assertions, env=env).stdout == ""
-        for fixture in ("channels_test.v", "collection_methods_test.v", "constant_aliases_test.v", "constant_maps_test.v",
+        for fixture in ("channels_test.v", "closures_test.v", "collection_methods_test.v", "constant_aliases_test.v",
+                        "constant_maps_test.v",
                         "enums_test.v", "generics_test.v", "if_guards_test.v", "interfaces_test.v",
                         "multiple_returns_test.v", "nested_records_test.v",
                         "options_test.v", "option_pointers_test.v", "owned_arrays_test.v", "packed_records_test.v",
@@ -2460,6 +2461,16 @@ fn main() {
 
 
 def test_c_callbacks():
+    failed = run(CFABRIC, "--lang=v", "-e", """
+fn C.atexit(handler fn ()) int
+
+fn main() {
+    value := 42
+    callback := fn [value] () { println(value) }
+    C.atexit(callback)
+}
+""", check=False)
+    assert failed.returncode == 1 and "cannot cross the C callback ABI" in failed.stderr, failed
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         bindings = root / "bindings.c.v"

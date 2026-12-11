@@ -47,7 +47,7 @@ static void run_exit_callbacks(VParser *p) {
     unlock_word(p, lock);
     VValue callback = load_field(p, node, &exit_callback_field);
     native_call(p, "free", VT_VOID, &node, 1, 1);
-    invoke(p, OP_CALL_IND, callback.wire, VT_VOID, NULL, 0);
+    invoke_v_callback(p, callback, VT_VOID, NULL, 0);
     jump(p, next);
     mark(p, done);
     unlock_word(p, lock);

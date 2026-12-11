@@ -175,6 +175,8 @@ typedef struct {
     CfStr name, owner;
     VLexer body;
     uint16_t file, generic, bindings;
+    uint32_t capture_start, capture_size;
+    uint16_t capture_count;
     VType result, receiver, params[MAX_CALL_ARGS];
     VParameterMask mutable_params;
     uint8_t param_count;
@@ -338,6 +340,7 @@ static CF_VEC(VTypeBindings) type_bindings;
 static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
 static CF_VEC(VFieldAttribute) field_attributes;
+static CF_VEC(VField) closure_captures;
 static CF_VEC(VEnumMember) enum_members;
 static VType array_flags_type;
 static CF_VEC(uint64_t) enum_cases;
@@ -878,6 +881,7 @@ static VValue pack_sum(VParser *p, VType type, VValue value, int at);
 static VValue pack_option(VParser *p, VType type, VValue value, int at);
 static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 static VValue pack_record_error(VParser *p, VValue value, int at);
+static VValue foreign_callback_value(VParser *p, VValue value);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
@@ -922,10 +926,12 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     if (callback_type(type) &&
         (underlying(type) == underlying(value.type) || value.type == VT_NIL ||
          (explicit && underlying(value.type) == VT_POINTER && c_abi_type(type)))) {
+        if (value.type == VT_POINTER) value = foreign_callback_value(p, value);
         value.type = type;
         return value;
     }
     if (type == VT_POINTER && explicit && callback_type(value.type) && c_abi_type(value.type)) {
+        value = foreign_callback_value(p, value);
         value.type = type;
         return value;
     }
@@ -3380,9 +3386,10 @@ static VValue math_call(VParser *p, VToken name) {
 
 /* Private V calls pass record arguments by address. The callee copies each
  * argument into its own frame and returns records to caller-owned storage. */
-static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {
+static VValue invoke_with_context(VParser *p, uint8_t op_code, int target, VType type,
+                                  const VValue *args, uint8_t count, VValue context) {
     bool indirect = indirect_result(type), owns = owns_array_result(type);
-    if (!indirect && !owns) return call(p, op_code, target, type, args, count, count);
+    if (!indirect && !owns && !context.type) return call(p, op_code, target, type, args, count, count);
     uint8_t abi_count = native_parameter_count(type, count, line(p));
     VValue abi_args[MAX_CALL_ARGS], result = {0};
     if (indirect) {
@@ -3394,10 +3401,19 @@ static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const 
         abi_args[abi_count - 1] = p->array_scope;
         p->array_scope_used = true;
     }
+    if (context.type) {
+        if (abi_count == MAX_CALL_ARGS) cf_die(line(p), "V: too many closure parameters");
+        abi_args[abi_count++] = context;
+    }
     VValue returned = call(p, op_code, target, indirect ? VT_VOID : type, abi_args, abi_count, abi_count);
     return indirect ? result : returned;
 }
 
+static VValue invoke(VParser *p, uint8_t op_code, int target, VType type, const VValue *args, uint8_t count) {
+    return invoke_with_context(p, op_code, target, type, args, count, (VValue){0});
+}
+
+#include "closure_lowering.inc"
 #include "error_lowering.inc"
 
 static void warning_prefix(const VParser *p, int at) {
@@ -3681,9 +3697,7 @@ static VValue parse_callback_args(VParser *p, VValue callable, int at) {
     VCallback signature = *callback_of(callable.type);
     VValue args[MAX_CALL_ARGS];
     parse_args(p, signature.params, 0, signature.count, signature.mutable_params, signature.variadic, args);
-    uint16_t valid = compare(p, CC_NE, callable, constant(p, VT_POINTER, 0)).wire;
-    guard_or_panic(p, valid, "cannot call a nil function");
-    return invoke(p, OP_CALL_IND, callable.wire, signature.result, args, signature.count);
+    return invoke_v_callback(p, callable, signature.result, args, signature.count);
 }
 
 static VValue parse_interface_method(VParser *p, VValue receiver, VToken name) {
@@ -4038,6 +4052,7 @@ static VValue foreign_argument(VParser *p, VType type, int at) {
         }
     }
     VValue arg = typed_expression(p, 1, type);
+    if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
     bool integer_conversion = integer_width(underlying(type)) && integer_width(underlying(arg.type));
     return coerce(p, type, arg, at, integer_conversion);
@@ -4066,11 +4081,13 @@ static VValue foreign_call(VParser *p, VToken symbol) {
             if (value.type == VT_NIL) value.type = VT_POINTER;
             if (value.type == VT_VOID || !c_abi_type(value.type))
                 cf_die(at, "V: unsupported C variadic argument of type %s", type_name(value.type));
+            if (callback_type(value.type)) value = foreign_callback_value(p, value);
             args[count++] = value;
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' after C arguments");
     VValue value = call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
+    if (callback_type(value.type)) value = foreign_callback_value(p, value);
     return function->noreturn ? terminating_call(p, value) : value;
 }
 
@@ -6002,7 +6019,7 @@ static VValue filter_array(VParser *p, VValue array, int at) {
         uint16_t valid = compare(p, CC_NE, predicate, constant(p, VT_POINTER, 0)).wire;
         guard_or_panic(p, valid, "cannot call a nil function");
         item = local_value(p, it);
-        write_slot(p, pass, invoke(p, OP_CALL_IND, predicate.wire, VT_BOOL, &item, 1));
+        write_slot(p, pass, invoke_v_callback(p, predicate, VT_BOOL, &item, 1));
     } else {
         jump(p, evaluate);
     }
@@ -6416,6 +6433,7 @@ static void return_statement(VParser *p, int at) {
         return;
     } else if (p->result_type != VT_VOID) {
         value = coerce(p, p->result_type, return_expression(p, p->result_type, at), at, false);
+        if (callback_type(value.type) && !p->core->is_static) value = foreign_callback_value(p, value);
         const VFunction *function = &functions[p->core - g_cf.cores];
         if (underlying(value.type) == VT_STRING && vlib_string_receiver(function->receiver, current_module(p))) {
             VValue size_out = read_slot(p, VT_POINTER, p->core->num_params - 1);
@@ -8631,21 +8649,6 @@ static void lower_function(VParser *p, uint32_t id) {
         VType type = function.params[i];
         bool mutable = parameter_is_mutable(function.mutable_params, i);
         add_local(p, (VToken){name, V_NAME, line(p)}, type, mutable);
-        bool borrowed_record = record_type(type) && (mutable || (!i && function.borrow_receiver));
-        if (borrowed_record) p->locals[index].addressable_record = true;
-        if ((mutable || (!i && function.borrow_receiver)) && array_type(type))
-            p->locals[index].borrowed_array = true;
-        VType base = underlying(type);
-        if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
-            write_slot(p, index, normalize_register(p, read_slot(p, type, index)));
-        } else if (record_type(type) && !borrowed_record) {
-            VAddressedName *addressed = addressed_name(name);
-            bool retain = addressed && addressed->field && g_cf.main_core_id >= 0;
-            VValue value = read_slot(p, type, index);
-            value = retain ? retain_record_storage(p, value, line(p)) : snapshot_record(p, value);
-            write_slot(p, index, value);
-            p->locals[index].addressable_record = p->locals[index].retained_record = retain;
-        }
     }
     if (vlib_string_receiver(function.receiver, current_module(p))) {
         uint16_t length = slot(p);
@@ -8654,14 +8657,39 @@ static void lower_function(VParser *p, uint32_t id) {
         if (underlying(function.result) == VT_STRING) slot(p);
     }
     if (owns_array_result(function.result)) p->array_owner_slot = typed_slot(p, VT_POINTER);
+    bind_closure_captures(p, &function);
+    begin_array_scope(p);
     for (uint8_t i = 0; i < function.param_count; i++) {
         VType type = function.params[i];
         uint16_t index = i + hidden;
-        if (underlying(type) == VT_STRING) init_string_local(p, index, read_slot(p, type, index));
-        else if (vlib_scalar_receiver(underlying(type)) && addressed_name(p->locals[index].name))
-            init_scalar_local(p, index, read_slot(p, type, index));
+        CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
+        if (cf_str_eq(name, CF_STR_LIT("_"))) continue;
+        bool borrowed = parameter_is_mutable(function.mutable_params, i) || (!i && function.borrow_receiver);
+        VLocal *local = &p->locals[index];
+        VType base = underlying(type);
+        VValue value = read_slot(p, type, index);
+        if (callback_type(type) && !p->core->is_static) (void)foreign_callback_value(p, value);
+        if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
+            value = normalize_register(p, value);
+            write_slot(p, index, value);
+        }
+        if (record_type(type)) {
+            VAddressedName *addressed = addressed_name(name);
+            bool retain = !borrowed && addressed && addressed->field && g_cf.main_core_id >= 0;
+            if (!borrowed) {
+                value = retain ? retain_record_storage(p, value, line(p)) : snapshot_record(p, value);
+                write_slot(p, index, value);
+            }
+            local->addressable_record = borrowed || retain;
+            local->retained_record = retain;
+        } else if (array_type(type)) {
+            local->borrowed_array = borrowed;
+        } else if (base == VT_STRING) {
+            init_string_local(p, index, value);
+        } else if (vlib_scalar_receiver(base) && addressed_name(name)) {
+            init_scalar_local(p, index, value);
+        }
     }
-    begin_array_scope(p);
     if (function_defers) {
         if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
         p->return_label = label(p);
@@ -8831,6 +8859,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     register_builtin_array();
     field_defaults.count = 0;
     field_attributes.count = 0;
+    closure_captures.count = 0;
     initialized_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;

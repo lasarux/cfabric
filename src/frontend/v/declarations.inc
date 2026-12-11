@@ -719,7 +719,9 @@ static void register_declarations(VParser *p) {
 }
 
 static uint16_t register_function_literal(VParser *p, int at) {
-    if (kind(p) == '[') cf_die(at, "V: function literals with captures are unsupported");
+    uint32_t capture_start = (uint32_t)closure_captures.count;
+    uint32_t capture_size = read_closure_captures(p, capture_start);
+    uint16_t capture_count = (uint16_t)(closure_captures.count - capture_start);
     CfStr names[MAX_CALL_ARGS + 1] = {0};
     VCallback signature = parse_callback_signature(p, names + 1, false);
     if (kind(p) != '{') cf_die(line(p), "V: expected a callback body");
@@ -732,16 +734,21 @@ static uint16_t register_function_literal(VParser *p, int at) {
     uint8_t hidden = indirect_result(signature.result);
     bool owns = owns_array_result(signature.result);
     core->ret_type = abi_type(hidden ? VT_VOID : signature.result);
-    core->num_params = signature.count + hidden + owns;
+    unsigned native_count = signature.count + hidden + owns + (capture_count != 0);
+    if (native_count > MAX_CALL_ARGS) cf_die(at, "V: too many closure parameters");
+    core->num_params = (uint8_t)native_count;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(signature.result);
     for (uint8_t i = 0; i < signature.count; i++)
         g_cf.param_types[core->param_offset + hidden + i] = abi_type(signature.params[i]);
     if (owns) g_cf.param_types[core->param_offset + hidden + signature.count] = abi_type(VT_POINTER);
+    if (capture_count) g_cf.param_types[core->param_offset + native_count - 1] = abi_type(VT_POINTER);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);
     VFunction *function = &functions[id];
     *function = (VFunction){.name = cf_str_cstr(core->name), .body = p->lex, .file = p->file,
                             .result = signature.result, .param_count = signature.count,
+                            .capture_start = capture_start, .capture_size = capture_size,
+                            .capture_count = capture_count,
                             .mutable_params = signature.mutable_params, .variadic = signature.variadic,
                             .bindings = p->bindings};
     memcpy(function->params, signature.params, signature.count * sizeof(*signature.params));
@@ -751,5 +758,6 @@ static uint16_t register_function_literal(VParser *p, int at) {
 
 static VValue parse_function_literal(VParser *p, int at) {
     uint16_t id = register_function_literal(p, at);
-    return function_reference(p, id, (VToken){functions[id].name, V_FN, at});
+    VValue code = function_reference(p, id, (VToken){functions[id].name, V_FN, at});
+    return capture_closure(p, &functions[id], code, at);
 }
