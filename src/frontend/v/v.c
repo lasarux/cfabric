@@ -1643,6 +1643,27 @@ static VValue scalar_value(VParser *p, VType type, VScalar initial) {
     return constant(p, type, initial.integer);
 }
 
+static size_t c_header_scope(const VProgram *program, uint16_t module, uint16_t files[V_MAX_FILES]) {
+    bool seen[V_BUILTIN_NAMESPACE + 1] = {0};
+    uint16_t modules[V_BUILTIN_NAMESPACE + 1] = {module};
+    seen[module] = true;
+    size_t module_count = 1, file_count = 0;
+    for (size_t j = 0; j < module_count; j++) {
+        for (uint16_t i = 0; i < program->file_count; i++) {
+            const VFile *file = &program->files[i];
+            if (file->module != modules[j]) continue;
+            files[file_count++] = i;
+            for (size_t k = 0; k < file->import_count; k++) {
+                uint16_t dependency = file->imports[k].module;
+                if (dependency > V_BUILTIN_NAMESPACE || seen[dependency]) continue;
+                seen[dependency] = true;
+                modules[module_count++] = dependency;
+            }
+        }
+    }
+    return file_count;
+}
+
 static VStaticValue c_integer_constant(VParser *p, VToken name) {
 #define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
     static const struct { CfStr name; int64_t value; } entries[] = {
@@ -1705,9 +1726,7 @@ static VStaticValue c_integer_constant(VParser *p, VToken name) {
             if (cached->module == module && cf_str_eq(cached->name, name.text)) return cached->value;
         }
         uint16_t files[V_MAX_FILES];
-        size_t count = 0;
-        for (uint16_t i = 0; i < p->program->file_count; i++)
-            if (p->program->files[i].module == module) files[count++] = i;
+        size_t count = c_header_scope(p->program, module, files);
         uint64_t bits;
         bool is_unsigned;
         if (v_probe_c_integer(files, count, name.text, &bits, &is_unsigned)) {

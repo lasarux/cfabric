@@ -360,6 +360,8 @@ def test_reachable_imports():
         root = Path(tmp)
         helper = root / "helper"
         helper.mkdir()
+        (helper / "constants.h").write_text("#define CF_HELPER_TOKEN 27\n")
+        (helper / "constants.c.v").write_text('module helper\n#include "@DIR/constants.h"\n')
         (helper / "helper.v").write_text("""
 module helper
 const start = start_value()
@@ -377,6 +379,7 @@ pub fn unused() {
         main.write_text("""
 import helper
 fn main() {
+    assert C.CF_HELPER_TOKEN == 27
     callback := helper.callback()
     println(callback())
 }
