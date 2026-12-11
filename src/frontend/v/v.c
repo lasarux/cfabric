@@ -6310,10 +6310,13 @@ static bool assignment_path(VLexer *lex) {
     return true;
 }
 
-static VType assignment_target_type(const VParser *p, VToken name, VLexer *path) {
+static VType local_or_global_type(const VParser *p, VToken name) {
     int local = find_local(p, name.text);
     const VGlobal *global = local < 0 ? find_global(current_module(p), name.text) : NULL;
-    VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
+    return local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
+}
+
+static VType path_value_type(const VParser *p, VType type, VLexer *path, bool read) {
     /* Resolve the type without evaluating any index expressions. */
     while (path->token.kind == '.' || path->token.kind == '[') {
         if (path->token.kind == '[') {
@@ -6331,7 +6334,12 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
             VField field;
             if (option_type(type)) type = record_of(type)->fields[0].type;
             type = method_receiver_type(type);
-            if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
+            VType target = single_pointer_target(type);
+            if (read && cf_str_eq(member.text, CF_STR_LIT("len")) &&
+                (array_type(type) || array_type(target) || map_type(type) ||
+                 underlying(type) == VT_STRING || underlying(target) == VT_STRING)) {
+                type = VT_INT;
+            } else if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
                 type = array_flags_type;
             } else {
                 if (!record_type(type) || !select_field(record_of(type), member, &field)) return VT_VOID;
@@ -6341,6 +6349,10 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
         }
     }
     return type;
+}
+
+static VType assignment_target_type(const VParser *p, VToken name, VLexer *path) {
+    return path_value_type(p, local_or_global_type(p, name), path, false);
 }
 
 static bool array_append_start(const VParser *p) {

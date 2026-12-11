@@ -487,9 +487,15 @@ static VType inference_call_result(VParser *p, uint16_t module, VToken name, VTy
                                    VLexer arguments, unsigned depth);
 
 static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, unsigned depth) {
-    VType type = assignment_target_type(p, name, argument);
+    VType type = local_or_global_type(p, name);
     const VFile *scope = &p->program->files[p->file];
     int imported = v_find_import(scope, name.text, true);
+    if (!type && argument->token.kind != '(' &&
+        (argument->token.kind != '.' || v_find_import(scope, name.text, false) < 0)) {
+        const VConstant *value = unqualified_constant(p, name, imported);
+        if (value) type = value->type;
+    }
+    if (type) type = path_value_type(p, type, argument, true);
     if (argument->token.kind == '.') {
         v_advance(argument);
         VToken member = argument->token;
@@ -504,7 +510,7 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         }
         if (argument->token.kind != '(') {
             const VConstant *value = receiver ? NULL : accessible_constant(p, module, member);
-            return value ? value->type : VT_VOID;
+            return value ? path_value_type(p, value->type, argument, true) : VT_VOID;
         }
         VLexer args = *argument;
         if (!skip_group(argument, '(', ')') || module < 0) return VT_VOID;
@@ -522,10 +528,6 @@ static VType inference_named_operand(VParser *p, VToken name, VLexer *argument, 
         if (!result && imported >= 0)
             result = inference_call_result(p, (uint16_t)imported, name, VT_VOID, args, depth + 1);
         return result;
-    }
-    if (!type) {
-        const VConstant *value = unqualified_constant(p, name, imported);
-        if (value) return value->type;
     }
     return type;
 }
@@ -561,7 +563,8 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
     case V_FLOAT: return (VNumericOperand){VT_F64, true, 0};
     case V_TRUE: case V_FALSE: return (VNumericOperand){.type = VT_BOOL};
     case V_RUNE: return (VNumericOperand){.type = VT_RUNE};
-    case V_STRING: case V_INTERPOLATED_STRING: return (VNumericOperand){.type = VT_STRING};
+    case V_STRING: case V_INTERPOLATED_STRING:
+        return (VNumericOperand){.type = path_value_type(p, VT_STRING, argument, true)};
     default: return (VNumericOperand){0};
     }
 }

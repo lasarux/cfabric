@@ -314,13 +314,14 @@ fn test_assign_reflected_field() {
 }
 
 const window_border = 2
+const window_label = 'dimensions'
 
 fn lower_value[T](first T, second T) T {
 	return if first < second { first } else { second }
 }
 
 fn test_infer_generic_expression_type() {
-	dimensions := Dimensions{width: 7, height: 4}
+	dimensions := Dimensions{width: 7, height: 4, label: 'frame'}
 	assert identity(dimensions.width - 1 + window_border) == 8
 	assert identity((dimensions.width - window_border) * dimensions.height) == 20
 	assert identity(10 + 0.5) == 10.5
@@ -330,6 +331,9 @@ fn test_infer_generic_expression_type() {
 		dimensions.width - window_border) == 4
 	assert identity(identity(7)) == 7
 	assert lower_value(identity(dimensions.width), identity(dimensions.height + 1)) == 5
+	assert lower_value(dimensions.width / (19 / window_label.len), window_label.len - 1) == 7
+	assert identity(dimensions.label.len) == 5
+	assert identity('abc'.len) == 3
 }
 
 fn match_type[T](value T) string {
