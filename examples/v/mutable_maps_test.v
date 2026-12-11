@@ -128,3 +128,26 @@ fn test_runtime_map_literals() {
 	entries := {evaluated_key(1): 'first', 2: 'second', evaluated_key(1): 'changed'}
 	assert entries.len == 2 && entries[1] == 'changed' && entries[2] == 'second'
 }
+
+fn test_map_delete() {
+	mut table := Table{columns: {'first': [1], 'middle': [2], 'last': [3]}}
+	table.columns.delete('middle')
+	table.columns.delete('missing')
+	assert table.columns.len == 2 && 'middle' !in table.columns
+	assert table.columns['last'] == [3]
+	mut order := ''
+	for key, _ in table.columns {
+		order += key
+	}
+	assert order == 'firstlast'
+	table.columns.delete('first')
+	table.columns.delete('last')
+	assert table.columns.len == 0
+	table.columns['new'] = [4]
+	assert table.columns['new'] == [4]
+	table.columns.clear()
+	table.columns.clear()
+	assert table.columns.len == 0 && 'new' !in table.columns
+	table.columns['again'] = [5]
+	assert table.columns['again'] == [5]
+}

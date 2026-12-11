@@ -373,6 +373,8 @@ Arrays and maps can be cloned into the current function's scope.
 Indexed assignment on mutable map bindings inserts missing keys and replaces
 existing values. Numeric updates start from the element's default when the
 key is absent, and nested collections stored as values use the map's owner.
+Mutable maps support `delete(key)` and `clear()`. Deleting a missing key
+leaves the map intact, and deleting an entry preserves the order of the rest.
 Local mutable arrays can be reassigned to another array of the same type.
 The `compile_time.v` example combines named options, a `$if` branch,
 and a conditional trace function.

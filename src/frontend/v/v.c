@@ -5258,6 +5258,7 @@ static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
 static VValue insert_array_elements(VParser *p, VValue array, int at);
 static VValue delete_array_elements(VParser *p, VValue array, VToken method);
+static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear);
 static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at);
 
 static VValue array_method_binding(VParser *p, VValue array, const char *method, int at) {
@@ -5551,6 +5552,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             bool clear = cf_str_eq(member.text, CF_STR_LIT("clear"));
+            if (method < 0 && map_type(value.type) && (clear || cf_str_eq(member.text, CF_STR_LIT("delete")))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = remove_map_entries(p, value, member, clear);
+                    continue;
+                }
+            }
             if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
                 (cf_str_eq(member.text, CF_STR_LIT("delete")) || cf_str_eq(member.text, CF_STR_LIT("delete_many")))) {
                 method = find_method(p, value, member, false);
@@ -6358,6 +6366,29 @@ static void set_map_entry(VParser *p, VValue map, VValue key, VValue value) {
     VValue address = element_address(p, values, index);
     store_field(p, address, &(VField){.type = value_type}, value);
     mark(p, done);
+}
+
+static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear) {
+    if (!map.writable) cf_die(method.line, "V: %.*s requires a mutable map", CF_STR_FMT(method.text));
+    const VRecord *record = record_of(map.type);
+    VValue key = {0};
+    if (!clear) {
+        VType type = array_of(record->fields[0].type).element;
+        key = coerce(p, type, typed_expression(p, 1, type), method.line, false);
+    }
+    expect(p, ')', "')' after map method arguments");
+    VValue keys = load_field(p, map, &record->fields[0]);
+    VValue length = array_length(p, keys), zero = constant(p, VT_INT, 0);
+    VValue index = clear ? zero : array_index_of(p, key, keys);
+    VValue count = clear ? length : constant(p, VT_INT, 1);
+    uint16_t skip = clear ? length.wire : compare(p, CC_LT, index, zero).wire;
+    uint32_t done = label(p);
+    branch(p, clear ? OP_BRZ : OP_BRNZ, skip, done);
+    VValue values = load_field(p, map, &record->fields[1]);
+    erase_array_items(p, keys, index, count, length);
+    erase_array_items(p, values, index, count, length);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
 static bool equal_literal_map_keys(VValue a, VValue b) {

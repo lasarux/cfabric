@@ -251,6 +251,19 @@ static void move_array_items(VParser *p, VType element, VValue destination, VVal
     mark(p, done);
 }
 
+static void erase_array_items(VParser *p, VValue array, VValue index, VValue count, VValue length) {
+    VType element = array_of(array.type).element;
+    VValue next = int_op(p, OP_SUB, length, count);
+    VValue suffix = int_op(p, OP_ADD, index, count);
+    VValue suffix_count = int_op(p, OP_SUB, length, suffix);
+    move_array_items(p, element, element_address(p, array, index), element_address(p, array, suffix), suffix_count);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)};
+    VValue clear[] = {element_address(p, array, next), constant(p, VT_INT, 0), bytes};
+    native_call(p, "memset", VT_POINTER, clear, 3, 3);
+    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+}
+
 static VValue delete_array_elements(VParser *p, VValue array, VToken method) {
     int at = method.line;
     bool many = cf_str_eq(method.text, CF_STR_LIT("delete_many"));
@@ -292,12 +305,7 @@ static VValue delete_array_elements(VParser *p, VValue array, VToken method) {
 
     mark(p, unique);
     branch(p, OP_BRZ, count.wire, done);
-    move_array_items(p, element, element_address(p, array, index), element_address(p, array, suffix), suffix_count);
-    VValue stride = constant(p, VT_USIZE, element_stride(element));
-    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)};
-    VValue clear[] = {element_address(p, array, next), zero, bytes};
-    native_call(p, "memset", VT_POINTER, clear, 3, 3);
-    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+    erase_array_items(p, array, index, count, length);
     mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
