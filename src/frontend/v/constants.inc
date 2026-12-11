@@ -751,6 +751,11 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         expect(p, '(', "'(' after sizeof");
         entry = parse_sizeof(p, literal_token.line);
         if (negative) entry = signed_static_value(entry, literal_token, true);
+    } else if (kind(p) == V_NAME && cf_str_eq(literal_token.text, CF_STR_LIT("__offsetof"))) {
+        v_advance(&p->lex);
+        expect(p, '(', "'(' after __offsetof");
+        entry = parse_offsetof(p, literal_token.line);
+        if (negative) entry = signed_static_value(entry, literal_token, true);
     } else if (literal_token.kind == V_NAME && operand.token.kind == '(') {
         VType type = alias_cast ? underlying(alias_cast) : constant_cast_type(literal_token);
         p->lex = operand;
@@ -870,7 +875,7 @@ static void register_constant(VParser *p, bool public, bool markused) {
     VConstant entry = {.name = name.text, .module = module, .file = p->file, .public = public, .markused = markused};
     VLexer expression = p->lex;
     if (kind(p) == V_NAME && !c_constant_reference(p->lex) &&
-        !cf_str_eq(token(p).text, CF_STR_LIT("sizeof")) &&
+        !cf_str_eq(token(p).text, CF_STR_LIT("sizeof")) && !cf_str_eq(token(p).text, CF_STR_LIT("__offsetof")) &&
         !constant_cast_type(token(p))) {
         VToken target = expect(p, V_NAME, "a constant initializer");
         VToken member = {0};

@@ -2188,6 +2188,7 @@ static void check_mutable_parameter(VType type, bool bound, int at);
 static VValue prefix(VParser *p);
 static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
+static VStaticValue parse_offsetof(VParser *p, int at);
 static VStaticValue parse_static_value(VParser *p, CfStr name);
 static VStaticValue parse_define_value(VParser *p, int at);
 static VStaticValue cast_static_value(VStaticValue value, VType type, int at);
@@ -4512,6 +4513,10 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         VStaticValue size = parse_sizeof(p, name.line);
         return scalar_value(p, size.type, size.value);
     }
+    if (local && cf_str_eq(name.text, CF_STR_LIT("__offsetof"))) {
+        VStaticValue offset = parse_offsetof(p, name.line);
+        return scalar_value(p, offset.type, offset.value);
+    }
     VType cast = call_cast_type(p, name, module);
     if (cast) return parse_cast(p, name, cast);
     if (local && (cf_str_eq(name.text, CF_STR_LIT("println")) || cf_str_eq(name.text, CF_STR_LIT("print")))) {
@@ -4620,7 +4625,8 @@ static VValue foreign_argument(VParser *p, VType type, int at) {
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
     if (foreign_byte_pointer(type) && foreign_byte_pointer(arg.type)) arg.type = type;
-    bool integer_conversion = integer_width(underlying(type)) && integer_width(underlying(arg.type));
+    VType source = underlying(arg.type);
+    bool integer_conversion = integer_width(underlying(type)) && (integer_width(source) || source == VT_BOOL);
     return coerce(p, type, arg, at, integer_conversion);
 }
 
@@ -8969,6 +8975,24 @@ static VStaticValue parse_sizeof(VParser *p, int at) {
     VType type = parse_type(p);
     expect(p, ')', "')' after sizeof type");
     return (VStaticValue){.type = VT_RUNE, .value.integer = v_type_size(p, type, at)};
+}
+
+static VStaticValue parse_offsetof(VParser *p, int at) {
+    VType type = VT_VOID;
+    if (p->scanning_static) skip_alias_target(p);
+    else type = parse_type(p);
+    expect(p, ',', "',' after __offsetof type");
+    VToken member = expect(p, V_NAME, "a field name in __offsetof");
+    expect(p, ')', "')' after __offsetof field");
+    if (p->scanning_static) return (VStaticValue){0};
+    if (!record_type(type)) cf_die(at, "V: __offsetof requires a struct or union");
+    VRecord *record = record_of(type);
+    layout_record(p, record);
+    VField field;
+    const VRecord *owner = select_field(record, member, &field);
+    if (!owner) cf_die(at, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
+    check_field_access(p, owner, &field, at);
+    return (VStaticValue){.type = VT_RUNE, .value.integer = field.offset};
 }
 
 static void register_alias(VParser *p, bool public) {

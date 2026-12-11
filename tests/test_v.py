@@ -1729,6 +1729,7 @@ def test_native_batches():
             "fn echo_value(value int) int {\n"
             "    assert C.fileno(C.stdin) == 0 && C.fileno(C.stdout) == 1 && C.fileno(C.stderr) == 2\n"
             "    assert C.fileno(&C.FILE(voidptr(C.stdin))) == 0\n"
+            "    assert C.abs(value > 0) == 1 && C.abs(value < 0) == 0\n"
             f"    return C.abs(value)\n}}\n{functions}\n"
             f"fn main() {{\n{calls}\n    println(7)\n}}\n"
         )

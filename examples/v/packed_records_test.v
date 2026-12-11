@@ -14,6 +14,8 @@ union Payload {
 	Timestamp
 }
 
+const tag_offset = __offsetof(Header, tag)
+
 fn make_payload() Payload {
 	return Payload{
 		Header: Header{kind: 3, tag: u32(0x10203040), bytes: [u8(1), 2, 3, 4]!}
@@ -22,6 +24,8 @@ fn make_payload() Payload {
 
 fn test_packed_records() {
 	assert sizeof(Header) == 9 && sizeof(Payload) == 16
+	assert tag_offset == 1 && __offsetof(Header, bytes) == 5
+	assert __offsetof(Payload, Timestamp) == 0
 	payload := make_payload()
 	value := unsafe { payload.Header }
 	assert value.tag == u32(0x10203040) && value.bytes[3] == 4
