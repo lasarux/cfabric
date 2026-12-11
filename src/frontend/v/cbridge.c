@@ -15,7 +15,7 @@ typedef struct {
     char name[CF_IDENT_SIZE];
     char initializer[CF_IDENT_SIZE];
     uint16_t external, file;
-    bool constant, c_typedef;
+    bool constant, address, c_typedef;
 } VBridge;
 
 static CF_VEC(VDirective) directives;
@@ -71,8 +71,10 @@ static VBridge *add_bridge(uint16_t file, uint16_t external, CfStr name, int lin
     return bridge;
 }
 
-void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, int line) {
-    add_bridge(file, external, name, line)->constant = constant;
+void v_use_header_bridge(uint16_t file, uint16_t external, CfStr name, bool constant, bool address, int line) {
+    VBridge *bridge = add_bridge(file, external, name, line);
+    bridge->constant = constant;
+    bridge->address = address;
 }
 
 void v_use_c_global(uint16_t file, uint16_t external, CfStr type, CfStr initializer, bool c_typedef, int line) {
@@ -140,6 +142,7 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
         fprintf(out, "return (%s)", result);
     if (*bridge->initializer) return fprintf(out, "&%s_storage;\n}\n", external->name) >= 0;
+    if (bridge->address) return fprintf(out, "&(%s);\n}\n", bridge->name) >= 0;
     if (bridge->constant) return fprintf(out, "(%s);\n}\n", bridge->name) >= 0;
     fprintf(out, "%s(", bridge->name);
     for (uint8_t i = 0; i < external->num_params; i++) fprintf(out, "%sa%u", i ? ", " : "", i);

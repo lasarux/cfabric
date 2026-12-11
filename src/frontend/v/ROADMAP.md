@@ -498,6 +498,7 @@ calling convention.
 Foreign `struct C.Name` and `@[typedef]` declarations can be used through
 opaque pointers. Typed declarations such as `pub const C.memory_order_relaxed i32`
 read C macro or enum values through the host bridge when used in V expressions.
+`C.errno` can be read and assigned through the host thread's errno location.
 On the host target, pthread synchronization types and `C.atomic_uintptr_t`
 can also be embedded as opaque storage inside V structs. Their size and
 alignment come from the host C headers, and their addresses can be passed

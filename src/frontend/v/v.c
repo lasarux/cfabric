@@ -222,7 +222,7 @@ typedef struct {
     uint32_t param_offset;
     int line;
     uint8_t count;
-    bool variadic, c_extern, constant, noreturn;
+    bool variadic, c_extern, constant, address, noreturn;
 } VForeign;
 
 typedef union {
@@ -1803,6 +1803,10 @@ static VForeign *find_foreign(CfStr name) {
 }
 
 static const VForeign *register_libc_variable(VParser *p, VToken name);
+
+static VValue foreign_variable_address(VParser *p, const VForeign *variable) {
+    return call(p, OP_EXTERN_CALL, variable->id, VT_POINTER, NULL, 0, 0);
+}
 
 static void save_foreign(VParser *p, VForeign signature, const VType *params);
 static VForeign *register_vlib_foreign(VParser *p, VToken symbol);
@@ -4539,6 +4543,10 @@ static VValue operand(VParser *p) {
             }
             const VForeign *declaration = find_foreign(symbol.text);
             if (!declaration) declaration = register_libc_variable(p, symbol);
+            if (declaration && declaration->address) {
+                VValue address = foreign_variable_address(p, declaration);
+                return load_field(p, address, &(VField){.type = declaration->result});
+            }
             if (declaration && declaration->constant)
                 return call(p, OP_EXTERN_CALL, declaration->id, declaration->result, NULL, 0, 0);
             VStaticValue value = c_integer_constant(symbol);
@@ -6416,6 +6424,19 @@ static void assign_pointer(VParser *p, int at) {
 
 static void assignment(VParser *p, VAssignment context) {
     int at = line(p);
+    if (cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
+        v_advance(&p->lex);
+        v_advance(&p->lex);
+        VToken name = expect(p, V_NAME, "a C variable name");
+        const VForeign *variable = find_foreign(name.text);
+        if (!variable) variable = register_libc_variable(p, name);
+        if (!variable || !variable->address) cf_die(at, "V: C variable '%.*s' is not writable", CF_STR_FMT(name.text));
+        expect(p, '=', "'=' in C variable assignment");
+        VType type = variable->result;
+        VValue value = coerce(p, type, typed_expression(p, 1, type), at, false);
+        store_field(p, foreign_variable_address(p, variable), &(VField){.type = type}, value);
+        return;
+    }
     if (array_append_start(p)) {
         append_array_statement(p);
         return;
@@ -7911,7 +7932,7 @@ static void save_foreign(VParser *p, VForeign signature, const VType *params) {
         char bridge[CF_IDENT_SIZE];
         snprintf(bridge, sizeof(bridge), "__cf_v_h_%08x_%08x",
                  cf_str_hash(cf_str_cstr(path)), cf_str_hash(signature.name));
-        signature.id = declare_external(p, cf_str_cstr(bridge), signature.result, params,
+        signature.id = declare_external(p, cf_str_cstr(bridge), signature.address ? VT_POINTER : signature.result, params,
                                         signature.count, false);
         signature.header_file = p->file + 1;
     } else {
@@ -7971,13 +7992,18 @@ static void register_foreign_constant(VParser *p) {
     take(p, ';');
     if (p->declaring_records) return;
     if (callback_type(type)) cf_die(symbol.line, "V: C constants cannot have a callback type");
+    if (type == VT_INT && cf_str_eq(symbol.text, CF_STR_LIT("errno"))) {
+        register_libc_variable(p, symbol);
+        return;
+    }
     save_foreign(p, (VForeign){.name = symbol.text, .line = symbol.line, .result = type, .constant = true}, NULL);
 }
 
 static const VForeign *register_libc_variable(VParser *p, VToken name) {
     const char *header;
     VType type;
-    if (cf_str_eq(name.text, CF_STR_LIT("errno"))) {
+    bool address = cf_str_eq(name.text, CF_STR_LIT("errno"));
+    if (address) {
         header = "errno.h";
         type = VT_INT;
     } else if (cf_str_eq(name.text, CF_STR_LIT("stdin")) || cf_str_eq(name.text, CF_STR_LIT("stdout")) ||
@@ -7988,7 +8014,8 @@ static const VForeign *register_libc_variable(VParser *p, VToken name) {
         return NULL;
     }
     v_add_bridge_header(p->file, header, true, name.line);
-    save_foreign(p, (VForeign){.name = name.text, .line = name.line, .result = type, .constant = true}, NULL);
+    save_foreign(p, (VForeign){.name = name.text, .line = name.line, .result = type,
+                               .constant = true, .address = address}, NULL);
     return find_foreign(name.text);
 }
 
@@ -8016,7 +8043,7 @@ static void collect_c_header_bridges(const VProgram *program) {
         if (!function->header_file || !referenced_foreign_calls[function->id]) continue;
         uint16_t file = function->header_file - 1;
         check_header_bridge(program, file, function->line);
-        v_use_header_bridge(file, function->id, function->name, function->constant, function->line);
+        v_use_header_bridge(file, function->id, function->name, function->constant, function->address, function->line);
     }
     for (size_t i = 0; i < globals.count; i++) {
         const VGlobal *global = &globals.data[i];

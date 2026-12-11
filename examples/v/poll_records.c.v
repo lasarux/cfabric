@@ -58,10 +58,14 @@ fn check_poll_records() {
 
 fn check_window_size_record() {
 	mut size := C.winsize{ws_row: 24, ws_col: 80}
-    assert C.ioctl(-1, u64(C.TIOCGWINSZ), &size) == -1
-    if C.errno != C.EBADF {
-        panic('ioctl failed with an unexpected errno')
-    }
+	C.errno = 0
+	assert C.errno == 0
+	assert C.ioctl(-1, u64(C.TIOCGWINSZ), &size) == -1
+	if C.errno != C.EBADF {
+		panic('ioctl failed with an unexpected errno')
+	}
+	C.errno = 0
+	assert C.errno == 0
 	assert size.ws_row == 24 && size.ws_xpixel == 0
 	size.ws_col = 120
 	assert size.ws_col == 120
