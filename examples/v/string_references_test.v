@@ -66,3 +66,15 @@ fn test_raw_string_storage() {
 	assert view.str == text.str && view.len == text.len
 	assert view == text && string{}.len == 0
 }
+
+fn test_write_string_storage() {
+	unsafe {
+		data := malloc_noscan(3)
+		mut text := string{str: data, len: 2}
+		text.str[0] = `b`
+		text.str[1] = `c`
+		text.str[2] = 0
+		assert text == 'bc'
+		text.free()
+	}
+}

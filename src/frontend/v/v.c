@@ -6264,7 +6264,10 @@ static void assignment(VParser *p, VAssignment context) {
                 }
                 expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
-                if (array_type(base.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
+                if (underlying(base.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && kind(p) == '[') {
+                    base.type = typed_pointer_tag(VT_BYTE, 1, member.line);
+                    field = NULL;
+                } else if (array_type(base.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
                     if (!p->unsafe && current_module(p) != V_BUILTIN_NAMESPACE)
                         cf_die(member.line, "V: assigning an array length requires unsafe");
                     if (array_of(base.type).length) cf_die(member.line, "V: cannot change a fixed array length");
@@ -6805,7 +6808,7 @@ static bool comptime_flag(VParser *p, VToken name) {
         cf_str_eq(flag, CF_STR_LIT("js_browser")) || cf_str_eq(flag, CF_STR_LIT("js_freestanding"))) return false;
     if (cf_str_eq(flag, CF_STR_LIT("cross")))
         return g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH;
-    if (cf_str_eq(flag, CF_STR_LIT("prealloc")) ||
+    if (cf_str_eq(flag, CF_STR_LIT("prealloc")) || cf_str_eq(flag, CF_STR_LIT("no_bounds_checking")) ||
         cf_str_eq(flag, CF_STR_LIT("freestanding")) || cf_str_eq(flag, CF_STR_LIT("syscalls")) ||
         cf_str_eq(flag, CF_STR_LIT("tinyc")) || cf_str_eq(flag, CF_STR_LIT("msvc")) ||
         cf_str_eq(flag, CF_STR_LIT("i386"))) return false;
