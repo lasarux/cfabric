@@ -20,6 +20,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <termios.h>
@@ -1554,6 +1555,7 @@ static VStaticValue c_integer_constant(VToken name) {
         V_C_INT(F_GETFL), V_C_INT(F_SETFL), V_C_INT(O_NONBLOCK),
         V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
         V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
+        V_C_INT(LOCK_SH), V_C_INT(LOCK_EX), V_C_INT(LOCK_NB), V_C_INT(LOCK_UN),
         V_C_INT(POLLIN), V_C_INT(POLLOUT), V_C_INT(POLLERR), V_C_INT(POLLHUP),
         V_C_INT(CLOCK_REALTIME), V_C_INT(CLOCK_MONOTONIC),
         V_C_INT(SOCK_DGRAM), V_C_INT(SOCK_STREAM), V_C_INT(SOCK_SEQPACKET), V_C_INT(SOCK_RAW),
