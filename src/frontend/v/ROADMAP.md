@@ -119,6 +119,8 @@ header into the bridge. Fixed-signature C declarations following a directive in 
 file can call header functions and macros through compiled C wrappers. The V
 functions still emit native code directly. Declarations marked `@[c_extern]`
 and variadic declarations call separately linked C symbols.
+Missing C function declarations can resolve from the installed
+`vlib/builtin/cfns.c.v`. An explicit declaration takes precedence.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar fields, nested structs stored by value, and read-only

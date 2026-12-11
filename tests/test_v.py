@@ -680,6 +680,10 @@ def test_vroot():
                 "module builtin\nfn twice(value int) int { return value * 2 }\n"
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
             ),
+            "vcheckout/vlib/builtin/cfns.c.v": (
+                "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
+                "fn C.free(voidptr)\n"
+            ),
         }
         for name, source in files.items():
             path = scratch / name
@@ -749,6 +753,9 @@ fn main() {
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42
     assert total.test_scale(5) == 89
+    directory := C.getcwd(0, 4096)
+    assert directory != 0
+    C.free(directory)
 }
 """)
         for compile_env in (env, {**env, "CF_NO_OPT": "1"}):

@@ -1644,6 +1644,7 @@ static VForeign *find_foreign(CfStr name) {
 }
 
 static void save_foreign(VParser *p, VForeign signature, const VType *params);
+static VForeign *register_vlib_foreign(VParser *p, VToken symbol);
 
 static VForeign *resolve_foreign_call(VParser *p, VToken symbol) {
     VForeign *function = find_foreign(symbol.text);
@@ -1655,7 +1656,7 @@ static VForeign *resolve_foreign_call(VParser *p, VToken symbol) {
                                    .result = VT_POINTER, .c_extern = true}, params);
         return find_foreign(symbol.text);
     }
-    return NULL;
+    return register_vlib_foreign(p, symbol);
 }
 
 static uint16_t float_compare(VParser *p, uint8_t cc, VValue a, VValue b) {
@@ -3848,7 +3849,10 @@ static VValue foreign_call(VParser *p, VToken symbol) {
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
         int at = line(p);
-        args[i] = coerce(p, foreign_params.data[function->param_offset + i], expression(p, 1), at, false);
+        VType type = foreign_params.data[function->param_offset + i];
+        VValue arg = typed_expression(p, 1, type);
+        if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
+        args[i] = coerce(p, type, arg, at, false);
     }
     uint8_t count = function->count;
     if (function->variadic && kind(p) != ')') {

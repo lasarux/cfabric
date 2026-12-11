@@ -559,7 +559,9 @@ static void load_file(VProgram *program, uint16_t module_id, const char *path, c
 
 static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver) {
     if (!take(&lex, V_FN)) return false;
-    if (receiver.len) {
+    if (cf_str_eq(receiver, CF_STR_LIT("C"))) {
+        if (!cf_str_eq(lex.token.text, receiver) || !take(&lex, V_NAME) || !take(&lex, '.')) return false;
+    } else if (receiver.len) {
         if (!take(&lex, '(') || !take(&lex, V_NAME) || !cf_str_eq(lex.token.text, receiver) ||
             !take(&lex, V_NAME) || !take(&lex, ')')) return false;
     }
@@ -698,6 +700,19 @@ int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool 
     }
     free_source_list(files);
     return found;
+}
+
+int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration) {
+    char symbol[CF_IDENT_SIZE];
+    if (name.len >= sizeof(symbol)) return -1;
+    cf_str_terminate(symbol, name);
+    discover_vlib(program);
+    if (!program->vlib[0]) return -1;
+    char directory[PATH_MAX], path[PATH_MAX];
+    join_path(directory, program->vlib, "builtin");
+    join_path(path, directory, "cfns.c.v");
+    if (!regular_file(path)) return -1;
+    return find_builtin_in_file(program, path, symbol, name, CF_STR_LIT("C"), true, declaration);
 }
 
 static void load_directory(VProgram *program, uint16_t id) {

@@ -267,29 +267,42 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     return (uint16_t)id;
 }
 
+static int register_builtin_declaration(VParser *p, int file, VLexer declaration, bool foreign) {
+    VLexer saved = p->lex;
+    uint16_t saved_file = p->file, saved_bindings = p->bindings;
+    const char *saved_path = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = p->program->files[file].path;
+    p->lex = declaration;
+    p->file = (uint16_t)file;
+    p->bindings = 0;
+    VAttributes attrs = declaration_attributes(p);
+    bool public = take(p, V_PUB);
+    int function = -1;
+    if (foreign) register_foreign(p, true, attrs.noreturn);
+    else function = register_function(p, public, attrs, 0);
+    p->lex = saved;
+    p->file = saved_file;
+    p->bindings = saved_bindings;
+    g_cf.diagnostic_file = saved_path;
+    return function;
+}
+
 static int register_vlib_function(VParser *p, VType receiver, VToken name) {
     int function = find_function(p, V_BUILTIN_NAMESPACE, name.text, receiver);
     bool local = current_module(p) == V_BUILTIN_NAMESPACE;
     if (function >= 0) return local || functions[function].public ? function : -1;
     VLexer declaration;
     CfStr receiver_name = receiver ? cf_str_cstr(receiver == VT_USIZE ? "u64" : type_name(receiver)) : (CfStr){0};
-    int id = v_find_builtin_function(p->program, name.text, receiver_name, local, &declaration);
-    if (id < 0) return -1;
-    VLexer saved = p->lex;
-    uint16_t saved_file = p->file, saved_bindings = p->bindings;
-    const char *saved_path = g_cf.diagnostic_file;
-    g_cf.diagnostic_file = p->program->files[id].path;
-    p->lex = declaration;
-    p->file = (uint16_t)id;
-    p->bindings = 0;
-    VAttributes attrs = declaration_attributes(p);
-    bool public = take(p, V_PUB);
-    function = register_function(p, public, attrs, 0);
-    p->lex = saved;
-    p->file = saved_file;
-    p->bindings = saved_bindings;
-    g_cf.diagnostic_file = saved_path;
-    return function;
+    int file = v_find_builtin_function(p->program, name.text, receiver_name, local, &declaration);
+    return file < 0 ? -1 : register_builtin_declaration(p, file, declaration, false);
+}
+
+static VForeign *register_vlib_foreign(VParser *p, VToken symbol) {
+    VLexer declaration;
+    int file = v_find_builtin_c_function(p->program, symbol.text, &declaration);
+    if (file < 0) return NULL;
+    register_builtin_declaration(p, file, declaration, true);
+    return find_foreign(symbol.text);
 }
 
 static int parameter_index(const VTypeParams *params, CfStr name) {

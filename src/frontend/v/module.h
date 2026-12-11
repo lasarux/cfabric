@@ -58,6 +58,7 @@ bool v_has_define(CfStr name);
 const char *v_library_root(VProgram *program);
 int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool local,
                             VLexer *declaration);
+int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration);
 const char *v_host_platform(void);
 const char *v_target_platform(void);
 int v_platform_match(CfStr name);
