@@ -274,6 +274,10 @@ static uint32_t store_string_bytes(CfStr text, int line, bool c_string) {
             case 'n': ch = '\n'; break;
             case 'r': ch = '\r'; break;
             case 't': ch = '\t'; break;
+            case 'e':
+                if (!c_string) *out++ = '\\';
+                else ch = '\x1b';
+                break;
             case 'x':
                 ch = (char)escape_digits(&s, end, 2, 16, line, "hexadecimal string");
                 if (!ch && !c_string) cf_die(line, "V: embedded NUL requires a C string");

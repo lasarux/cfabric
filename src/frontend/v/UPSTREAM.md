@@ -530,3 +530,23 @@ Changing the declaration to `enum Kind as int` prints `kind=-3`. Giving
 only affects the numeric fallback for values outside the declared members.
 CFabric formats the signed `int` backing value consistently with either
 spelling.
+
+## `\e` decodes differently in strings and runes
+
+On macOS ARM64, reference V 0.5.3 (`3845720`) preserves the two bytes of
+`'\e'` in both the C and native backends. The rune literal decodes to
+U+001B. The C backend also decodes `c'\e'` to byte 27.
+
+```v
+fn main() {
+	text := '\e'
+	println(text.len)
+	println(text[0])
+	println(text[1])
+	println(u32(`\e`))
+}
+```
+
+The output is `2`, `92`, `101`, and `27`. The caret marker in
+`vlib/json2/decode.v` uses the ordinary string form. CFabric preserves
+those bytes in V strings and emits byte 27 for C string and rune literals.

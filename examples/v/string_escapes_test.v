@@ -11,6 +11,15 @@ fn test_hexadecimal_string_escapes() {
 	assert text.len == 4 && text[0] == 27 && text[3] == 27
 }
 
+fn test_escape_marker() {
+	text := '\e[31m^\e[0m'
+	assert text == '\\e[31m^\\e[0m'
+	assert text[0] == 92 && text[1] == 101
+	marker := unsafe { &u8(c'\e') }
+	assert unsafe { marker[0] } == 27
+	assert `\e` == `\x1b`
+}
+
 fn test_octal_rune_escapes() {
 	assert nul_rune == 0
 	assert `\0` == `\000` && `\0` == `\x00`
