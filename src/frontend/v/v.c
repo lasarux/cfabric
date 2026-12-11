@@ -4157,7 +4157,11 @@ static int specialize_function(VParser *p, uint16_t module, VToken name, VType r
 
 static int method_module(VType type) {
     if (!alias_type(type) && (array_type(type) || map_type(type))) {
-        if (array_type(type) && array_of(type).length) return -1;
+        if (array_type(type)) {
+            VArrayType array = array_of(type);
+            if (array.length) return -1;
+            if (vlib_scalar_receiver(array.element)) return V_BUILTIN_NAMESPACE;
+        }
         do {
             if (array_type(type)) type = array_of(type).element;
             else if (map_type(type)) type = array_of(record_of(type)->fields[1].type).element;
@@ -4177,7 +4181,7 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     int module = method_module(receiver.type);
     int id = module < 0 ? -1 : find_function(p, (uint16_t)module, name.text, receiver.type);
     if (id < 0 && module >= 0) id = specialize_function(p, (uint16_t)module, name, receiver.type, false);
-    if (id < 0 && module == V_BUILTIN_NAMESPACE && record_type(receiver.type))
+    if (id < 0 && module == V_BUILTIN_NAMESPACE && (record_type(receiver.type) || array_type(receiver.type)))
         id = register_vlib_function(p, receiver.type, name);
     if (id < 0 && alias_type(receiver.type) && (record_type(receiver.type) || array_type(receiver.type))) {
         receiver.type = underlying(receiver.type);

@@ -721,6 +721,8 @@ def test_vroot():
                 "pub fn (value int) test_import() int { return value + details.number() }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
                 "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
+                "pub fn (values []u8) test_value() int { return int(values[0]) }\n"
+                "pub fn (values []int) test_value() int { return values[0] + 1 }\n"
                 "pub fn reject_allocation() { _memory_panic('malloc', -1) }\n"
                 "pub fn (value int) counter() CounterIterator { return CounterIterator{value: value} }\n"
             ),
@@ -805,6 +807,7 @@ const total = int_max(12, 30)
 fn main() {
     eprintln(error('failure'))
     assert short_buffer() == [u8(65)]
+    assert short_buffer().test_value() == 65 && [3].test_value() == 4
     minimum := int_min
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42

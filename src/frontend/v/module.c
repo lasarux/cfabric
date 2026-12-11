@@ -589,6 +589,11 @@ static bool matching_builtin_function(VLexer lex, CfStr name, CfStr receiver) {
         take(&lex, V_MUT);
         if (!take(&lex, V_NAME)) return false;
         take(&lex, '&');
+        if (receiver.len > 2 && receiver.ptr[0] == '[' && receiver.ptr[1] == ']') {
+            if (!take(&lex, '[') || !take(&lex, ']')) return false;
+            receiver.ptr += 2;
+            receiver.len -= 2;
+        }
         if (!cf_str_eq(lex.token.text, receiver) ||
             !take(&lex, V_NAME) || !take(&lex, ')')) return false;
     }
