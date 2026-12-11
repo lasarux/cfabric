@@ -6128,6 +6128,12 @@ static VValue expression(VParser *p, int min_prec) {
             if (tok.kind == V_EQ || tok.kind == V_NE) {
                 if (c_pointer(lhs.type) && is_int_zero(rhs)) rhs.type = VT_NIL;
                 if (c_pointer(rhs.type) && is_int_zero(lhs)) lhs.type = VT_NIL;
+            } else if (string_reference(lhs.type) && string_reference(rhs.type)) {
+                uint16_t left = compare(p, CC_NE, lhs, constant(p, VT_POINTER, 0)).wire;
+                uint16_t right = compare(p, CC_NE, rhs, constant(p, VT_POINTER, 0)).wire;
+                guard_or_panic(p, op(p, OP_AND, left, right), "cannot order a nil string reference");
+                lhs = read_string_reference(p, lhs, VT_STRING);
+                rhs = read_string_reference(p, rhs, VT_STRING);
             }
             if (rune_integer_pair(lhs.type, rhs.type) ||
                 ((lhs.type == VT_USIZE || rhs.type == VT_USIZE) && integer_width(lhs.type) && integer_width(rhs.type))) {

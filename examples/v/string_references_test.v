@@ -9,6 +9,20 @@ fn test_double_pointer_cast_for_c() {
 	assert unsafe { (&u8(tail[0]))[0] } == u8(`!`)
 }
 
+fn check_string_reference_order(first &string, same &string, second &string) {
+	assert first != same
+	assert first <= same && same >= first
+	assert !(first < same) && !(same > first)
+	assert first < second && second > first
+}
+
+fn test_string_reference_order() {
+	first := 'alpha'
+	same := first.clone()
+	second := 'bravo'
+	check_string_reference_order(&first, &same, &second)
+}
+
 fn byte_count(data &u8, length int) int {
 	assert C.strnlen(voidptr(data), uint(length + 1)) == uint(length)
 	return length
