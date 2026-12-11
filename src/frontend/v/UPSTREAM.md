@@ -25,6 +25,8 @@ distinction and passes the original storage to generic specializations.
 
 ## Interface calls can bypass an implementation's unsafe annotation
 
+**Fixed in https://github.com/vlang/v/pull/33891**
+
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `7` for this program
 with `v -gc none run main.v`.
 

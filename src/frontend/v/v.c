@@ -1694,6 +1694,9 @@ static VStaticValue c_integer_constant(VParser *p, VToken name) {
         V_C_INT(SIGHUP), V_C_INT(SIGINT), V_C_INT(SIGKILL), V_C_INT(SIGPIPE), V_C_INT(SIGSTOP), V_C_INT(SIGTERM),
         V_C_INT(SIGTSTP), V_C_INT(SIGWINCH), V_C_INT(WNOHANG),
         V_C_INT(F_GETFL), V_C_INT(F_SETFL), V_C_INT(F_GETFD), V_C_INT(F_SETFD), V_C_INT(FD_CLOEXEC),
+#ifdef FIONREAD
+        V_C_INT(FIONREAD),
+#endif
         V_C_INT(O_NONBLOCK),
         V_C_INT(O_RDONLY), V_C_INT(O_WRONLY), V_C_INT(O_RDWR), V_C_INT(O_CREAT),
         V_C_INT(O_EXCL), V_C_INT(O_NOCTTY), V_C_INT(O_TRUNC), V_C_INT(O_APPEND), V_C_INT(O_SYNC),
@@ -5132,8 +5135,18 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
-    if (take(p, V_CT_FN)) {
-        CfStr name = p->core && !p->in_constant ? functions[p->core - g_cf.cores].name : CF_STR_LIT("");
+    if (take(p, V_CT_FN) || take(p, V_CT_METHOD)) {
+        const VFunction *function = p->core && !p->in_constant ? &functions[p->core - g_cf.cores] : NULL;
+        CfStr name = function && function->name.len ? function->name : CF_STR_LIT("");
+        if (tok.kind == V_CT_METHOD && function && (function->owner.len || function->receiver)) {
+            CfStr owner = function->owner.len ? function->owner : cf_str_cstr(type_name(function->receiver));
+            uint32_t offset = cf_reserve_literal(owner.len + name.len + 2);
+            char *qualified = g_cf.str_pool + offset;
+            memcpy(qualified, owner.ptr, owner.len);
+            qualified[owner.len] = '.';
+            cf_str_terminate(qualified + owner.len + 1, name);
+            return literal(p, offset);
+        }
         return literal(p, v_store_string_text(name, tok.line));
     }
     if (take(p, V_CT_ZERO)) {
@@ -5502,8 +5515,8 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
 
 static VValue subscript_expression(VParser *p, int at) {
     VValue index = expression(p, 1);
-    if (!integer_width(numeric_base(index.type))) cf_die(at, "V: an index must be an integer");
-    index.type = numeric_base(index.type);
+    index.type = underlying(index.type);
+    if (!integer_width(index.type)) cf_die(at, "V: an index must be an integer");
     return index;
 }
 
@@ -9452,10 +9465,13 @@ static const VForeign *register_libc_variable(VParser *p, VToken name) {
                cf_str_eq(name.text, CF_STR_LIT("stderr"))) {
         header = "stdio.h";
         type = pointer_tag((VToken){CF_STR_LIT("FILE"), V_NAME, name.line}, 1, true, VT_VOID);
+    } else if (cf_str_eq(name.text, CF_STR_LIT("environ")) && strcmp(v_target_platform(), "windows")) {
+        header = NULL;
+        type = pointer_tag((VToken){CF_STR_LIT("char"), V_NAME, name.line}, 2, false, VT_VOID);
     } else {
         return NULL;
     }
-    v_add_bridge_header(p->file, header, true, name.line);
+    if (header) v_add_bridge_header(p->file, header, true, name.line);
     save_foreign(p, (VForeign){.name = name.text, .line = name.line, .result = type,
                                .constant = true, .address = address}, NULL);
     return find_foreign(name.text);

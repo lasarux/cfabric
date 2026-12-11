@@ -291,6 +291,11 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     char result_name[V_BRIDGE_TYPE_NAME];
     const char *result = bridge_type(external->ret_type, result_name);
     if (!result) return false;
+    bool environment = !cf_target_windows() && bridge->constant && !bridge->address && external->ret_type.ptr_depth &&
+                       !strcmp(bridge->name, "environ");
+    if (environment)
+        fputs("\n#ifdef __APPLE__\n#include <crt_externs.h>\n#define CFABRIC_V_ENVIRON (*_NSGetEnviron())\n"
+              "#else\nextern char **environ;\n#define CFABRIC_V_ENVIRON environ\n#endif\n", out);
     if (*bridge->initializer)
         fprintf(out, "\nstatic %s%s %s_storage = %s;\n", bridge->c_typedef ? "" : "struct ",
                 bridge->name, external->name, bridge->initializer);
@@ -306,6 +311,7 @@ static bool write_bridge(FILE *out, const VBridge *bridge) {
     if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
         fprintf(out, "return (%s)", result);
     if (*bridge->initializer) return fprintf(out, "&%s_storage;\n}\n", external->name) >= 0;
+    if (environment) return fputs("CFABRIC_V_ENVIRON;\n}\n#undef CFABRIC_V_ENVIRON\n", out) != EOF;
     if (bridge->address) return fprintf(out, "&(%s);\n}\n", bridge->name) >= 0;
     if (bridge->constant) return fprintf(out, "(%s);\n}\n", bridge->name) >= 0;
     fprintf(out, "%s(", bridge->name);

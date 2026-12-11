@@ -1151,6 +1151,55 @@ def test_interpolation():
     assert run(CFABRIC, "--lang=v", "-e", args).stdout == "arguments: 1\n"
 
 
+def test_process_library_compatibility():
+    run(CFABRIC, "--lang=v", "-e", """
+enum PipeKind as u8 {
+    input
+    output
+}
+
+struct Process {
+    fds [2]int
+}
+
+const outside_method = @METHOD
+
+fn (process Process) read(kind PipeKind) string {
+    return '${@METHOD} fd ${process.fds[kind]}'
+}
+
+fn Process.label() string {
+    return @METHOD
+}
+
+fn main() {
+    assert outside_method == ''
+    assert @METHOD == 'main'
+    assert Process.label() == 'Process.label'
+    process := Process{fds: [3, 5]!}
+    assert process.read(.output) == 'Process.read fd 5'
+}
+""")
+    if os.name == "posix":
+        run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    assert u64(C.FIONREAD) != 0
+    entries := unsafe { &&char(voidptr(C.environ)) }
+    assert entries != unsafe { nil }
+    mut found := false
+    for i := 0; ; i++ {
+        entry := unsafe { entries[i] }
+        if entry == 0 { break }
+        if unsafe { cstring_to_vstring(entry) } == 'CFABRIC_TEST_ENVIRON=probe' {
+            found = true
+            break
+        }
+    }
+    assert found
+}
+""", env={**os.environ, "CFABRIC_TEST_ENVIRON": "probe"})
+
+
 def test_exit_callbacks():
     failed = run(CFABRIC, "--lang=v", "-e",
                  "fn main() { panic(error_with_code('callback failed', 42)) }", check=False)
@@ -3045,6 +3094,7 @@ def main():
     test_records()
     test_sum_types()
     test_interpolation()
+    test_process_library_compatibility()
     test_exit_callbacks()
     test_array_sort()
     test_string_search()
