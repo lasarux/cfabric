@@ -45,6 +45,15 @@ fn test_inferred_generic_calls() {
 	assert target.first == 'after' && target.second == 43
 }
 
+fn read_reference[T](value &T) T {
+	return unsafe { *value }
+}
+
+fn test_inferred_generic_reference() {
+	value := 42
+	assert unsafe { read_reference(&value) } == 42
+}
+
 fn test_generic_struct_instances() {
 	entry := score('round one', 42)
 	assert entry.first == 'round one'

@@ -1919,6 +1919,7 @@ static int64_t find_enum_member(VType type, VToken name) {
 }
 static bool block(VParser *p, VJoin *join);
 static VValue comptime_field_value(VParser *p, VToken name);
+static VToken reflected_selector(const VParser *p, VLexer *lex);
 static VToken field_selector(VParser *p, const char *what);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
@@ -5662,7 +5663,9 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
             VLexer after = *path;
             v_advance(&after);
             VToken member = after.token;
-            v_advance(&after);
+            if (member.kind == '$') member = reflected_selector(p, &after);
+            else v_advance(&after);
+            if (!member.kind) break;
             if (after.token.kind == '(') break;
             VField field;
             if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
@@ -7064,8 +7067,7 @@ static VType parse_pointer_type(VParser *p) {
         if (vlib_scalar_receiver(builtin)) return typed_pointer_tag(builtin, depth, target.line);
         if (builtin) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
-        if (record_type(bound) || array_type(bound) || underlying(bound) == VT_STRING)
-            return typed_pointer_tag(bound, depth, target.line);
+        if (bound) return typed_pointer_tag(bound, depth, target.line);
     }
     int generic = module < 0 ? unqualified_generic_record(p, target.text)
                              : find_generic_record((uint16_t)module, target.text);

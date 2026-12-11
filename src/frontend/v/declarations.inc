@@ -414,11 +414,15 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
 }
 
 static VType inference_argument_type(VParser *p, VLexer argument) {
+    bool address = argument.token.kind == '&';
+    if (address) v_advance(&argument);
     VToken value = argument.token;
     v_advance(&argument);
     if (value.kind == V_NAME) {
         VType type = assignment_target_type(p, value, &argument);
-        if (argument.token.kind == ',' || argument.token.kind == ')') return type;
+        if (argument.token.kind == ',' || argument.token.kind == ')')
+            return address && type ? typed_pointer_tag(type, 1, value.line) : type;
+        if (address) return VT_VOID;
         if (argument.token.kind == '.') {
             v_advance(&argument);
             VToken method = argument.token;
@@ -444,7 +448,7 @@ static VType inference_argument_type(VParser *p, VLexer argument) {
         }
         return VT_VOID;
     }
-    if (argument.token.kind != ',' && argument.token.kind != ')') return VT_VOID;
+    if (address || (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
     switch (value.kind) {
     case V_INTEGER: return VT_INT;
     case V_FLOAT: return VT_F64;
@@ -468,6 +472,8 @@ static void infer_call_bindings(VParser *p, const VGenericFunction *generic, VTo
             v_advance(&parameter);
             count++;
         }
+        bool reference = parameter.token.kind == '&';
+        if (reference) v_advance(&parameter);
         int index = parameter.token.kind == V_NAME ? parameter_index(&bindings->params, parameter.token.text) : -1;
         v_advance(&parameter);
         if (parameter.token.kind != ',' && parameter.token.kind != ')') index = -1;
@@ -478,8 +484,10 @@ static void infer_call_bindings(VParser *p, const VGenericFunction *generic, VTo
         }
         for (unsigned i = 0; i < count; i++) {
             if (argument.token.kind == V_MUT) v_advance(&argument);
-            if (index >= generic->receiver_params && !bindings->types[index])
-                bindings->types[index] = inference_argument_type(p, argument);
+            if (index >= generic->receiver_params && !bindings->types[index]) {
+                VType actual = inference_argument_type(p, argument);
+                bindings->types[index] = reference ? single_pointer_target(actual) : actual;
+            }
             while (argument.token.kind && argument.token.kind != ',' && argument.token.kind != ')') {
                 if (argument.token.kind == '[') skip_group(&argument, '[', ']');
                 else if (argument.token.kind == '(') skip_group(&argument, '(', ')');

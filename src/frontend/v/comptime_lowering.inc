@@ -72,19 +72,31 @@ static VValue comptime_field_value(VParser *p, VToken name) {
     cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
 }
 
-static VToken field_selector(VParser *p, const char *what) {
-    if (kind(p) != '$' || peek(p) != '(') return expect_member_name(p, what);
-    int at = line(p);
-    v_advance(&p->lex);
-    expect(p, '(', "'(' after '$'");
-    VToken name = expect(p, V_NAME, "a compile-time field variable");
-    expect(p, '.', "'.' before compile-time field name");
-    VToken member = expect(p, V_NAME, "'name' in compile-time member selector");
-    expect(p, ')', "')' after compile-time member selector");
-    const VField *field = find_comptime_field(p, name.text);
-    if (!field || !cf_str_eq(member.text, CF_STR_LIT("name")))
-        cf_die(at, "V: expected a compile-time field name in member selector");
+static VToken reflected_selector(const VParser *p, VLexer *lex) {
+    VLexer after = *lex;
+    if (after.token.kind != '$') return (VToken){0};
+    int at = after.token.line;
+    v_advance(&after);
+    if (after.token.kind != '(') return (VToken){0};
+    v_advance(&after);
+    if (after.token.kind != V_NAME) return (VToken){0};
+    const VField *field = find_comptime_field(p, after.token.text);
+    v_advance(&after);
+    if (!field || after.token.kind != '.') return (VToken){0};
+    v_advance(&after);
+    if (!cf_str_eq(after.token.text, CF_STR_LIT("name"))) return (VToken){0};
+    v_advance(&after);
+    if (after.token.kind != ')') return (VToken){0};
+    v_advance(&after);
+    *lex = after;
     return (VToken){field->name, V_NAME, at};
+}
+
+static VToken field_selector(VParser *p, const char *what) {
+    if (kind(p) != '$') return expect_member_name(p, what);
+    VToken member = reflected_selector(p, &p->lex);
+    if (!member.kind) cf_die(line(p), "V: expected a compile-time field name in member selector");
+    return member;
 }
 
 static VType comptime_base_type(VType type) {
