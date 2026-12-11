@@ -1,4 +1,5 @@
 #include "ts_value.h"
+#include "cf_utf8.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -102,29 +103,6 @@ size_t cf_ts_format_number(double number, char *text) {
     }
     while (whole > 0) { *out++ = '0'; whole--; }
     return (size_t)(out - text);
-}
-
-static size_t encode_utf8(char *out, uint32_t c) {
-    if (c < 0x80) {
-        out[0] = (char)c;
-        return 1;
-    }
-    if (c < 0x800) {
-        out[0] = (char)(0xc0 | (c >> 6));
-        out[1] = (char)(0x80 | (c & 63));
-        return 2;
-    }
-    if (c < 0x10000) {
-        out[0] = (char)(0xe0 | (c >> 12));
-        out[1] = (char)(0x80 | ((c >> 6) & 63));
-        out[2] = (char)(0x80 | (c & 63));
-        return 3;
-    }
-    out[0] = (char)(0xf0 | (c >> 18));
-    out[1] = (char)(0x80 | ((c >> 12) & 63));
-    out[2] = (char)(0x80 | ((c >> 6) & 63));
-    out[3] = (char)(0x80 | (c & 63));
-    return 4;
 }
 
 static CfTsAny *new_any(enum CfTsTag tag) {
@@ -397,7 +375,7 @@ typedef struct {
 } TsOutput;
 
 static void write_codepoint(TsOutput *out, uint32_t c) {
-    out->used += encode_utf8(out->buffer + out->used, c);
+    out->used += cf_utf8_encode(out->buffer + out->used, c);
     if (out->used > sizeof(out->buffer) - 4) {
         fwrite(out->buffer, 1, out->used, stdout);
         out->used = 0;

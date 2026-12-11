@@ -368,6 +368,7 @@ is needed. `[]string.join` allocates a single result buffer and reuses the
 original string for a one-element array.
 `string.runes()` decodes Unicode code points and yields U+FFFD for each
 malformed byte, using the same UTF-8 validation as `split('')`.
+String literals accept `\uHHHH` and `\UHHHHHHHH` for Unicode scalar values.
 Rune literals accept single-digit octal escapes such as `\0` and three-digit
 byte escapes such as `\000`. They retain their rune type in local variables
 and match arms. Bytes can be compared with runes and tested for membership

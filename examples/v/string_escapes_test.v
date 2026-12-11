@@ -20,6 +20,14 @@ fn test_escape_marker() {
 	assert `\e` == `\x1b`
 }
 
+fn test_unicode_string_escapes() {
+	bom := '\uFEFF'
+	assert bom.len == 3 && bom[0] == 239 && bom[1] == 187 && bom[2] == 191
+	assert '\u00e9\U0001f642' == 'é🙂'
+	name := 'clock'
+	assert '\u00e9${name}\U0001f642' == 'éclock🙂'
+}
+
 fn test_octal_rune_escapes() {
 	assert nul_rune == 0
 	assert `\0` == `\000` && `\0` == `\x00`

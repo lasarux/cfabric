@@ -1,5 +1,6 @@
 #include "lexer.h"
 #include "cfabric_ir.h"
+#include "cf_utf8.h"
 
 #include <ctype.h>
 
@@ -278,6 +279,14 @@ static uint32_t store_string_bytes(CfStr text, int line, bool c_string) {
                 if (!c_string) *out++ = '\\';
                 else ch = '\x1b';
                 break;
+            case 'u': case 'U': {
+                uint32_t code = escape_digits(&s, end, ch == 'u' ? 4 : 8, 16, line, "Unicode string");
+                if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+                    cf_die(line, "V: invalid Unicode code point in string literal");
+                if (!code && !c_string) cf_die(line, "V: embedded NUL requires a C string");
+                out += cf_utf8_encode(out, code);
+                continue;
+            }
             case 'x':
                 ch = (char)escape_digits(&s, end, 2, 16, line, "hexadecimal string");
                 if (!ch && !c_string) cf_die(line, "V: embedded NUL requires a C string");
