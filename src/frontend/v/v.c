@@ -7335,7 +7335,9 @@ static VField mutable_field(VParser *p, VValue base, VToken member) {
     const VRecord *owner = select_field(record, member, &field);
     if (!owner) cf_die(member.line, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(member.text), record->name);
     check_field_access(p, owner, &field, member.line);
-    if (!field.mutable) cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+    if (!field.mutable && !p->unsafe)
+        cf_die(member.line, "V: field '%.*s' is immutable", CF_STR_FMT(member.text));
+    field.mutable = true;
     return field;
 }
 

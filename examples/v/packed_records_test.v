@@ -32,3 +32,16 @@ fn test_packed_records() {
 	assert sizeof(value) == 9 && sizeof(value.tag) == 4
 	assert Header{}.bytes[1] == 0
 }
+
+struct Container {
+	payload Payload
+}
+
+fn test_unsafe_write_through_packed_union() {
+	mut records := [Container{payload: make_payload()}]
+	unsafe {
+		records[0].payload.Header.tag = u32(42)
+	}
+	assert unsafe { records[0].payload.Header.tag } == 42
+	assert unsafe { records[0].payload.Header.kind } == 3
+}
