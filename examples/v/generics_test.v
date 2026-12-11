@@ -336,6 +336,16 @@ fn test_infer_generic_expression_type() {
 	assert identity('abc'.len) == 3
 }
 
+fn test_infer_generic_from_typed_argument_after_literal() {
+	fraction := f64(2.5)
+	assert lower_value(0, fraction) == 0.0
+	assert lower_value(2, 1.5) == 1.5
+	tiny := u8(8)
+	assert lower_value(6, tiny) == u8(6)
+	short_fraction := f32(1.5)
+	assert lower_value(1.25, short_fraction) == f32(1.25)
+}
+
 fn match_type[T](value T) string {
 	$match T.typ {
 		int { return 'integer' }

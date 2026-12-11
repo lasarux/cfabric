@@ -597,13 +597,14 @@ static VNumericOperand inference_expression(VParser *p, VLexer *argument, int mi
     return lhs;
 }
 
-static VType inference_argument_type(VParser *p, VLexer argument, unsigned depth) {
+static VNumericOperand infer_argument(VParser *p, VLexer argument, unsigned depth) {
     VNumericOperand value = inference_expression(p, &argument, 1, depth);
-    return argument.token.kind == ',' || argument.token.kind == ')' ? value.type : VT_VOID;
+    return argument.token.kind == ',' || argument.token.kind == ')' ? value : (VNumericOperand){0};
 }
 
 static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLexer argument,
                                VTypeBindings *bindings, unsigned depth) {
+    VType literal_types[V_MAX_TYPE_PARAMS] = {0};
     VLexer parameter = generic->parameters;
     v_advance(&parameter);
     while (parameter.token.kind && parameter.token.kind != ')' && argument.token.kind && argument.token.kind != ')') {
@@ -628,8 +629,12 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
         for (unsigned i = 0; i < count; i++) {
             if (argument.token.kind == V_MUT) v_advance(&argument);
             if (index >= generic->receiver_params && !bindings->types[index]) {
-                VType actual = inference_argument_type(p, argument, depth);
-                bindings->types[index] = reference ? single_pointer_target(actual) : actual;
+                VNumericOperand actual = infer_argument(p, argument, depth);
+                if (!reference && actual.constant && (actual.type == VT_INT || actual.type == VT_F64)) {
+                    if (!literal_types[index] || actual.type == VT_F64) literal_types[index] = actual.type;
+                } else {
+                    bindings->types[index] = reference ? single_pointer_target(actual.type) : actual.type;
+                }
             }
             while (argument.token.kind && argument.token.kind != ',' && argument.token.kind != ')') {
                 if (argument.token.kind == '[') skip_group(&argument, '[', ']');
@@ -643,8 +648,10 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
         if (parameter.token.kind != ',') break;
         v_advance(&parameter);
     }
-    for (uint8_t i = generic->receiver_params; i < bindings->params.count; i++)
+    for (uint8_t i = generic->receiver_params; i < bindings->params.count; i++) {
+        if (!bindings->types[i]) bindings->types[i] = literal_types[i];
         if (!bindings->types[i]) return false;
+    }
     return true;
 }
 
