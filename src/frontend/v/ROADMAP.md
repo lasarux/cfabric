@@ -400,8 +400,9 @@ buffered values after close and can use `or` when no value remains. A send
 copies array storage, including arrays nested in structs, into application
 storage so it can outlive the sender's frame. Reclaiming that storage after
 the receiver is done with it remains open.
-A `select` statement with one receive arm and an `else` arm polls open
-channels without blocking. `try_push` and `try_pop` report the operation's
+A `select` statement handles send and receive arms, waits on buffered
+channels, and polls open channels when it has an `else` arm.
+`try_push` and `try_pop` report the operation's
 `ChanState`. A successful `try_pop` assigns the received value, including
 queued values from a closed channel.
 On macOS and Linux, `spawn fn_name(args)` starts a detached worker for a
@@ -787,8 +788,8 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 
 1. **Control flow over more types.** Add optional values and `if value := …`
    bindings, and extend result payloads and error information. Extend
-   `match` to sum types. Add custom-iterator loops, multi-arm and blocking
-   channel `select`, and joinable V threads.
+   `match` to sum types. Add custom-iterator loops, select timeouts,
+   unbuffered select handoffs, and joinable V threads.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    richer callback signatures.

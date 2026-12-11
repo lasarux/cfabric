@@ -6307,6 +6307,38 @@ static VValue field_equality(VParser *p, VValue lhs, VValue rhs, int at) {
     return compare(p, CC_EQ, lhs, rhs);
 }
 
+static VValue range_compare(VParser *p, uint8_t test, VValue value, VValue bound, int at) {
+    value.type = numeric_base(value.type);
+    bound.type = numeric_base(bound.type);
+    if (integer_width(value.type) && integer_width(bound.type)) {
+        if (value.type != VT_USIZE) value.type = VT_I64;
+        if (bound.type != VT_USIZE) bound.type = VT_I64;
+        return compare_integers(p, test, value, bound);
+    }
+    if ((floating(value.type) || integer_width(value.type)) && (floating(bound.type) || integer_width(bound.type))) {
+        VType common = numeric_width(value, bound);
+        value = coerce(p, common, value, at, false);
+        bound = coerce(p, common, bound, at, false);
+        return compare(p, test, value, bound);
+    }
+    cf_die(at, "V: range membership requires numeric values");
+}
+
+static VValue range_membership(VParser *p, VValue value, VValue lower, VToken token, int precedence) {
+    uint16_t slot = typed_slot(p, VT_BOOL);
+    uint32_t done = label(p);
+    VValue in_range = range_compare(p, CC_GE, value, lower, token.line);
+    write_slot(p, slot, in_range);
+    branch(p, OP_BRZ, in_range.wire, done);
+    VValue upper = expression(p, precedence + 1);
+    write_slot(p, slot, range_compare(p, CC_LT, value, upper, token.line));
+    mark(p, done);
+    VValue result = read_slot(p, VT_BOOL, slot);
+    if (token.kind == V_NOT_IN)
+        result.wire = emit(p, OP_LNOT, FLAG_PURE | FLAG_BOOL, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
+    return result;
+}
+
 static VValue expression(VParser *p, int min_prec) {
     enter(p);
     VValue lhs = prefix(p);
@@ -6381,6 +6413,10 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = array_type(lhs.type) ? array_equality(p, lhs, rhs, tok.line) : record_equality(p, lhs, rhs, tok.line);
             if (tok.kind == V_NE) lhs.wire = op(p, OP_LNOT, lhs.wire, WIRE_NONE);
         } else if (tok.kind == V_IN || tok.kind == V_NOT_IN) {
+            if (take(p, V_RANGE)) {
+                lhs = range_membership(p, lhs, rhs, tok, prec);
+                continue;
+            }
             if (map_type(rhs.type)) rhs = load_field(p, rhs, &record_of(rhs.type)->fields[0]);
             if (!array_type(rhs.type) || array_type(array_of(rhs.type).element) ||
                 record_type(array_of(rhs.type).element))
@@ -8362,36 +8398,7 @@ static void declare_static_local(VParser *p) {
 }
 
 #include "spawn_lowering.inc"
-
-static bool select_statement(VParser *p) {
-    v_advance(&p->lex);
-    expect(p, '{', "'{' after select");
-    VToken binding = {0};
-    if (kind(p) == V_NAME && peek(p) == V_DECLARE) {
-        binding = expect(p, V_NAME, "a channel receive binding");
-        expect(p, V_DECLARE, "':=' after channel receive binding");
-    }
-    VToken arrow = expect(p, V_ARROW, "'<-' for a select receive");
-    uint32_t start = g_cf.node_count;
-    VValue channel = postfix(p, operand(p), start, true);
-    uint32_t otherwise = label(p), done = label(p);
-    if (!channel_type(channel.type)) cf_die(arrow.line, "V: receive requires a channel");
-    VJoin received = {.slot = WIRE_NONE};
-    VValue status = try_channel_operation(p, channel, (VValue){0}, &received, true, arrow.line);
-    branch(p, OP_BRNZ, status.wire, otherwise);
-    VValue item = join_value(p, received);
-    int locals = p->local;
-    if (binding.kind) store_local(p, binding, false, item);
-    bool terminates = block(p, NULL);
-    p->local = locals;
-    if (!terminates) jump(p, done);
-    mark(p, otherwise);
-    expect(p, V_ELSE, "'else' after the select receive arm");
-    bool fallback_terminates = block(p, NULL);
-    expect(p, '}', "'}' after select");
-    mark(p, done);
-    return terminates && fallback_terminates;
-}
+#include "select_lowering.inc"
 
 static bool statement(VParser *p) {
     VToken tok = token(p);

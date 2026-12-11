@@ -116,6 +116,18 @@ fn test_integer_range_types() {
 	}
 }
 
+fn skipped_range_bound() int {
+	panic('the upper bound should be skipped')
+}
+
+fn test_range_membership() {
+	assert 1 in 1 .. 4
+	assert 4 !in 1 .. 4
+	assert 0 !in 1 .. skipped_range_bound()
+	assert f32(1.5) in f32(1) .. f32(2)
+	assert u32(4_294_967_293) in i64(4_294_967_292) .. u32(4_294_967_295)
+}
+
 fn json_token(byte u8) int {
 	return match byte {
 		`"` { 1 }

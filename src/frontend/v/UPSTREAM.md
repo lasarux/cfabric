@@ -839,3 +839,35 @@ V 0.5.3 (`3845720`) with `-cc clang -gc none` rejects
 `unsafe { ptr[-1] }` as a negative index. Given `ptr := &values[1]`,
 `back := -1`, and the same allocation, `unsafe { ptr[back] }` reads
 the preceding element. The two forms use the same offset and address.
+
+## A channel send shares nested array storage with the sender
+
+V 0.5.3 (`3845720`) prints `9` with `-cc clang -gc none`, also
+with `-autofree`.
+
+```v
+struct Batch {
+	items []int
+}
+
+fn send(data chan []Batch, finished chan bool) {
+	mut items := [1, 2]
+	data <- [Batch{items: items}]
+	items[0] = 9
+	finished <- true
+}
+
+fn main() {
+	data := chan []Batch{cap: 1}
+	finished := chan bool{}
+	spawn send(data, finished)
+	done := <-finished
+	batch := <-data
+	assert done
+	println(batch[0].items[0])
+}
+```
+
+The second channel orders the mutation before the read. The example
+demonstrates shared backing storage without concurrent access to the
+same element. CFabric copies array storage on send and prints `1`.

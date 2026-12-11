@@ -39,7 +39,8 @@ fn test_spawn_channel() {
 	batches := chan []Batch{cap: 1}
 	finished := chan bool{}
 	spawn queue_batch(batches, finished)
-	assert <-finished
+	done := <-finished
+	assert done
 	batch := <-batches
 	assert batch[0].items == [1, 2]
 }
@@ -77,7 +78,8 @@ fn test_poll_channel() {
 		<-queue { assert false }
 		else {}
 	}
-	assert (<-queue).sequence == 42
+	last := <-queue
+	assert last.sequence == 42
 }
 
 fn test_try_channel_methods() {
@@ -90,6 +92,42 @@ fn test_try_channel_methods() {
 	assert queue.try_push('closed') == .closed
 	assert queue.try_pop(mut received) == .success && received == 'first'
 	assert queue.try_pop(mut received) == .closed && received == 'first'
+}
+
+fn test_select_send_and_receive() {
+	stop := chan bool{cap: 1}
+	work := chan int{cap: 1}
+	stop <- true
+	work <- 9
+	select {
+		flag := <-stop { assert flag }
+		work <- 42 { assert false }
+	}
+	first := <-work
+	assert first == 9
+	select {
+		flag := <-stop { assert !flag }
+		work <- 42 {}
+	}
+	second := <-work
+	assert second == 42
+	work.close()
+	select {
+		work <- 43 { assert false }
+	}
+	select {
+		value := <-work { assert value == 0 }
+	}
+}
+
+fn test_select_waits_for_worker() {
+	ready := chan Tick{cap: 1}
+	other := chan Tick{cap: 1}
+	spawn push(ready, 23)
+	select {
+		tick := <-ready { assert tick.sequence == 23 }
+		<-other { assert false }
+	}
 }
 
 fn test_buffered_channel() {
