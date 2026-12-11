@@ -432,6 +432,33 @@ uint32_t cf_jit_capacity(void) {
     return (uint32_t)((size_t)slab_size - off);
 }
 
+uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional) {
+    uint32_t capacity = cf_jit_capacity();
+    uint64_t required = (uint64_t)used + additional;
+    if (required <= capacity) return capacity;
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) || g_cf.lib_mode || cf_link_active() ||
+        s_slab_shared || !g_cf.jit_slab_base || g_cf.jit_buf != g_cf.jit_slab_base ||
+        g_cf.jit_slab_cur != g_cf.jit_slab_base || used > capacity || required > INT32_MAX)
+        return capacity;
+
+    uint32_t next = capacity;
+    while (next < required) next = next <= INT32_MAX / 2 ? next * 2 : INT32_MAX;
+    /* Standalone object instructions carry relocations and can move as bytes. */
+    void *buffer = mmap(NULL, next, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (buffer == MAP_FAILED) return capacity;
+    memcpy(buffer, g_cf.jit_buf, used);
+    munmap(g_cf.jit_slab_base, g_cf.jit_slab_size);
+#if CF_ABI_DARWIN
+    if (s_slab_is_mapjit) {
+        pthread_jit_write_protect_np(1);
+        s_slab_is_mapjit = 0;
+    }
+#endif
+    g_cf.jit_slab_base = g_cf.jit_slab_cur = g_cf.jit_buf = buffer;
+    g_cf.jit_slab_size = next;
+    return next;
+}
+
 int64_t cf_now_ns(void) {
 #if defined(__APPLE__)
     uint64_t t = mach_absolute_time();

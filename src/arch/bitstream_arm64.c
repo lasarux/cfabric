@@ -140,8 +140,14 @@ static uint32_t s_epi_lbl;
 static const uint8_t ARM_INT_PIN[10] = { 19,20,21,22,23,24,25,26,27,28 };
 static const uint8_t ARM_FP_PIN[8]   = { 8,9,10,11,12,13,14,15 };
 
+static inline void arm64_reserve_output(uint32_t bytes, const char *failure) {
+    if (s_off <= s_end && bytes <= s_end - s_off) return;
+    s_end = cf_grow_object_buffer(s_off, bytes);
+    if (s_off > s_end || bytes > s_end - s_off) cf_die(0, "%s", failure);
+}
+
 static inline void emit32(uint32_t insn) {
-    if (s_off + 4 > s_end) cf_die(0, "ARM64 JIT buffer overflow");
+    arm64_reserve_output(4, "ARM64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &insn, 4);
     s_off += 4;
 }
@@ -3444,7 +3450,7 @@ static void emit_one_core_arm64(IPCore *core) {
         if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
         uint32_t fp_base = s_off;
         uint32_t n_lit = s_fp_pool_cnt - core_fp_start;
-        if (s_off + n_lit * 8u > s_end) cf_die(0, "ARM64 object FP pool overflow");
+        arm64_reserve_output(n_lit * 8u, "ARM64 object FP pool overflow");
         memcpy(g_cf.jit_buf + s_off, s_fp_pool + core_fp_start, (size_t)n_lit * 8u);
         s_off += n_lit * 8u;
         uint32_t out_fix = core_fix_start;
@@ -3520,7 +3526,7 @@ void cf_arm64_emit_finish(void) {
     if (s_fp_pool_cnt > 0) {
         if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
         fp_pool_base = s_off;
-        if (s_off + s_fp_pool_cnt * 8u > s_end) cf_die(0, "ARM64 JIT FP pool overflow");
+        arm64_reserve_output(s_fp_pool_cnt * 8u, "ARM64 JIT FP pool overflow");
         memcpy(g_cf.jit_buf + s_off, s_fp_pool, (size_t)s_fp_pool_cnt * 8u);
         s_off += s_fp_pool_cnt * 8u;
     }

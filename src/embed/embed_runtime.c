@@ -161,6 +161,12 @@ uint32_t cf_jit_capacity(void) {
     return (uint32_t)((size_t)g_cf.jit_slab_size - off);
 }
 
+uint32_t cf_grow_object_buffer(uint32_t used, uint32_t additional) {
+    (void)used;
+    (void)additional;
+    return cf_jit_capacity();
+}
+
 /* Compile-phase telemetry is not collected. */
 int64_t cf_now_ns(void) { return 0; }
 

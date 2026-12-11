@@ -134,19 +134,25 @@ static const uint8_t X64_WIN_ARG_GPR[4] = { X_RCX, X_RDX, X_R8, X_R9 };
 #endif
 
 /* --- Low-Level Byte Emitters --- */
+static inline void x64_reserve_output(uint32_t bytes) {
+    if (s_off <= s_end && bytes <= s_end - s_off) return;
+    s_end = cf_grow_object_buffer(s_off, bytes);
+    if (s_off > s_end || bytes > s_end - s_off) cf_die(0, "x86-64 JIT buffer overflow");
+}
+
 static inline void eb(uint8_t b) {
-    if (s_off + 1 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
+    x64_reserve_output(1);
     g_cf.jit_buf[s_off++] = b;
 }
 
 static inline void e32(uint32_t v) {
-    if (s_off + 4 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
+    x64_reserve_output(4);
     memcpy(g_cf.jit_buf + s_off, &v, 4);
     s_off += 4;
 }
 
 static inline void e64(uint64_t v) {
-    if (s_off + 8 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
+    x64_reserve_output(8);
     memcpy(g_cf.jit_buf + s_off, &v, 8);
     s_off += 8;
 }
