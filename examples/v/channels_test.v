@@ -20,6 +20,30 @@ fn push(queue TickChannel, sequence int) {
 	queue <- Tick{sequence: sequence}
 }
 
+struct Batch {
+	items []int
+}
+
+fn queue_batch(queue chan []Batch, finished chan bool) {
+	mut items := [1, 2]
+	queue <- [Batch{items: items}]
+	items[0] = 9
+	finished <- true
+}
+
+fn test_spawn_channel() {
+	queue := chan Tick{}
+	spawn push(queue, 17)
+	tick := <-queue
+	assert tick.sequence == 17
+	batches := chan []Batch{cap: 1}
+	finished := chan bool{}
+	spawn queue_batch(batches, finished)
+	assert <-finished
+	batch := <-batches
+	assert batch[0].items == [1, 2]
+}
+
 fn test_buffered_channel() {
 	t := ticker(2)
 	assert t.ticks.cap == 2 && t.ticks.len == 0 && !t.ticks.closed

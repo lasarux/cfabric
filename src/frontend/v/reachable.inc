@@ -41,10 +41,17 @@ static void lower_reachable_bodies(VParser *p, uint32_t definitions) {
         queue_called_bodies(&queue, &g_cf.cores[value->getter]);
         save_native_batch(p, false);
     }
+    size_t workers = 0;
     for (uint32_t i = 0; i < queue.count; i++) {
         uint16_t id = queue.ids[i];
         lower_function(p, id);
         queue_called_bodies(&queue, &g_cf.cores[id]);
         save_native_batch(p, false);
+        while (workers < spawn_entries.count) {
+            VSpawnEntry worker = spawn_entries.data[workers++];
+            lower_spawn_entry(p, worker);
+            queue_called_bodies(&queue, &g_cf.cores[worker.thunk]);
+            save_native_batch(p, false);
+        }
     }
 }

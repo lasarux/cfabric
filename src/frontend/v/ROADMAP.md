@@ -396,9 +396,15 @@ Assignments can unpack those tuples into multiple variables.
 Channels support typed handles, `chan T{cap: n}`, blocking sends and receives,
 buffered FIFO delivery, and handoffs between threads on unbuffered channels.
 The supported members are `cap`, `len`, `closed`, and `close()`. Receives drain
-buffered values after close and can use `or` when no value remains. Channels
-are released at application exit. Channel values containing borrowed arrays
-and native V thread creation still need support.
+buffered values after close and can use `or` when no value remains. A send
+copies array storage, including arrays nested in structs, into application
+storage so it can outlive the sender's frame. Reclaiming that storage after
+the receiver is done with it remains open.
+On macOS and Linux, `spawn fn_name(args)` starts a detached worker for a
+named void function. Workers accept channels, strings, and scalar values.
+If a worker is still running when the application returns, process exit
+reclaims shared storage. Thread handles, joining, and composite worker
+arguments remain open.
 `@[no_profile]` excludes functions from profile instrumentation, and
 `@[no_trace]` is accepted on functions.
 Conditional function attributes such as `@[if debug ?]` omit disabled
@@ -772,7 +778,7 @@ tools. [V test suite guide](https://github.com/vlang/v/blob/master/TESTS.md)
 1. **Control flow over more types.** Add optional values and `if value := …`
    bindings, and extend result payloads and error information. Extend
    `match` to sum types. Add custom-iterator loops, channel `select`,
-   and V thread spawning.
+   and joinable V threads.
    Expand the upstream test set as each feature lands.
 2. **C interoperability.** Extend the C ABI to by-value structs and
    richer callback signatures.

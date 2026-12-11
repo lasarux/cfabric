@@ -141,6 +141,7 @@ typedef struct {
     VValue array_scope;
     int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
+    uint32_t workers_offset;
     VType result_type, expected_enum, expected_integer, expected_record_reference, expected_branch;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_declarations, short_record_argument;
@@ -6200,8 +6201,9 @@ static VValue expression(VParser *p, int min_prec) {
         if (tok.kind == V_ARROW) {
             if (!channel_type(lhs.type)) cf_die(tok.line, "V: send requires a channel");
             VType element = channel_of(lhs.type)->element;
-            if (borrows_array(element)) cf_die(tok.line, "V: channels cannot retain borrowed array values");
             VValue item = coerce(p, element, typed_expression(p, 1, element), tok.line, false);
+            if (borrows_array(element))
+                item = copy_array_value(p, item, application_allocations(p, tok.line), false);
             send_channel(p, lhs, item);
             lhs = (VValue){.type = VT_VOID, .wire = WIRE_NONE};
             continue;
@@ -7481,7 +7483,7 @@ static bool takes_value(VParser *p) {
     switch (kind(p)) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_CT_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
-    case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
+    case V_GOTO: case V_ASSERT: case V_SPAWN: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
     case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p) && !static_local_start(p);
     default: return true;
@@ -8195,6 +8197,8 @@ static void declare_static_local(VParser *p) {
     write_slot(p, slot, address);
 }
 
+#include "spawn_lowering.inc"
+
 static bool statement(VParser *p) {
     VToken tok = token(p);
     if (take(p, ';')) return false;
@@ -8232,6 +8236,10 @@ static bool statement(VParser *p) {
     }
     if (take(p, V_ASSERT)) {
         assert_statement(p, tok.line);
+        return false;
+    }
+    if (take(p, V_SPAWN)) {
+        spawn_statement(p, tok.line);
         return false;
     }
     if (static_local_start(p)) {
@@ -10031,7 +10039,8 @@ static void wrap_entry(VParser *p) {
     bool arguments = p->arguments_offset != UINT32_MAX;
     bool allocations = p->allocations_offset != UINT32_MAX;
     bool strings = p->strings_offset != UINT32_MAX;
-    if (!arguments && !allocations && !strings && p->exit_callbacks_offset == UINT32_MAX) return;
+    bool workers = p->workers_offset != UINT32_MAX;
+    if (!arguments && !allocations && !strings && !workers && p->exit_callbacks_offset == UINT32_MAX) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -10056,8 +10065,16 @@ static void wrap_entry(VParser *p) {
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
     run_exit_callbacks(p);
+    uint32_t done = workers ? label(p) : 0;
+    if (workers) {
+        /* A detached worker may still be using application-owned storage. */
+        uint16_t active = emit(p, OP_ATOMIC_LD, 0, MEM_U32, active_workers(p).wire,
+                               WIRE_NONE, WIRE_NONE, ATOMIC_ACQUIRE);
+        branch(p, OP_BRNZ, active, done);
+    }
     if (strings) release_owned_strings(p);
     if (allocations) release_allocations(p, application_allocations(p, 0));
+    if (workers) mark(p, done);
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
@@ -10102,7 +10119,8 @@ void v_compile_pipeline(const char *source, const char *path) {
     VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1, .exit_core = -1,
                  .failure_core = -1,
                  .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX,
-                 .exit_callbacks_offset = UINT32_MAX};
+                 .exit_callbacks_offset = UINT32_MAX, .workers_offset = UINT32_MAX};
+    spawn_entries.count = 0;
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     c_records.count = 0;

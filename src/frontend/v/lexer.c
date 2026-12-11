@@ -102,7 +102,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
         {"const", V_CONST}, {"mut", V_MUT},
         {"if", V_IF}, {"else", V_ELSE}, {"match", V_MATCH}, {"for", V_FOR}, {"in", V_IN}, {"or", V_OR_BLOCK},
         {"return", V_RETURN}, {"break", V_BREAK}, {"continue", V_CONTINUE}, {"defer", V_DEFER},
-        {"unsafe", V_UNSAFE}, {"goto", V_GOTO}, {"assert", V_ASSERT}, {"true", V_TRUE}, {"false", V_FALSE},
+        {"spawn", V_SPAWN}, {"unsafe", V_UNSAFE}, {"goto", V_GOTO}, {"assert", V_ASSERT}, {"true", V_TRUE}, {"false", V_FALSE},
     };
     static const struct { const char *text; int kind; } operators[] = {
         {">>>=", V_USHR_ASSIGN}, {">>>", V_USHR}, {">>=", V_SHR_ASSIGN}, {"<<=", V_SHL_ASSIGN},
