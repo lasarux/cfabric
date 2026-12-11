@@ -7062,6 +7062,7 @@ static VValue branch_expression(VParser *p, const VJoin *join, int at) {
     VType expected = tuple_type(join->type) ? join->type : join->expected;
     if (tuple_type(expected)) return tuple_expression(p, expected, at);
     if (option_type(expected)) return typed_expression(p, 1, expected);
+    if (enum_type(join->type)) return typed_expression(p, 1, join->type);
     VValue items[V_MAX_TUPLE_ITEMS];
     VType types[V_MAX_TUPLE_ITEMS];
     uint8_t count = 0;

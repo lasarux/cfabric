@@ -101,3 +101,14 @@ fn test_shorthand_enum_assignment() {
     modes[0] = .running
     assert modes[0] == .running
 }
+
+fn test_shorthand_enum_branch_values() {
+    running := false
+    mode := if running { Mode.running } else { .idle }
+    assert mode == .idle
+    next := match mode {
+        .idle { Mode.running }
+        else { .stopped }
+    }
+    assert next == .running
+}
