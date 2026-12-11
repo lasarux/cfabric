@@ -1247,10 +1247,10 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params, 
                    op == OP_UXTB || op == OP_UXTH || op == OP_UXTW)) {
             int64_t r = 0;
             switch (op) {
-            case OP_NEG:    r = -c0; break;
+            case OP_NEG:    r = (int64_t)(UINT64_C(0) - (uint64_t)c0); break;
             case OP_BITNOT: r = ~c0; break;
             case OP_LNOT:   r = (c0 == 0) ? 1 : 0; break;
-            case OP_ABS:    r = (c0 < 0) ? -c0 : c0; break;
+            case OP_ABS:    r = (c0 < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)c0) : c0; break;
             case OP_SXTB:   r = (int64_t)(int8_t)c0; break;
             case OP_SXTH:   r = (int64_t)(int16_t)c0; break;
             case OP_SXTW:   r = (int64_t)(int32_t)c0; break;
