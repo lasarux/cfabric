@@ -1,4 +1,5 @@
 #include <poll.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@ struct C.winsize {
 
 fn C.pipe(voidptr) int
 fn C.write(int, &char, u64) i64
+fn C.strlen(&u8) u64
 fn C.close(int) int
 fn C.poll(voidptr, u32, int) int
 fn C.ioctl(int, u64, ...voidptr) int
@@ -44,7 +46,9 @@ fn check_poll_records() {
 		C.close(fd)
 		C.close(write_fd)
 	}
-	assert C.write(write_fd, c'x', u64(1)) == i64(1)
+	text := [u8(120)]!
+	assert C.write(write_fd, &text[0], u64(1)) == i64(1)
+	assert C.strlen(c'x') == u64(1)
 
 	entries := [C.pollfd{fd: -1}, C.pollfd{fd: fd, events: i16(C.POLLIN)}]
 	assert entries[0].fd == -1 && entries[1].fd == fd

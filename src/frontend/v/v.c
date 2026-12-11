@@ -4310,12 +4310,17 @@ static VValue foreign_record_address(VParser *p, VType expected, int at) {
     return argument;
 }
 
+static bool foreign_byte_pointer(VType type) {
+    return underlying(type) == VT_C_STRING || integer_width(underlying(single_pointer_target(type))) == 8;
+}
+
 static VValue foreign_argument(VParser *p, VType type, int at) {
     VValue address = foreign_record_address(p, type, at);
     if (address.type) return address;
     VValue arg = call_argument(p, type);
     if (callback_type(type) && callback_type(arg.type)) arg = foreign_callback_value(p, arg);
     if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
+    if (foreign_byte_pointer(type) && foreign_byte_pointer(arg.type)) arg.type = type;
     bool integer_conversion = integer_width(underlying(type)) && integer_width(underlying(arg.type));
     return coerce(p, type, arg, at, integer_conversion);
 }
