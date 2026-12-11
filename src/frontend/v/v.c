@@ -1897,8 +1897,12 @@ static VType common_numeric_type(VNumericOperand a, VNumericOperand b) {
     if (a.type == VT_F64 && !(b.type == VT_F32 && a.constant)) return VT_F64;
     if (b.type == VT_F64 && !(a.type == VT_F32 && b.constant)) return VT_F64;
     if (a.type == VT_F32 || b.type == VT_F32) return VT_F32;
-    if (a.type == VT_USIZE || b.type == VT_USIZE) return VT_USIZE;
     if (a.type == VT_I64 || b.type == VT_I64) return VT_I64;
+    if (a.type == VT_USIZE || b.type == VT_USIZE) {
+        if (b.type == VT_USIZE && integer_width(a.type) && !unsigned_integer(a.type) &&
+            !(a.type == VT_INT && a.constant && a.integer >= 0)) return a.type;
+        return VT_USIZE;
+    }
     if (a.type == VT_RUNE || b.type == VT_RUNE) return VT_RUNE;
     if (a.type == b.type && narrow_integer(a.type)) return a.type;
     if (narrow_integer(b.type)) {
@@ -5838,9 +5842,11 @@ static VValue expression(VParser *p, int min_prec) {
             bool shift = tok.kind == V_SHL || tok.kind == V_SHR || tok.kind == V_USHR;
             VType type = lhs.type == array_flags_type || (shift && integer_width(lhs.type))
                 ? lhs.type : numeric_width(lhs, rhs);
-            lhs = coerce(p, type, lhs, tok.line, type == VT_RUNE && integer_width(lhs.type));
+            bool mixed_word = integer_width(lhs.type) && integer_width(rhs.type) &&
+                              (lhs.type == VT_USIZE || rhs.type == VT_USIZE);
+            lhs = coerce(p, type, lhs, tok.line, mixed_word || (type == VT_RUNE && integer_width(lhs.type)));
             if (!shift || !integer_width(rhs.type))
-                rhs = coerce(p, type, rhs, tok.line, type == VT_RUNE && integer_width(rhs.type));
+                rhs = coerce(p, type, rhs, tok.line, mixed_word || (type == VT_RUNE && integer_width(rhs.type)));
             lhs = numeric_op(p, arith_op(tok.kind), lhs, rhs, tok.line);
         }
     }

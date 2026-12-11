@@ -70,3 +70,11 @@ fn test_unsigned_word_arithmetic() {
 	assert bits ^ u8(1) == u32(0x80000001)
 	assert bits + u32(0x80000000) == u32(0)
 }
+fn signed_clock_millis(seconds i64, microseconds i32) i64 {
+	return i64(seconds * u64(1000) + microseconds / u64(1000))
+}
+
+fn test_mixed_integer_arithmetic() {
+	assert signed_clock_millis(100, 200_000) == 100_200
+	assert signed_clock_millis(-1, -2_000) == -1002
+}
