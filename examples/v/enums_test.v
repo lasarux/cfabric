@@ -155,3 +155,14 @@ fn test_flag_enum_masks() {
     assert u32(selected) == 9
     assert selected & .write == .write
 }
+
+fn test_comptime_enum_values() {
+    mut names := []string{}
+    mut values := []Capabilities{}
+    $for member in Capabilities.values {
+        names << member.name
+        values << member.value
+    }
+    assert names == ['read', 'write', 'execute', 'high']
+    assert values[1] == Capabilities.write && values[3] == Capabilities.high
+}

@@ -565,7 +565,7 @@ static VNumericOperand inference_operand(VParser *p, VLexer *argument, unsigned 
     case V_FLOAT: return (VNumericOperand){VT_F64, true, 0};
     case V_TRUE: case V_FALSE: return (VNumericOperand){.type = VT_BOOL};
     case V_RUNE: return (VNumericOperand){.type = VT_RUNE};
-    case V_STRING: case V_INTERPOLATED_STRING:
+    case V_STRING: case V_INTERPOLATED_STRING: case V_RAWSTRING:
         return (VNumericOperand){.type = path_value_type(p, VT_STRING, argument, true)};
     default: return (VNumericOperand){0};
     }

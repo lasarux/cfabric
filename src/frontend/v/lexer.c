@@ -55,11 +55,11 @@ static const char *scan_interpolation(const char *start, int *line, unsigned dep
     return inner.next;
 }
 
-static const char *scan_quote(const char *quote, int *line, unsigned depth, bool *interpolated) {
+static const char *scan_quote(const char *quote, int *line, unsigned depth, bool raw, bool *interpolated) {
     int start_line = *line;
     for (const char *s = quote + 1; *s; s++) {
         if (*s == *quote) return s + 1;
-        if (*s == '\\' && s[1]) {
+        if (!raw && *s == '\\' && s[1]) {
             s++;
         } else if (interpolated && *s == '$' && s[1] == '{') {
             *interpolated = true;
@@ -120,13 +120,13 @@ static void scan_token(VLexer *lex, unsigned depth) {
     if (isdigit((unsigned char)*start) || (*start == '.' && isdigit((unsigned char)start[1]))) {
         end = scan_number(start, &kind);
     } else if (*start == '\'' || *start == '"' || *start == '`' ||
-               (*start == 'c' && (start[1] == '\'' || start[1] == '"'))) {
-        bool c_string = *start == 'c';
-        const char *quote = start + c_string;
-        kind = *start == '`' ? V_RUNE : (c_string ? V_CSTRING : V_STRING);
+               ((*start == 'c' || *start == 'r') && (start[1] == '\'' || start[1] == '"'))) {
+        bool c_string = *start == 'c', raw = *start == 'r';
+        const char *quote = start + (c_string || raw);
+        kind = *start == '`' ? V_RUNE : (c_string ? V_CSTRING : raw ? V_RAWSTRING : V_STRING);
         bool interpolated = false;
         int end_line = lex->token.line;
-        end = scan_quote(quote, &end_line, depth, kind == V_STRING ? &interpolated : NULL);
+        end = scan_quote(quote, &end_line, depth, raw, kind == V_STRING ? &interpolated : NULL);
         if (interpolated) kind = V_INTERPOLATED_STRING;
         lex->trailing_lines = end_line - lex->token.line;
     } else if (v_name_char((unsigned char)*start)) {
@@ -317,6 +317,13 @@ uint32_t v_store_string_text(CfStr text, int line) {
 }
 
 uint32_t v_store_string(VToken token) {
+    if (token.kind == V_RAWSTRING) {
+        CfStr bytes = cf_str(token.text.ptr + 2, token.text.len - 3);
+        uint32_t offset = cf_reserve_literal(bytes.len + 1);
+        memcpy(g_cf.str_pool + offset, bytes.ptr, bytes.len);
+        g_cf.str_pool[offset + bytes.len] = '\0';
+        return offset;
+    }
     return store_string_bytes(cf_str(token.text.ptr + 1, token.text.len - 2), token.line, token.kind == V_CSTRING, NULL);
 }
 

@@ -2,12 +2,19 @@ struct VComptimeField {
     const VComptimeField *outer;
     CfStr name;
     const VField *field;
+    VType enum_type;
+    VEnumMember enum_member;
 };
 
-static const VField *find_comptime_field(const VParser *p, CfStr name) {
+static const VComptimeField *find_comptime_binding(const VParser *p, CfStr name) {
     for (const VComptimeField *binding = p->comptime_field; binding; binding = binding->outer)
-        if (cf_str_eq(name, binding->name)) return binding->field;
+        if (cf_str_eq(name, binding->name)) return binding;
     return NULL;
+}
+
+static const VField *find_comptime_field(const VParser *p, CfStr name) {
+    const VComptimeField *binding = find_comptime_binding(p, name);
+    return binding ? binding->field : NULL;
 }
 
 static uint32_t field_attribute_literal(VFieldAttribute *attribute, int at) {
@@ -59,10 +66,18 @@ static int comptime_field_flag(const VField *field, CfStr name) {
 }
 
 static VValue comptime_field_value(VParser *p, VToken name) {
-    const VField *field = find_comptime_field(p, name.text);
-    if (!field) return (VValue){0};
+    const VComptimeField *binding = find_comptime_binding(p, name.text);
+    if (!binding) return (VValue){0};
     expect(p, '.', "'.' before compile-time field property");
     VToken member = expect(p, V_NAME, "a compile-time field property");
+    if (binding->enum_type) {
+        if (cf_str_eq(member.text, CF_STR_LIT("value")))
+            return constant(p, binding->enum_type, binding->enum_member.value);
+        if (cf_str_eq(member.text, CF_STR_LIT("name")))
+            return literal(p, v_store_string_text(binding->enum_member.name, member.line));
+        cf_die(member.line, "V: unsupported compile-time enum property '%.*s'", CF_STR_FMT(member.text));
+    }
+    const VField *field = binding->field;
     if (cf_str_eq(member.text, CF_STR_LIT("name")))
         return literal(p, v_store_string_text(field->name, member.line));
     if (cf_str_eq(member.text, CF_STR_LIT("attrs")))
@@ -292,21 +307,23 @@ static bool comptime_field_loop(VParser *p) {
     VType type = comptime_base_type(parse_type(p));
     expect(p, '.', "'.' before compile-time collection");
     VToken member = expect(p, V_NAME, "a compile-time collection");
-    if (!cf_str_eq(member.text, CF_STR_LIT("fields")))
+    bool values = cf_str_eq(member.text, CF_STR_LIT("values"));
+    if (!values && !cf_str_eq(member.text, CF_STR_LIT("fields")))
         cf_die(member.line, "V: unsupported compile-time collection '%.*s'", CF_STR_FMT(member.text));
     if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time loop body");
     VLexer body = p->lex, after = body;
     skip_block(&after);
-    if (!comptime_struct_type(type)) {
-        p->lex = after;
-        return false;
-    }
-    const VRecord *record = record_of(type);
+    const VRecord *record = !values && comptime_struct_type(type) ? record_of(type) : NULL;
+    const VNamedType *enumeration = values && enum_type(type) ? alias_of(type) : NULL;
+    size_t first = enumeration ? enumeration->enum_first : 0;
+    size_t count = enumeration ? enumeration->enum_count : record ? record->field_count : 0;
     VComptimeField binding = {.outer = p->comptime_field, .name = name.text};
+    if (enumeration) binding.enum_type = type;
     p->comptime_field = &binding;
     bool terminates = false;
-    for (uint32_t i = 0; i < record->field_count && !terminates; i++) {
-        binding.field = &record->fields[i];
+    for (size_t i = 0; i < count && !terminates; i++) {
+        if (record) binding.field = &record->fields[i];
+        else binding.enum_member = enum_members.data[first + i];
         p->lex = body;
         terminates = block(p, NULL);
     }

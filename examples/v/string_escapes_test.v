@@ -138,3 +138,12 @@ fn test_rune_integer_membership() {
 	assert !rune_in_ints(code_point(u64(0xffffffff)), [-1])
 	assert !int_in_runes(-1, code_point(u64(0xffffffff)))
 }
+
+const raw_symbols = {'rs': r'\', 'ti': '~'}
+
+fn test_raw_string_literals() {
+	assert raw_symbols['rs'] == '\\'
+	assert r"\n" == '\\n'
+	assert r'${missing}' == '$' + '{missing}'
+	assert r'\'.len == 1
+}
