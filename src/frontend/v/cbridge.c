@@ -151,22 +151,26 @@ static const char *bridge_type(CType type, char name[V_BRIDGE_TYPE_NAME]) {
     return type.base < sizeof(types) / sizeof(*types) ? types[type.base] : NULL;
 }
 
-static const char *callback_component(CType type) {
-    if (type.fn_sig) return NULL;
-    if (type.ptr_depth == 1 && type.base == TY_I8) return "char *";
-    return bridge_type(type, NULL);
+static bool write_callback_component(FILE *out, CType type) {
+    if (type.fn_sig) return false;
+    unsigned depth = type.ptr_depth;
+    type.ptr_depth = 0;
+    const char *base = depth && type.base == TY_I8 ? "char" : bridge_type(type, NULL);
+    if (!base || fputs(base, out) == EOF) return false;
+    while (depth--)
+        if (fputc('*', out) == EOF) return false;
+    return true;
 }
 
 static bool write_callback_type(FILE *out, uint16_t id) {
     const FnSig *signature = &g_cf.fn_sigs[id - 1];
-    const char *result = callback_component(signature->ret_type);
-    if (!result) return false;
-    fprintf(out, "typedef %s (*__cf_v_callback_%u)(", result, id);
+    fputs("typedef ", out);
+    if (!write_callback_component(out, signature->ret_type)) return false;
+    fprintf(out, " (*__cf_v_callback_%u)(", id);
     if (!signature->num_params) fputs("void", out);
     for (uint8_t i = 0; i < signature->num_params; i++) {
-        const char *type = callback_component(g_cf.param_types[signature->param_offset + i]);
-        if (!type) return false;
-        fprintf(out, "%s%s", i ? ", " : "", type);
+        if (i) fputs(", ", out);
+        if (!write_callback_component(out, g_cf.param_types[signature->param_offset + i])) return false;
     }
     return fputs(");\n", out) != EOF;
 }

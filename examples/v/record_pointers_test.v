@@ -138,6 +138,19 @@ fn increment(mut counter Counter) {
 	counter.add(1)
 }
 
+fn new_counter() &Counter {
+	return &Counter{value: 41}
+}
+
+fn increment_and_read(mut counter Counter) int {
+	increment(mut counter)
+	return counter.value
+}
+
+fn test_mutable_record_factory_argument() {
+	assert increment_and_read(mut new_counter()) == 42
+}
+
 fn test_mutable_record_reference_method() {
 	mut counter := &Counter{value: 1}
 	alias := counter

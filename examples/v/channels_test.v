@@ -44,6 +44,24 @@ fn test_spawn_channel() {
 	assert batch[0].items == [1, 2]
 }
 
+fn test_poll_channel() {
+	queue := chan Tick{cap: 2}
+	select {
+		tick := <-queue { assert tick.sequence < 0 }
+		else {}
+	}
+	push(queue, 17)
+	queue.close()
+	select {
+		tick := <-queue { assert tick.sequence == 17 }
+		else { assert false }
+	}
+	select {
+		<-queue { assert false }
+		else {}
+	}
+}
+
 fn test_buffered_channel() {
 	t := ticker(2)
 	assert t.ticks.cap == 2 && t.ticks.len == 0 && !t.ticks.closed

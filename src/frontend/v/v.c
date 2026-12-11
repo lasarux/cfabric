@@ -80,7 +80,7 @@ typedef struct {
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
     uint32_t narrow_if_true, narrow_if_false;
-    bool writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record;
+    bool writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record, reference_result;
 } VValue;
 
 typedef struct {
@@ -1094,15 +1094,28 @@ static CType abi_type(VType type) {
     return (CType){.base = type, .ptr_depth = type == VT_STRING};
 }
 
+static CType c_callback_abi_type(VType type) {
+    if (pointer_type(type)) {
+        const VPointerType *pointer = &pointer_types.data[underlying(type) - VT_POINTER_BASE];
+        VType target = underlying(pointer->target);
+        if (target && c_abi_scalar(target)) {
+            CType component = abi_type(target);
+            component.ptr_depth = pointer->depth;
+            return component;
+        }
+    }
+    return abi_type(type);
+}
+
 static CType foreign_abi_type(VType type, int at) {
     CType abi = abi_type(type);
     if (!callback_type(type)) return abi;
     VCallback *callback = &callbacks.data[underlying(type) - VT_CALLBACK_BASE];
     if (!callback->c_signature) {
-        FnSig signature = {.ret_type = abi_type(callback->result), .num_params = callback->count,
+        FnSig signature = {.ret_type = c_callback_abi_type(callback->result), .num_params = callback->count,
                            .param_offset = cf_reserve_param_types(callback->count)};
         for (uint8_t i = 0; i < callback->count; i++)
-            g_cf.param_types[signature.param_offset + i] = abi_type(callback->params[i]);
+            g_cf.param_types[signature.param_offset + i] = c_callback_abi_type(callback->params[i]);
         callback->c_signature = cf_append_fn_sig(signature, at);
     }
     abi.fn_sig = callback->c_signature;
@@ -3113,6 +3126,23 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
     return join_value(p, join);
 }
 
+static VValue poll_channel(VParser *p, VValue channel, uint32_t unavailable, int at) {
+    if (!channel_type(channel.type)) cf_die(at, "V: receive requires a channel");
+    VType element = channel_of(channel.type)->element;
+    uint32_t ready = label(p);
+    lock_word(p, channel);
+    branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
+    unlock_word(p, channel);
+    jump(p, unavailable);
+    mark(p, ready);
+    VValue source = channel_element_slot(p, channel, &channel_read, element);
+    VValue item = load_field(p, source, &(VField){.type = element});
+    if (record_type(element)) item = snapshot_record(p, item);
+    channel_add(p, channel, &channel_len, -1);
+    unlock_word(p, channel);
+    return item;
+}
+
 static int field_index(const VRecord *record, CfStr name) {
     if (record->is_sum) return -1;
     for (uint32_t i = 0; i < record->field_count; i++)
@@ -3864,6 +3894,7 @@ static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
         args = string_args;
     }
     VValue value = invoke(p, OP_CORE_CALL, id, function->result, args, count);
+    value.reference_result = record_type(single_pointer_target(value.type));
     if (size_out.type)
         value.string_size = load_field(p, size_out, &(VField){.type = VT_INT}).wire + 1;
     return function->noreturn && !function->inactive ? terminating_call(p, value) : value;
@@ -4097,7 +4128,8 @@ static void parse_call_arguments(VParser *p, const VType *params, uint8_t first,
         }
         args[i] = coerce(p, type, value, at, false);
         if (mutable) {
-            if (!args[i].writable) cf_die(at, "V: mut argument must be a mutable variable");
+            if (!args[i].writable && !(record_type(type) && value.reference_result))
+                cf_die(at, "V: mut argument must be a mutable variable or a struct reference returned by a call");
             args[i] = mutable_argument(args[i]);
         }
     }
@@ -7479,13 +7511,18 @@ static bool static_local_start(const VParser *p) {
     return after.token.kind == V_DECLARE;
 }
 
+static bool select_start(VParser *p) {
+    return kind(p) == V_NAME && peek(p) == '{' && cf_str_eq(token(p).text, CF_STR_LIT("select"));
+}
+
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_CT_MATCH: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_SPAWN: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
-    case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p) && !static_local_start(p);
+    case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p) &&
+                        !static_local_start(p) && !select_start(p);
     default: return true;
     }
 }
@@ -8199,6 +8236,32 @@ static void declare_static_local(VParser *p) {
 
 #include "spawn_lowering.inc"
 
+static bool select_statement(VParser *p) {
+    v_advance(&p->lex);
+    expect(p, '{', "'{' after select");
+    VToken binding = {0};
+    if (kind(p) == V_NAME && peek(p) == V_DECLARE) {
+        binding = expect(p, V_NAME, "a channel receive binding");
+        expect(p, V_DECLARE, "':=' after channel receive binding");
+    }
+    VToken arrow = expect(p, V_ARROW, "'<-' for a select receive");
+    uint32_t start = g_cf.node_count;
+    VValue channel = postfix(p, operand(p), start, true);
+    uint32_t otherwise = label(p), done = label(p);
+    VValue item = poll_channel(p, channel, otherwise, arrow.line);
+    int locals = p->local;
+    if (binding.kind) store_local(p, binding, false, item);
+    bool terminates = block(p, NULL);
+    p->local = locals;
+    if (!terminates) jump(p, done);
+    mark(p, otherwise);
+    expect(p, V_ELSE, "'else' after the select receive arm");
+    bool fallback_terminates = block(p, NULL);
+    expect(p, '}', "'}' after select");
+    mark(p, done);
+    return terminates && fallback_terminates;
+}
+
 static bool statement(VParser *p) {
     VToken tok = token(p);
     if (take(p, ';')) return false;
@@ -8242,6 +8305,7 @@ static bool statement(VParser *p) {
         spawn_statement(p, tok.line);
         return false;
     }
+    if (select_start(p)) return select_statement(p);
     if (static_local_start(p)) {
         declare_static_local(p);
         return false;
@@ -8529,8 +8593,10 @@ static bool c_abi_scalar(VType type) {
 }
 
 static bool c_callback_component(VType type) {
+    if (pointer_type(type) &&
+        underlying(pointer_types.data[underlying(type) - VT_POINTER_BASE].target) == VT_STRING) return false;
     type = underlying(type);
-    return c_abi_scalar(type) || type == VT_POINTER || type == VT_C_STRING;
+    return c_abi_scalar(type) || (type != VT_NIL && c_pointer(type));
 }
 
 static bool c_abi_type(VType type) {
@@ -8542,10 +8608,7 @@ static bool c_abi_type(VType type) {
             if (!c_callback_component(signature->params[i])) return false;
         return true;
     }
-    if (pointer_type(type) &&
-        underlying(pointer_types.data[underlying(type) - VT_POINTER_BASE].target) == VT_STRING) return false;
-    type = underlying(type);
-    return c_abi_scalar(type) || (type != VT_NIL && c_pointer(type));
+    return c_callback_component(type);
 }
 
 static bool c_symbol(CfStr name) {

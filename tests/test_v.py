@@ -2609,12 +2609,17 @@ fn C.raise(i32) i32
 fn C.SET_HANDLER(sig i32, handler SignalHandler) voidptr
 fn C.blend(Blend) f64
 fn C.get_blend() Blend
+fn C.transform(fn (&u8) &u8) u8
 """)
         (root / "callbacks.h").write_text("""
 typedef double (*Blend)(float, int32_t);
 static inline double blend(Blend callback) { return callback(1.25f, 40); }
 static inline double default_blend(float a, int32_t b) { return a + b; }
 static inline Blend get_blend(void) { return default_blend; }
+static inline uint8_t transform(uint8_t *(*callback)(uint8_t *)) {
+    uint8_t data[] = {7, 42};
+    return *callback(data);
+}
 """)
         (root / "main.v").write_text("""
 module main
@@ -2632,6 +2637,8 @@ fn main() {
     assert C.blend(fn (gain f32, value i32) f64 { return f64(gain) + value }) == 41.25
     from_c := C.get_blend()
     assert from_c(f32(0.5), 4) == 4.5
+    pointer_callback := fn (bytes &u8) &u8 { return unsafe { bytes + 1 } }
+    assert C.transform(pointer_callback) == 42
 
     number := C.signal_number()
     previous := SignalHandler(C.SET_HANDLER(number, trap))
