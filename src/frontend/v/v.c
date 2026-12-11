@@ -85,7 +85,7 @@ typedef struct {
     VType type;
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size;
-    bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record;
+    bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record, static_storage;
 } VLocal;
 
 typedef struct VLoop {
@@ -341,6 +341,12 @@ static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
 static CF_VEC(VFieldAttribute) field_attributes;
 static CF_VEC(VField) closure_captures;
+typedef struct {
+    const char *site;
+    const VField *field;
+    uint32_t core, offset;
+} VStaticLocal;
+static CF_VEC(VStaticLocal) static_locals;
 static CF_VEC(VEnumMember) enum_members;
 static VType array_flags_type;
 static CF_VEC(uint64_t) enum_cases;
@@ -1974,6 +1980,7 @@ static VValue function_reference(VParser *p, int id, VToken name);
 static void failure_exit(VParser *p, const char *prefix, VValue detail);
 static void guard_or_panic(VParser *p, uint16_t valid, const char *message);
 static uint32_t reserve_global_storage(VType type, uint32_t size, int at);
+static void initialize_scalar_storage(VType type, uint32_t offset, VScalar value);
 static void lock_word(VParser *p, VValue address);
 static void unlock_word(VParser *p, VValue address);
 
@@ -4737,9 +4744,10 @@ static VValue variable_address(VParser *p, int at) {
     int local = find_local(p, name.text);
     if (local >= 0) {
         if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
-        if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
+        if ((p->locals[local].scalar_offset || p->locals[local].static_storage) && kind(p) != '[' && kind(p) != '.') {
             if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
-            VValue address = scalar_local_address(p, &p->locals[local]);
+            VValue address = p->locals[local].static_storage ? read_slot(p, VT_POINTER, local)
+                : scalar_local_address(p, &p->locals[local]);
             address.type = typed_pointer_tag(p->locals[local].type, 1, at);
             address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(p->locals[local].type))).wire + 1;
             return address;
@@ -5842,7 +5850,8 @@ static bool array_append_start(const VParser *p) {
     int local = find_local(p, token(p).text);
     const VGlobal *global = local < 0 && after.token.kind == V_SHL ? find_global(current_module(p), token(p).text) : NULL;
     VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
-    while (after.token.kind == '.' && record_type(type)) {
+    while (after.token.kind == '.' && record_type(method_receiver_type(type))) {
+        type = method_receiver_type(type);
         v_advance(&after);
         VField field;
         if (after.token.kind != V_NAME || !select_field(record_of(type), after.token, &field)) return false;
@@ -6535,13 +6544,23 @@ static bool is_exit_call(const VParser *p) {
            peek(p) == '(';
 }
 
+static bool static_local_start(const VParser *p) {
+    VLexer after = p->lex;
+    if (after.token.kind == V_MUT) v_advance(&after);
+    if (!cf_str_eq(after.token.text, CF_STR_LIT("static"))) return false;
+    v_advance(&after);
+    if (after.token.kind != V_NAME) return false;
+    v_advance(&after);
+    return after.token.kind == V_DECLARE;
+}
+
 static bool takes_value(VParser *p) {
     switch (kind(p)) {
     case V_IF: case V_MATCH: case V_CT_IF: case V_UNSAFE: return control_is_tail(p->lex);
     case V_FOR: case V_CT_FOR: case V_BREAK: case V_CONTINUE: case V_RETURN: case V_DEFER:
     case V_GOTO: case V_ASSERT: case V_MUT: case '{': case ';': return false;
     case '*': return !assignment_start(p);
-    case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p);
+    case V_NAME: return peek(p) != ':' && !assignment_start(p) && !is_exit_call(p) && !static_local_start(p);
     default: return true;
     }
 }
@@ -7084,6 +7103,49 @@ static void assert_statement(VParser *p, int at) {
     mark(p, ok);
 }
 
+static uint32_t static_local_storage(VParser *p, VToken name, VStaticValue initial) {
+    uint32_t core = (uint32_t)(p->core - g_cf.cores);
+    const VField *field = p->comptime_field ? p->comptime_field->field : NULL;
+    for (size_t i = 0; i < static_locals.count; i++) {
+        const VStaticLocal *entry = &static_locals.data[i];
+        if (entry->core == core && entry->site == name.text.ptr && entry->field == field) return entry->offset;
+    }
+    VStaticLocal *data = cf_vec_reserve(static_locals.data, &static_locals.capacity,
+                                        static_locals.count + 1, sizeof(*data));
+    if (!data) cf_die(name.line, "V: cannot collect static locals");
+    static_locals.data = data;
+    uint32_t offset = reserve_global_storage(initial.type, cf_type_size(abi_type(initial.type)), name.line);
+    initialize_scalar_storage(underlying(initial.type), offset, initial.value);
+    data[static_locals.count++] = (VStaticLocal){name.text.ptr, field, core, offset};
+    return offset;
+}
+
+static void declare_static_local(VParser *p) {
+    bool mutable = take(p, V_MUT);
+    VToken keyword = expect(p, V_NAME, "'static'");
+    if (!p->unsafe) cf_die(keyword.line, "V: a static local requires unsafe");
+    VToken name = expect(p, V_NAME, "a static local name");
+    expect(p, V_DECLARE, "':=' after static local name");
+    VStaticValue initial;
+    if (kind(p) == '&' || kind(p) == V_AND) {
+        initial = (VStaticValue){.type = parse_type(p)};
+        expect(p, '(', "'(' after static reference type");
+        VToken nil = expect(p, V_NAME, "'nil' as a static reference initializer");
+        if (!cf_str_eq(nil.text, CF_STR_LIT("nil"))) cf_die(nil.line, "V: expected a nil static reference initializer");
+        expect(p, ')', "')' after static reference initializer");
+    } else {
+        initial = parse_static_value(p, name.text);
+    }
+    if (!initial.type || callback_type(initial.type) || !c_abi_type(initial.type))
+        cf_die(name.line, "V: unsupported static local type '%s'", type_name(initial.type));
+    uint32_t offset = static_local_storage(p, name, initial);
+    uint16_t slot = add_local(p, name, initial.type, mutable);
+    p->locals[slot].element_ref = p->locals[slot].static_storage = true;
+    VValue address = {.type = VT_POINTER,
+        .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
+    write_slot(p, slot, address);
+}
+
 static bool statement(VParser *p) {
     VToken tok = token(p);
     if (take(p, ';')) return false;
@@ -7120,6 +7182,10 @@ static bool statement(VParser *p) {
     }
     if (take(p, V_ASSERT)) {
         assert_statement(p, tok.line);
+        return false;
+    }
+    if (static_local_start(p)) {
+        declare_static_local(p);
         return false;
     }
     if (is_exit_call(p)) {
@@ -8294,6 +8360,24 @@ static uint32_t reserve_global_storage(VType type, uint32_t size, int at) {
     return offset;
 }
 
+static void initialize_scalar_storage(VType type, uint32_t offset, VScalar value) {
+    uint64_t bits;
+    if (type == VT_F32) {
+        float narrow = (float)value.real;
+        uint32_t packed;
+        memcpy(&packed, &narrow, sizeof(packed));
+        bits = packed;
+    } else if (type == VT_F64) {
+        memcpy(&bits, &value.real, sizeof(bits));
+    } else {
+        bits = (uint64_t)value.integer;
+    }
+    if (bits) {
+        memcpy(g_cf.data_arena + offset, &bits, cf_type_size(abi_type(type)));
+        cf_record_global_initializer((GlobalInit){offset, field_memory(type), INIT_VALUE, 0, (int64_t)bits});
+    }
+}
+
 static void prepare_globals(VParser *p) {
     for (size_t i = 0; i < globals.count; i++) {
         VGlobal *global = &globals.data[i];
@@ -8356,24 +8440,9 @@ static void prepare_globals(VParser *p) {
                 cf_die(global->line, "V: expected a %s global initializer", type_name(global->type));
             initial = cast_static_value(initial, base, global->line);
         }
-        uint64_t bits;
-        if (base == VT_F32) {
-            float value = (float)initial.value.real;
-            uint32_t narrow;
-            memcpy(&narrow, &value, sizeof(narrow));
-            bits = narrow;
-        } else if (base == VT_F64) {
-            memcpy(&bits, &initial.value.real, sizeof(bits));
-        } else if (!initial.type && enum_type(global->type)) {
-            bits = enum_members.data[alias_of(global->type)->enum_first].value;
-        } else {
-            bits = initial.value.integer;
-        }
-        if (bits) {
-            memcpy(g_cf.data_arena + global->offset, &bits, size);
-            cf_record_global_initializer((GlobalInit){global->offset, field_memory(base), INIT_VALUE, 0,
-                                                      (int64_t)bits});
-        }
+        if (!initial.type && enum_type(global->type))
+            initial.value.integer = enum_members.data[alias_of(global->type)->enum_first].value;
+        initialize_scalar_storage(base, global->offset, initial.value);
     }
 }
 
@@ -8916,6 +8985,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     field_defaults.count = 0;
     field_attributes.count = 0;
     closure_captures.count = 0;
+    static_locals.count = 0;
     initialized_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;

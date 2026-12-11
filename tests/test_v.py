@@ -144,7 +144,7 @@ fn main() {
                         "options_test.v", "option_pointers_test.v", "owned_arrays_test.v", "packed_records_test.v",
                         "record_arrays_test.v",
                         "record_pointers_test.v", "results_test.v", "runtime_collection_constants_test.v",
-                        "static_methods_test.v", "string_escapes_test.v", "string_references_test.v",
+                        "static_locals_test.v", "static_methods_test.v", "string_escapes_test.v", "string_references_test.v",
                         "sum_types_test.v", "unions_test.v"):
             assert run(CFABRIC, EXAMPLES / fixture, env=env).stdout == ""
         compile_time = EXAMPLES / "compile_time.v"

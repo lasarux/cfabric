@@ -299,6 +299,8 @@ addressed field can use application storage so that a returned reference
 remains valid. References to fields of borrowed records follow the
 referenced record's lifetime.
 `T{}` and `$zero(T)` use the bound type's default values.
+`static` locals in unsafe code support scalar constants and nil typed
+references. Each generic specialization keeps its own storage.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.
