@@ -126,7 +126,7 @@ typedef struct {
     VDefer defers[V_MAX_DEPTH];
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
-    unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth;
+    unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     uint32_t exit_label;
     unsigned return_count;
@@ -4796,7 +4796,8 @@ static VValue map_index(VParser *p, VValue map, int at) {
     VType type = array_of(record_of(map.type)->fields[0].type).element;
     VValue key = coerce(p, type, typed_expression(p, 1, type), at, false);
     expect(p, ']', "']' after map key");
-    return map_entry_value(p, map, key, kind(p) == V_OR_BLOCK, at);
+    bool optional = kind(p) == V_OR_BLOCK || (kind(p) == '{' && p->depth == p->guard_depth);
+    return map_entry_value(p, map, key, optional, at);
 }
 
 static VValue byte_pointer_index(VParser *p, VValue pointer, int at) {
@@ -6734,7 +6735,10 @@ static VValue branch_if_false(VParser *p, uint32_t otherwise) {
     bool mutable = take(p, V_MUT);
     VToken name = expect(p, V_NAME, "a guard binding name");
     expect(p, V_DECLARE, "':=' after guard binding");
+    unsigned outer_guard = p->guard_depth;
+    p->guard_depth = p->depth + 1;
     VValue value = expression(p, 1);
+    p->guard_depth = outer_guard;
     if (option_type(value.type)) {
         VValue tag = load_field(p, value, &sum_tag_field);
         branch(p, OP_BRZ, tag.wire, otherwise);

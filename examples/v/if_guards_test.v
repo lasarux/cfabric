@@ -50,3 +50,21 @@ fn test_result_guard() {
 		assert false
 	}
 }
+
+const guard_values = {'zero': 0, 'answer': 42}
+
+fn test_map_guard() {
+	values := guard_values
+	missing := if value := values['missing'] { value } else { -1 }
+	assert missing == -1
+	if value := values['zero'] {
+		assert value == 0
+	} else {
+		assert false
+	}
+	if value := values['answer'] {
+		assert value == 42
+	} else {
+		assert false
+	}
+}

@@ -416,7 +416,8 @@ referenced locally or through imports, including from other constants.
 Floating-point constant expressions support arithmetic, including reciprocals
 of integer shifts such as the constants in `vlib/rand/rand.v`.
 Constant maps accept integer and string keys, including entries without commas.
-They support indexing, lookup fallback with `or`, `in`, `!in`, and `.len`.
+They support indexing, lookup fallback with `or`, `if value := map[key]`
+guards, `in`, `!in`, and `.len`.
 The current representation uses read-only key and value arrays with linear lookup.
 Constant arrays can contain struct literals with compile-time field values.
 Arrays of enums can use shorthand members after the first typed element.
