@@ -393,6 +393,9 @@ Byte methods classify letters, digits, and whitespace independently of the
 host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.
 A `rune` coerces to `u8` by retaining its low eight bits.
+Taking `&text[start..]` returns a reference to a string slice with stable
+storage. A suffix reuses the terminated bytes. A bounded slice copies
+when it needs its own terminator.
 When a call has no native implementation, the frontend looks for the
 requested function or method in the installed `vlib/builtin` sources selected
 for the target. It loads builtin structs, enums, methods, and compile-time

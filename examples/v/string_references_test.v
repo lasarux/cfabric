@@ -115,6 +115,19 @@ fn test_address_of_string_byte() {
 	assert unsafe { *(&view.text.str[2]) } == u8(`l`)
 }
 
+fn tail_reference(text string, start int) &string {
+	return &text[start..]
+}
+
+fn test_address_of_string_slice() {
+	mut text := 'clock'
+	tail := tail_reference(text, 2)
+	middle := &text[1..3]
+	text = 'different'
+	assert tail.len == 3 && *tail == 'ock'
+	assert middle.len == 2 && *middle == 'lo'
+}
+
 fn test_pass_fixed_array_element_address() {
 	data := [u8(97), 98, 0]!
 	assert first_byte(&data[1]) == 98

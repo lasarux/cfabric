@@ -1478,9 +1478,9 @@ static VValue local_value(VParser *p, int index) {
     value.addressable_record = local->addressable_record;
     if (underlying(local->type) == VT_STRING) {
         value.string_binding = (uint16_t)index + 1;
-        if (local->string_size)
-            value.string_size = read_slot(p, VT_INT, local->string_size - 1).wire + 1;
     }
+    if (local->string_size)
+        value.string_size = read_slot(p, VT_INT, local->string_size - 1).wire + 1;
     if (local->buffer_slot) value.buffer_storage = read_slot(p, VT_POINTER, local->buffer_slot - 1).wire + 1;
     value.writable = local->mutable;
     return value;
@@ -1535,6 +1535,10 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0) {
         p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
         write_buffer_storage(p, p->locals[index].buffer_slot, value);
+    }
+    if (!mutable && string_reference(value.type) && value.string_size) {
+        p->locals[index].string_size = typed_slot(p, VT_INT) + 1;
+        write_string_size(p, p->locals[index].string_size, value);
     }
     write_slot(p, index, value);
 }
@@ -2177,7 +2181,14 @@ static VValue allocate_string_reference(VParser *p, VValue value, VType type, in
     VValue storage = allocate_application(p, constant(p, VT_USIZE, 8), "string references", at);
     store_field(p, storage, &(VField){.type = value.type}, value);
     storage.type = type;
+    storage.string_size = value.string_size;
     return storage;
+}
+
+static VValue read_string_reference(VParser *p, VValue reference, VType target) {
+    VValue text = load_field(p, reference, &(VField){.type = target});
+    text.string_size = reference.string_size;
+    return text;
 }
 
 static VValue address_string_local(VParser *p, uint16_t index, int at) {
@@ -3866,7 +3877,7 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
             }
         } else if (underlying(type) == VT_STRING && string_reference(value.type) && argument.kind != '&') {
             guard_or_panic(p, value.wire, "cannot pass a nil string reference as a string");
-            value = load_field(p, value, &(VField){.type = type});
+            value = read_string_reference(p, value, type);
         } else if (!mutable && value.addressable_record && record_type(value.type) &&
                    underlying(single_pointer_target(type)) == underlying(value.type)) {
             value.type = type;
@@ -4936,8 +4947,13 @@ static VValue variable_address(VParser *p, int at) {
             address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(type))).wire + 1;
             return address;
         }
-        if (underlying(p->locals[local].type) == VT_STRING && kind(p) != '.')
-            return address_string_local(p, (uint16_t)local, at);
+        if (underlying(p->locals[local].type) == VT_STRING && kind(p) != '.') {
+            if (!take(p, '[')) return address_string_local(p, (uint16_t)local, at);
+            VValue string = indexed_value(p, local_value(p, local), false, at);
+            if (underlying(string.type) != VT_STRING)
+                cf_die(at, "V: use .str to take the address of a string byte");
+            return allocate_string_reference(p, string, typed_pointer_tag(string.type, 1, at), at);
+        }
         if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
             VValue address = address_scalar_local(p, &p->locals[local], at);
             address.type = typed_pointer_tag(p->locals[local].type, 1, at);
@@ -5290,7 +5306,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         value = narrow_interface_value(p, value, member.line);
         VType target = single_pointer_target(value.type);
         if (underlying(target) == VT_STRING) {
-            value = load_field(p, value, &(VField){.type = target});
+            value = read_string_reference(p, value, target);
         } else if (record_type(target)) {
             if (interface_type(target)) {
                 uint16_t valid = compare(p, CC_NE, value, constant(p, VT_POINTER, 0)).wire;
@@ -5660,7 +5676,7 @@ static VValue prefix(VParser *p) {
         VValue address = prefix(p);
         VType target = single_pointer_target(address.type);
         if (option_type(target)) return record_at(p, address, target, 0);
-        if (underlying(target) == VT_STRING) return load_field(p, address, &(VField){.type = target});
+        if (underlying(target) == VT_STRING) return read_string_reference(p, address, target);
         if (vlib_scalar_receiver(underlying(target))) {
             if (!p->unsafe) cf_die(tok.line, "V: reading a scalar through a pointer requires unsafe");
             return load_field(p, address, &(VField){.type = target});
