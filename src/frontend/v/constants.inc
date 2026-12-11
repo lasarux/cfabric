@@ -371,7 +371,7 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
     enter(p);
     VType element = VT_VOID;
     uint32_t count = 0;
-    bool pending = false;
+    bool pending = false, untyped = true;
     do {
         if (!kind(p)) cf_die(at, "V: unterminated constant array literal");
         int element_line = line(p);
@@ -382,6 +382,11 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
         p->expected_enum = expected;
         p->expected_integer = integer;
         if (!count) element = value.type;
+        if (untyped && value.untyped_integer && element == VT_INT && value.type == VT_I64) {
+            element = VT_I64;
+            for (size_t i = base; i < static_array_items.count; i++) static_array_items.data[i].type = element;
+        }
+        untyped &= value.untyped_integer;
         if (count == UINT32_MAX) cf_die(at, "V: too many constant array elements");
         value = coerce_static_element(value, element, element_line);
         pending |= !value.type;
@@ -675,8 +680,11 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
         entry = parse_define_value(p, literal_token.line);
         if (negative || positive) entry = signed_static_value(entry, literal_token, negative);
     } else if (take(p, V_INTEGER)) {
-        entry.type = p->expected_integer ? p->expected_integer : VT_INT;
+        entry.type = p->expected_integer ? p->expected_integer : VT_I64;
+        entry.untyped_integer = !p->expected_integer;
         entry.value.integer = signed_integer_literal(literal_token, negative, entry.type);
+        if (entry.untyped_integer && entry.value.integer >= INT32_MIN && entry.value.integer <= INT32_MAX)
+            entry.type = VT_INT;
     } else if (take(p, '(')) {
         enter(p);
         entry = parse_static_value(p, name);

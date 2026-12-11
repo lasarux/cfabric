@@ -298,7 +298,7 @@ typedef struct {
 
 typedef struct {
     VType type;
-    bool untyped_float, repeated;
+    bool untyped_float, untyped_integer, repeated;
     VScalar value;
     uint32_t first, count;
 } VStaticValue;
@@ -5539,6 +5539,8 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
            kind(p) == '(' || kind(p) == V_AS ||
            (!receiving && kind(p) == V_OR_BLOCK) || (kind(p) == '?' && option_type(value.type)) ||
            (kind(p) == '!' && result_type(value.type))) {
+        /* An empty pair of brackets starts a typed array expression. */
+        if (kind(p) == '[' && peek(p) == ']') break;
         int at = line(p);
         bool fallback = take(p, V_OR_BLOCK);
         if (fallback || take(p, '!') || take(p, '?')) {

@@ -50,6 +50,25 @@ fn test_method_statement_in_fallback() {
 	assert tracker.failures == 1
 }
 
+fn load_paths(available bool) ![]string {
+	if !available { return error('paths unavailable') }
+	return ['notes.txt']
+}
+
+fn test_array_fallback_after_call() {
+	mut tracker := LoadTracker{}
+	paths := load_paths(false) or {
+		tracker.note_failure()
+		[]string{}
+	}
+	assert paths.len == 0 && tracker.failures == 1
+	loaded := load_paths(true) or {
+		tracker.note_failure()
+		[]string{}
+	}
+	assert loaded == ['notes.txt'] && tracker.failures == 1
+}
+
 struct EndOfInput {
 	Error
 }

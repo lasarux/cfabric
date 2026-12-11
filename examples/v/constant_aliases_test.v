@@ -134,3 +134,13 @@ fn test_scalar_pointer_arithmetic() {
 		assert *pointer == 8
 	}
 }
+const sha256_words = [0x428a2f98, 0xb5c0fbcf, 0x112233]
+const signed_table = [-1, -2147483649, 0]!
+
+fn test_wide_integer_constant_arrays() {
+	assert sha256_words[0] == i64(0x428a2f98)
+	assert sha256_words[1] == i64(0xb5c0fbcf)
+	assert u32(sha256_words[2]) == u32(0x112233)
+	assert signed_table[0] == i64(-1)
+	assert signed_table[1] == i64(-2147483649)
+}
