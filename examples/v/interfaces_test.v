@@ -141,3 +141,23 @@ fn test_unsafe_interface_method() {
 	value := Reader(device)
 	assert unsafe { value.read() } == 7
 }
+interface ByteSource {
+mut:
+	read(mut buffer []u8) !int
+}
+
+struct FilledByte {
+	value u8
+}
+
+fn (source &FilledByte) read(mut buffer []u8) !int {
+	buffer[0] = source.value
+	return 1
+}
+
+fn test_read_only_receiver_implements_mutable_interface() {
+	mut source := ByteSource(&FilledByte{value: 42})
+	mut buffer := [u8(0)]
+	count := source.read(mut buffer) or { panic(err.msg()) }
+	assert count == 1 && buffer[0] == 42
+}

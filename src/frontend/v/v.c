@@ -1270,7 +1270,8 @@ static int implementation_method(const VParser *p, VType receiver, uint16_t modu
     const VCallback *signature = callback_of(method->type);
     const VFunction *function = &functions[id];
     VParameterMask expected = signature->mutable_params;
-    if (method->mutable) set_parameter_mutable(&expected, 0);
+    if (method->mutable && parameter_is_mutable(function->mutable_params, 0))
+        set_parameter_mutable(&expected, 0);
     if (function->result != signature->result || function->param_count != signature->count ||
         function->variadic != signature->variadic ||
         !same_parameter_mask(function->mutable_params, expected) ||
