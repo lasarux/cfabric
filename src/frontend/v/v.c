@@ -5934,7 +5934,10 @@ static VValue free_array(VParser *p, VValue array, int at) {
      * allocation owner reclaims the backing when the scope exits. */
     if (array_type(array.type) && !array_of(array.type).length && (!array.writable || !array.array_binding))
         return result;
-    array = array_method_binding(p, array, "free", at);
+    if (underlying(array.type) == VT_ARRAY_VIEW)
+        guard_or_panic(p, array.wire, "nil array reference");
+    else
+        array = array_method_binding(p, array, "free", at);
     VValue flags = array_flags(p, array);
     VValue retained = constant(p, array_flags_type, V_ARRAY_IS_SLICE | V_ARRAY_NOFREE);
     uint32_t done = label(p);
@@ -6167,8 +6170,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             }
             bool grow = cf_str_eq(member.text, CF_STR_LIT("grow_cap"));
             bool reserve = grow || cf_str_eq(member.text, CF_STR_LIT("ensure_cap"));
-            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
-                (reserve || cf_str_eq(member.text, CF_STR_LIT("free")))) {
+            bool array_free = cf_str_eq(member.text, CF_STR_LIT("free"));
+            if (method < 0 && array_free && underlying(target) == VT_ARRAY_VIEW) {
+                value = free_array(p, value, member.line);
+                continue;
+            }
+            if (method < 0 && (reserve || array_free) && (array_type(value.type) || array_pointer_target(value.type))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = reserve ? ensure_array_capacity(p, value, grow, member.line) : free_array(p, value, member.line);
@@ -8912,7 +8919,8 @@ static VType parse_pointer_target(VParser *p, unsigned depth) {
         if (cf_str_eq(target.text, CF_STR_LIT("char")))
             return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false, VT_VOID);
         VType builtin = builtin_type(target);
-        if (vlib_scalar_receiver(builtin)) return typed_pointer_tag(builtin, depth, target.line);
+        if (builtin == VT_ARRAY_VIEW || vlib_scalar_receiver(builtin))
+            return typed_pointer_tag(builtin, depth, target.line);
         if (builtin) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
         if (bound) return typed_pointer_tag(bound, depth, target.line);

@@ -1144,3 +1144,14 @@ fn test_local_array_element_references() {
 		assert '${*name}' == names[i]
 	}
 }
+
+fn test_free_erased_array_reference() {
+	mut values := ['first', 'second']
+	alias := values[..]
+	raw := unsafe { &array(&values) }
+	unsafe { raw.free() }
+	assert values.len == 0
+	assert alias == ['first', 'second']
+	values << 'third'
+	assert values == ['third']
+}
