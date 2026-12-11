@@ -328,6 +328,8 @@ fn test_infer_generic_expression_type() {
 	assert identity('V' + '!') == 'V!'
 	assert lower_value(lower_value(dimensions.width - 1, dimensions.height),
 		dimensions.width - window_border) == 4
+	assert identity(identity(7)) == 7
+	assert lower_value(identity(dimensions.width), identity(dimensions.height + 1)) == 5
 }
 
 fn match_type[T](value T) string {

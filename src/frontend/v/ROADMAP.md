@@ -326,7 +326,8 @@ Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. A parameter declared directly as a type parameter can
 infer its type from a literal, a typed variable, field, or array element,
-or a call whose return type is already known. Inference also checks
+or a call whose return type can be inferred, including a nested generic
+call returning one of its type parameters. Inference also checks
 parenthesized, arithmetic, comparison, and string concatenation arguments.
 Methods can use the concrete receiver's type arguments and declare
 additional ones, as shown in `examples/v/generics_test.v`.
