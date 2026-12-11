@@ -2513,24 +2513,41 @@ static VValue transfer_array_value(VParser *p, VValue value, VValue owner) {
     return copy_array_value(p, value, owner, true);
 }
 
-static VValue array_index_of(VParser *p, VValue value, VValue list) {
+static VValue array_search_index(VParser *p, VValue value, VValue list, bool reverse) {
     uint16_t found = slot(p), index = slot(p);
     uint32_t head = label(p), hit = label(p), end = label(p);
-    write_slot(p, found, constant(p, VT_INT, -1));
-    write_slot(p, index, constant(p, VT_INT, 0));
+    VValue missing = constant(p, VT_INT, -1), zero = constant(p, VT_INT, 0);
+    write_slot(p, found, missing);
     VValue length = array_length(p, list);
+    write_slot(p, index, reverse ? int_op(p, OP_ADD, length, missing) : zero);
     mark(p, head);
     VValue i = read_slot(p, VT_INT, index);
-    VValue available = compare(p, CC_LT, i, length);
+    VValue available = reverse ? compare(p, CC_GE, i, zero) : compare(p, CC_LT, i, length);
     branch(p, OP_BRZ, available.wire, end);
     VValue equal = compare(p, CC_EQ, value, load_element(p, list, i));
     branch(p, OP_BRNZ, equal.wire, hit);
-    write_slot(p, index, int_op(p, OP_ADD, i, constant(p, VT_INT, 1)));
+    write_slot(p, index, int_op(p, OP_ADD, i, reverse ? missing : constant(p, VT_INT, 1)));
     jump(p, head);
     mark(p, hit);
     write_slot(p, found, i);
     mark(p, end);
     return read_slot(p, VT_INT, found);
+}
+
+static VValue array_index_of(VParser *p, VValue value, VValue list) {
+    return array_search_index(p, value, list, false);
+}
+
+static VValue array_search_method(VParser *p, VValue array, VToken name) {
+    VType element = array_of(array.type).element;
+    if (array_type(element) || record_type(element))
+        cf_die(name.line, "V: %.*s requires scalar array elements", CF_STR_FMT(name.text));
+    VValue item = coerce(p, element, typed_expression(p, 1, element), name.line, false);
+    expect(p, ')', "')' after array search argument");
+    VValue index = array_search_index(p, item, array, cf_str_eq(name.text, CF_STR_LIT("last_index")));
+    if (cf_str_eq(name.text, CF_STR_LIT("contains")))
+        return compare(p, CC_GE, index, constant(p, VT_INT, 0));
+    return index;
 }
 
 static bool skip_group(VLexer *lex, int open, int close);
@@ -5016,6 +5033,15 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = find_method(p, value, member, false);
                 if (method < 0) {
                     value = sort_array(p, value, member.line);
+                    continue;
+                }
+            }
+            if (method < 0 && array_type(value.type) &&
+                (cf_str_eq(member.text, CF_STR_LIT("contains")) || cf_str_eq(member.text, CF_STR_LIT("index")) ||
+                 cf_str_eq(member.text, CF_STR_LIT("last_index")))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = array_search_method(p, value, member);
                     continue;
                 }
             }

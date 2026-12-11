@@ -33,3 +33,12 @@ fn test_collection_methods() {
 	entries.raise()
 	assert entries.score() == 5 && by_name.score() == 7
 }
+
+fn test_array_search_methods() {
+	values := ['first', 'second', 'first']
+	assert values.contains('second') && !values.contains('missing')
+	assert values.index('first') == 0 && values.last_index('first') == 2
+	assert values.last_index('missing') == -1
+	assert []int{}.last_index(1) == -1
+	assert [7, 21].index(21) == 1
+}
