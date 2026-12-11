@@ -159,8 +159,9 @@ static bool write_insert(FILE *out, const char *path) {
 
 bool v_write_header_bridges(FILE *out, size_t unit) {
     uint16_t file = units[unit];
-    /* V's hosted C preamble declares signal() for source macros. */
-    fputs("#include <stdint.h>\n#include <signal.h>\n", out);
+    /* V's hosted C preamble exposes these standard declarations. */
+    fputs("#include <stdint.h>\n#include <signal.h>\n"
+          "#ifndef _WIN32\n#include <termios.h>\n#include <unistd.h>\n#endif\n", out);
     for (size_t i = 0; i < bridges.count; i++) {
         if (bridges.data[i].file != file || !bridges.data[i].initializer[0]) continue;
         fputs("#ifdef _WIN32\n#include <windows.h>\n#else\n#include <pthread.h>\n#endif\n", out);

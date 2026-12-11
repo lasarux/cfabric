@@ -2,8 +2,6 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <termios.h>
-#include <unistd.h>
 
 struct C.pollfd {
 	fd      int
@@ -30,6 +28,7 @@ fn C.fcntl(int, int, ...int) int
 fn C.opendir(&char) voidptr
 fn C.readdir(voidptr) &C.dirent
 fn C.closedir(voidptr) int
+fn C.tcflush(int, int) int
 @[c_extern]
 fn C.stat(&char, &C.stat) int
 
@@ -164,6 +163,7 @@ fn main() {
 	check_stat_record()
 	check_descriptor_flags()
 	check_directory_entry()
+	assert C.tcflush(-1, C.TCIFLUSH) == -1
 	$if macos || linux {
 		check_terminal_layout()
 	}
