@@ -724,6 +724,9 @@ def test_vroot():
                 "pub fn (values []u8) test_value() int { return int(values[0]) }\n"
                 "pub fn (values []int) test_value() int { return values[0] + 1 }\n"
                 "pub fn reject_allocation() { _memory_panic('malloc', -1) }\n"
+                "pub fn wide_string_buffer(size u64) string {\n"
+                "    unsafe {\n        mut buffer := malloc_string_buffer(size)\n"
+                "        buffer[0] = 65\n        buffer[1] = 0\n        return tos(buffer, 1)\n    }\n}\n"
                 "pub fn (value int) counter() CounterIterator { return CounterIterator{value: value} }\n"
             ),
             "vcheckout/vlib/builtin/iterator.v": (
@@ -808,6 +811,7 @@ fn main() {
     eprintln(error('failure'))
     assert short_buffer() == [u8(65)]
     assert short_buffer().test_value() == 65 && [3].test_value() == 4
+    assert wide_string_buffer(u64(2)) == 'A'
     minimum := int_min
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42
@@ -823,6 +827,9 @@ fn main() {
             run(CFABRIC, builtin_calls, env=compile_env)
         run(CFABRIC, "-o", exe, builtin_calls, env=env)
         run(exe)
+        builtin_calls.write_text("fn main() { wide_string_buffer(u64(0x100000002)) }\n")
+        failed = run(CFABRIC, builtin_calls, env=env, check=False)
+        assert failed.returncode == 1 and failed.stderr == "V panic: V string buffer is too large\n", failed
         builtin_calls.write_text("fn main() { reject_allocation() }\n")
         failed = run(CFABRIC, builtin_calls, env=env, check=False)
         assert failed.returncode == 1 and failed.stderr == "malloc(-1)\nV panic: memory allocation failure\n", failed

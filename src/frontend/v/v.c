@@ -4642,10 +4642,17 @@ static VValue allocate_raw_bytes(VParser *p, VValue size) {
     return memory;
 }
 
-static VValue parse_malloc_noscan(VParser *p, int at) {
+static VValue parse_malloc_noscan(VParser *p, bool string_buffer, int at) {
     if (!p->unsafe) cf_die(at, "V: malloc_noscan requires unsafe");
-    VValue size = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    VValue size = typed_expression(p, 1, VT_INT);
     expect(p, ')', "')' after allocation size");
+    bool wide = string_buffer && underlying(size.type) == VT_USIZE;
+    if (wide) {
+        size.type = VT_USIZE;
+        guard_or_panic(p, compare(p, CC_LE, size, constant(p, VT_USIZE, INT32_MAX)).wire,
+                       "V string buffer is too large");
+    }
+    size = coerce(p, VT_INT, size, at, wide);
     VValue buffer = allocate_raw_bytes(p, size);
     buffer.type = typed_pointer_tag(VT_BYTE, 1, at);
     return buffer;
@@ -4828,7 +4835,7 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return copy_array_elements(p, name.line);
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
-        return parse_malloc_noscan(p, name.line);
+        return parse_malloc_noscan(p, string_buffer, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("free")))
         return free_raw_bytes(p, name.line);
     if (id < 0 && local && module == V_BUILTIN_NAMESPACE &&
