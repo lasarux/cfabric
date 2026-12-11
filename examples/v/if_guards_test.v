@@ -95,3 +95,25 @@ fn test_option_member_guards() {
 	meters := [&Meter{reading: &Gauge{level: 42}}, &Meter{}]
 	assert meters.any(it.reading != none && it.reading.level == 42)
 }
+
+struct Panel {
+mut:
+	reading ?&Reading
+}
+
+fn (mut reading Reading) set_value(value int) bool {
+	reading.value = value
+	return true
+}
+
+fn update_reading(mut panel Panel, value int) bool {
+	return panel.reading != none && panel.reading.set_value(value)
+}
+
+fn test_mutable_option_member_guard() {
+	mut panel := Panel{reading: &Reading{value: 7}}
+	mut empty := Panel{}
+	assert update_reading(mut panel, 42)
+	assert panel.reading != none && panel.reading.value == 42
+	assert !update_reading(mut empty, 19)
+}

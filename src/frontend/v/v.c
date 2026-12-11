@@ -8619,7 +8619,7 @@ static VType option_tag(VParser *p, VType payload, int at) {
                         .laid_out = true, .is_sum = true, .is_option = true};
     int n = snprintf(option->name, sizeof(option->name), "?%s", type_name(payload));
     if (n < 0 || (size_t)n >= sizeof(option->name)) cf_die(at, "V: option type name is too long");
-    add_field(option, (VField){.type = payload, .offset = 8}, at);
+    add_field(option, (VField){.type = payload, .offset = 8, .mutable = true}, at);
     return record_tag(option);
 }
 
