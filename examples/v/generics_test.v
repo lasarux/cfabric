@@ -23,10 +23,22 @@ fn (entry Pair[A, B]) update[C](mut target C, replacement C) {
 	target = replacement
 }
 
+struct Counter {
+	value int
+}
+
+fn (counter Counter) count() int {
+	return counter.value
+}
+
 fn test_inferred_generic_calls() {
 	entry := score('inferred', 42)
+	counter := Counter{value: 42}
 	assert identity(entry.first) == 'inferred'
 	assert identity(42) == 42
+	assert identity(counter.count()) == 42
+	assert identity(i64(42)) == i64(42)
+	assert identity(score('call', 42)).first == 'call'
 	assert entry.replace(entry.second).second_value() == 42
 	mut target := score('before', 0)
 	entry.update(mut target, score('after', 43))

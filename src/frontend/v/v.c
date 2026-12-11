@@ -3373,13 +3373,13 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     return id;
 }
 
-static VType comparison_operand_type(VType type) {
+static VType method_receiver_type(VType type) {
     VType target = single_pointer_target(type);
     return record_type(target) ? target : type;
 }
 
 static int find_comparison_method(VParser *p, VValue receiver, VToken operator) {
-    receiver.type = comparison_operand_type(receiver.type);
+    receiver.type = method_receiver_type(receiver.type);
     if (!record_type(receiver.type) && !alias_type(receiver.type)) return -1;
     switch (operator.kind) {
     case V_EQ: case V_NE: operator.text = CF_STR_LIT("=="); break;
@@ -5178,7 +5178,7 @@ static VValue expression(VParser *p, int min_prec) {
             lhs = snapshot_record(p, lhs);
         VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (reference_comparison &&
-            underlying(comparison_operand_type(lhs.type)) == underlying(comparison_operand_type(rhs.type)))
+            underlying(method_receiver_type(lhs.type)) == underlying(method_receiver_type(rhs.type)))
             comparison_method = find_comparison_method(p, lhs, tok);
         if (comparison_method >= 0) {
             lhs = invoke_comparison_method(p, comparison_method, tok, lhs, rhs);
@@ -5419,25 +5419,29 @@ static bool assignment_path(VLexer *lex) {
     return true;
 }
 
-static VType assignment_target_type(const VParser *p, VToken name, VLexer path) {
+static VType assignment_target_type(const VParser *p, VToken name, VLexer *path) {
     int local = find_local(p, name.text);
     const VGlobal *global = local < 0 ? find_global(current_module(p), name.text) : NULL;
     VType type = local >= 0 ? p->locals[local].type : global ? global->type : VT_VOID;
     /* Resolve the type without evaluating any index expressions. */
-    while (path.token.kind == '.' || path.token.kind == '[') {
-        if (path.token.kind == '[') {
-            if (!array_type(type) || !skip_group(&path, '[', ']')) return VT_VOID;
+    while (path->token.kind == '.' || path->token.kind == '[') {
+        if (path->token.kind == '[') {
+            if (!array_type(type) || !skip_group(path, '[', ']')) return VT_VOID;
             type = array_of(type).element;
         } else {
+            VLexer after = *path;
+            v_advance(&after);
+            VToken member = after.token;
+            v_advance(&after);
+            if (after.token.kind == '(') break;
             VField field;
-            v_advance(&path);
-            if (array_type(type) && cf_str_eq(path.token.text, CF_STR_LIT("flags"))) {
+            if (array_type(type) && cf_str_eq(member.text, CF_STR_LIT("flags"))) {
                 type = array_flags_type;
             } else {
-                if (!record_type(type) || !select_field(record_of(type), path.token, &field)) return VT_VOID;
+                if (!record_type(type) || !select_field(record_of(type), member, &field)) return VT_VOID;
                 type = field.type;
             }
-            v_advance(&path);
+            *path = after;
         }
     }
     return type;
@@ -5768,8 +5772,12 @@ static void assignment(VParser *p, VAssignment context) {
     v_advance(&p->lex);
     if (count == 1 && !mutable[0] && assign_map_index(p, names[0], paths[0], oper, arithmetic)) return;
     VType expected[V_MAX_TUPLE_ITEMS] = {0};
-    if (oper.kind == '=' || arithmetic)
-        for (unsigned i = 0; i < count; i++) expected[i] = assignment_target_type(p, names[i], paths[i]);
+    if (oper.kind == '=' || arithmetic) {
+        for (unsigned i = 0; i < count; i++) {
+            VLexer path = paths[i];
+            expected[i] = assignment_target_type(p, names[i], &path);
+        }
+    }
     VValue values[V_MAX_TUPLE_ITEMS];
     VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
                    typed_expression(p, 1, expected[0]);

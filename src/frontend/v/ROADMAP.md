@@ -273,7 +273,8 @@ variant types that the frontend can distinguish, such as `string | Separator`.
 Generic struct declarations acquire a layout when used with concrete type
 arguments, such as `Pair[string, int]`. Generic functions accept explicit
 type arguments. A parameter declared directly as a type parameter can
-infer its type from a literal or a typed variable, field, or array element.
+infer its type from a literal, a typed variable, field, or array element,
+or a call whose return type is already known.
 Methods can use the concrete receiver's type arguments and declare
 additional ones, as shown in `examples/v/generics_test.v`.
 Sum-type constraints such as `[T Number]` limit specialization to the

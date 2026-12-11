@@ -400,9 +400,34 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
 static VType inference_argument_type(VParser *p, VLexer argument) {
     VToken value = argument.token;
     v_advance(&argument);
-    VLexer path = argument;
-    if (value.kind == V_NAME && assignment_path(&argument) && (argument.token.kind == ',' || argument.token.kind == ')'))
-        return assignment_target_type(p, value, path);
+    if (value.kind == V_NAME) {
+        VType type = assignment_target_type(p, value, &argument);
+        if (argument.token.kind == ',' || argument.token.kind == ')') return type;
+        if (argument.token.kind == '.') {
+            v_advance(&argument);
+            VToken method = argument.token;
+            v_advance(&argument);
+            if (argument.token.kind != '(' || !skip_group(&argument, '(', ')') ||
+                (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
+            VType receiver = method_receiver_type(type);
+            int module = method_module(receiver);
+            int id = module < 0 ? -1 : find_function(p, (uint16_t)module, method.text, receiver);
+            return id < 0 ? VT_VOID : functions[id].result;
+        }
+        if (argument.token.kind == '(' && skip_group(&argument, '(', ')') &&
+            (argument.token.kind == ',' || argument.token.kind == ')')) {
+            if (callback_type(type)) return callback_of(type)->result;
+            if (type) return VT_VOID;
+            uint16_t module = current_module(p);
+            VType cast = call_cast_type(p, value, module);
+            if (cast) return cast;
+            int id = find_function(p, module, value.text, VT_VOID);
+            int imported = v_find_import(&p->program->files[p->file], value.text, true);
+            if (id < 0 && imported >= 0) id = find_function(p, (uint16_t)imported, value.text, VT_VOID);
+            return id < 0 ? VT_VOID : functions[id].result;
+        }
+        return VT_VOID;
+    }
     if (argument.token.kind != ',' && argument.token.kind != ')') return VT_VOID;
     switch (value.kind) {
     case V_INTEGER: return VT_INT;
