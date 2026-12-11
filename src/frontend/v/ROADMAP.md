@@ -287,6 +287,10 @@ Methods can use the concrete receiver's type arguments and declare
 additional ones, as shown in `examples/v/generics_test.v`.
 Sum-type constraints such as `[T Number]` limit specialization to the
 variants of the named sum, including variants of nested sums.
+Generic `$if` branches can compare bound types and local types with `is`
+and `!is`, check type groups such as `$array_dynamic`, and match a
+method interface. The `.unaliased_typ` property unwraps aliases while
+preserving enum types.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.

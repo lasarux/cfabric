@@ -260,7 +260,7 @@ typedef struct {
 typedef struct {
     char name[CF_IDENT_SIZE];
     VLexer target;
-    VType base;
+    VType base, aliased;
     uint16_t module, file;
     size_t enum_first, enum_count;
     bool public, resolving;
@@ -1180,6 +1180,29 @@ static VValue interface_value(VParser *p, VType type, VType tag, VValue payload)
     return value;
 }
 
+static const VField *interface_method_match(const VRecord *source, const VField *method) {
+    int index = field_index(source, method->name);
+    if (index < 0) return NULL;
+    const VField *match = &source->fields[index];
+    return match->type == method->type && match->mutable == method->mutable ? match : NULL;
+}
+
+static int implementation_method(const VParser *p, VType receiver, uint16_t module, const VField *method) {
+    int id = find_function(p, module, method->name, receiver);
+    if (id < 0) return -1;
+    const VCallback *signature = callback_of(method->type);
+    const VFunction *function = &functions[id];
+    VParameterMask expected = signature->mutable_params;
+    if (method->mutable) set_parameter_mutable(&expected, 0);
+    if (function->result != signature->result || function->param_count != signature->count ||
+        function->variadic != signature->variadic ||
+        !same_parameter_mask(function->mutable_params, expected) ||
+        function->inactive || function->unsafe_call ||
+        memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
+        return -1;
+    return id;
+}
+
 static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     const VRecord *target = record_of(type), *original = record_of(source.type);
     VValue value = new_record(p, type);
@@ -1187,9 +1210,8 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     store_field(p, value, &interface_data_field, load_field(p, source, &interface_data_field));
     for (uint32_t i = 0; i < target->field_count; i++) {
         const VField *method = &target->fields[i];
-        int index = field_index(original, method->name);
-        const VField *match = index < 0 ? NULL : &original->fields[index];
-        if (!match || match->type != method->type || match->mutable != method->mutable)
+        const VField *match = interface_method_match(original, method);
+        if (!match)
             cf_die(at, "V: '%s' does not implement %s.%.*s", original->name, target->name, CF_STR_FMT(method->name));
         store_field(p, value, method, load_field(p, source, match));
     }
@@ -1209,16 +1231,8 @@ static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
         const VField *method = &interface->fields[i];
         if (!record_type(tag) || tag == payload.type)
             cf_die(at, "V: interface '%s' requires a pointer to a struct with methods", interface->name);
-        int id = find_function(p, record_of(tag)->module, method->name, tag);
-        const VCallback *signature = callback_of(method->type);
-        const VFunction *function = id < 0 ? NULL : &functions[id];
-        VParameterMask expected = signature->mutable_params;
-        if (method->mutable) set_parameter_mutable(&expected, 0);
-        if (!function || function->result != signature->result || function->param_count != signature->count ||
-            function->variadic != signature->variadic ||
-            !same_parameter_mask(function->mutable_params, expected) ||
-            function->inactive || function->unsafe_call ||
-            memcmp(function->params + 1, signature->params + 1, (signature->count - 1) * sizeof(VType)))
+        int id = implementation_method(p, tag, record_of(tag)->module, method);
+        if (id < 0)
             cf_die(at, "V: '%s' does not implement %s.%.*s", type_name(payload.type), interface->name,
                    CF_STR_FMT(method->name));
         VValue callable = {.type = method->type,
@@ -6501,6 +6515,8 @@ static CfPkgConfig *source_packages(VParser *p) {
     return p->packages;
 }
 
+#include "comptime_lowering.inc"
+
 static bool comptime_condition(VParser *p, int min_prec) {
     enter(p);
     bool value;
@@ -6522,7 +6538,10 @@ static bool comptime_condition(VParser *p, int min_prec) {
         free(package);
     } else {
         VToken flag = expect(p, V_NAME, "a compile-time flag");
-        value = take(p, '?') ? v_has_define(flag.text) : comptime_flag(p, flag);
+        if (kind(p) == V_IS || kind(p) == V_NOT_IS || kind(p) == '.')
+            value = comptime_type_condition(p, flag);
+        else
+            value = take(p, '?') ? v_has_define(flag.text) : comptime_flag(p, flag);
     }
     for (int prec; (prec = kind(p) == V_OR ? 1 : kind(p) == V_AND ? 2 : 0) >= min_prec;) {
         v_advance(&p->lex);
@@ -7540,9 +7559,12 @@ static void resolve_alias_type(VParser *p, VType type) {
     p->file = alias->file;
     p->bindings = 0;
     g_cf.diagnostic_file = p->program->files[p->file].path;
-    VType base = underlying(parse_type(p));
+    VType aliased = parse_type(p);
+    VType base = underlying(aliased);
     if (alias->module == V_C_NAMESPACE && !(c_abi_scalar(base) || c_pointer(base)))
         cf_die(alias->target.token.line, "V: C type aliases require a scalar or pointer");
+    alias = &named_types.data[type - VT_ALIAS_BASE];
+    alias->aliased = aliased;
     alias->base = base;
     alias->resolving = false;
     g_cf.diagnostic_file = path;

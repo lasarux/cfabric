@@ -87,3 +87,46 @@ fn test_generic_sum_constraints() {
 	entry := score('round three', 7).replace_number[f64](2.5)
 	assert entry.first == 'round three' && entry.second == 2.5
 }
+
+type Count = int
+
+enum Mode {
+	idle
+}
+
+interface Counted {
+	count() int
+}
+
+struct OptionalCount {
+	value ?int
+}
+
+fn classify[T](value T) string {
+	$if T is $alias && T.unaliased_typ is int {
+		return 'integer alias'
+	} $else $if T.unaliased_typ is $enum && T !is int {
+		return 'enum'
+	} $else $if value is Counted {
+		return 'counted'
+	} $else $if T is $array_fixed {
+		return 'fixed array'
+	} $else $if T is $array_dynamic {
+		return 'array'
+	} $else $if T is $option {
+		return 'option'
+	} $else {
+		return 'other'
+	}
+}
+
+fn test_comptime_type_checks() {
+	assert classify[Count](Count(1)) == 'integer alias'
+	assert classify[Mode](Mode.idle) == 'enum'
+	assert classify[Counter](Counter{value: 1}) == 'counted'
+	assert classify[[2]int]([1, 2]!) == 'fixed array'
+	assert classify[[]int]([1, 2]) == 'array'
+	missing := OptionalCount{}
+	assert classify(missing.value) == 'option'
+	assert classify[int](1) == 'other'
+}
