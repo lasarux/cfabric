@@ -5179,7 +5179,12 @@ static VValue operand(VParser *p) {
             if (module >= 0) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
-                if (take(p, '.')) return parse_type_member(p, (uint16_t)module, member);
+                if (kind(p) == '.') {
+                    const VConstant *value = accessible_constant(p, module, member);
+                    if (value) return constant_value(p, value);
+                    v_advance(&p->lex);
+                    return parse_type_member(p, (uint16_t)module, member);
+                }
                 VType type = kind(p) == '{' ? record_name_type(p, (uint16_t)module, member) : VT_VOID;
                 if (record_type(type) && take(p, '{')) {
                     VValue value = record_init(p, record_of(type), '}', member.line);
@@ -5812,6 +5817,7 @@ static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
+static VValue reverse_array(VParser *p, VValue array, int at);
 static VValue insert_array_elements(VParser *p, VValue array, int at);
 static VValue delete_array_elements(VParser *p, VValue array, VToken method);
 static VValue remove_map_entries(VParser *p, VValue map, VToken method, bool clear);
@@ -6158,6 +6164,13 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     value = copy_array_value(p, value, p->array_scope, false);
                     p->array_scope_used = true;
                     value.writable = true;
+                    continue;
+                }
+            }
+            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("reverse"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = reverse_array(p, value, member.line);
                     continue;
                 }
             }

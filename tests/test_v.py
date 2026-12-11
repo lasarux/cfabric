@@ -366,6 +366,7 @@ def test_reachable_imports():
 module helper
 const start = start_value()
 pub const enabled = true
+pub const fault = error('module fault')
 fn start_value() int {
     print('constant ')
     return 5
@@ -381,6 +382,7 @@ pub fn unused() {
 import helper
 fn main() {
     assert C.CF_HELPER_TOKEN == 27
+    assert helper.fault.msg() == 'module fault'
     callback := helper.callback()
     if helper.enabled { println(callback()) }
 }

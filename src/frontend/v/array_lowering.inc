@@ -323,6 +323,29 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
+static VValue reverse_array(VParser *p, VValue array, int at) {
+    expect(p, ')', "')' after reverse");
+    VType element = array_of(array.type).element;
+    VValue length = array_length(p, array);
+    VValue reversed = allocate_array(p, array.type, length, array_capacity(p, array), p->array_scope);
+    p->array_scope_used = true;
+    uint16_t cursor = typed_slot(p, VT_INT);
+    VValue one = constant(p, VT_INT, 1);
+    VValue last = int_op(p, OP_SUB, length, one);
+    uint32_t next = label(p), done = label(p);
+    write_slot(p, cursor, constant(p, VT_INT, 0));
+    mark(p, next);
+    VValue index = read_slot(p, VT_INT, cursor);
+    branch(p, OP_BRNZ, compare(p, CC_GE, index, length).wire, done);
+    VValue item = load_element(p, array, int_op(p, OP_SUB, last, index));
+    if (borrows_array(element)) item = transfer_array_value(p, item, p->array_scope);
+    store_field(p, element_address(p, reversed, index), &(VField){.type = element}, item);
+    write_slot(p, cursor, int_op(p, OP_ADD, index, one));
+    jump(p, next);
+    mark(p, done);
+    return reversed;
+}
+
 static VValue array_end(VParser *p, VValue array, VToken method) {
     expect(p, ')', "')' after array method");
     bool pop = cf_str_eq(method.text, CF_STR_LIT("pop"));

@@ -1112,3 +1112,12 @@ fn test_clear_and_trim_array_reference() {
 	reference.clear()
 	assert values.len == 0
 }
+
+fn test_reverse_array_values() {
+	values := [['first'], ['second'], ['third']]
+	mut reversed := values.reverse()
+	assert reversed == [['third'], ['second'], ['first']]
+	reversed[0][0] = 'changed'
+	assert values[2][0] == 'third'
+	assert []string{}.reverse().len == 0
+}
