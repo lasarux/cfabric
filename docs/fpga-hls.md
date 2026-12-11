@@ -17,7 +17,8 @@ CFabric lowers its flat 16-byte Circuit Netlist IR directly into Verilator- and 
 
 ## Bitwidths, Fixed-Point & Division
 
-- **Exact-width RTL inference**: Module ports (`argN`, `result`), flip-flops (`ff_N`), and SSA wires (`wN`) are sized to `1`–`64` bits from `IPCore` parameter/return types, `node_bits[]`, and narrowing ops (`OP_SXTB`..`OP_UXTW`).
+- **Exact-width RTL inference**: Module ports (`argN`, `result`), flip-flops (`ff_N`), and SSA wires (`wN`) are sized to `1`–`64` bits from `IPCore` parameter/return types, `node_bits[]`, narrowing ops (`OP_SXTB`..`OP_UXTW`), and `OP_CMP` / `OP_BR_CMP_IMM` loop-bound propagation (preventing 8-bit counter wraparound on C `int` loops while preserving explicit `int8_t`/`int16_t` widths).
+- **`II=1` streaming handoff**: Combining `--verilog-stream` (`#pragma cf hls stream` / `#[stream]`) with `#pragma cf hls pipeline II=1` / `#[pipeline(1)]` asserts `in_ready` in `ST_DONE && out_ready` and transitions directly from `ST_DONE` to `ST_BB1` on `out_ready && in_valid`, eliminating the idle bubble between back-to-back packets.
 - **Opt-in fixed-point helpers** (available in Tier-1 micro-languages when referenced):
   - `cf_q8_8_mul(int16_t a, int16_t b)` -> `int16_t` (`(int32_t)a * b >> 8`)
   - `cf_q16_16_mul(int32_t a, int32_t b)` -> `int32_t` (`(int64_t)a * b >> 16`)
@@ -28,7 +29,7 @@ CFabric lowers its flat 16-byte Circuit Netlist IR directly into Verilator- and 
 ## Verification
 
 ```sh
-python3 tests/test_fpga_hls.py           # 6/6 C + 4/4 Tier-1 Micro HLS in Verilator
+python3 tests/test_fpga_hls.py           # 8/8 C + 5/5 Micro + 1/1 Mimas V2 in Verilator/Yosys
 python3 tests/test_micro_conformance.py --sim  # 55/55 native + Verilator conformance
 python3 tests/test_fpga_synth.py         # Yosys synth_ice40 + nextpnr-ice40 --up5k
 ```
