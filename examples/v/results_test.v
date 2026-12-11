@@ -25,6 +25,31 @@ fn test_discarded_result_fallback() {
 	metadata(true) or { assert false }
 }
 
+struct LoadTracker {
+mut:
+	failures int
+}
+
+fn (mut tracker LoadTracker) note_failure() int {
+	tracker.failures++
+	return tracker.failures
+}
+
+fn load_version(mut tracker LoadTracker, available bool) string {
+	info := metadata(available) or {
+		tracker.note_failure()
+		return 'unknown'
+	}
+	return info.version
+}
+
+fn test_method_statement_in_fallback() {
+	mut tracker := LoadTracker{}
+	assert load_version(mut tracker, true) == '1.2.3'
+	assert load_version(mut tracker, false) == 'unknown'
+	assert tracker.failures == 1
+}
+
 struct EndOfInput {
 	Error
 }

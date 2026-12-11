@@ -6694,7 +6694,12 @@ static bool block(VParser *p, VJoin *join) {
         if (kind(p) == V_NAME && peek(p) == ':') terminates = false;
         if (join && takes_value(p)) {
             int at = line(p);
-            bool call_statement = kind(p) == V_NAME && peek(p) == '(';
+            bool call_statement = false;
+            if (kind(p) == V_NAME) {
+                VLexer path = p->lex;
+                v_advance(&path);
+                call_statement = assignment_path(&path) && path.token.kind == '(';
+            }
             VValue value = expression(p, 1);
             take(p, ';');
             if (value.terminates) {
