@@ -102,3 +102,12 @@ fn test_callback_field_defaults() {
     wrapped := WrappedHook{Hook: override}
     assert wrapped.call(mut app) == 42
 }
+
+fn test_indexed_callback_statement() {
+	launchers := [Launcher{start: fn (mut app App) {
+		app.changes = 42
+	}}]
+	mut app := App{}
+	launchers[0].start(mut app)
+	assert app.changes == 42
+}

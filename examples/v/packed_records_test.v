@@ -29,5 +29,6 @@ fn test_packed_records() {
 	payload := make_payload()
 	value := unsafe { payload.Header }
 	assert value.tag == u32(0x10203040) && value.bytes[3] == 4
+	assert sizeof(value) == 9 && sizeof(value.tag) == 4
 	assert Header{}.bytes[1] == 0
 }

@@ -8487,7 +8487,8 @@ static bool statement(VParser *p) {
     if (tok.kind == V_NAME) v_advance(&after_name);
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
     else if (tok.kind == V_ARROW || (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' || peek(p) == V_ARROW ||
-             type_application_followed_by(after_name, '(')))) {
+             type_application_followed_by(after_name, '(') ||
+             (peek(p) == '[' && assignment_path(&after_name) && after_name.token.kind == '(')))) {
         unsigned outer = p->discard_expression_depth;
         p->discard_expression_depth = p->depth + 1;
         VValue discarded = expression(p, 1);
@@ -9092,8 +9093,19 @@ static VStaticValue parse_sizeof(VParser *p, int at) {
         expect(p, ')', "')' after sizeof type");
         return (VStaticValue){0};
     }
-    VType type = parse_type(p);
-    expect(p, ')', "')' after sizeof type");
+    VType type = VT_VOID;
+    if (p->core && kind(p) == V_NAME) {
+        VLexer after = p->lex;
+        v_advance(&after);
+        VType local = local_or_global_type(p, token(p));
+        if (local && (after.token.kind == ')' || after.token.kind == '.')) {
+            type = path_value_type(p, local, &after, true);
+            if (type && after.token.kind == ')') p->lex = after;
+            else type = VT_VOID;
+        }
+    }
+    if (!type) type = parse_type(p);
+    expect(p, ')', "')' after sizeof operand");
     return (VStaticValue){.type = VT_RUNE, .value.integer = v_type_size(p, type, at)};
 }
 
