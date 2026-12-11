@@ -275,6 +275,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     return (uint16_t)id;
 }
 
+static bool builtin_c_condition(void *context, VLexer condition);
+
 static int register_builtin_declaration(VParser *p, int file, VLexer declaration, bool foreign) {
     VLexer saved = p->lex;
     uint16_t saved_file = p->file, saved_bindings = p->bindings;
@@ -283,6 +285,7 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     p->lex = declaration;
     p->file = (uint16_t)file;
     p->bindings = 0;
+    v_bind_builtin_imports(p->program, p->file, builtin_c_condition, p);
     VAttributes attrs = declaration_attributes(p);
     bool public = take(p, V_PUB);
     if (attrs.noalloc && !foreign) cf_die(line(p), "V: noalloc is currently supported on C declarations");
@@ -360,6 +363,7 @@ static const VConstant *register_vlib_constant(VParser *p, VToken name, bool loc
     p->bindings = 0;
     p->expected_integer = VT_VOID;
     g_cf.diagnostic_file = p->program->files[file].path;
+    v_bind_builtin_imports(p->program, p->file, builtin_c_condition, p);
     VAttributes attrs = declaration_attributes(p);
     bool public = take(p, V_PUB);
     expect(p, V_CONST, "a builtin constant declaration");

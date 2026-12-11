@@ -635,6 +635,40 @@ static bool builtin_branch(VLexer *branch, VLexer *body, VLexer *condition) {
     return true;
 }
 
+static void read_builtin_imports(VProgram *program, VFile *file, VLexer lex,
+                                 VBuiltinCondition test_condition, void *context, unsigned depth) {
+    if (depth == 128) cf_die(lex.token.line, "V: builtin import nesting limit exceeded");
+    for (;;) {
+        read_imports(program, file, &lex, false);
+        if (lex.token.kind != V_CT_IF) return;
+        VLexer after = lex, body, condition;
+        bool imports = false;
+        while (builtin_branch(&after, &body, &condition)) {
+            imports |= body.token.kind == V_IMPORT || body.token.kind == V_CT_IF;
+            if (after.token.kind != V_CT_ELSE) break;
+        }
+        if (!imports) return;
+        while (builtin_branch(&lex, &body, &condition)) {
+            if (!condition.token.kind || test_condition(context, condition)) {
+                read_builtin_imports(program, file, body, test_condition, context, depth + 1);
+                break;
+            }
+            if (lex.token.kind != V_CT_ELSE) break;
+        }
+        lex = after;
+    }
+}
+
+void v_bind_builtin_imports(VProgram *program, uint16_t id, VBuiltinCondition test_condition, void *context) {
+    VFile *file = &program->files[id];
+    if (file->builtin_imports_bound) return;
+    file->builtin_imports_bound = true;
+    VLexer header = {.next = file->owned_source, .token.line = 1};
+    v_advance(&header);
+    if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
+    read_builtin_imports(program, file, header, test_condition, context, 0);
+}
+
 static bool search_builtin_conditional(VLexer *lex, const VBuiltinSearch *search, VLexer *declaration,
                                        unsigned depth) {
     if (depth == 128) cf_die(lex->token.line, "V: builtin conditional nesting limit exceeded");
@@ -710,10 +744,6 @@ static int find_builtin_in_file(VProgram *program, const char *path, const char 
             program->file_count++;
             program->files[id] = (VFile){.path = duplicate(path), .owned_source = source,
                                           .module = V_BUILTIN_NAMESPACE};
-            VLexer header = {.next = source, .token.line = 1};
-            v_advance(&header);
-            if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
-            read_imports(program, &program->files[id], &header, false);
         } else {
             free(source);
         }

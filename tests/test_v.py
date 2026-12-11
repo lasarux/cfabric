@@ -715,7 +715,8 @@ def test_vroot():
                 "pub fn int_max(a int, b int) int { return a + b }\n"
             ),
             "vcheckout/vlib/builtin/extra.v": (
-                "module builtin\nimport strings.parts as details\nfn twice(value int) int { return value * 2 }\n"
+                "module builtin\n$if !skip_builtin_details ? {\n    import strings.parts as details\n}\n"
+                "fn twice(value int) int { return value * 2 }\n"
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
                 "pub fn (value int) test_import() int { return value + details.number() }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
