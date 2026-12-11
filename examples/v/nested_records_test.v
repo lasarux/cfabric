@@ -118,6 +118,11 @@ fn test_embedded_records() {
 	value.advance()
 	assert value.item_count() == 42
 	assert value.msg() == '' && value.code() == 0
+
+	promoted := Envelope{index: 7, marker: true}
+	assert promoted.Box.index == 7 && promoted.Box.item.label == 'item' && promoted.marker
+	spread := Envelope{...promoted, index: 8}
+	assert spread.index == 8 && promoted.index == 7
 }
 
 fn test_record_field_defaults() {

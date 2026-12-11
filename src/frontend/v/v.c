@@ -347,6 +347,11 @@ static VRecord *record_blocks[V_MAX_RECORDS / V_RECORD_BLOCK];
 static unsigned record_count;
 static CF_VEC(VFieldDefault) field_defaults;
 static CF_VEC(bool) initialized_fields;
+typedef struct {
+    uint32_t offset, size;
+    VType type;
+} VLiteralField;
+static CF_VEC(VLiteralField) literal_fields;
 static CF_VEC(VGenericRecord) generic_records;
 typedef struct {
     CfStr name;
@@ -2212,7 +2217,8 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     VType before = p->expected_enum, integer = p->expected_integer, branch = p->expected_branch;
     unsigned branch_depth = p->expected_branch_depth;
     if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
-    p->expected_enum = enum_type(expected) ? expected : VT_VOID;
+    VType payload = option_type(expected) ? record_of(expected)->fields[0].type : expected;
+    p->expected_enum = enum_type(payload) ? payload : VT_VOID;
     VType base = numeric_base(expected);
     p->expected_integer = wide_integer(base) ? base : VT_VOID;
     p->expected_branch = tuple_type(expected) || option_type(expected) ? expected : VT_VOID;
@@ -3346,15 +3352,18 @@ static void check_required_fields(VParser *p, VType type, size_t initialized, in
     p->depth--;
 }
 
+static void initialize_field(VParser *p, const VRecord *record, VValue value, const VField *field) {
+    VValue initial;
+    if (field->default_expression) initial = initialize_field_default(p, record, field);
+    else if (field->has_default) initial = scalar_value(p, field->type, field->initial);
+    else initial = default_value(p, field->type);
+    store_field(p, value, field, initial);
+}
+
 static void initialize_fields(VParser *p, const VRecord *record, VValue value, size_t initialized) {
     for (uint32_t i = 0; i < record->field_count; i++) {
         if (initialized != SIZE_MAX && initialized_fields.data[initialized + i]) continue;
-        const VField *field = &record->fields[i];
-        VValue initial;
-        if (field->default_expression) initial = initialize_field_default(p, record, field);
-        else if (field->has_default) initial = scalar_value(p, field->type, field->initial);
-        else initial = default_value(p, field->type);
-        store_field(p, value, field, initial);
+        initialize_field(p, record, value, &record->fields[i]);
     }
 }
 
@@ -3405,6 +3414,58 @@ static VValue default_value(VParser *p, VType type) {
     return constant(p, type, 0);
 }
 
+static uint32_t literal_field_size(const VField *field) {
+    if (record_type(field->type)) return record_of(field->type)->size;
+    if (field->array_binding) return V_ARRAY_HEADER;
+    if (field->inline_array) {
+        VArrayType array = array_of(field->type);
+        return array.length * element_stride(array.element);
+    }
+    return cf_type_size(abi_type(field->type));
+}
+
+static void record_literal_field(const VRecord *record, size_t first, const VField *field, int at) {
+    uint32_t size = literal_field_size(field);
+    for (size_t i = first; i < literal_fields.count; i++) {
+        VLiteralField old = literal_fields.data[i];
+        if (field->offset < old.offset + old.size && old.offset < field->offset + size)
+            cf_die(at, "V: duplicate field in '%s' literal", record->name);
+    }
+    VLiteralField *data = cf_vec_reserve(literal_fields.data, &literal_fields.capacity,
+                                         literal_fields.count + 1, sizeof(*data));
+    if (!data) cf_die(at, "V: cannot track initialized fields");
+    literal_fields.data = data;
+    data[literal_fields.count++] = (VLiteralField){field->offset, size, field->type};
+}
+
+static void complete_record_literal(VParser *p, const VRecord *record, VValue result,
+                                    size_t first, uint32_t offset, int at) {
+    enter(p);
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &record->fields[i];
+        uint32_t address = offset + field->offset;
+        bool initialized = false;
+        for (size_t j = first; j < literal_fields.count; j++) {
+            VLiteralField entry = literal_fields.data[j];
+            if (entry.offset == address && entry.type == field->type) {
+                initialized = true;
+                break;
+            }
+        }
+        if (initialized) continue;
+        if (field->required)
+            cf_die(at, "V: field '%s.%.*s' must be initialized", record->name, CF_STR_FMT(field->name));
+        if (field->embedded) {
+            VValue nested = record_at(p, result, field->type, field->offset);
+            complete_record_literal(p, record_of(field->type), nested, first, address, at);
+        } else {
+            if (!field->default_expression) check_required_fields(p, field->type, SIZE_MAX, at);
+            initialize_field(p, record, result, field);
+        }
+    }
+    p->depth--;
+}
+
 static VValue record_init(VParser *p, VRecord *record, int end, int opening_line) {
     layout_record(p, record);
     if (record->is_tuple || record->is_map) cf_die(opening_line, "V: expected a struct type in literal");
@@ -3428,26 +3489,34 @@ static VValue record_init(VParser *p, VRecord *record, int end, int opening_line
     }
     bool named = spread || end == ')' || (kind(p) == V_NAME && peek(p) == ':');
     unsigned position = 0;
-    size_t initialized = begin_field_set(record, opening_line);
+    bool embedded = record->field_count && record->fields[0].embedded;
+    size_t initialized = embedded ? literal_fields.count : begin_field_set(record, opening_line);
     while (kind(p) != end) {
         if (record->is_union && !named)
             cf_die(line(p), "V: a union literal requires a named field");
         int at = line(p), index;
+        VField field;
+        const VRecord *owner = record;
         if (named) {
             VToken name = expect(p, V_NAME, "a field name");
             expect(p, ':', "':' after field name");
             index = field_index(record, name.text);
-            if (index < 0) cf_die(at, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(name.text), record->name);
+            if (index >= 0) field = record->fields[index];
+            else {
+                owner = select_field(record, name, &field);
+                if (!owner) cf_die(at, "V: unknown field '%.*s' of '%s'", CF_STR_FMT(name.text), record->name);
+            }
         } else {
             if (position == record->field_count) cf_die(at, "V: too many fields in '%s' literal", record->name);
             index = (int)position++;
+            field = record->fields[index];
         }
-        mark_field_initialized(record, initialized + (size_t)index, at);
-        const VField *field = &record->fields[index];
-        check_field_access(p, record, field, at);
-        VValue initial = typed_expression(p, 1, field->type);
-        bool convert = record->module == V_C_NAMESPACE && c_integer_conversion(field->type, initial.type);
-        store_field(p, value, field, coerce(p, field->type, initial, at, convert));
+        if (embedded) record_literal_field(record, initialized, &field, at);
+        else mark_field_initialized(record, initialized + (size_t)index, at);
+        check_field_access(p, owner, &field, at);
+        VValue initial = typed_expression(p, 1, field.type);
+        bool convert = owner->module == V_C_NAMESPACE && c_integer_conversion(field.type, initial.type);
+        store_field(p, value, &field, coerce(p, field.type, initial, at, convert));
         if (!take(p, ',') && kind(p) != end && (!named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
         if (record->is_union && kind(p) != end)
@@ -3457,10 +3526,14 @@ static VValue record_init(VParser *p, VRecord *record, int end, int opening_line
     if (position && position != record->field_count)
         cf_die(line(p), "V: positional '%s' literal requires all fields", record->name);
     if (!spread && !record->is_union) {
-        check_required_fields(p, value.type, initialized, opening_line);
-        initialize_fields(p, record, value, initialized);
+        if (embedded) complete_record_literal(p, record, value, initialized, 0, opening_line);
+        else {
+            check_required_fields(p, value.type, initialized, opening_line);
+            initialize_fields(p, record, value, initialized);
+        }
     }
-    initialized_fields.count = initialized;
+    if (embedded) literal_fields.count = initialized;
+    else initialized_fields.count = initialized;
     return value;
 }
 
@@ -10484,6 +10557,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     closure_captures.count = 0;
     static_locals.count = 0;
     initialized_fields.count = 0;
+    literal_fields.count = 0;
     generic_records.count = 0;
     type_bindings.count = 0;
     named_types.count = 0;

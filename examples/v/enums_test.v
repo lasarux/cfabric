@@ -4,6 +4,17 @@ enum Mode {
     stopped = 9
 }
 
+struct ModeStyle {
+	mode ?Mode
+}
+
+fn test_optional_shorthand_enum() {
+	empty := ModeStyle{}
+	assert empty.mode == none
+	style := ModeStyle{...empty, mode: .running}
+	assert (style.mode or { panic('missing mode') }) == Mode.running
+}
+
 enum BufferMode {
     full = C._IOFBF
     line = C._IOLBF
