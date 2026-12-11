@@ -65,6 +65,14 @@ fn test_option_propagation() {
 	assert (checked(0) or { 7 }) == 0
 }
 
+fn test_explicit_option_values() {
+	missing := ?bool(none)
+	present := ?bool(false)
+	assert missing == none && present != none
+	assert !(present or { true })
+	assert (?i64(9223372036854775807) or { i64(0) }) == max_i64
+}
+
 fn test_named_field_default() {
 	assert system_code() == -1
 	assert system_code(code: 0) == 0

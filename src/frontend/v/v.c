@@ -4284,6 +4284,13 @@ static double float_literal(VToken tok) {
 
 static VValue operand(VParser *p) {
     VToken tok = token(p);
+    if (tok.kind == '?') {
+        VType type = parse_type(p);
+        expect(p, '(', "'(' after option type");
+        VValue payload = typed_expression(p, 1, record_of(type)->fields[0].type);
+        expect(p, ')', "')' after option value");
+        return coerce(p, type, payload, tok.line, false);
+    }
     if (tok.kind == V_NAME && cf_str_eq(tok.text, CF_STR_LIT("map")) &&
         peek(p) == '[' && find_local(p, tok.text) < 0) {
         VType type = parse_type(p);
