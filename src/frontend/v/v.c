@@ -1944,6 +1944,7 @@ static int64_t find_enum_member(VType type, VToken name) {
 }
 static bool block(VParser *p, VJoin *join);
 static VValue comptime_field_value(VParser *p, VToken name);
+static VValue raw_string_literal(VParser *p, int at);
 static VToken reflected_selector(const VParser *p, VLexer *lex);
 static VToken field_selector(VParser *p, const char *what);
 static bool if_control(VParser *p, VJoin *join);
@@ -4404,6 +4405,7 @@ static VValue operand(VParser *p) {
             return parse_call(p, tok, current_module(p));
         }
         if (index < 0 && kind(p) == '{') {
+            if (cf_str_eq(tok.text, CF_STR_LIT("string"))) return raw_string_literal(p, tok.line);
             VType type = bound_type(p, tok.text);
             if (type && peek(p) == '}') {
                 v_advance(&p->lex);

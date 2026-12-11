@@ -137,6 +137,63 @@ static VValue tos_string(VParser *p, int at) {
     return string_from_bytes(p, args[0], args[1], false, true, at);
 }
 
+static VValue raw_string_literal(VParser *p, int at) {
+    expect(p, '{', "'{' after string");
+    if (take(p, '}')) return string_constant(p, "");
+    if (!p->unsafe && current_module(p) != V_BUILTIN_NAMESPACE)
+        cf_die(at, "V: initializing string storage requires unsafe");
+
+    VValue pointer = {0}, length = {0}, literal_flag = {0};
+    do {
+        VToken field = expect(p, V_NAME, "a string storage field");
+        expect(p, ':', "':' after string storage field");
+        VValue *value;
+        VType type = VT_INT;
+        if (cf_str_eq(field.text, CF_STR_LIT("str"))) {
+            value = &pointer;
+            type = VT_POINTER;
+        } else if (cf_str_eq(field.text, CF_STR_LIT("len"))) {
+            value = &length;
+        } else if (cf_str_eq(field.text, CF_STR_LIT("is_lit"))) {
+            value = &literal_flag;
+        } else {
+            cf_die(field.line, "V: unknown string storage field '%.*s'", CF_STR_FMT(field.text));
+        }
+        if (value->type) cf_die(field.line, "V: duplicate string storage field '%.*s'", CF_STR_FMT(field.text));
+        *value = coerce(p, type, typed_expression(p, 1, type), field.line, false);
+        if (!take(p, ',') && kind(p) != '}' && line(p) == field.line)
+            cf_die(line(p), "V: expected ',' or '}' after string storage field");
+    } while (!take(p, '}'));
+    if (!pointer.type || !length.type) cf_die(at, "V: string storage requires str and len");
+
+    VValue zero = constant(p, VT_INT, 0), nil = constant(p, VT_POINTER, 0);
+    uint16_t nonnegative = compare(p, CC_GE, length, zero).wire;
+    guard_or_panic(p, nonnegative, "negative V string length");
+    uint16_t present = compare(p, CC_NE, pointer, nil).wire;
+    uint16_t empty = compare(p, CC_EQ, length, zero).wire;
+    guard_or_panic(p, op(p, OP_OR, present, empty), "nil V string buffer");
+    if (pointer.buffer_capacity) {
+        VValue capacity = {.type = VT_INT, .wire = pointer.buffer_capacity - 1};
+        guard_or_panic(p, compare(p, CC_LE, length, capacity).wire, "V string length exceeds buffer size");
+    }
+    if (pointer.buffer_storage) {
+        VValue storage = {.type = VT_POINTER, .wire = pointer.buffer_storage - 1};
+        uint32_t borrowed = label(p);
+        branch(p, OP_BRZ, storage.wire, borrowed);
+        VValue base = load_field(p, storage, &raw_buffer_address);
+        branch(p, OP_BRNZ, compare(p, CC_NE, pointer, base).wire, borrowed);
+        VValue size = {.type = VT_USIZE, .wire = length.wire};
+        VValue capacity = load_field(p, storage, &raw_buffer_capacity);
+        guard_or_panic(p, compare(p, CC_LE, size, capacity).wire, "V string length exceeds buffer size");
+        if (literal_flag.type) branch(p, OP_BRNZ, literal_flag.wire, borrowed);
+        adopt_raw_buffer(p, pointer, storage, at);
+        mark(p, borrowed);
+    }
+    VValue fallback = string_constant(p, "");
+    uint16_t text = emit(p, OP_MUX, FLAG_PURE, 0, pointer.wire, fallback.wire, present, 0);
+    return (VValue){.type = VT_STRING, .wire = text, .string_size = length.wire + 1};
+}
+
 static VValue slice_string(VParser *p, VValue text, VValue start, VValue end, VValue length, bool to_end, int at) {
     VValue suffix = {.type = VT_STRING, .wire = op(p, OP_ADD, text.wire, start.wire)};
     if (text.string_size) suffix.string_size = int_op(p, OP_SUB, end, start).wire + 1;

@@ -60,3 +60,9 @@ fn test_string_reference_lifetime() {
 	data = 'third'
 	assert *retained == 'second' && *reference == 'third'
 }
+fn test_raw_string_storage() {
+	text := 'hello'
+	view := unsafe { string{str: text.str, len: text.len, is_lit: 1} }
+	assert view.str == text.str && view.len == text.len
+	assert view == text && string{}.len == 0
+}
