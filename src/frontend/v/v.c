@@ -5971,8 +5971,13 @@ static bool assignment_path(VLexer *lex) {
     while (lex->token.kind == '.' || lex->token.kind == '[') {
         if (lex->token.kind == '.') {
             v_advance(lex);
-            if (lex->token.kind != V_NAME) return false;
-            v_advance(lex);
+            if (lex->token.kind == '$') {
+                v_advance(lex);
+                if (lex->token.kind != '(' || !skip_group(lex, '(', ')')) return false;
+            } else {
+                if (lex->token.kind != V_NAME) return false;
+                v_advance(lex);
+            }
         } else if (!skip_group(lex, '[', ']')) return false;
     }
     return true;
@@ -6464,7 +6469,7 @@ static void assignment(VParser *p, VAssignment context) {
                     continue;
                 }
                 expect(p, '.', "'.' before assigned field");
-                VToken member = expect(p, V_NAME, "an assigned field name");
+                VToken member = field_selector(p, "an assigned field name");
                 retained_target |= record_type(single_pointer_target(base.type));
                 if (underlying(base.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && kind(p) == '[') {
                     base.type = typed_pointer_tag(VT_BYTE, 1, member.line);
@@ -7705,8 +7710,12 @@ static VType parse_type(VParser *p) {
     VType builtin = builtin_type(name);
     if (builtin != VT_VOID) return builtin;
     VRecord *record;
-    if (take(p, '.')) {
-        if (cf_str_eq(name.text, CF_STR_LIT("C"))) {
+    bool dotted = kind(p) == '.';
+    bool foreign = dotted && cf_str_eq(name.text, CF_STR_LIT("C"));
+    int imported = dotted ? v_find_import(&p->program->files[p->file], name.text, false) : -1;
+    if (foreign || imported >= 0) {
+        v_advance(&p->lex);
+        if (foreign) {
             VToken type = expect(p, V_NAME, "a C type name");
             VType alias = c_alias_type(p, type);
             if (alias) return alias;
@@ -7714,8 +7723,6 @@ static VType parse_type(VParser *p) {
             if (record) return record;
             cf_die(type.line, "V: unsupported C type 'C.%.*s'", CF_STR_FMT(type.text));
         }
-        int imported = v_find_import(&p->program->files[p->file], name.text, false);
-        if (imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
         name = expect(p, V_NAME, "a type name after module qualifier");
         VType alias = accessible_alias(p, (uint16_t)imported, name);
         if (alias) return alias;
@@ -7729,6 +7736,7 @@ static VType parse_type(VParser *p) {
         if (generic >= 0) return record_tag(specialize_record(p, generic, name, true));
         record = unqualified_record(p, name);
     }
+    if (!record && dotted && imported < 0) cf_die(name.line, "V: unknown module '%.*s'", CF_STR_FMT(name.text));
     if (!record) cf_die(name.line, "V: unsupported type '%.*s'", CF_STR_FMT(name.text));
     if (record->module == V_BUILTIN_NAMESPACE) layout_record(p, record);
     return record_tag(record);

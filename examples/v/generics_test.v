@@ -288,3 +288,27 @@ fn test_function_name_literal() {
 	assert @FN == 'test_function_name_literal'
 	assert generic_function_name[int]() == 'generic_function_name'
 }
+
+struct Dimensions {
+mut:
+	width int
+	height int
+	label string
+}
+
+fn set_dimension(mut dimensions Dimensions, name string, value int) {
+	$for field in Dimensions.fields {
+		$if field.typ is int {
+			if name == field.name {
+				dimensions.$(field.name) = value
+			}
+		}
+	}
+}
+
+fn test_assign_reflected_field() {
+	mut dimensions := Dimensions{width: 4, height: 2, label: 'frame'}
+	set_dimension(mut dimensions, 'height', 42)
+	set_dimension(mut dimensions, 'label', 0)
+	assert dimensions.width == 4 && dimensions.height == 42 && dimensions.label == 'frame'
+}

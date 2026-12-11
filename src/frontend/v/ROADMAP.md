@@ -324,9 +324,9 @@ Generic `$if` branches can compare bound types and local types with `is`
 and `!is`, check type groups such as `$array_dynamic`, and match a
 method interface. The `.unaliased_typ` property unwraps aliases while
 preserving enum types.
-Compile-time loops over `T.fields` expose field names, types, attributes,
-and embedding.
-`value.$(field.name)` reads the corresponding member.
+Compile-time loops over generic or concrete struct fields expose field
+names, types, attributes, and embedding.
+`value.$(field.name)` reads or updates the corresponding member.
 `&value.$(field.name)` takes the member's address. A local record with an
 addressed field can use application storage so that a returned reference
 remains valid. References to fields of borrowed records follow the
