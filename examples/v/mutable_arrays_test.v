@@ -359,6 +359,22 @@ fn test_array_memory_moves() {
 	assert copy == bytes
 }
 
+fn read_word(pointer &u64) u64 {
+	return unsafe { *pointer }
+}
+
+fn test_address_taken_scalar() {
+	mut word := u64(1)
+	for i := 1; i < 3; i++ {
+		if i == 2 {
+			unsafe { vmemcpy(&word, c'\x08\x07\x06\x05\x04\x03\x02\x01', 8) }
+		}
+		word += u64(1)
+	}
+	assert word == u64(0x0102030405060709)
+	assert unsafe { read_word(&word) } == word
+}
+
 fn (mut bytes Bytes) write_repeated_byte(byte u8, count int) {
 	bytes.ensure_cap(bytes.len + count)
 	unsafe {

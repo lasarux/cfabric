@@ -83,7 +83,7 @@ typedef struct {
     CfStr name;
     int previous;
     VType type;
-    uint32_t string_offset;
+    uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size;
     bool mutable, element_ref, borrowed_array, array_binding;
 } VLocal;
@@ -318,6 +318,7 @@ static unsigned record_count;
 static CF_VEC(VFieldDefault) field_defaults;
 static CF_VEC(bool) initialized_fields;
 static CF_VEC(VGenericRecord) generic_records;
+static CF_VEC(CfStr) addressed_names;
 static CF_VEC(VTypeBindings) type_bindings;
 static CF_VEC(VArrayType) arrays;
 static CF_VEC(VNamedType) named_types;
@@ -1330,8 +1331,30 @@ static void write_string_size(VParser *p, uint16_t slot, VValue value) {
     write_slot(p, slot - 1, size);
 }
 
+static bool addressed_local(CfStr name) {
+    for (size_t i = 0; i < addressed_names.count; i++)
+        if (cf_str_eq(name, addressed_names.data[i])) return true;
+    return false;
+}
+
+static VValue scalar_local_address(VParser *p, const VLocal *local) {
+    return stack_value(p, VT_POINTER, local->scalar_offset - 1);
+}
+
+static void init_scalar_local(VParser *p, uint16_t index, VValue value) {
+    uint32_t size = cf_type_size(abi_type(value.type));
+    VLocal *local = &p->locals[index];
+    local->scalar_offset = reserve_stack(p, size, size) + 1;
+    store_field(p, scalar_local_address(p, local), &(VField){.type = value.type}, value);
+}
+
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
+    if (local->scalar_offset) {
+        VValue value = load_field(p, scalar_local_address(p, local), &(VField){.type = local->type});
+        value.writable = local->mutable;
+        return value;
+    }
     VValue value = local->element_ref || underlying(local->type) == VT_STRING
         ? load_field(p, read_slot(p, VT_POINTER, index), &(VField){.type = local->type})
         : read_slot(p, local->type, index);
@@ -1375,6 +1398,10 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
     uint16_t index = add_local(p, name, value.type, mutable);
     if (underlying(value.type) == VT_STRING) {
         init_string_local(p, index, value);
+        return;
+    }
+    if (vlib_scalar_receiver(underlying(value.type)) && addressed_local(name.text)) {
+        init_scalar_local(p, index, value);
         return;
     }
     if (mutable && map_type(value.type)) {
@@ -3735,6 +3762,8 @@ static VValue copy_raw_bytes(VParser *p, VToken name, const char *symbol) {
     if (dest_type) {
         copy_array_descriptor(p, args[0], dest_type, args[1], source_type, size, name.line);
     } else {
+        check_memory_extent(p, args[0], size, "memory copy length exceeds buffer size");
+        check_memory_extent(p, args[1], size, "memory copy length exceeds buffer size");
         args[2].type = VT_USIZE;
         native_call(p, symbol, VT_POINTER, args, 3, 3);
     }
@@ -4516,6 +4545,13 @@ static VValue variable_address(VParser *p, int at) {
     int local = find_local(p, name.text);
     if (local >= 0) {
         if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
+        if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
+            if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
+            VValue address = scalar_local_address(p, &p->locals[local]);
+            address.type = typed_pointer_tag(p->locals[local].type, 1, at);
+            address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(p->locals[local].type))).wire + 1;
+            return address;
+        }
         VValue value = local_value(p, local);
         bool existing_reference = value.borrowed_array && kind(p) != '[' && kind(p) != '.';
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
@@ -5106,6 +5142,10 @@ static VValue prefix(VParser *p) {
         VType target = single_pointer_target(address.type);
         if (option_type(target)) return record_at(p, address, target, 0);
         if (underlying(target) == VT_STRING) return load_field(p, address, &(VField){.type = target});
+        if (vlib_scalar_receiver(underlying(target))) {
+            if (!p->unsafe) cf_die(tok.line, "V: reading a scalar through a pointer requires unsafe");
+            return load_field(p, address, &(VField){.type = target});
+        }
         if (array_type(target)) {
             uint16_t valid = compare(p, CC_NE, address, constant(p, VT_POINTER, 0)).wire;
             guard_or_panic(p, valid, "cannot dereference a nil array reference");
@@ -5921,10 +5961,10 @@ static void assignment(VParser *p, VAssignment context) {
                 }
             }
             p->lex = after;
-        } else if (local->element_ref || underlying(local->type) == VT_STRING) {
+        } else if (local->scalar_offset || local->element_ref || underlying(local->type) == VT_STRING) {
             storage.type = local->type;
             field = &storage;
-            base = read_slot(p, VT_POINTER, index);
+            base = local->scalar_offset ? scalar_local_address(p, local) : read_slot(p, VT_POINTER, index);
         }
         VType target = field ? field->type : local->type;
         if (field && field->array_binding && oper.kind == '=') {
@@ -6877,7 +6917,7 @@ static VType parse_pointer_type(VParser *p) {
         if (cf_str_eq(target.text, CF_STR_LIT("char")))
             return depth == 1 ? VT_C_STRING : pointer_tag(target, depth, false, VT_VOID);
         VType builtin = builtin_type(target);
-        if (builtin == VT_STRING || builtin == VT_BYTE) return typed_pointer_tag(builtin, depth, target.line);
+        if (vlib_scalar_receiver(builtin)) return typed_pointer_tag(builtin, depth, target.line);
         if (builtin) return pointer_tag(target, depth, false, VT_VOID);
         VType bound = bound_type(p, target.text);
         if (record_type(bound) || array_type(bound) || underlying(bound) == VT_STRING)
@@ -7852,14 +7892,23 @@ static VType option_tag(VParser *p, VType payload, int at) {
 
 #include "declarations.inc"
 
-static unsigned count_function_defers(VLexer lex) {
+static unsigned inspect_function_body(VLexer lex) {
     unsigned depth = 0, count = 0;
+    addressed_names.count = 0;
     do {
         if (lex.token.kind == '{') depth++;
         if (lex.token.kind == '}') depth--;
         bool defer = lex.token.kind == V_DEFER;
+        bool address = lex.token.kind == '&';
         v_advance(&lex);
         if (defer && lex.token.kind == '(') count++;
+        if (address && lex.token.kind == V_NAME && !addressed_local(lex.token.text)) {
+            CfStr *names = cf_vec_reserve(addressed_names.data, &addressed_names.capacity,
+                                          addressed_names.count + 1, sizeof(*names));
+            if (!names) cf_die(lex.token.line, "V: cannot collect address-taken locals");
+            addressed_names.data = names;
+            names[addressed_names.count++] = lex.token.text;
+        }
     } while (depth);
     return count;
 }
@@ -8305,6 +8354,7 @@ static void lower_function(VParser *p, uint32_t id) {
     p->function_defer_base = p->return_slot = WIRE_NONE;
     p->exit_label = UINT32_MAX;
     p->exit_slot = p->array_owner_slot = WIRE_NONE;
+    unsigned function_defers = function.inactive ? 0 : inspect_function_body(p->lex);
     uint8_t hidden = indirect_result(function.result);
     if (hidden) slot(p);
     for (uint8_t i = 0; i < function.param_count; i++) {
@@ -8333,9 +8383,10 @@ static void lower_function(VParser *p, uint32_t id) {
         VType type = function.params[i];
         uint16_t index = i + hidden;
         if (underlying(type) == VT_STRING) init_string_local(p, index, read_slot(p, type, index));
+        else if (vlib_scalar_receiver(underlying(type)) && addressed_local(p->locals[index].name))
+            init_scalar_local(p, index, read_slot(p, type, index));
     }
     begin_array_scope(p);
-    unsigned function_defers = function.inactive ? 0 : count_function_defers(p->lex);
     if (function_defers) {
         if (function_defers > V_MAX_DEPTH) cf_die(line(p), "V: too many defer(fn) blocks");
         p->return_label = label(p);
@@ -8372,6 +8423,7 @@ static void lower_function(VParser *p, uint32_t id) {
     p->core->end_node = g_cf.node_count;
     p->core->is_defined = true;
     p->unsafe = previous_unsafe;
+    addressed_names.count = 0;
 }
 
 static bool is_test_file(const char *path) {
