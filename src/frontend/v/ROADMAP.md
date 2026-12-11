@@ -294,6 +294,10 @@ preserving enum types.
 Compile-time loops over `T.fields` expose field names, types, attributes,
 and embedding.
 `value.$(field.name)` reads the corresponding member.
+`&value.$(field.name)` takes the member's address. A local record with an
+addressed field can use application storage so that a returned reference
+remains valid. References to fields of borrowed records follow the
+referenced record's lifetime.
 `T{}` and `$zero(T)` use the bound type's default values.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including

@@ -54,6 +54,29 @@ fn test_inferred_generic_reference() {
 	assert unsafe { read_reference(&value) } == 42
 }
 
+fn read_reflected_reference[T](mut value T) int {
+	$for item in T.fields {
+		$if item.typ is int {
+			return read_reference(&value.$(item.name))
+		}
+	}
+	return 0
+}
+
+fn retained_field(value int) &int {
+	counter := Counter{value: value}
+	return &counter.value
+}
+
+fn test_record_field_references() {
+	mut value := Counter{value: 42}
+	assert read_reflected_reference(mut value) == 42
+	first := retained_field(7)
+	second := retained_field(9)
+	assert unsafe { *first } == 7
+	assert unsafe { *second } == 9
+}
+
 fn test_generic_struct_instances() {
 	entry := score('round one', 42)
 	assert entry.first == 'round one'
