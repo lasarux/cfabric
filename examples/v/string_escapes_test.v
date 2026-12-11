@@ -28,6 +28,15 @@ fn test_unicode_string_escapes() {
 	assert '\u00e9${name}\U0001f642' == 'éclock🙂'
 }
 
+fn code_point(value u64) rune {
+	return rune(value)
+}
+
+fn test_rune_from_unsigned_value() {
+	assert code_point(u64(0xFEFF)) == `\uFEFF`
+	assert code_point(u64(0x100000041)) == `A`
+}
+
 fn test_octal_rune_escapes() {
 	assert nul_rune == 0
 	assert `\0` == `\000` && `\0` == `\x00`

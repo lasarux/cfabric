@@ -928,7 +928,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     }
     if (type == VT_RUNE &&
-        (value.type == VT_INT || narrow_integer(value.type) || (explicit && value.type == VT_I64))) {
+        (value.type == VT_INT || narrow_integer(value.type) ||
+         (explicit && (value.type == VT_I64 || value.type == VT_USIZE)))) {
         const Node *node = &g_cf.nodes[value.wire];
         if (explicit || unsigned_integer(value.type) || (node->op == OP_CONST && g_cf.consts[node->imm] >= 0))
             return (VValue){.type = VT_RUNE, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
