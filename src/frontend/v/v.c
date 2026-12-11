@@ -1015,7 +1015,7 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         (value.type == VT_INT || narrow_integer(value.type) ||
          (explicit && (value.type == VT_I64 || value.type == VT_USIZE)))) {
         const Node *node = &g_cf.nodes[value.wire];
-        if (explicit || unsigned_integer(value.type) || (node->op == OP_CONST && g_cf.consts[node->imm] >= 0))
+        if (explicit || unsigned_integer(value.type) || node->op == OP_CONST)
             return (VValue){.type = VT_RUNE, .wire = op(p, OP_UXTW, value.wire, WIRE_NONE)};
     }
     if (type == VT_INT && value.type == VT_RUNE) {
@@ -1924,6 +1924,13 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
 }
 
 static VValue compare_integers(VParser *p, uint8_t cc, VValue a, VValue b) {
+    /* A rune gives an integer literal its 32-bit unsigned representation. */
+    if (rune_integer_pair(a.type, b.type)) {
+        VValue *integer = a.type == VT_RUNE ? &b : &a;
+        const Node *value = &g_cf.nodes[integer->wire];
+        if (integer->type == VT_INT && value->op == OP_CONST)
+            *integer = constant(p, VT_RUNE, (uint32_t)g_cf.consts[value->imm]);
+    }
     if (a.type != VT_USIZE && b.type != VT_USIZE) return compare(p, cc, a, b);
 
     bool unsigned_left = a.type == VT_USIZE;
@@ -6122,13 +6129,12 @@ static VValue expression(VParser *p, int min_prec) {
                 if (c_pointer(lhs.type) && is_int_zero(rhs)) rhs.type = VT_NIL;
                 if (c_pointer(rhs.type) && is_int_zero(lhs)) lhs.type = VT_NIL;
             }
-            if ((lhs.type == VT_USIZE || rhs.type == VT_USIZE) && integer_width(lhs.type) && integer_width(rhs.type)) {
+            if (rune_integer_pair(lhs.type, rhs.type) ||
+                ((lhs.type == VT_USIZE || rhs.type == VT_USIZE) && integer_width(lhs.type) && integer_width(rhs.type))) {
                 lhs = compare_integers(p, comparison(tok.kind), lhs, rhs);
                 continue;
             }
-            if (((lhs.type == VT_I64 || rhs.type == VT_I64) &&
-                        integer_width(lhs.type) && integer_width(rhs.type)) ||
-                       rune_integer_pair(lhs.type, rhs.type)) {
+            if ((lhs.type == VT_I64 || rhs.type == VT_I64) && integer_width(lhs.type) && integer_width(rhs.type)) {
                 lhs = coerce(p, VT_I64, lhs, tok.line, false);
                 rhs = coerce(p, VT_I64, rhs, tok.line, false);
             } else if (c_pointer(lhs.type) && c_pointer(rhs.type) && lhs.type != rhs.type) {

@@ -730,6 +730,9 @@ which concatenates a field from an app metadata constant with a suffix.
 The plain desktop build reaches the SHA-256 constant table in
 `vlib/crypto/sha256/sha256block_generic.v`. Its inferred `int` elements include
 values outside the frontend's signed 32-bit `int` range.
+Upstream V 0.5.3 uses platform-width `int` on 64-bit targets. CFabric
+still uses 32-bit `int` there and needs to model C `int` independently
+when it adopts the wider V type.
 The zoneinfo loader callback can return `![]u8`. In v3d, `examples/cube/main.v`
 passes the `cube_faces()` array return declaration and the tuple return types
 in `vlib/strings/cut.v`. It reaches the mutable string builder.

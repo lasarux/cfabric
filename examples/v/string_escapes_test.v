@@ -104,6 +104,21 @@ fn test_compare_signed_integer_and_rune() {
 	assert !key_matches(-1, code_point(u64(0xffffffff)))
 }
 
+fn missing_rune() rune {
+	return -1
+}
+
+fn test_rune_sentinel() {
+	missing := missing_rune()
+	assert missing == -1 && -1 == missing
+	assert !(missing < 0) && missing != -2
+	assert !key_matches(-1, missing)
+	assert match missing {
+		-1 { true }
+		else { false }
+	}
+}
+
 fn is_control_key(key rune) bool {
 	return key !in [8, 9, 10, 13]
 }
