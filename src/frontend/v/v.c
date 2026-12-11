@@ -4992,6 +4992,7 @@ static VValue prepend_array(VParser *p, VValue array, int at);
 static VValue array_end(VParser *p, VValue array, VToken method);
 static VValue push_array_items(VParser *p, VValue array, int at);
 static VValue trim_array(VParser *p, VValue array, int at);
+static VValue delete_array_elements(VParser *p, VValue array, VToken method);
 static VValue ensure_array_capacity(VParser *p, VValue array, bool additional, int at);
 
 static VValue array_method_binding(VParser *p, VValue array, const char *method, int at) {
@@ -5279,6 +5280,14 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 }
             }
             bool clear = cf_str_eq(member.text, CF_STR_LIT("clear"));
+            if (method < 0 && (array_type(value.type) || array_pointer_target(value.type)) &&
+                (cf_str_eq(member.text, CF_STR_LIT("delete")) || cf_str_eq(member.text, CF_STR_LIT("delete_many")))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    value = delete_array_elements(p, value, member);
+                    continue;
+                }
+            }
             if (method < 0 && array_type(value.type) && (clear || cf_str_eq(member.text, CF_STR_LIT("trim")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {

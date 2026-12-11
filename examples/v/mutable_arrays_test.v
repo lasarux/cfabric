@@ -1043,3 +1043,14 @@ fn test_array_copy() {
 	assert copy(mut bytes, 'abcde') == 3
 	assert bytes.bytestr() == 'abc'
 }
+
+fn test_array_delete() {
+	mut values := []int{len: 5, cap: 8, init: index + 1}
+	values.delete(1)
+	assert values == [1, 3, 4, 5] && values.cap == 8
+
+	view := unsafe { values[..] }
+	values.delete_many(1, 2)
+	assert values == [1, 5] && values.cap == 2
+	assert view == [1, 3, 4, 5]
+}

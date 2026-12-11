@@ -218,6 +218,67 @@ static void shrink_array(VParser *p, VValue array, VValue size) {
     mark(p, done);
 }
 
+static void move_array_items(VParser *p, VType element, VValue destination, VValue source, VValue count) {
+    uint32_t done = label(p);
+    branch(p, OP_BRZ, count.wire, done);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)};
+    VValue args[] = {destination, source, bytes};
+    native_call(p, "memmove", VT_POINTER, args, 3, 3);
+    mark(p, done);
+}
+
+static VValue delete_array_elements(VParser *p, VValue array, VToken method) {
+    int at = method.line;
+    bool many = cf_str_eq(method.text, CF_STR_LIT("delete_many"));
+    array = array_method_binding(p, array, many ? "delete_many" : "delete", at);
+    VType element = array_of(array.type).element;
+    VValue index = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    VValue count = constant(p, VT_INT, 1);
+    if (many) {
+        expect(p, ',', "',' before the deletion count");
+        count = coerce(p, VT_INT, typed_expression(p, 1, VT_INT), at, false);
+    }
+    expect(p, ')', "')' after array deletion arguments");
+    VValue length = array_length(p, array), zero = constant(p, VT_INT, 0);
+    uint16_t nonnegative = op(p, OP_AND, compare(p, CC_GE, index, zero).wire,
+                              compare(p, CC_GE, count, zero).wire);
+    guard_or_panic(p, nonnegative, "array deletion index or count is negative");
+    VValue available = int_op(p, OP_SUB, length, index);
+    guard_or_panic(p, compare(p, CC_LE, count, available).wire, "array deletion exceeds bounds");
+
+    VValue next = int_op(p, OP_SUB, length, count);
+    VValue suffix = int_op(p, OP_ADD, index, count);
+    VValue suffix_count = int_op(p, OP_SUB, available, count);
+    VValue flags = array_flags(p, array);
+    uint32_t unique = label(p), empty = label(p), done = label(p);
+    branch_if_array_unshared(p, array, flags, unique);
+    branch(p, OP_BRZ, next.wire, empty);
+    VValue owner = array_binding_owner(p, array);
+    VValue replacement = allocate_array(p, array.type, next, next, owner);
+    move_array_items(p, element, element_address(p, replacement, zero), element_address(p, array, zero), index);
+    move_array_items(p, element, element_address(p, replacement, index), element_address(p, array, suffix), suffix_count);
+    store_array_flags(p, replacement, owned_array_flags(p, array));
+    store_array_binding(p, array, replacement, owner);
+    store_field(p, array, &array_field_writer, array);
+    jump(p, done);
+
+    mark(p, empty);
+    detach_empty_array(p, array, flags);
+    jump(p, done);
+
+    mark(p, unique);
+    branch(p, OP_BRZ, count.wire, done);
+    move_array_items(p, element, element_address(p, array, index), element_address(p, array, suffix), suffix_count);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue bytes = {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)};
+    VValue clear[] = {element_address(p, array, next), zero, bytes};
+    native_call(p, "memset", VT_POINTER, clear, 3, 3);
+    store_field(p, array, &(VField){.type = VT_INT, .offset = V_ARRAY_LENGTH}, next);
+    mark(p, done);
+    return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+}
+
 static VValue trim_array(VParser *p, VValue array, int at) {
     if (!array.writable || !array.array_binding || array_of(array.type).length)
         cf_die(at, "V: trim requires a mutable dynamic array");
