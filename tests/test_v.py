@@ -2648,6 +2648,29 @@ fn main() {
     ):
         failed = run(CFABRIC, "--lang=v", "-e", f"fn main() {{ _ = {allocation} }}", check=False)
         assert failed.returncode and diagnostic in failed.stderr, failed
+    run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    unsafe {
+        buffer := malloc_noscan(1)
+        buffer[0] = 65
+        free(buffer)
+        free(nil)
+    }
+}
+""")
+    failed = run(CFABRIC, "--lang=v", "-e", """
+fn main() {
+    unsafe {
+        buffer := malloc_noscan(2)
+        buffer[0] = 65
+        buffer[1] = 0
+        text := buffer.vstring_with_len(1)
+        assert text == 'A'
+        free(buffer)
+    }
+}
+""", check=False)
+    assert failed.returncode and "cannot free a buffer adopted by a V string" in failed.stderr, failed
     for action in ("_ = buffer[0]", "buffer[0] = 1"):
         source = f"fn main() {{ buffer := unsafe {{ malloc_noscan(1) }}\n{action} }}"
         failed = run(CFABRIC, "--lang=v", "-e", source, check=False)

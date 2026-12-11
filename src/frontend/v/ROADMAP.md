@@ -553,8 +553,9 @@ zero, so `Builder.free` can retain its original null check.
 Unsafe `malloc_noscan` calls return raw, caller-owned buffers through the C
 allocator. `memdup_noscan` copies bytes into a buffer with the same ownership
 rules. Tracking survives conversion between `voidptr` and `&u8`, so a string
-can adopt the exact allocation. C clients can release unadopted buffers
-with `free`. Indexing an
+can adopt the exact allocation. V's unsafe `free` releases caller-owned
+buffers and checks adoption where the allocation is tracked. C clients can
+release unadopted buffers with `free`. Indexing an
 `&u8` for reads or writes requires `unsafe` and uses raw pointer offsets.
 Allocation failures reported by installed builtin code use CFabric's native
 panic path and format their diagnostic without allocating a V string.

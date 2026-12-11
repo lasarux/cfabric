@@ -3807,6 +3807,28 @@ static VValue parse_malloc_noscan(VParser *p, int at) {
     return buffer;
 }
 
+static VValue free_raw_bytes(VParser *p, int at) {
+    if (!p->unsafe) cf_die(at, "V: free requires unsafe");
+    const VType params[] = {VT_POINTER};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 1, (VParameterMask){0}, false, args);
+    if (args[0].buffer_storage) {
+        VValue storage = {.type = VT_POINTER, .wire = args[0].buffer_storage - 1};
+        uint32_t unchecked = label(p);
+        branch(p, OP_BRZ, storage.wire, unchecked);
+        VValue base = load_field(p, storage, &raw_buffer_address);
+        VValue adopted = load_field(p, storage, &raw_buffer_adopted);
+        VValue nil = constant(p, VT_POINTER, 0);
+        uint16_t same = compare(p, CC_EQ, args[0], base).wire;
+        guard_or_panic(p, same, "free requires the original allocation address");
+        uint16_t owned = compare(p, CC_EQ, adopted, constant(p, VT_BOOL, false)).wire;
+        guard_or_panic(p, owned, "cannot free a buffer adopted by a V string");
+        store_field(p, storage, &raw_buffer_address, nil);
+        mark(p, unchecked);
+    }
+    return native_call(p, "free", VT_VOID, args, 1, 1);
+}
+
 static VValue parse_memdup_noscan(VParser *p, int at) {
     if (!p->unsafe) cf_die(at, "V: memdup_noscan requires unsafe");
     const VType params[] = {VT_POINTER, VT_INT};
@@ -3949,6 +3971,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("free")))
+        return free_raw_bytes(p, name.line);
     if (id < 0 && local && module == V_BUILTIN_NAMESPACE &&
         cf_str_eq(name.text, CF_STR_LIT("_memory_panic")))
         return allocation_failure(p);
