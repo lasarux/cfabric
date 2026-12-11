@@ -164,3 +164,20 @@ fn test_heap_receiver_reference() {
 	child := build_child()
 	assert child.parent.count == 42
 }
+
+@[heap]
+struct CounterTable {
+mut:
+	values [2]Counter
+}
+
+fn (mut table CounterTable) update(index int) {
+	mut counter := &table.values[index]
+	counter.add(42)
+}
+
+fn test_array_field_element_reference() {
+	mut table := &CounterTable{}
+	table.update(1)
+	assert table.values[0].value == 0 && table.values[1].value == 42
+}

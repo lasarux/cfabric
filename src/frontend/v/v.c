@@ -4764,6 +4764,20 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
     return value;
 }
 
+static VValue array_element_reference(VParser *p, VValue array, int at) {
+    if (!array_type(array.type)) cf_die(at, "V: taking an indexed address requires an array");
+    VType element = array_of(array.type).element;
+    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+    expect(p, ']', "']' after array index");
+    check_index_bounds(p, array, index, at);
+    VValue address = element_address(p, array, index);
+    if (array_type(element)) address = load_field(p, address, &(VField){.type = element});
+    address.type = typed_pointer_tag(element, 1, at);
+    if (underlying(element) == VT_BYTE)
+        address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, array), index).wire + 1;
+    return address;
+}
+
 static VValue variable_address(VParser *p, int at) {
     VToken name = expect(p, V_NAME, "a variable name");
     int local = find_local(p, name.text);
@@ -4816,6 +4830,7 @@ static VValue variable_address(VParser *p, int at) {
                 else value = record_at(p, value, field.type, field.offset);
                 selected_field = true;
             }
+            if (take(p, '[')) return array_element_reference(p, value, at);
             if (inline_array && g_cf.main_core_id >= 0) {
                 VValue size = constant(p, VT_USIZE, V_ARRAY_HEADER);
                 VValue storage = allocate_application(p, size, "array field references", at);
@@ -4833,18 +4848,7 @@ static VValue variable_address(VParser *p, int at) {
                                           : value.borrowed_array || value.addressable_record;
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
-        if (take(p, '[')) {
-            if (!array_type(value.type)) cf_die(at, "V: taking an indexed address requires an array");
-            VType element = array_of(value.type).element;
-            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
-            expect(p, ']', "']' after array index");
-            check_index_bounds(p, value, index, at);
-            VValue address = element_address(p, value, index);
-            address.type = typed_pointer_tag(element, 1, at);
-            if (underlying(element) == VT_BYTE)
-                address.buffer_capacity = int_op(p, OP_SUB, array_capacity(p, value), index).wire + 1;
-            return address;
-        }
+        if (take(p, '[')) return array_element_reference(p, value, at);
         if (array_type(value.type) && value.array_binding) value.wire = value.array_binding - 1;
         value.type = typed_pointer_tag(value.type, 1, at);
         value.writable = false;
