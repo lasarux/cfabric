@@ -5703,6 +5703,17 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
+            if (method < 0 && map_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("keys"))) {
+                method = find_method(p, value, member, false);
+                if (method < 0) {
+                    expect(p, ')', "')' after keys");
+                    VValue keys = load_field(p, value, &record_of(value.type)->fields[0]);
+                    value = copy_array_value(p, keys, p->array_scope, false);
+                    p->array_scope_used = true;
+                    value.writable = true;
+                    continue;
+                }
+            }
             if (array_type(value.type) && underlying(array_of(value.type).element) == VT_BYTE &&
                 cf_str_eq(member.text, CF_STR_LIT("bytestr"))) {
                 value = bytestr(p, value, member.line);

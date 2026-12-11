@@ -29,3 +29,15 @@ fn test_constant_maps() {
 	assert header.fields['second'] == 42
 	assert Header{}.fields.len == 0
 }
+
+fn test_map_keys_snapshot() {
+	mut table := {'first': 1, 'second': 2, 'third': 3}
+	mut snapshot := table.keys()
+	table.delete('second')
+	table['fourth'] = 4
+	assert snapshot == ['first', 'second', 'third']
+	assert table.keys() == ['first', 'third', 'fourth']
+	snapshot[0] = 'changed'
+	assert 'first' in table && 'changed' !in table
+	assert map[string]int{}.keys().len == 0
+}
