@@ -266,11 +266,12 @@ uint32_t v_rune_value(VToken token) {
     return code;
 }
 
-static uint32_t store_string_bytes(CfStr text, int line, bool c_string) {
+static uint32_t store_string_bytes(CfStr text, int line, bool c_string, uint32_t *embedded_size) {
     const char *start = text.ptr, *end = start + text.len;
     /* Reserve space for the literal and its terminating NUL. */
     uint32_t offset = cf_reserve_literal((size_t)(end - start) + 1);
     char *out = g_cf.str_pool + offset;
+    bool embedded_nul = false;
     for (const char *s = start; s < end;) {
         char ch = *s++;
         if (ch == '$' && s < end && *s == '{')
@@ -289,29 +290,36 @@ static uint32_t store_string_bytes(CfStr text, int line, bool c_string) {
                 uint32_t code = escape_digits(&s, end, ch == 'u' ? 4 : 8, 16, line, "Unicode string");
                 if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
                     cf_die(line, "V: invalid Unicode code point in string literal");
-                if (!code && !c_string) cf_die(line, "V: embedded NUL requires a C string");
+                embedded_nul |= code == 0;
                 out += cf_utf8_encode(out, code);
                 continue;
             }
             case 'x':
                 ch = (char)escape_digits(&s, end, 2, 16, line, "hexadecimal string");
-                if (!ch && !c_string) cf_die(line, "V: embedded NUL requires a C string");
                 break;
             case '\\': case '\'': case '"': case '$': break;
             default: cf_die(line, "V: unsupported string escape \\%c", ch);
             }
         }
+        embedded_nul |= ch == 0;
         *out++ = ch;
     }
+    if (embedded_nul && !c_string && !embedded_size)
+        cf_die(line, "V: embedded NUL is unsupported in this constant string context");
+    if (embedded_size) *embedded_size = embedded_nul ? (uint32_t)(out - g_cf.str_pool) - offset : 0;
     *out = '\0';
     g_cf.str_used = (uint32_t)(out - g_cf.str_pool) + 1;
     return offset;
 }
 
 uint32_t v_store_string_text(CfStr text, int line) {
-    return store_string_bytes(text, line, false);
+    return store_string_bytes(text, line, false, NULL);
 }
 
 uint32_t v_store_string(VToken token) {
-    return store_string_bytes(cf_str(token.text.ptr + 1, token.text.len - 2), token.line, token.kind == V_CSTRING);
+    return store_string_bytes(cf_str(token.text.ptr + 1, token.text.len - 2), token.line, token.kind == V_CSTRING, NULL);
+}
+
+uint32_t v_store_sized_string(CfStr text, int line, uint32_t *embedded_size) {
+    return store_string_bytes(text, line, false, embedded_size);
 }

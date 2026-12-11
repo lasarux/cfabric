@@ -28,6 +28,19 @@ fn test_unicode_string_escapes() {
 	assert '\u00e9${name}\U0001f642' == 'éclock🙂'
 }
 
+fn test_embedded_nul_in_string_literals() {
+	text := 'a\x00b'
+	assert text.len == 3 && text[1] == 0 && text[2] == u8(`b`)
+	assert text.contains('\u0000')
+	assert (text.index('\x00b') or { -1 }) == 1
+	assert (text.last_index('\x00') or { -1 }) == 1
+	assert text.starts_with('a\x00') && text.ends_with('\x00b')
+	assert !'a'.starts_with('a\x00') && !'ab'.contains('\x00')
+	assert !'a'.contains('a\x00') && !text.contains('a\x00c')
+	assert 'a' < text && text < 'a\x00c' && text != 'a\x00c'
+	assert (''.index('') or { -1 }) == 0
+}
+
 fn code_point(value u64) rune {
 	return rune(value)
 }

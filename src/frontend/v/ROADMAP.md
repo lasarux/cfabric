@@ -444,6 +444,9 @@ or `-1` for no match, respectively. `contains_u8`, `index_u8`, and
 embedded NUL bytes. `replace` processes non-overlapping matches and
 allocates a single result buffer. `replace_once` replaces the first match
 and inserts at the beginning for an empty needle.
+String expressions with embedded NUL escapes preserve their length for
+local operations, including search and comparison. Carrying these lengths
+through ordinary function calls and aggregate storage remains open.
 `trim`, `trim_left`, and `trim_right`
 use byte matching for ASCII cutsets and rune matching for Unicode cutsets.
 The `trim_space` variants strip ASCII whitespace. String suffix slices

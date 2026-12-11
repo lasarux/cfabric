@@ -292,10 +292,10 @@ static VStringSearch string_search_method(CfStr name) {
 }
 
 static VValue string_matches_bytes(VParser *p, VValue text, VValue needle, VValue count) {
-    text.type = needle.type = VT_C_STRING;
+    text.type = needle.type = VT_POINTER;
     count.type = VT_USIZE;
     VValue args[] = {text, needle, count};
-    VValue order = native_call(p, "strncmp", VT_INT, args, 3, 3);
+    VValue order = native_call(p, "memcmp", VT_INT, args, 3, 3);
     return compare(p, CC_EQ, order, constant(p, VT_INT, 0));
 }
 
@@ -525,7 +525,8 @@ static VValue search_string(VParser *p, VValue text, VStringSearch method, int a
         return string_index_option(p, index, found, at);
     }
     expect(p, ')', "')' after search argument");
-    if (method == V_STRING_INDEX || method == V_STRING_CONTAINS) {
+    bool forward = method == V_STRING_INDEX || method == V_STRING_CONTAINS;
+    if (forward && !text.string_size && !needle.string_size) {
         VValue match = find_string_match(p, text, needle);
         VValue found = compare(p, CC_NE, match, constant(p, VT_POINTER, 0));
         if (method == V_STRING_CONTAINS) return found;
@@ -533,13 +534,20 @@ static VValue search_string(VParser *p, VValue text, VStringSearch method, int a
         return string_index_option(p, index, found, at);
     }
     VValue needle_size = collection_length(p, needle, at);
-    if (method == V_STRING_PREFIX) return string_matches_bytes(p, text, needle, needle_size);
+    VValue length = collection_length(p, text, at);
     VValue zero = constant(p, VT_INT, 0);
-    VValue start = int_op(p, OP_SUB, collection_length(p, text, at), needle_size);
+    if (forward) {
+        VValue index = find_string_after(p, text, length, needle, needle_size, zero);
+        index.wire = emit(p, OP_MUX, FLAG_PURE, 0, index.wire, zero.wire, needle_size.wire, 0);
+        VValue found = compare(p, CC_GE, index, zero);
+        return method == V_STRING_CONTAINS ? found : string_index_option(p, index, found, at);
+    }
+    VValue start = int_op(p, OP_SUB, length, needle_size);
     uint16_t position = typed_slot(p, VT_INT), matched = typed_slot(p, VT_BOOL);
-    write_slot(p, position, start);
+    write_slot(p, position, method == V_STRING_PREFIX ? zero : start);
     write_slot(p, matched, constant(p, VT_BOOL, 0));
     uint32_t search = label(p), done = label(p);
+    branch(p, OP_BRNZ, compare(p, CC_LT, start, zero).wire, done);
     mark(p, search);
     VValue index = read_slot(p, VT_INT, position);
     branch(p, OP_BRNZ, compare(p, CC_LT, index, zero).wire, done);
@@ -553,7 +561,7 @@ static VValue search_string(VParser *p, VValue text, VStringSearch method, int a
     }
     mark(p, done);
     VValue found = read_slot(p, VT_BOOL, matched);
-    if (method == V_STRING_SUFFIX) return found;
+    if (method != V_STRING_LAST_INDEX) return found;
     return string_index_option(p, read_slot(p, VT_INT, position), found, at);
 }
 

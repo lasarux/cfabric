@@ -1558,6 +1558,13 @@ static VValue literal(VParser *p, uint32_t offset) {
                                                    WIRE_NONE, WIRE_NONE, (int32_t)offset)};
 }
 
+static VValue sized_string_literal(VParser *p, CfStr text, int at) {
+    uint32_t embedded_size;
+    VValue value = literal(p, v_store_sized_string(text, at, &embedded_size));
+    if (embedded_size) value.string_size = constant(p, VT_INT, embedded_size).wire + 1;
+    return value;
+}
+
 static VValue string_constant(VParser *p, const char *s) {
     if (!*s) {
         if (empty_string_offset == UINT32_MAX) empty_string_offset = cf_store_literal("", 1);
@@ -1872,13 +1879,29 @@ static uint16_t float_compare(VParser *p, uint8_t cc, VValue a, VValue b) {
     return emit(p, OP_FCMP, cmp_flags, cc, a.wire, b.wire, WIRE_NONE, 0);
 }
 
+static VValue collection_length(VParser *p, VValue value, int at);
+
 static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
     a.type = underlying(a.type);
     b.type = underlying(b.type);
     if (floating(a.type)) return (VValue){.type = VT_BOOL, .wire = float_compare(p, cc, a, b)};
     if (a.type == VT_STRING) {
-        VValue args[] = {a, b};
-        a = native_call(p, "strcmp", VT_INT, args, 2, 2);
+        if (a.string_size || b.string_size) {
+            VValue left = collection_length(p, a, line(p)), right = collection_length(p, b, line(p));
+            uint16_t shorter = compare(p, CC_LT, left, right).wire;
+            VValue count = {.type = VT_USIZE, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
+                                                         left.wire, right.wire, shorter, 0)};
+            a.type = b.type = VT_POINTER;
+            VValue args[] = {a, b, count};
+            VValue order = native_call(p, "memcmp", VT_INT, args, 3, 3);
+            VValue equal = compare(p, CC_EQ, order, constant(p, VT_INT, 0));
+            uint16_t difference = op(p, OP_SUB, left.wire, right.wire);
+            a = (VValue){.type = VT_INT, .wire = emit(p, OP_MUX, FLAG_PURE, 0,
+                                                     difference, order.wire, equal.wire, 0)};
+        } else {
+            VValue args[] = {a, b};
+            a = native_call(p, "strcmp", VT_INT, args, 2, 2);
+        }
         b = constant(p, VT_INT, 0);
     }
     if (a.type == VT_USIZE) {
@@ -3687,8 +3710,6 @@ static VValue terminating_call(VParser *p, VValue value) {
     return value;
 }
 
-static VValue collection_length(VParser *p, VValue value, int at);
-
 static VValue invoke_function(VParser *p, int id, const VValue *args, int at) {
     const VFunction *function = &functions[id];
     report_deprecation(p, function, at);
@@ -4601,7 +4622,8 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTEGER)) return runtime_integer_literal(p, tok, false);
     if (take(p, V_RUNE)) return constant(p, VT_RUNE, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
-    if (take(p, V_STRING)) return literal(p, v_store_string(tok));
+    if (take(p, V_STRING))
+        return sized_string_literal(p, cf_str(tok.text.ptr + 1, tok.text.len - 2), tok.line);
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
@@ -4786,6 +4808,8 @@ static VValue collection_length(VParser *p, VValue value, int at) {
         uint32_t done = 0;
         if (value.string_size) {
             VValue size = {.type = VT_INT, .wire = value.string_size - 1};
+            if (g_cf.nodes[value.wire].op == OP_STR_ADDR && g_cf.nodes[size.wire].op == OP_CONST)
+                return size;
             VValue pointer = {.type = VT_POINTER, .wire = value.wire};
             VValue empty = {.type = VT_POINTER, .wire = string_constant(p, "").wire};
             uint16_t cleared = compare(p, CC_EQ, pointer, empty).wire;
