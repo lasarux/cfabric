@@ -136,9 +136,9 @@ static void check_export(CfStr name, VToken function, const VFunction *signature
             cf_die(function.line, "V: unsupported C export parameter type '%s'", type_name(signature->params[i]));
 }
 
-static void check_mutable_parameter(VType type, int at) {
-    if (!array_type(type) && !record_type(type))
-        cf_die(at, "V: mutable parameters require a struct, array, or map");
+static void check_mutable_parameter(VType type, bool bound, int at) {
+    if (uses_mutable_cell(type) && !bound && !alias_type(type) && !c_pointer(type))
+        cf_die(at, "V: mutable parameters require a struct, array, map, pointer, alias, or type parameter");
 }
 
 static bool operator_method_name(int kind) {
@@ -174,7 +174,8 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
             !(module == V_BUILTIN_NAMESPACE && vlib_scalar_receiver(function.receiver)))
             cf_die(line(p), "V: method receiver must be a local type");
         if (mutable) {
-            check_mutable_parameter(function.receiver, line(p));
+            if (uses_mutable_cell(function.receiver))
+                cf_die(line(p), "V: a mutable receiver must be a struct or an array");
             set_parameter_mutable(&function.mutable_params, 0);
         }
         function.params[count++] = function.borrow_receiver && record_type(function.receiver)
@@ -248,8 +249,11 @@ static uint16_t register_function(VParser *p, bool public, VAttributes attrs, ui
     core->num_params = num_params;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(result);
-    for (uint8_t i = 0; i < count; i++)
-        g_cf.param_types[core->param_offset + hidden + i] = abi_type(function.params[i]);
+    for (uint8_t i = 0; i < count; i++) {
+        VType type = function.params[i];
+        if (parameter_is_mutable(function.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
+        g_cf.param_types[core->param_offset + hidden + i] = abi_type(type);
+    }
     uint32_t extra = core->param_offset + hidden + count;
     if (sized_receiver) g_cf.param_types[extra++] = abi_type(VT_INT);
     if (sized_result) g_cf.param_types[extra++] = abi_type(VT_POINTER);
@@ -415,14 +419,17 @@ static bool register_generic_function(VParser *p, bool public, VAttributes attrs
 
 static VType inference_argument_type(VParser *p, VLexer argument) {
     bool address = argument.token.kind == '&';
-    if (address) v_advance(&argument);
+    bool dereference = argument.token.kind == '*';
+    if (address || dereference) v_advance(&argument);
     VToken value = argument.token;
     v_advance(&argument);
     if (value.kind == V_NAME) {
         VType type = assignment_target_type(p, value, &argument);
-        if (argument.token.kind == ',' || argument.token.kind == ')')
+        if (argument.token.kind == ',' || argument.token.kind == ')') {
+            if (dereference) return single_pointer_target(type);
             return address && type ? typed_pointer_tag(type, 1, value.line) : type;
-        if (address) return VT_VOID;
+        }
+        if (address || dereference) return VT_VOID;
         if (argument.token.kind == '.') {
             v_advance(&argument);
             VToken method = argument.token;
@@ -448,7 +455,7 @@ static VType inference_argument_type(VParser *p, VLexer argument) {
         }
         return VT_VOID;
     }
-    if (address || (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
+    if (address || dereference || (argument.token.kind != ',' && argument.token.kind != ')')) return VT_VOID;
     switch (value.kind) {
     case V_INTEGER: return VT_INT;
     case V_FLOAT: return VT_F64;
@@ -739,8 +746,11 @@ static uint16_t register_function_literal(VParser *p, int at) {
     core->num_params = (uint8_t)native_count;
     core->param_offset = cf_reserve_param_types(core->num_params);
     if (hidden) g_cf.param_types[core->param_offset] = abi_type(signature.result);
-    for (uint8_t i = 0; i < signature.count; i++)
-        g_cf.param_types[core->param_offset + hidden + i] = abi_type(signature.params[i]);
+    for (uint8_t i = 0; i < signature.count; i++) {
+        VType type = signature.params[i];
+        if (parameter_is_mutable(signature.mutable_params, i) && uses_mutable_cell(type)) type = VT_POINTER;
+        g_cf.param_types[core->param_offset + hidden + i] = abi_type(type);
+    }
     if (owns) g_cf.param_types[core->param_offset + hidden + signature.count] = abi_type(VT_POINTER);
     if (capture_count) g_cf.param_types[core->param_offset + native_count - 1] = abi_type(VT_POINTER);
     core->body_param_offset = cf_save_body_params(names + (hidden ? 0 : 1), core->num_params);

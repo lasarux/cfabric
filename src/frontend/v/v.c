@@ -85,7 +85,7 @@ typedef struct {
     VType type;
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size;
-    bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record, static_storage;
+    bool mutable, element_ref, borrowed_array, array_binding, addressable_record, retained_record;
 } VLocal;
 
 typedef struct VLoop {
@@ -500,6 +500,10 @@ static bool borrows_array(VType type) {
 }
 static bool owns_array_result(VType type) {
     return borrows_array(result_type(type) ? result_payload_type(type) : type);
+}
+
+static bool uses_mutable_cell(VType type) {
+    return !record_type(type) && !array_type(type);
 }
 
 static uint8_t native_parameter_count(VType result, uint8_t count, int at) {
@@ -1472,7 +1476,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         return;
     }
     VAddressedName *addressed = addressed_name(name.text);
-    if (vlib_scalar_receiver(underlying(value.type)) && addressed) {
+    if (uses_mutable_cell(value.type) && addressed) {
         init_scalar_local(p, index, value);
         return;
     }
@@ -1967,7 +1971,8 @@ static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
 static VType parse_type(VParser *p);
-static void check_mutable_parameter(VType type, int at);
+static void check_mutable_parameter(VType type, bool bound, int at);
+static VValue prefix(VParser *p);
 static VType option_tag(VParser *p, VType payload, int at);
 static VStaticValue parse_sizeof(VParser *p, int at);
 static VStaticValue parse_static_value(VParser *p, CfStr name);
@@ -3616,6 +3621,30 @@ static VValue mutable_argument(VValue value) {
     return value;
 }
 
+static VValue mutable_cell_argument(VParser *p, VType type, int at) {
+    VValue address;
+    if (take(p, '*')) {
+        if (!p->unsafe) cf_die(at, "V: passing a dereferenced mutable argument requires unsafe");
+        address = prefix(p);
+        VType actual = single_pointer_target(address.type);
+        if (type != actual)
+            cf_die(at, "V: expected a mutable %s reference, got %s", type_name(type), type_name(address.type));
+        guard_or_panic(p, address.wire, "cannot pass a nil mutable reference");
+    } else {
+        VToken name = expect(p, V_NAME, "a mutable argument variable");
+        int index = find_local(p, name.text);
+        const VLocal *local = index < 0 ? NULL : &p->locals[index];
+        if (!local || !local->mutable || local->type != type)
+            cf_die(at, "V: mut argument must be a mutable variable of type %s", type_name(type));
+        if (local->element_ref) address = read_slot(p, VT_POINTER, index);
+        else if (underlying(type) == VT_STRING) address = address_string_local(p, (uint16_t)index, at);
+        else if (local->scalar_offset) address = scalar_local_address(p, local);
+        else cf_die(at, "V: mut argument requires addressable storage");
+    }
+    address.type = VT_POINTER;
+    return address;
+}
+
 static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
                        bool variadic, VValue args[MAX_CALL_ARGS]) {
     uint8_t fixed = count - variadic;
@@ -3634,6 +3663,11 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         if (marked_mutable != mutable)
             cf_die(at, mutable ? "V: mutable parameter requires a mut argument" :
                                  "V: mut argument requires a mutable parameter");
+        if (mutable && (uses_mutable_cell(type) || kind(p) == '*')) {
+            args[i] = mutable_cell_argument(p, type, at);
+            if (!uses_mutable_cell(type)) args[i].type = type;
+            continue;
+        }
         bool reference = string_reference(type);
         VToken argument = token(p);
         int next = reference ? peek(p) : 0;
@@ -4744,11 +4778,19 @@ static VValue variable_address(VParser *p, int at) {
     VToken name = expect(p, V_NAME, "a variable name");
     int local = find_local(p, name.text);
     if (local >= 0) {
-        if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
-        if ((p->locals[local].scalar_offset || p->locals[local].static_storage) && kind(p) != '[' && kind(p) != '.') {
+        if (p->locals[local].element_ref && uses_mutable_cell(p->locals[local].type) &&
+            kind(p) != '[' && kind(p) != '.') {
             if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
-            VValue address = p->locals[local].static_storage ? read_slot(p, VT_POINTER, local)
-                : scalar_local_address(p, &p->locals[local]);
+            VType type = p->locals[local].type;
+            VValue address = read_slot(p, VT_POINTER, local);
+            address.type = typed_pointer_tag(type, 1, at);
+            address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(type))).wire + 1;
+            return address;
+        }
+        if (underlying(p->locals[local].type) == VT_STRING) return address_string_local(p, (uint16_t)local, at);
+        if (p->locals[local].scalar_offset && kind(p) != '[' && kind(p) != '.') {
+            if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
+            VValue address = scalar_local_address(p, &p->locals[local]);
             address.type = typed_pointer_tag(p->locals[local].type, 1, at);
             address.buffer_capacity = constant(p, VT_INT, cf_type_size(abi_type(p->locals[local].type))).wire + 1;
             return address;
@@ -7144,7 +7186,7 @@ static void declare_static_local(VParser *p) {
         cf_die(name.line, "V: unsupported static local type '%s'", type_name(initial.type));
     uint32_t offset = static_local_storage(p, name, initial);
     uint16_t slot = add_local(p, name, initial.type, mutable);
-    p->locals[slot].element_ref = p->locals[slot].static_storage = true;
+    p->locals[slot].element_ref = true;
     VValue address = {.type = VT_POINTER,
         .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
     write_slot(p, slot, address);
@@ -7252,6 +7294,7 @@ static VType parse_return_type(VParser *p) {
 static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
     int at = line(p);
     *variadic = take(p, V_INCLUSIVE);
+    bool bound = kind(p) == V_NAME && bound_type(p, token(p).text);
     VType type = parse_type(p);
     if (*variadic) {
         if (mutable) cf_die(at, "V: variadic parameters cannot be mutable");
@@ -7259,7 +7302,7 @@ static VType parse_parameter_type(VParser *p, bool mutable, bool *variadic) {
             cf_die(at, "V: the variadic parameter must be last");
         return array_tag(type, 0, at);
     }
-    if (mutable) check_mutable_parameter(type, at);
+    if (mutable) check_mutable_parameter(type, bound, at);
     return type;
 }
 
@@ -8303,12 +8346,13 @@ static unsigned inspect_function_body(VLexer lex) {
         if (lex.token.kind == '{') depth++;
         if (lex.token.kind == '}') depth--;
         bool defer = lex.token.kind == V_DEFER;
-        bool address = lex.token.kind == '&';
+        bool address = lex.token.kind == '&', mut_argument = lex.token.kind == V_MUT;
         v_advance(&lex);
         if (defer && lex.token.kind == '(') count++;
-        if (address && lex.token.kind == V_NAME) {
+        if ((address || mut_argument) && lex.token.kind == V_NAME) {
             VLexer after = lex;
             v_advance(&after);
+            if (mut_argument && after.token.kind != ')' && after.token.kind != ',') continue;
             bool field = after.token.kind == '.';
             VAddressedName *known = addressed_name(lex.token.text);
             if (known) {
@@ -8793,9 +8837,14 @@ static void lower_function(VParser *p, uint32_t id) {
         uint16_t index = i + hidden;
         CfStr name = g_cf.body_params[p->core->body_param_offset + index].name;
         if (cf_str_eq(name, CF_STR_LIT("_"))) continue;
-        bool borrowed = parameter_is_mutable(function.mutable_params, i) || (!i && function.borrow_receiver);
+        bool mutable = parameter_is_mutable(function.mutable_params, i);
+        bool borrowed = mutable || (!i && function.borrow_receiver);
         VLocal *local = &p->locals[index];
         VType base = underlying(type);
+        if (mutable && uses_mutable_cell(type) && (i || !function.receiver)) {
+            local->element_ref = true;
+            continue;
+        }
         VValue value = read_slot(p, type, index);
         if (callback_type(type) && !p->core->is_static) (void)foreign_callback_value(p, value);
         if (base == VT_INT || base == VT_BOOL || narrow_integer(base) || base == VT_RUNE) {
@@ -8815,7 +8864,7 @@ static void lower_function(VParser *p, uint32_t id) {
             local->borrowed_array = borrowed;
         } else if (base == VT_STRING) {
             init_string_local(p, index, value);
-        } else if (vlib_scalar_receiver(base) && addressed_name(name)) {
+        } else if (uses_mutable_cell(type) && addressed_name(name)) {
             init_scalar_local(p, index, value);
         }
     }

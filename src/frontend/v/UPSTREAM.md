@@ -1,5 +1,26 @@
 # Reference V compatibility notes
 
+## A generic mutable parameter can specialize to a scalar
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `updated` for this
+program with `v -gc none run main.v`.
+
+```v
+fn replace[T](mut value T, next T) {
+	value = next
+}
+
+fn main() {
+	mut value := 'original'
+	replace(mut value, 'updated')
+	println(value)
+}
+```
+
+Changing the signature to `fn replace(mut value string, next string)`
+causes the checker to reject the mutable parameter. CFabric preserves this
+distinction and passes the original storage to generic specializations.
+
 ## Interface calls can bypass an implementation's unsafe annotation
 
 Reference V 0.5.3 (`3845720`) on macOS ARM64 prints `7` for this program

@@ -54,6 +54,25 @@ fn test_inferred_generic_reference() {
 	assert unsafe { read_reference(&value) } == 42
 }
 
+fn replace_value[T](mut value T, next T) {
+	value = next
+}
+
+fn replace_through_pointer[T](value &T, next T) {
+	unsafe { replace_value(mut *value, next) }
+}
+
+fn test_mutable_generic_scalar() {
+	mut value := 'first'
+	replace_value(mut value, 'second')
+	assert value == 'second'
+	replace_through_pointer(&value, 'third')
+	assert value == 'third'
+	mut number := 5
+	replace_value(mut number, 42)
+	assert number == 42
+}
+
 fn read_reflected_reference[T](mut value T) int {
 	$for item in T.fields {
 		$if item.typ is int {
