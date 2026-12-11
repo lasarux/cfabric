@@ -153,3 +153,28 @@ fn test_comptime_field_loop() {
 	assert describe_fields[Row](Row{header: 'A', body: 'B'}) == 'embed:Counter;header=A;body=B;'
 	assert describe_fields(1) == ''
 }
+
+struct Defaults {
+	value int = 5
+}
+
+struct RequiredValue {
+	name string @[required]
+}
+
+fn default_literal[T]() T {
+	return T{}
+}
+
+fn zero_value[T]() T {
+	return $zero(T)
+}
+
+fn test_generic_default_values() {
+	assert default_literal[Defaults]().value == 5
+	assert default_literal[int]() == 0
+	assert default_literal[[]int]().len == 0
+	assert default_literal[RequiredValue]().name == ''
+	assert zero_value[Defaults]().value == 5
+	assert zero_value[string]() == ''
+}

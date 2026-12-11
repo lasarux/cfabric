@@ -4197,6 +4197,12 @@ static VValue operand(VParser *p) {
     if (take(p, V_INTERPOLATED_STRING)) return interpolate_string(p, tok);
     if (take(p, V_CT_VMOD_FILE)) return literal(p, v_manifest_literal(p->program, p->file, tok.line));
     if (take(p, V_CT_VEXEROOT)) return literal(p, vexeroot_literal(p, tok.line));
+    if (take(p, V_CT_ZERO)) {
+        expect(p, '(', "'(' after $zero");
+        VType type = parse_type(p);
+        expect(p, ')', "')' after $zero type");
+        return default_value(p, type);
+    }
     if (take(p, V_CT_DEFINE)) {
         bool saving = p->saving_static;
         p->saving_static = true;
@@ -4262,8 +4268,14 @@ static VValue operand(VParser *p) {
             return parse_call(p, tok, current_module(p));
         }
         if (index < 0 && kind(p) == '{') {
-            VType type = record_name_type(p, current_module(p), tok);
-            if (type) {
+            VType type = bound_type(p, tok.text);
+            if (type && peek(p) == '}') {
+                v_advance(&p->lex);
+                v_advance(&p->lex);
+                return default_value(p, type);
+            }
+            if (!type) type = record_name_type(p, current_module(p), tok);
+            if (record_type(type)) {
                 v_advance(&p->lex);
                 VValue value = record_init(p, record_of(type), '}', tok.line);
                 value.type = type;

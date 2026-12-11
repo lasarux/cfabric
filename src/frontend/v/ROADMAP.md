@@ -293,6 +293,7 @@ method interface. The `.unaliased_typ` property unwraps aliases while
 preserving enum types.
 Compile-time loops over `T.fields` expose field names, types, and embedding.
 `value.$(field.name)` reads the corresponding member.
+`T{}` and `$zero(T)` use the bound type's default values.
 Options structs use `@[params]` and can receive named fields or defaults.
 Scalar field defaults can refer to compile-time constants, including
 backtick rune literals that fit the field's integer type.
