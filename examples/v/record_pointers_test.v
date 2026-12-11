@@ -79,6 +79,21 @@ fn test_record_reference_literal() {
 	assert (&LinkOf[int]{value: 8}).value == 8
 }
 
+struct LinkStore {
+	links []LinkOf[int]
+}
+
+struct LinkView {
+	source &LinkStore
+}
+
+fn test_address_through_record_reference_field() {
+	view := &LinkView{ source: &LinkStore{ links: [make_link(10), make_link(20)] } }
+	link := &view.source.links[1]
+	assert link.value == 20
+	assert &view.source.links[0] != link
+}
+
 struct Counter {
 mut:
 	value int

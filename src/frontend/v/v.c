@@ -5060,16 +5060,20 @@ static VValue variable_address(VParser *p, int at) {
         VValue value = local_value(p, local);
         if (kind(p) == '.') {
             VType referenced = single_pointer_target(value.type);
-            if (record_type(referenced)) {
-                guard_or_panic(p, value.wire, "cannot dereference a nil struct reference");
-                value.type = referenced;
-            } else if (!p->unsafe && !p->locals[local].addressable_record && underlying(value.type) != VT_STRING) {
+            if (!record_type(referenced) && !p->unsafe && !p->locals[local].addressable_record &&
+                underlying(value.type) != VT_STRING) {
                 cf_die(at, "V: taking a local struct or array address requires unsafe");
             }
             bool inline_array = false;
             bool selected_field = false;
             while (take(p, '.')) {
                 VToken member = field_selector(p, "a field name after '.'");
+                referenced = single_pointer_target(value.type);
+                if (record_type(referenced)) {
+                    if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
+                    guard_or_panic(p, value.wire, "cannot dereference a nil struct reference");
+                    value.type = referenced;
+                }
                 if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str")) && take(p, '[')) {
                     if (selected_field) value = load_field(p, value, &(VField){.type = value.type});
                     VValue address = byte_pointer_index(p, value, member.line);
