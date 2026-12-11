@@ -673,6 +673,11 @@ generic presenter functions.
 
 ## VTK desktop integration
 
+From the VTK checkout, `cfabric app/clock.v` builds and runs the Clock app
+with the installed V standard library on macOS ARM64. Its
+`cfabric app/clock.v --app-info` output matches reference V. A terminal
+smoke test renders the clock face and date and exits on Ctrl-Q.
+
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
