@@ -3018,6 +3018,23 @@ static VValue finish_array_items(VParser *p, VType type, size_t base) {
 }
 
 static bool fixed_array_initializer(VLexer lex);
+static void extend_array_range(VParser *p, VValue array, VValue source, VValue count,
+                               VValue owner, uint16_t owns_data, VValue index);
+static void extend_array(VParser *p, VValue array, VValue item, VValue owner, uint16_t owns_data,
+                         bool prepend, int at);
+
+static VValue start_spread_literal(VParser *p, VType type, size_t base, VValue extra, int at) {
+    size_t count = array_items.count - base;
+    if (count > INT32_MAX) cf_die(at, "V: array literal is too large");
+    VValue available = constant(p, VT_INT, INT32_MAX - (int64_t)count);
+    guard_or_panic(p, compare(p, CC_LE, extra, available).wire, "V array literal is too large");
+    VValue length = constant(p, VT_INT, count);
+    VValue array = allocate_array(p, type, length, int_op(p, OP_ADD, length, extra), p->array_scope);
+    p->array_scope_used = true;
+    for (uint32_t i = 0; i < count; i++) store_array_literal_element(p, array, i, array_items.data[base + i]);
+    array_items.count = base;
+    return array;
+}
 
 static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']' || fixed_array_initializer(p->lex)) {
@@ -3029,16 +3046,39 @@ static VValue array_literal(VParser *p, VType expected) {
     expect(p, '[', "'['");
     size_t base = array_items.count;
     VType element = expected ? array_of(expected).element : VT_VOID;
+    VValue spread_array = {0};
     do {
         if (!kind(p)) cf_die(at, "V: unterminated array literal");
         int element_line = line(p);
-        VType hint = !element && kind(p) == '.' ? p->expected_enum : element;
-        VValue value = typed_expression(p, 1, hint);
-        if (!expected && array_items.count == base) element = value.type;
-        collect_array_item(p, value, element, element_line);
+        if (take(p, V_INCLUSIVE)) {
+            VValue source = expression(p, 1);
+            if (!array_type(source.type)) cf_die(element_line, "V: array spread requires an array");
+            VType member = array_of(source.type).element;
+            if (!element) element = member;
+            if (underlying(member) != underlying(element))
+                cf_die(element_line, "V: spread elements must have type '%s'", type_name(element));
+            VValue count = array_length(p, source);
+            if (!spread_array.type) {
+                VType type = array_tag(element, 0, at);
+                if (expected && type == underlying(expected)) type = expected;
+                spread_array = start_spread_literal(p, type, base, count, at);
+            }
+            VValue data = {.type = VT_POINTER, .wire = array_data(p, source)};
+            extend_array_range(p, spread_array, data, count, p->array_scope, WIRE_NONE, (VValue){0});
+        } else {
+            VType hint = !element && kind(p) == '.' ? p->expected_enum : element;
+            VValue value = typed_expression(p, 1, hint);
+            if (!element) element = value.type;
+            if (spread_array.type) extend_array(p, spread_array, value, p->array_scope, WIRE_NONE, false, element_line);
+            else collect_array_item(p, value, element, element_line);
+        }
         take(p, ',');
     } while (kind(p) != ']');
     expect(p, ']', "']'");
+    if (spread_array.type) {
+        if (kind(p) == '!') cf_die(at, "V: a fixed array literal cannot contain a spread");
+        return spread_array;
+    }
     size_t count = array_items.count - base;
     if (count > UINT32_MAX) cf_die(at, "V: array literal is too large");
     VType type = array_tag(element, take(p, '!') ? (uint32_t)count : 0, at);

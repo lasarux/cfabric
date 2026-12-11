@@ -1121,3 +1121,15 @@ fn test_reverse_array_values() {
 	assert values[2][0] == 'third'
 	assert []string{}.reverse().len == 0
 }
+
+fn spread_element(mut values []int) int {
+	values[0] = 9
+	return 3
+}
+
+fn test_dynamic_array_literal_spreads() {
+	mut values := [1, 2]
+	empty := []int{}
+	result := [0, ...values, ...empty, spread_element(mut values), ...values]
+	assert result == [0, 1, 2, 3, 9, 2]
+}
