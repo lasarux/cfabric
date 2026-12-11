@@ -181,3 +181,34 @@ fn test_array_field_element_reference() {
 	table.update(1)
 	assert table.values[0].value == 0 && table.values[1].value == 42
 }
+
+struct RowCounter {
+	base int
+}
+
+fn (counter &RowCounter) count(row &Row) int {
+	return counter.base + row.items.len
+}
+
+fn (counter &RowCounter) forward_count(row &Row) int {
+	return counter.count(row)
+}
+
+fn preserve_row(row &Row) &Row {
+	return row
+}
+
+fn new_row_reference(value int) &Row {
+	row := Row{items: [Counter{value: value}]}
+	return preserve_row(row)
+}
+
+fn test_implicit_record_borrow() {
+	counter := RowCounter{base: 10}
+	row := Row{items: [Counter{value: 7}, Counter{value: 11}]}
+	assert counter.count(row) == 12
+	assert counter.forward_count(row) == 12
+	first := new_row_reference(21)
+	second := new_row_reference(42)
+	assert first.items[0].value == 21 && second.items[0].value == 42
+}

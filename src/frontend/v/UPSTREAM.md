@@ -740,6 +740,11 @@ In the default C backend, `table_ref` copies the global `table` to an
 automatic local named `__ref_arg_0` and returns the address of that copy
 through `borrow`. The copy's lifetime ends when `table_ref` returns.
 CFabric borrows the constant directly from application storage.
+The same escape occurs with an ordinary local. Replacing the body of
+`table_ref` with `local := Table{values: [3, 5, 7]}` followed by
+`return borrow(local)` produces `return borrow(&local)` in C, where
+`local` has automatic storage. CFabric retains a copy for a call that
+can return the reference.
 
 ## Address-taking can discard a local struct's static storage
 

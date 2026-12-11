@@ -414,6 +414,9 @@ Builtin code can call into vlib modules already loaded by the program.
 A runtime struct constant can be passed directly to a read-only reference
 parameter. The reference uses the application's constant storage, including
 the backing of any collection fields.
+Struct values also coerce to read-only reference parameters. A direct call
+can borrow the existing storage for field reads or checked forwarding.
+Calls that might retain the reference use application-owned storage.
 Source-backed string methods such as `repeat` and
 `to_lower_ascii` receive the receiver's byte length and return a byte length
 with string results, including results with embedded NULs.

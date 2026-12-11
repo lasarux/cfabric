@@ -79,7 +79,7 @@ typedef struct {
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
     uint32_t narrow_if_true, narrow_if_false;
-    bool writable, terminates, shared_owner, borrowed_array, addressable_record;
+    bool writable, terminates, shared_owner, borrowed_array, addressable_record, stable_record;
 } VValue;
 
 typedef struct {
@@ -89,7 +89,7 @@ typedef struct {
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size, scalar_address_slot;
     bool mutable, element_ref, borrowed_array, array_binding, addressable_record;
-    bool array_parameter;
+    bool array_parameter, stable_record;
 } VLocal;
 
 typedef struct VLoop {
@@ -1479,6 +1479,7 @@ static VValue local_value(VParser *p, int index) {
     }
     value.borrowed_array = local->borrowed_array;
     value.addressable_record = local->addressable_record;
+    value.stable_record = local->stable_record;
     if (underlying(local->type) == VT_STRING) {
         value.string_binding = (uint16_t)index + 1;
     }
@@ -1534,6 +1535,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         if (retain) value = retain_record_storage(p, value, name.line);
         else value = snapshot_record(p, value);
         p->locals[index].addressable_record = retain;
+        p->locals[index].stable_record = retain;
     }
     if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0) {
         p->locals[index].buffer_slot = typed_slot(p, VT_POINTER) + 1;
@@ -1742,6 +1744,7 @@ static VValue constant_value(VParser *p, const VConstant *value) {
         if (p->depth == p->pointer_argument_depth && p->expected_record_reference &&
             underlying(result.type) == p->expected_record_reference) {
             result.addressable_record = true;
+            result.stable_record = true;
             return result;
         }
         if (borrows_array(result.type)) {
@@ -3845,8 +3848,11 @@ static VValue call_argument(VParser *p, VType type) {
     return value;
 }
 
-static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
-                       bool variadic, VValue args[MAX_CALL_ARGS]) {
+#include "borrowing.inc"
+
+static void parse_call_arguments(VParser *p, const VType *params, uint8_t first, uint8_t count,
+                                 VParameterMask mutable_params, bool variadic, VValue args[MAX_CALL_ARGS],
+                                 const VFunction *function) {
     uint8_t fixed = count - variadic;
     for (uint8_t i = first; i < fixed; i++) {
         VType type = params[i];
@@ -3889,8 +3895,10 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         } else if (underlying(type) == VT_STRING && string_reference(value.type) && argument.kind != '&') {
             guard_or_panic(p, value.wire, "cannot pass a nil string reference as a string");
             value = read_string_reference(p, value, type);
-        } else if (!mutable && value.addressable_record && record_type(value.type) &&
+        } else if (!mutable && record_type(value.type) &&
                    underlying(single_pointer_target(type)) == underlying(value.type)) {
+            if (!value.stable_record && !short_record_borrow(p, function, i, 0))
+                value = retain_record_storage(p, value, at);
             value.type = type;
         }
         args[i] = coerce(p, type, value, at, false);
@@ -3904,6 +3912,11 @@ static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t c
         args[fixed] = parse_variadic_args(p, params[fixed]);
     }
     expect(p, ')', "')' after function arguments");
+}
+
+static void parse_args(VParser *p, const VType *params, uint8_t first, uint8_t count, VParameterMask mutable_params,
+                       bool variadic, VValue args[MAX_CALL_ARGS]) {
+    parse_call_arguments(p, params, first, count, mutable_params, variadic, args, NULL);
 }
 
 static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
@@ -3928,8 +3941,8 @@ static VValue parse_function_args(VParser *p, int id, const VValue *receiver) {
         args[0] = coerce(p, VT_STRING, value, at, false);
         expect(p, ')', "')' after print argument");
     } else {
-        parse_args(p, function->params, receiver ? 1 : 0, function->param_count,
-                   function->mutable_params, function->variadic, args);
+        parse_call_arguments(p, function->params, receiver ? 1 : 0, function->param_count,
+                             function->mutable_params, function->variadic, args, function);
     }
     VValue value = invoke_function(p, id, args, at);
     /* A disabled call still checks its arguments, including their types. */
@@ -7676,6 +7689,7 @@ static void declare_static_local(VParser *p) {
     uint16_t slot = add_local(p, name, initial.type, mutable);
     p->locals[slot].element_ref = true;
     p->locals[slot].addressable_record = record;
+    p->locals[slot].stable_record = record;
     VValue address = {.type = VT_POINTER,
         .wire = emit(p, OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, offset)};
     write_slot(p, slot, address);
@@ -9402,6 +9416,7 @@ static void lower_function(VParser *p, uint32_t id) {
                 write_slot(p, index, value);
             }
             local->addressable_record = borrowed || retain;
+            local->stable_record = retain;
         } else if (array_type(type)) {
             local->borrowed_array = borrowed;
             local->array_parameter = true;
