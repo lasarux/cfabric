@@ -98,6 +98,22 @@ static void write_stderr(VParser *p, VValue text) {
     native_call(p, windows ? "_write" : "write", windows ? VT_INT : VT_I64, args, 3, 3);
 }
 
+static VValue allocation_failure(VParser *p) {
+    const VType params[] = {VT_STRING, VT_INT};
+    VValue args[MAX_CALL_ARGS];
+    parse_args(p, params, 0, 2, (VParameterMask){0}, false, args);
+    enum { DETAILS_SIZE = 24 };
+    VValue details = stack_value(p, VT_STRING, reserve_stack(p, DETAILS_SIZE, 1));
+    VValue format_args[] = {
+        details, constant(p, VT_USIZE, DETAILS_SIZE), string_constant(p, "(%d)\n"), args[1],
+    };
+    native_call(p, "snprintf", VT_INT, format_args, 4, 3);
+    write_stderr(p, args[0]);
+    write_stderr(p, details);
+    failure_exit(p, "V panic: ", string_constant(p, "memory allocation failure"));
+    return terminating_call(p, (VValue){.type = VT_VOID, .wire = WIRE_NONE});
+}
+
 static void lower_program_failure(VParser *p) {
     if (p->failure_core < 0) return;
     p->core = &g_cf.cores[p->failure_core];

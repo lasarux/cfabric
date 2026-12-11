@@ -3949,6 +3949,9 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);
+    if (id < 0 && local && module == V_BUILTIN_NAMESPACE &&
+        cf_str_eq(name.text, CF_STR_LIT("_memory_panic")))
+        return allocation_failure(p);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("memdup_noscan")))
         return parse_memdup_noscan(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemmove")))

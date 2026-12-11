@@ -688,6 +688,7 @@ def test_vroot():
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
                 "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
+                "pub fn reject_allocation() { _memory_panic('malloc', -1) }\n"
             ),
             "vcheckout/vlib/builtin/cfns.c.v": (
                 "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
@@ -773,6 +774,9 @@ fn main() {
             run(CFABRIC, builtin_calls, env=compile_env)
         run(CFABRIC, "-o", exe, builtin_calls, env=env)
         run(exe)
+        builtin_calls.write_text("fn main() { reject_allocation() }\n")
+        failed = run(CFABRIC, builtin_calls, env=env, check=False)
+        assert failed.returncode == 1 and failed.stderr == "malloc(-1)\nV panic: memory allocation failure\n", failed
 
 
 def test_floats():
