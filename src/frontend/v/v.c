@@ -1953,6 +1953,11 @@ static VValue empty_array(VParser *p, VType type);
 static bool type_starts(int k);
 
 static VValue typed_expression(VParser *p, int min_prec, VType expected) {
+    if (map_type(expected) && kind(p) == '{' && peek(p) == '}') {
+        v_advance(&p->lex);
+        v_advance(&p->lex);
+        return default_value(p, expected);
+    }
     if (array_type(expected) && !array_of(expected).length && kind(p) == '[' && peek(p) == ']') {
         VLexer after = p->lex;
         v_advance(&after);

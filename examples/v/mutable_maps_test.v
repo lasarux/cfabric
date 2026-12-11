@@ -93,6 +93,10 @@ fn test_map_field_assignment() {
 	assert table.columns['first'] == [3]
 	table.columns['second'] = [4, 5]
 	assert table.columns['second'] == [4, 5]
+	table.columns = {}
+	assert table.columns.len == 0
+	table.columns['next'] = [7]
+	assert table.columns['next'] == [7]
 }
 
 fn test_map_index_updates() {
