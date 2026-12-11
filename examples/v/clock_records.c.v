@@ -22,6 +22,12 @@ fn read_clock(clock_id i32) C.timespec {
 	return stamp
 }
 
+fn empty_timespec() C.timespec {
+	return C.timespec{tv_sec: -1}
+}
+
+const cached_stamp = empty_timespec()
+
 fn leap_day() C.tm {
 	return C.tm{tm_year: 124, tm_mon: 1, tm_mday: 29}
 }
@@ -56,6 +62,9 @@ fn main() {
 	assert monotonic.tv_nsec >= i64(0) && monotonic.tv_nsec < i64(1_000_000_000)
 	assert realtime.tv_sec > i64(0)
 	assert realtime.tv_nsec >= i64(0) && realtime.tv_nsec < i64(1_000_000_000)
+	assert cached_stamp.tv_sec == i64(-1)
+	assert unsafe { C.clock_gettime(C.CLOCK_REALTIME, &cached_stamp) } == 0
+	assert cached_stamp.tv_sec > i64(0)
 	assert unix_date(leap_day()) == i64(1_709_164_800)
 	$if macos {
 		base := read_timebase()

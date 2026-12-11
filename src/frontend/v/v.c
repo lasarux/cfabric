@@ -4818,7 +4818,17 @@ static VValue variable_address(VParser *p, int at) {
         address.type = typed_pointer_tag(global->type, 1, at);
         return address;
     }
-    if (!p->unsafe) cf_die(at, "V: address of a global array element requires unsafe");
+    if (!p->unsafe) cf_die(at, "V: taking a global or constant address requires unsafe");
+    if (!global && kind(p) != '[' && kind(p) != '.') {
+        int imported = v_find_import(&p->program->files[p->file], name.text, true);
+        const VConstant *value = unqualified_constant(p, name, imported);
+        if (value && value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+        if (value && runtime_constant(value) && record_type(value->type) && !borrows_array(value->type)) {
+            VValue address = constant_value(p, value);
+            address.type = typed_pointer_tag(value->type, 1, at);
+            return address;
+        }
+    }
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
     VValue index = coerce(p, VT_INT, expression(p, 1), at, false);

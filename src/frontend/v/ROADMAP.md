@@ -130,6 +130,8 @@ Missing C function declarations can resolve from the installed
 `@[noalloc]` on a C declaration is accepted as metadata.
 A direct C call can pass a local C struct's address to a parameter of the
 matching pointer type.
+Unsafe code can take the address of a runtime-initialized struct constant
+that contains no borrowed arrays.
 `import math` resolves through the project's modules and the installed vlib.
 When neither provides `math`, the frontend falls back to native definitions
 of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
