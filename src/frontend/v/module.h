@@ -61,7 +61,9 @@ int v_find_builtin_function(VProgram *program, CfStr name, CfStr receiver, bool 
 int v_find_builtin_record(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_enum(VProgram *program, CfStr name, bool local, VLexer *declaration);
 int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *declaration);
-int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration);
+typedef bool (*VBuiltinCondition)(void *context, VLexer condition);
+int v_find_builtin_c_function(VProgram *program, CfStr name, VBuiltinCondition test_condition,
+                              void *context, VLexer *declaration);
 const char *v_host_platform(void);
 const char *v_target_platform(void);
 int v_platform_match(CfStr name);

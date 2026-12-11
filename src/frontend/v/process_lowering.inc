@@ -94,6 +94,7 @@ static void write_stderr(VParser *p, VValue text) {
     bool windows = cf_target_windows();
     VValue size = native_call(p, "strlen", TY_U64, &text, 1, 1);
     if (windows) size.type = TY_U32;
+    text.type = VT_POINTER;
     VValue args[] = {constant(p, VT_INT, 2), text, size};
     native_call(p, windows ? "_write" : "write", windows ? VT_INT : VT_I64, args, 3, 3);
 }

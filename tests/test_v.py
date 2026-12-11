@@ -1113,12 +1113,30 @@ pub fn (value string) first_bytes() []u8 {
 pub fn unrelated_function() { unsupported_statement() }
 """
         )
+        (builtin / "cfns.c.v").write_text("""
+module builtin
+$if false {
+    fn C.strlen() int
+} $else $if true {
+    $if true {
+        fn C.strlen(&char) u64
+        fn C.write(i32, voidptr, uint) C.ptrdiff_t
+    }
+}
+$if unknown_flag {
+    fn C.unused() int
+}
+""")
         env = {**os.environ, "VLIBROOT": tmp}
         program = """
 const probe = sample_space
 fn main() {
     assert probe == 42
     assert u8(probe).is_space() && !u8(32).is_space() && u8(49).is_digit()
+    assert C.strlen(c'clock') == u64(5)
+    $if !windows {
+        assert C.write(-1, c'x', u64(1)) == i64(-1)
+    }
 }
 """
         run(CFABRIC, "--lang=v", "-e", program, env=env)

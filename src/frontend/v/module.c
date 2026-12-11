@@ -603,8 +603,87 @@ static void skip_builtin_group(VLexer *lex, int open, int close) {
     } while (depth && lex->token.kind);
 }
 
-static int find_builtin_in_file(VProgram *program, const char *path, const char *symbol, CfStr name,
-                                CfStr receiver, bool local, int kind, VLexer *declaration) {
+typedef struct {
+    CfStr name, receiver;
+    int kind;
+    bool local;
+    VBuiltinCondition test_condition;
+    void *context;
+} VBuiltinSearch;
+
+static bool search_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexer *declaration, unsigned depth);
+
+static bool builtin_branch(VLexer *branch, VLexer *body, VLexer *condition) {
+    int keyword = branch->token.kind;
+    if (keyword != V_CT_IF && keyword != V_CT_ELSE) return false;
+    v_advance(branch);
+    if (keyword == V_CT_IF || take(branch, V_CT_IF)) {
+        *condition = *branch;
+        while (branch->token.kind && branch->token.kind != '{') {
+            if (branch->token.kind == '(') skip_builtin_group(branch, '(', ')');
+            else v_advance(branch);
+        }
+    } else {
+        *condition = (VLexer){0};
+    }
+    if (branch->token.kind != '{') return false;
+    *body = *branch;
+    v_advance(body);
+    skip_builtin_group(branch, '{', '}');
+    return true;
+}
+
+static bool search_builtin_conditional(VLexer *lex, const VBuiltinSearch *search, VLexer *declaration,
+                                       unsigned depth) {
+    if (depth == 128) cf_die(lex->token.line, "V: builtin conditional nesting limit exceeded");
+    VLexer start = *lex, scan = start, body, condition;
+    /* Avoid evaluating guards on declarations the program never uses. */
+    bool possible = false;
+    while (builtin_branch(&scan, &body, &condition)) {
+        if (!possible) possible = search_builtin_scope(body, search, NULL, depth + 1);
+        if (!condition.token.kind || scan.token.kind != V_CT_ELSE) break;
+    }
+    *lex = scan;
+    if (!possible || !declaration) return possible;
+    while (builtin_branch(&start, &body, &condition)) {
+        if (!condition.token.kind || search->test_condition(search->context, condition))
+            return search_builtin_scope(body, search, declaration, depth + 1);
+        if (start.token.kind != V_CT_ELSE) break;
+    }
+    return false;
+}
+
+static bool search_builtin_scope(VLexer lex, const VBuiltinSearch *search, VLexer *declaration, unsigned depth) {
+    while (lex.token.kind && lex.token.kind != '}') {
+        if (lex.token.kind == V_CT_IF && search->test_condition) {
+            if (search_builtin_conditional(&lex, search, declaration, depth)) return true;
+            continue;
+        }
+        if (lex.token.kind == '{') {
+            skip_builtin_group(&lex, '{', '}');
+            continue;
+        }
+        VLexer start = lex;
+        while (take(&lex, '@') && lex.token.kind == '[') skip_builtin_group(&lex, '[', ']');
+        bool public = take(&lex, V_PUB);
+        VLexer head = lex;
+        int kind = search->kind;
+        bool matches = kind == V_FN ? matching_builtin_function(head, search->name, search->receiver)
+            : take(&head, kind) && head.token.kind == V_NAME && cf_str_eq(head.token.text, search->name) &&
+              take(&head, V_NAME) &&
+              (kind == V_CONST ? head.token.kind == '=' : head.token.kind == '{' ||
+               (kind == V_ENUM && head.token.kind == V_AS));
+        if ((public || search->local) && matches) {
+            if (declaration) *declaration = start;
+            return true;
+        }
+        if (lex.token.kind && lex.token.text.ptr == start.token.text.ptr) v_advance(&lex);
+    }
+    return false;
+}
+
+static int find_builtin_in_file(VProgram *program, const char *path, const char *symbol,
+                                const VBuiltinSearch *search, VLexer *declaration) {
     uint16_t id = 0;
     for (; id < program->file_count; id++) {
         const VFile *file = &program->files[id];
@@ -622,41 +701,23 @@ static int find_builtin_in_file(VProgram *program, const char *path, const char 
     g_cf.diagnostic_file = path;
     VLexer lex = {.next = source, .token.line = 1};
     v_advance(&lex);
-    int found = -1;
-    while (lex.token.kind) {
-        if (lex.token.kind == '{') {
-            skip_builtin_group(&lex, '{', '}');
-            continue;
+    bool found = search_builtin_scope(lex, search, declaration, 0);
+    if (!loaded) {
+        if (found) {
+            if (id == V_MAX_FILES) cf_die(0, "V: too many source files");
+            program->file_count++;
+            program->files[id] = (VFile){.path = duplicate(path), .owned_source = source,
+                                          .module = V_BUILTIN_NAMESPACE};
+            VLexer header = {.next = source, .token.line = 1};
+            v_advance(&header);
+            if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
+            read_imports(program, &program->files[id], &header, false);
+        } else {
+            free(source);
         }
-        VLexer start = lex;
-        while (take(&lex, '@') && lex.token.kind == '[') skip_builtin_group(&lex, '[', ']');
-        bool public = take(&lex, V_PUB);
-        VLexer head = lex;
-        bool matches = kind == V_FN ? matching_builtin_function(head, name, receiver)
-            : take(&head, kind) && head.token.kind == V_NAME && cf_str_eq(head.token.text, name) &&
-              take(&head, V_NAME) &&
-              (kind == V_CONST ? head.token.kind == '=' : head.token.kind == '{' ||
-               (kind == V_ENUM && head.token.kind == V_AS));
-        if ((public || local) && matches) {
-            if (!loaded) {
-                if (id == V_MAX_FILES) cf_die(0, "V: too many source files");
-                program->file_count++;
-                program->files[id] = (VFile){.path = duplicate(path), .owned_source = source,
-                                              .module = V_BUILTIN_NAMESPACE};
-                VLexer header = {.next = source, .token.line = 1};
-                v_advance(&header);
-                if (take(&header, V_MODULE)) expect(&header, V_NAME, "a builtin module name");
-                read_imports(program, &program->files[id], &header, false);
-            }
-            *declaration = start;
-            found = id;
-            break;
-        }
-        if (lex.token.kind && lex.token.text.ptr == start.token.text.ptr) v_advance(&lex);
     }
     g_cf.diagnostic_file = saved;
-    if (!loaded && found < 0) free(source);
-    return found;
+    return found ? id : -1;
 }
 
 static int compare_paths(const void *a, const void *b) {
@@ -727,11 +788,12 @@ static int find_builtin_declaration(VProgram *program, CfStr name, CfStr receive
     if (!dir) return -1;
 
     VSourceFiles files = list_sources(directory, dir);
+    VBuiltinSearch search = {.name = name, .receiver = receiver, .local = local, .kind = kind};
     int found = -1;
     /* More specialized source files override their common counterparts. */
     for (size_t i = files.count; i && found < 0; i--) {
         if (!overridden_default(files.data[i - 1], files.data, files.count))
-            found = find_builtin_in_file(program, files.data[i - 1], symbol, name, receiver, local, kind, declaration);
+            found = find_builtin_in_file(program, files.data[i - 1], symbol, &search, declaration);
     }
     free_source_list(files);
     return found;
@@ -754,7 +816,8 @@ int v_find_builtin_constant(VProgram *program, CfStr name, bool local, VLexer *d
     return find_builtin_declaration(program, name, (CfStr){0}, local, V_CONST, declaration);
 }
 
-int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration) {
+int v_find_builtin_c_function(VProgram *program, CfStr name, VBuiltinCondition test_condition,
+                              void *context, VLexer *declaration) {
     char symbol[CF_IDENT_SIZE];
     if (name.len >= sizeof(symbol)) return -1;
     cf_str_terminate(symbol, name);
@@ -764,7 +827,9 @@ int v_find_builtin_c_function(VProgram *program, CfStr name, VLexer *declaration
     join_path(directory, program->vlib, "builtin");
     join_path(path, directory, "cfns.c.v");
     if (!regular_file(path)) return -1;
-    return find_builtin_in_file(program, path, symbol, name, CF_STR_LIT("C"), true, V_FN, declaration);
+    VBuiltinSearch search = {.name = name, .receiver = CF_STR_LIT("C"), .kind = V_FN,
+                            .local = true, .test_condition = test_condition, .context = context};
+    return find_builtin_in_file(program, path, symbol, &search, declaration);
 }
 
 static void load_directory(VProgram *program, uint16_t id) {

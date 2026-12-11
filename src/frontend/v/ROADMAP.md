@@ -130,7 +130,8 @@ file can call header functions and macros through compiled C wrappers. The V
 functions still emit native code directly. Declarations marked `@[c_extern]`
 and variadic declarations call separately linked C symbols.
 Missing C function declarations can resolve from the installed
-`vlib/builtin/cfns.c.v`. An explicit declaration takes precedence.
+`vlib/builtin/cfns.c.v`. The lookup selects compile-time branches for the
+target. An explicit declaration takes precedence.
 `@[noalloc]` on a C declaration is accepted as metadata.
 A direct C call can pass a local C struct's address to a parameter of the
 matching pointer type.

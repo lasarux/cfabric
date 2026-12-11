@@ -328,9 +328,18 @@ static VType register_vlib_enum(VParser *p, VToken name) {
     return find_alias(V_BUILTIN_NAMESPACE, name.text);
 }
 
+static bool builtin_c_condition(void *context, VLexer condition) {
+    VParser *p = context;
+    VLexer after = p->lex;
+    p->lex = condition;
+    bool selected = comptime_condition(p, 1);
+    p->lex = after;
+    return selected;
+}
+
 static VForeign *register_vlib_foreign(VParser *p, VToken symbol) {
     VLexer declaration;
-    int file = v_find_builtin_c_function(p->program, symbol.text, &declaration);
+    int file = v_find_builtin_c_function(p->program, symbol.text, builtin_c_condition, p, &declaration);
     if (file < 0) return NULL;
     register_builtin_declaration(p, file, declaration, true);
     return find_foreign(symbol.text);
