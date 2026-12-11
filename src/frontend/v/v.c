@@ -1778,7 +1778,7 @@ static VForeign *find_foreign(CfStr name) {
     return NULL;
 }
 
-static const VForeign *register_stdio_stream(VParser *p, VToken name);
+static const VForeign *register_libc_variable(VParser *p, VToken name);
 
 static void save_foreign(VParser *p, VForeign signature, const VType *params);
 static VForeign *register_vlib_foreign(VParser *p, VToken symbol);
@@ -4398,7 +4398,7 @@ static VValue operand(VParser *p) {
                 return alias ? parse_cast(p, symbol, alias) : foreign_call(p, symbol);
             }
             const VForeign *declaration = find_foreign(symbol.text);
-            if (!declaration) declaration = register_stdio_stream(p, symbol);
+            if (!declaration) declaration = register_libc_variable(p, symbol);
             if (declaration && declaration->constant)
                 return call(p, OP_EXTERN_CALL, declaration->id, declaration->result, NULL, 0, 0);
             VStaticValue value = c_integer_constant(symbol);
@@ -7732,12 +7732,21 @@ static void register_foreign_constant(VParser *p) {
     save_foreign(p, (VForeign){.name = symbol.text, .line = symbol.line, .result = type, .constant = true}, NULL);
 }
 
-static const VForeign *register_stdio_stream(VParser *p, VToken name) {
-    if (!cf_str_eq(name.text, CF_STR_LIT("stdin")) && !cf_str_eq(name.text, CF_STR_LIT("stdout")) &&
-        !cf_str_eq(name.text, CF_STR_LIT("stderr"))) return NULL;
-    VType file = pointer_tag((VToken){CF_STR_LIT("FILE"), V_NAME, name.line}, 1, true, VT_VOID);
-    v_add_bridge_header(p->file, "stdio.h", true, name.line);
-    save_foreign(p, (VForeign){.name = name.text, .line = name.line, .result = file, .constant = true}, NULL);
+static const VForeign *register_libc_variable(VParser *p, VToken name) {
+    const char *header;
+    VType type;
+    if (cf_str_eq(name.text, CF_STR_LIT("errno"))) {
+        header = "errno.h";
+        type = VT_INT;
+    } else if (cf_str_eq(name.text, CF_STR_LIT("stdin")) || cf_str_eq(name.text, CF_STR_LIT("stdout")) ||
+               cf_str_eq(name.text, CF_STR_LIT("stderr"))) {
+        header = "stdio.h";
+        type = pointer_tag((VToken){CF_STR_LIT("FILE"), V_NAME, name.line}, 1, true, VT_VOID);
+    } else {
+        return NULL;
+    }
+    v_add_bridge_header(p->file, header, true, name.line);
+    save_foreign(p, (VForeign){.name = name.text, .line = name.line, .result = type, .constant = true}, NULL);
     return find_foreign(name.text);
 }
 
