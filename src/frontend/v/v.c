@@ -2041,6 +2041,7 @@ static VToken field_selector(VParser *p, const char *what);
 static bool if_control(VParser *p, VJoin *join);
 static bool match_control(VParser *p, VJoin *join);
 static bool comptime_control(VParser *p, VJoin *join, bool file_scope);
+static bool comptime_match(VParser *p, VJoin *join);
 static bool statement(VParser *p);
 static void register_declarations(VParser *p);
 static VType builtin_type(VToken name);
@@ -4488,12 +4489,13 @@ static VValue operand(VParser *p) {
         return value;
     }
     if (take(p, V_TRUE) || take(p, V_FALSE)) return constant(p, VT_BOOL, tok.kind == V_TRUE);
-    if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_UNSAFE)) {
+    if (take(p, V_IF) || take(p, V_MATCH) || take(p, V_CT_IF) || take(p, V_CT_MATCH) || take(p, V_UNSAFE)) {
         VJoin join = {.slot = WIRE_NONE};
         bool terminates;
         if (tok.kind == V_IF) terminates = if_control(p, &join);
         else if (tok.kind == V_MATCH) terminates = match_control(p, &join);
         else if (tok.kind == V_CT_IF) terminates = comptime_control(p, &join, false);
+        else if (tok.kind == V_CT_MATCH) terminates = comptime_match(p, &join);
         else {
             bool old_unsafe = p->unsafe;
             p->unsafe = true;
@@ -7474,6 +7476,7 @@ static bool statement(VParser *p) {
     if (take(p, V_IF)) return if_control(p, NULL);
     if (take(p, V_MATCH)) return match_control(p, NULL);
     if (take(p, V_CT_IF)) return comptime_control(p, NULL, false);
+    if (take(p, V_CT_MATCH)) return comptime_match(p, NULL);
     if (take(p, V_CT_FOR)) return comptime_field_loop(p);
     if (take(p, V_FOR)) return emit_for(p, (CfStr){0});
     if (take(p, V_BREAK) || take(p, V_CONTINUE)) {

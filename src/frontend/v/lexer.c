@@ -156,6 +156,7 @@ static void scan_token(VLexer *lex, unsigned depth) {
         if (cf_str_eq(text, CF_STR_LIT("$if"))) kind = V_CT_IF;
         else if (cf_str_eq(text, CF_STR_LIT("$else"))) kind = V_CT_ELSE;
         else if (cf_str_eq(text, CF_STR_LIT("$for"))) kind = V_CT_FOR;
+        else if (cf_str_eq(text, CF_STR_LIT("$match"))) kind = V_CT_MATCH;
         else if (cf_str_eq(text, CF_STR_LIT("$pkgconfig"))) kind = V_CT_PKGCONFIG;
         else if (cf_str_eq(text, CF_STR_LIT("$d"))) kind = V_CT_DEFINE;
         else if (cf_str_eq(text, CF_STR_LIT("$zero"))) kind = V_CT_ZERO;

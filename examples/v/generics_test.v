@@ -329,3 +329,34 @@ fn test_infer_generic_expression_type() {
 	assert lower_value(lower_value(dimensions.width - 1, dimensions.height),
 		dimensions.width - window_border) == 4
 }
+
+fn match_type[T](value T) string {
+	$match T.typ {
+		int { return 'integer' }
+		Count { return 'alias' }
+		$else {}
+	}
+	return $match T.unaliased_typ {
+		int, i64 { 'integer' }
+		$float { 'float' }
+		string { value }
+		$else { 'other' }
+	}
+}
+
+fn test_comptime_type_match() {
+	assert match_type(Count(7)) == 'alias'
+	assert match_type(7) == 'integer'
+	assert match_type(i64(7)) == 'integer'
+	assert match_type(1.5) == 'float'
+	assert match_type('text') == 'text'
+	assert match_type(true) == 'other'
+	mut count := 0
+	$for field in Dimensions.fields {
+		$match field.typ {
+			int { count += 1 }
+			$else {}
+		}
+	}
+	assert count == 2
+}

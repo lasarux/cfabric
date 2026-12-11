@@ -183,6 +183,15 @@ static bool comptime_indirections(VParser *p, VType type) {
     }
 }
 
+static VType comptime_subject_type(VParser *p, VToken subject) {
+    int local = find_local(p, subject.text);
+    VType type = local >= 0 ? p->locals[local].type : bound_type(p, subject.text);
+    if (!type) type = builtin_type(subject);
+    if (!type)
+        cf_die(subject.line, "V: unknown compile-time type or variable '%.*s'", CF_STR_FMT(subject.text));
+    return type;
+}
+
 static bool comptime_type_condition(VParser *p, VToken subject) {
     const VField *field = find_comptime_field(p, subject.text);
     VType type;
@@ -195,11 +204,7 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
         else if (cf_str_eq(member.text, CF_STR_LIT("typ"))) type = field->type;
         else cf_die(member.line, "V: unsupported compile-time field property '%.*s'", CF_STR_FMT(member.text));
     } else {
-        int local = find_local(p, subject.text);
-        type = local >= 0 ? p->locals[local].type : bound_type(p, subject.text);
-        if (!type) type = builtin_type(subject);
-        if (!type)
-            cf_die(subject.line, "V: unknown compile-time type or variable '%.*s'", CF_STR_FMT(subject.text));
+        type = comptime_subject_type(p, subject);
     }
     if (take(p, '.')) {
         VToken member = expect(p, V_NAME, "a compile-time type property");
@@ -221,6 +226,52 @@ static bool comptime_type_condition(VParser *p, VToken subject) {
                   (interface_type(expected) && comptime_implements(p, type, expected));
     }
     return matches != negate;
+}
+
+static VType comptime_match_subject(VParser *p) {
+    VToken name = expect(p, V_NAME, "a compile-time match subject");
+    const VField *field = find_comptime_field(p, name.text);
+    VType type = field ? field->type : comptime_subject_type(p, name);
+    if (!take(p, '.')) return type;
+    VToken property = expect(p, V_NAME, "a compile-time type property");
+    if (cf_str_eq(property.text, CF_STR_LIT("unaliased_typ"))) return comptime_base_type(type);
+    if (cf_str_eq(property.text, CF_STR_LIT("typ"))) return type;
+    cf_die(property.line, "V: unsupported compile-time type property '%.*s'", CF_STR_FMT(property.text));
+}
+
+static bool comptime_match(VParser *p, VJoin *join) {
+    enter(p);
+    VType subject = comptime_match_subject(p);
+    expect(p, '{', "'{' before compile-time match arms");
+    bool chosen = false, terminates = false;
+    while (kind(p) && kind(p) != '}') {
+        bool otherwise = take(p, V_CT_ELSE);
+        bool matches = otherwise;
+        if (!otherwise) {
+            do {
+                if (kind(p) == '$') {
+                    VToken group = token(p);
+                    v_advance(&p->lex);
+                    matches |= comptime_type_group(subject, group);
+                } else {
+                    VType pattern = parse_type(p);
+                    matches |= subject == pattern || subject == comptime_base_type(pattern);
+                }
+            } while (take(p, ',') && kind(p) != '{');
+        }
+        if (kind(p) != '{') cf_die(line(p), "V: expected a compile-time match arm body");
+        if (matches && !chosen) {
+            chosen = true;
+            terminates = block(p, join);
+        } else {
+            skip_block(&p->lex);
+        }
+        if (otherwise) break;
+    }
+    expect(p, '}', "'}' after compile-time match arms");
+    if (join && !chosen) cf_die(line(p), "V: no selected arm in compile-time match expression");
+    p->depth--;
+    return terminates;
 }
 
 static bool comptime_field_loop(VParser *p) {
