@@ -2239,6 +2239,7 @@ static VValue global_value(VParser *p, const VGlobal *global) {
     VValue address = global_address(p, global);
     if (!array_type(global->type)) {
         VValue value = load_field(p, address, &(VField){.type = global->type});
+        value.writable = record_type(single_pointer_target(value.type));
         return record_type(value.type) ? snapshot_record(p, value) : value;
     }
     uint32_t length = array_of(global->type).length;
@@ -4892,6 +4893,10 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         if (underlying(target) == VT_STRING) {
             value = load_field(p, value, &(VField){.type = target});
         } else if (record_type(target)) {
+            if (interface_type(target)) {
+                uint16_t valid = compare(p, CC_NE, value, constant(p, VT_POINTER, 0)).wire;
+                guard_or_panic(p, valid, "cannot dereference a nil interface reference");
+            }
             value.type = target;
         }
         if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {

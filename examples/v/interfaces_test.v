@@ -30,6 +30,7 @@ fn (mut state State) increase(by int) ! {
 }
 
 __global shared_state &State
+__global shared_counter &Counter
 
 fn retain_context(context Context) ContextSlot {
 	return ContextSlot{data: context}
@@ -71,6 +72,16 @@ fn test_interface_reference() {
 	counter.increase(40) or { panic(err.msg()) }
 	assert state.count == 42
 	unsafe { C.free(counter) }
+}
+
+fn test_global_interface_reference() {
+	state := &State{count: 2}
+	shared_counter = make_counter(state)
+	shared_counter.increase(40) or { panic(err.msg()) }
+	assert shared_counter.read() == 42
+	assert state.count == 42
+	unsafe { C.free(shared_counter) }
+	shared_counter = unsafe { nil }
 }
 
 interface Reader {
