@@ -2446,6 +2446,8 @@ def test_c_record_storage():
 #include <stdatomic.h>
 struct Embedded { uint8_t prefix; pthread_mutex_t mutex; uint32_t tail; atomic_uintptr_t flag; };
 struct SignedFields { int64_t wide; int32_t narrow; };
+#define CF_NATIVE_NEGATIVE (-9000000000LL)
+enum ProbeValues { CF_NATIVE_ANSWER = 42 };
 static int32_t read_narrow(const void *value) {
     return ((const struct SignedFields *)value)->narrow;
 }
@@ -2478,6 +2480,7 @@ struct C.SignedFields {
     wide i64
     narrow i32
 }
+const native_answer = C.CF_NATIVE_ANSWER
 
 struct Embedded {
     prefix u8 = 7
@@ -2491,6 +2494,7 @@ fn main() {
     signed := C.SignedFields{wide: u64(42), narrow: u64(17)}
     assert signed.wide == i64(42) && signed.narrow == 17
     assert C.read_narrow(voidptr(&signed)) == 17
+    assert native_answer == 42 && C.CF_NATIVE_NEGATIVE == i64(-9000000000)
     unsafe {
         mutex := &value.mutex
         assert C.correct_layout(&value, mutex, usize(sizeof(Embedded))) == 1
@@ -2623,6 +2627,7 @@ fn C.raise(i32) i32
 fn C.SET_HANDLER(sig i32, handler SignalHandler) voidptr
 fn C.blend(Blend) f64
 fn C.get_blend() Blend
+fn C.default_blend(f32, i32) f64
 fn C.transform(fn (&u8) &u8) u8
 """)
         (root / "callbacks.h").write_text("""
@@ -2651,6 +2656,9 @@ fn main() {
     assert C.blend(fn (gain f32, value i32) f64 { return f64(gain) + value }) == 41.25
     from_c := C.get_blend()
     assert from_c(f32(0.5), 4) == 4.5
+    assert C.blend(C.default_blend) == 41.25
+    direct := C.default_blend
+    assert direct(f32(0.5), 4) == 4.5
     pointer_callback := fn (bytes &u8) &u8 { return unsafe { bytes + 1 } }
     assert C.transform(pointer_callback) == 42
 

@@ -21,5 +21,6 @@ typedef struct {
 
 bool v_probe_c_record(uint16_t file, CfStr name, bool c_typedef, VCLayoutField *fields, size_t count,
                       uint32_t *size, uint32_t *alignment);
+bool v_probe_c_integer(const uint16_t *files, size_t count, CfStr name, uint64_t *bits, bool *is_unsigned);
 
 #endif

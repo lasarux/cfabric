@@ -744,7 +744,7 @@ static VStaticValue parse_static_atom(VParser *p, CfStr name) {
                cf_str_eq(literal_token.text, CF_STR_LIT("C")) && peek(p) == '.') {
         v_advance(&p->lex);
         expect(p, '.', "'.' before C symbol");
-        entry = c_integer_constant(expect(p, V_NAME, "a C integer constant"));
+        entry = c_integer_constant(p, expect(p, V_NAME, "a C integer constant"));
         if (negative) entry = integer_bits(entry.type, 0 - (uint64_t)entry.value.integer);
     } else if (kind(p) == V_NAME && cf_str_eq(literal_token.text, CF_STR_LIT("sizeof"))) {
         v_advance(&p->lex);

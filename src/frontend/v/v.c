@@ -391,6 +391,12 @@ typedef struct {
     bool c_typedef, resolving;
 } VCRecordDeclaration;
 static CF_VEC(VCRecordDeclaration) c_records;
+typedef struct {
+    CfStr name;
+    uint16_t module;
+    VStaticValue value;
+} VCIntegerConstant;
+static CF_VEC(VCIntegerConstant) c_integer_constants;
 
 void v_set_output_path(const char *path, bool object) {
     output_path = path;
@@ -1637,7 +1643,7 @@ static VValue scalar_value(VParser *p, VType type, VScalar initial) {
     return constant(p, type, initial.integer);
 }
 
-static VStaticValue c_integer_constant(VToken name) {
+static VStaticValue c_integer_constant(VParser *p, VToken name) {
 #define V_C_INT(symbol) {CF_STR_INIT(#symbol), (int64_t)(symbol)}
     static const struct { CfStr name; int64_t value; } entries[] = {
         V_C_INT(EACCES), V_C_INT(EADDRNOTAVAIL), V_C_INT(EAFNOSUPPORT), V_C_INT(EAGAIN), V_C_INT(EBADF),
@@ -1692,7 +1698,33 @@ static VStaticValue c_integer_constant(VToken name) {
             VType type = value < INT32_MIN || value > INT32_MAX ? VT_USIZE : VT_INT;
             return (VStaticValue){.type = type, .value.integer = value};
         }
+        if (p->scanning_static) return (VStaticValue){0};
+        uint16_t module = current_module(p);
+        for (size_t i = 0; i < c_integer_constants.count; i++) {
+            const VCIntegerConstant *cached = &c_integer_constants.data[i];
+            if (cached->module == module && cf_str_eq(cached->name, name.text)) return cached->value;
+        }
+        uint16_t files[V_MAX_FILES];
+        size_t count = 0;
+        for (uint16_t i = 0; i < p->program->file_count; i++)
+            if (p->program->files[i].module == module) files[count++] = i;
+        uint64_t bits;
+        bool is_unsigned;
+        if (v_probe_c_integer(files, count, name.text, &bits, &is_unsigned)) {
+            int64_t integer = (int64_t)bits;
+            VType type = VT_INT;
+            if (is_unsigned && bits > INT32_MAX) type = bits <= UINT32_MAX ? VT_RUNE : VT_USIZE;
+            if (!is_unsigned && (integer < INT32_MIN || integer > INT32_MAX)) type = VT_I64;
+            VStaticValue value = {.type = type, .value.integer = integer};
+            VCIntegerConstant *data = cf_vec_reserve(c_integer_constants.data, &c_integer_constants.capacity,
+                                                     c_integer_constants.count + 1, sizeof(*data));
+            if (!data) cf_die(name.line, "V: cannot collect C integer constants");
+            c_integer_constants.data = data;
+            data[c_integer_constants.count++] = (VCIntegerConstant){name.text, module, value};
+            return value;
+        }
     }
+    if (p->scanning_static) return (VStaticValue){0};
     cf_die(name.line, "V: unknown C integer constant '%.*s' for this target", CF_STR_FMT(name.text));
 }
 
@@ -4948,7 +4980,16 @@ static VValue operand(VParser *p) {
             }
             if (declaration && declaration->constant)
                 return call(p, OP_EXTERN_CALL, declaration->id, declaration->result, NULL, 0, 0);
-            VStaticValue value = c_integer_constant(symbol);
+            if (declaration) {
+                if (declaration->variadic || declaration->noreturn)
+                    cf_die(symbol.line, "V: cannot take this C function as a callback");
+                const VType *params = declaration->count ? foreign_params.data + declaration->param_offset : NULL;
+                VType callback = callback_tag(declaration->result, params, declaration->count,
+                                              (VParameterMask){0}, false, symbol.line);
+                uint16_t address = emit(p, OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, declaration->id);
+                return (VValue){.type = callback, .wire = address};
+            }
+            VStaticValue value = c_integer_constant(p, symbol);
             return scalar_value(p, value.type, value.value);
         }
         int index = find_local(p, tok.text);
@@ -8932,7 +8973,8 @@ static bool referenced_foreign_calls[MAX_EXTERNS];
 static void mark_referenced_foreign_calls(void) {
     for (uint32_t i = 0; i < g_cf.node_count; i++) {
         const Node *node = &g_cf.nodes[i];
-        if (node->op == OP_EXTERN_CALL) referenced_foreign_calls[node->imm] = true;
+        if (node->op == OP_EXTERN_CALL || (node->op == OP_CORE_ADDR && node->aux))
+            referenced_foreign_calls[node->imm] = true;
     }
 }
 
@@ -10381,6 +10423,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     c_records.count = 0;
+    c_integer_constants.count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
                               .public = true, .laid_out = true, .size = 1, .alignment = 1};
     register_builtin_array();

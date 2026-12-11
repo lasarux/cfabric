@@ -310,3 +310,44 @@ bool v_probe_c_record(uint16_t file, CfStr name, bool c_typedef, VCLayoutField *
     VCRecordProbe probe = {file, name, c_typedef, fields, count, size, alignment};
     return cf_c_probe(&probe, write_c_layout, read_c_layout, v_compile_native_c);
 }
+
+typedef struct {
+    const uint16_t *files;
+    size_t count;
+    CfStr name;
+    uint64_t *bits;
+    bool *is_unsigned;
+} VCIntegerProbe;
+
+static bool write_c_integer(FILE *out, void *data) {
+    const VCIntegerProbe *probe = data;
+    standard_headers(out);
+    for (size_t i = 0; i < probe->count; i++)
+        if (!write_directives(out, probe->files[i])) return false;
+    fprintf(out, "#define CFABRIC_V_PROBE_VALUE ((%.*s) | 0)\n", CF_STR_FMT(probe->name));
+    if (!cf_c_probe_begin(out)) return false;
+    for (unsigned shift = 0; shift < 64; shift += 8)
+        fprintf(out, "(((uint64_t)CFABRIC_V_PROBE_VALUE >> %u) & 255),\n", shift);
+    return fputs("((__typeof__(CFABRIC_V_PROBE_VALUE))-1 > (__typeof__(CFABRIC_V_PROBE_VALUE))0),\n"
+                 "0,0,0};\n", out) != EOF;
+}
+
+static bool read_c_integer(FILE *in, void *data) {
+    VCIntegerProbe *probe = data;
+    uint32_t low, high, sign;
+    if (!cf_c_probe_u32(in, &low) || !cf_c_probe_u32(in, &high) || !cf_c_probe_u32(in, &sign)) return false;
+    *probe->bits = (uint64_t)high << 32 | low;
+    *probe->is_unsigned = sign != 0;
+    return true;
+}
+
+bool v_probe_c_integer(const uint16_t *files, size_t count, CfStr name, uint64_t *bits, bool *is_unsigned) {
+    for (size_t i = 0; i < directives.count; i++) {
+        for (size_t j = 0; j < count; j++) {
+            if (directives.data[i].file != files[j]) continue;
+            VCIntegerProbe probe = {files, count, name, bits, is_unsigned};
+            return cf_c_probe(&probe, write_c_integer, read_c_integer, v_compile_native_c);
+        }
+    }
+    return false;
+}
