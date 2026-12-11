@@ -316,6 +316,7 @@ Interfaces can embed other interfaces and convert to interfaces whose
 methods they provide. Converted values keep the concrete receiver.
 Mutable methods require a mutable interface receiver. Interface type tests
 narrow the checked value in guarded branches and short-circuit expressions.
+Methods defined directly on an interface can call through its method table.
 Interface fields still need support.
 Sum types store a tag and the active variant inline. A variant converts to
 its sum type at a typed parameter, field, or return, or through an explicit

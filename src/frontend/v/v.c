@@ -5382,7 +5382,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             if (module >= 0) method = specialize_function(p, (uint16_t)module, member, value.type, true);
         }
         if (take(p, '(')) {
-            if (interface_type(value.type)) {
+            if (interface_type(value.type) && field_index(record_of(value.type), member.text) >= 0) {
                 value = parse_interface_method(p, value, member);
                 continue;
             }
