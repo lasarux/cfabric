@@ -5964,7 +5964,7 @@ static VValue prefix(VParser *p) {
         }
         arg.type = numeric_base(arg.type);
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
-        if (arg.type != VT_I64 && !(tok.kind == '~' && (integer_width(arg.type) || arg.type == array_flags_type)))
+        if (!integer_width(arg.type) && !(tok.kind == '~' && arg.type == array_flags_type))
             require_type(tok.line, VT_INT, arg);
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return normalize_register(p, (VValue){.type = arg.type, .wire = wire});

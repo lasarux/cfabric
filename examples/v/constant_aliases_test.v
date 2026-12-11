@@ -88,6 +88,21 @@ fn test_mixed_integer_comparisons() {
 	assert exponent < 1023 + (64 - 11 - 1)
 }
 
+fn lowest_set_bit(value u64) u64 {
+	return value & -value
+}
+
+fn negate_byte(value u8) u8 {
+	return -value
+}
+
+fn test_wrapping_unsigned_negation() {
+	assert lowest_set_bit(u64(0xfedcba9876543210)) == u64(16)
+	assert lowest_set_bit(u64(0x8000000000000000)) == u64(0x8000000000000000)
+	assert lowest_set_bit(0) == 0
+	assert negate_byte(5) == u8(251)
+}
+
 fn test_mixed_integer_arithmetic() {
 	assert signed_clock_millis(100, 200_000) == 100_200
 	assert signed_clock_millis(-1, -2_000) == -1002
