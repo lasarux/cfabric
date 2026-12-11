@@ -31,3 +31,17 @@ fn test_multiple_returns() {
 	count, args := count_args() or { panic(err.msg()) }
 	assert count == args.len && args[1] == 'help'
 }
+
+fn test_tuple_if_guards() {
+	if start, end := find_span(true) {
+		assert start == 2 && end == 4
+	} else {
+		assert false
+	}
+	assert (if start, _ := find_span(false) { start } else { -1 }) == -1
+	if count, args := count_args() {
+		assert count == args.len && args[1] == 'help'
+	} else {
+		panic(err.msg())
+	}
+}

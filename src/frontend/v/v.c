@@ -6669,32 +6669,61 @@ static VValue condition(VParser *p) {
     return value;
 }
 
+static unsigned read_guard_bindings(VParser *p, VToken names[V_MAX_TUPLE_ITEMS], bool mutable[V_MAX_TUPLE_ITEMS]) {
+    VLexer next = p->lex;
+    unsigned count = 0;
+    do {
+        bool mut = next.token.kind == V_MUT;
+        if (mut) v_advance(&next);
+        if (next.token.kind != V_NAME) return 0;
+        if (count == V_MAX_TUPLE_ITEMS) cf_die(next.token.line, "V: too many if guard bindings");
+        mutable[count] = mut;
+        names[count++] = next.token;
+        v_advance(&next);
+        if (next.token.kind != ',') break;
+        v_advance(&next);
+    } while (true);
+    if (next.token.kind != V_DECLARE) return 0;
+    v_advance(&next);
+    p->lex = next;
+    return count;
+}
+
 static VValue branch_if_false(VParser *p, uint32_t otherwise, VValue *test) {
-    if (kind(p) != V_MUT && (kind(p) != V_NAME || peek(p) != V_DECLARE)) {
+    VToken names[V_MAX_TUPLE_ITEMS];
+    bool mutable[V_MAX_TUPLE_ITEMS];
+    unsigned count = read_guard_bindings(p, names, mutable);
+    if (!count) {
         *test = condition(p);
         branch(p, OP_BRZ, test->wire, otherwise);
         return (VValue){0};
     }
 
-    bool mutable = take(p, V_MUT);
-    VToken name = expect(p, V_NAME, "a guard binding name");
-    expect(p, V_DECLARE, "':=' after guard binding");
     unsigned outer_guard = p->guard_depth;
     p->guard_depth = p->depth + 1;
     VValue value = expression(p, 1);
     p->guard_depth = outer_guard;
+    VValue payload, error = {0};
     if (option_type(value.type)) {
         VValue tag = load_field(p, value, &sum_tag_field);
         branch(p, OP_BRZ, tag.wire, otherwise);
-        store_local(p, name, mutable, load_field(p, value, &record_of(value.type)->fields[0]));
-        return (VValue){0};
+        payload = load_field(p, value, &record_of(value.type)->fields[0]);
+    } else {
+        if (!result_type(value.type)) cf_die(names[0].line, "V: an if guard requires an option or result");
+        error = load_field(p, value, &result_error_field);
+        branch(p, OP_BRNZ, error.wire, otherwise);
+        payload = load_result_payload(p, value);
     }
-    if (!result_type(value.type)) cf_die(name.line, "V: an if guard requires an option or result");
-    VValue error = load_field(p, value, &result_error_field);
-    branch(p, OP_BRNZ, error.wire, otherwise);
-    VValue payload = load_result_payload(p, value);
-    if (payload.type != VT_VOID || !cf_str_eq(name.text, CF_STR_LIT("_")))
-        store_local(p, name, mutable, payload);
+    if (count == 1) {
+        if (payload.type != VT_VOID || !cf_str_eq(names[0].text, CF_STR_LIT("_")))
+            store_local(p, names[0], mutable[0], payload);
+    } else {
+        if (!tuple_type(payload.type) || record_of(payload.type)->field_count != count)
+            cf_die(names[0].line, "V: if guard payload must have %u values", count);
+        const VRecord *tuple = record_of(payload.type);
+        for (unsigned i = 0; i < count; i++)
+            store_local(p, names[i], mutable[i], load_field(p, payload, &tuple->fields[i]));
+    }
     return error;
 }
 
