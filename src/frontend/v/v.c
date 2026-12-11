@@ -2937,6 +2937,7 @@ static VValue array_search_method(VParser *p, VValue array, VToken name) {
 }
 
 static bool skip_group(VLexer *lex, int open, int close);
+static VValue parse_cast(VParser *p, VToken name, VType type);
 
 static VArrayInitializer scan_array_initializer(VParser *p) {
     VArrayInitializer init = {.expression = p->lex};
@@ -3040,7 +3041,9 @@ static VValue start_spread_literal(VParser *p, VType type, size_t base, VValue e
 
 static VValue array_literal(VParser *p, VType expected) {
     if (peek(p) == ']' || fixed_array_initializer(p->lex)) {
+        VToken start = token(p);
         VType type = parse_type(p);
+        if (take(p, '(')) return parse_cast(p, start, type);
         if (expected && type == underlying(expected)) type = expected;
         return sized_array_literal(p, type);
     }
@@ -4181,7 +4184,8 @@ static int find_method(VParser *p, VValue receiver, VToken name, bool required) 
     int module = method_module(receiver.type);
     int id = module < 0 ? -1 : find_function(p, (uint16_t)module, name.text, receiver.type);
     if (id < 0 && module >= 0) id = specialize_function(p, (uint16_t)module, name, receiver.type, false);
-    if (id < 0 && module == V_BUILTIN_NAMESPACE && (record_type(receiver.type) || array_type(receiver.type)))
+    if (id < 0 && module == V_BUILTIN_NAMESPACE &&
+        (record_type(receiver.type) || (required && array_type(receiver.type))))
         id = register_vlib_function(p, receiver.type, name);
     if (id < 0 && alias_type(receiver.type) && (record_type(receiver.type) || array_type(receiver.type))) {
         receiver.type = underlying(receiver.type);
@@ -6323,7 +6327,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                 method = register_vlib_function(p, underlying(value.type), member);
                 if (method >= 0) value.type = functions[method].receiver;
             }
-            if (method < 0) find_method(p, value, member, true);
+            if (method < 0) method = find_method(p, value, member, true);
             /* A reference can call a mutable method without rebinding the reference. */
             if (record_type(target)) value.writable = true;
             value = parse_function_args(p, method, &value);

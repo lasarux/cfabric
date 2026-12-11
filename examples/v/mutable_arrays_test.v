@@ -1155,3 +1155,10 @@ fn test_free_erased_array_reference() {
 	values << 'third'
 	assert values == ['third']
 }
+
+type ExportBuffer = []u8
+
+fn test_dynamic_array_cast() {
+	buffer := ExportBuffer([u8(4), 8])
+	assert []u8(buffer) == [u8(4), 8]
+}
