@@ -233,15 +233,28 @@ static VValue trim_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
-static VValue pop_array(VParser *p, VValue array, int at) {
-    expect(p, ')', "')' after pop");
-    array = array_method_binding(p, array, "pop", at);
+static VValue array_end(VParser *p, VValue array, VToken method) {
+    expect(p, ')', "')' after array method");
+    bool pop = cf_str_eq(method.text, CF_STR_LIT("pop"));
+    bool first = cf_str_eq(method.text, CF_STR_LIT("first"));
+    if (pop) {
+        array = array_method_binding(p, array, "pop", method.line);
+    } else {
+        VType target = array_pointer_target(array.type);
+        if (target) {
+            guard_or_panic(p, array.wire, "nil array reference");
+            array.type = target;
+        }
+    }
     VValue length = array_length(p, array);
-    guard_or_panic(p, compare(p, CC_GT, length, constant(p, VT_INT, 0)).wire, "array.pop: array is empty");
-    VValue last = int_op(p, OP_SUB, length, constant(p, VT_INT, 1));
-    VValue item = load_element(p, array, last);
+    VValue zero = constant(p, VT_INT, 0);
+    const char *empty = pop ? "array.pop: array is empty" :
+                        first ? "array.first: array is empty" : "array.last: array is empty";
+    guard_or_panic(p, compare(p, CC_GT, length, zero).wire, empty);
+    VValue index = first ? zero : int_op(p, OP_SUB, length, constant(p, VT_INT, 1));
+    VValue item = load_element(p, array, index);
     if (record_type(item.type)) item = snapshot_record(p, item);
-    shrink_array(p, array, last);
+    if (pop) shrink_array(p, array, index);
     item.writable = false;
     return item;
 }

@@ -839,6 +839,28 @@ fn take_label(mut labels []string) string {
 	return labels.pop()
 }
 
+fn test_array_ends() {
+	values := Bytes([u8(1), 2])
+	pointer := unsafe { &values }
+	assert values.first() == 1 && values.last() == 2
+	assert pointer.first() == 1 && pointer.last() == 2
+	assert ['a', 'b'].last() == 'b'
+	assert [[1, 2], [3]].last()[0] == 3
+
+	mut records := [PrependItem{value: 6}, PrependItem{value: 8}]
+	first := records.first()
+	last := records.last()
+	records[0] = PrependItem{value: 1}
+	records[1] = PrependItem{value: 2}
+	assert first.value == 6 && last.value == 8
+	assert records.len == 2
+}
+
+fn test_fixed_array_ends() {
+	values := [7, 9]!
+	assert values.first() == 7 && values.last() == 9
+}
+
 fn test_array_pop() {
 	mut labels := []string{cap: 8}
 	labels << ['first', 'last']

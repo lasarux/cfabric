@@ -187,6 +187,8 @@ Nested slices accumulate the offset, and a copy into fresh storage resets it.
 an array with existing slices, leaving their backing live in its owning scope.
 `trim(n)` preserves capacity for an unshared array and copies the retained
 prefix when slices exist. Negative lengths raise a runtime diagnostic.
+`first()` and `last()` read the endpoint element with its array element type.
+Both panic on an empty array.
 `pop()` returns the last element and shortens a mutable dynamic array.
 Existing slices retain their contents when the array detaches. Popping
 an empty array raises a runtime diagnostic.

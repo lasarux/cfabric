@@ -550,3 +550,19 @@ fn main() {
 The output is `2`, `92`, `101`, and `27`. The caret marker in
 `vlib/json2/decode.v` uses the ordinary string form. CFabric preserves
 those bytes in V strings and emits byte 27 for C string and rune literals.
+
+## Fixed array endpoint methods reference undefined C symbols
+
+Reference V 0.5.3 (`3845720`) on macOS ARM64 accepts the endpoint calls
+below. With `v -cc clang -gc none run main.v`, the generated C fails to
+link because `__2int__first` and `__2int__last` are undefined.
+
+```v
+fn main() {
+	values := [7, 9]!
+	assert values.first() == 7 && values.last() == 9
+}
+```
+
+Changing the literal to a dynamic array builds and runs. CFabric reads
+both endpoints using the fixed array's element type and length.
