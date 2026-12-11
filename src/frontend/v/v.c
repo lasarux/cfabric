@@ -4217,10 +4217,6 @@ static int64_t signed_integer_literal(VToken tok, bool negative, VType type) {
     return result;
 }
 
-static int64_t integer_literal(VToken tok, bool negative) {
-    return signed_integer_literal(tok, negative, VT_INT);
-}
-
 static VValue runtime_integer_literal(VParser *p, VToken tok, bool negative) {
     VType type = p->expected_integer;
     if (!type || (negative && unsigned_integer(type))) type = VT_INT;

@@ -794,6 +794,7 @@ module main
 import math as m
 
 const powers_of_10 = [u64(1e0), u64(1e1), u64(1e17), u64(1e19)]!
+const wide_words = [u64(1), 0x45f306dc9c882a53, 0xf84eafa3ea69bb81]!
 const rounded = int(-4.875)
 
 @[noinline]
@@ -817,6 +818,7 @@ fn square_root(value f32) f32 {
 
 fn main() {
     assert powers_of_10[0] == u64(1) && powers_of_10[1] == u64(10)
+    assert wide_words[1] == u64(0x45f306dc9c882a53) && wide_words[2] == u64(0xf84eafa3ea69bb81)
     assert powers_of_10[2] == u64(100_000_000_000_000_000)
     assert powers_of_10[3] == u64(10_000_000_000_000_000_000)
     assert rounded == -4 && to_unsigned(1e19) == powers_of_10[3]
