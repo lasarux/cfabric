@@ -1133,3 +1133,14 @@ fn test_dynamic_array_literal_spreads() {
 	result := [0, ...values, ...empty, spread_element(mut values), ...values]
 	assert result == [0, 1, 2, 3, 9, 2]
 }
+
+fn test_local_array_element_references() {
+	numbers := [4, 8]
+	number := &numbers[1]
+	assert *number == 8
+	names := ['first', 'second']
+	for i in 0 .. names.len {
+		name := &names[i]
+		assert '${*name}' == names[i]
+	}
+}

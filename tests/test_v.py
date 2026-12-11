@@ -1281,6 +1281,16 @@ def test_array_fields():
         run(CFABRIC, "-o", exe, initializers)
         run(exe)
 
+    failed = run(CFABRIC, "--lang=v", "-e", """
+fn escape() &int {
+    numbers := [4, 8]
+    reference := &numbers[0]
+    return reference
+}
+fn main() { escape() }
+""", check=False)
+    assert failed.returncode and "a local array element reference can only be dereferenced" in failed.stderr, failed
+
     run(
         CFABRIC, "--lang=v", "-e",
         "struct Table { rows [][]string }\nfn create() Table { return Table{rows: [['x']]} }\n"

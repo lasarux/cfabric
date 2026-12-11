@@ -92,7 +92,7 @@ typedef struct {
     uint32_t string_offset, scalar_offset;
     uint16_t buffer_slot, string_size, scalar_address_slot;
     bool mutable, element_ref, borrowed_array, array_binding, addressable_record;
-    bool array_parameter, stable_record;
+    bool array_parameter, stable_record, element_borrow;
 } VLocal;
 
 typedef struct VLoop {
@@ -1534,6 +1534,8 @@ static void init_scalar_local(VParser *p, uint16_t index, VValue value, bool exp
 
 static VValue local_value(VParser *p, int index) {
     const VLocal *local = &p->locals[index];
+    if (local->element_borrow)
+        cf_die(line(p), "V: a local array element reference can only be dereferenced");
     if (local->scalar_offset) {
         VValue value = load_field(p, scalar_local_address(p, local), &(VField){.type = local->type});
         value.writable = local->mutable;
@@ -5586,6 +5588,8 @@ static VValue variable_address(VParser *p, int at) {
     VToken name = expect(p, V_NAME, "a variable name");
     int local = find_local(p, name.text);
     if (local >= 0) {
+        if (p->locals[local].element_borrow)
+            cf_die(at, "V: a local array element reference can only be dereferenced");
         if (p->locals[local].element_ref && uses_mutable_cell(p->locals[local].type) &&
             kind(p) != '[' && kind(p) != '.') {
             if (!p->unsafe) cf_die(at, "V: taking a scalar address requires unsafe");
@@ -6433,6 +6437,13 @@ static VValue prefix(VParser *p) {
     }
     if (take(p, V_AND)) return postfix(p, cast_reference(p, 2, tok.line), start, false);
     if (take(p, '*')) {
+        int local = kind(p) == V_NAME ? find_local(p, token(p).text) : -1;
+        if (local >= 0 && p->locals[local].element_borrow) {
+            if (p->in_defer) cf_die(tok.line, "V: a local array element reference cannot be used in defer");
+            VType type = p->locals[local].type;
+            v_advance(&p->lex);
+            return load_field(p, read_slot(p, type, local), &(VField){.type = single_pointer_target(type)});
+        }
         VValue address = prefix(p);
         VType target = single_pointer_target(address.type);
         if (option_type(target)) return record_at(p, address, target, 0);
@@ -7515,6 +7526,34 @@ static void assign_pointer(VParser *p, int at) {
     }
 }
 
+static VValue borrow_local_array_element(VParser *p) {
+    VLexer after = p->lex;
+    if (after.token.kind != '&') return (VValue){0};
+    int at = after.token.line;
+    v_advance(&after);
+    if (after.token.kind != V_NAME) return (VValue){0};
+    int local = find_local(p, after.token.text);
+    if (local < 0 || p->locals[local].mutable || p->locals[local].array_parameter ||
+        !array_type(p->locals[local].type))
+        return (VValue){0};
+    VType element = array_of(p->locals[local].type).element;
+    if (!vlib_scalar_receiver(underlying(element))) return (VValue){0};
+    v_advance(&after);
+    if (after.token.kind != '[' || !skip_group(&after, '[', ']')) return (VValue){0};
+    int next = after.token.kind;
+    if (next && next != '}' && next != ';' &&
+        (after.token.line == at || precedence(next) || next == '[' || next == '.' ||
+         next == '!' || next == '?' || next == V_OR_BLOCK))
+        return (VValue){0};
+
+    /* Only the declaration consumes this address. Later reads use the original
+     * array backing, whose allocation belongs to the enclosing function. */
+    v_advance(&p->lex);
+    v_advance(&p->lex);
+    expect(p, '[', "'[' after array name");
+    return array_element_reference(p, local_value(p, local), at);
+}
+
 static void assignment(VParser *p, VAssignment context) {
     int at = line(p);
     if (cf_str_eq(token(p).text, CF_STR_LIT("C")) && peek(p) == '.') {
@@ -7568,8 +7607,13 @@ static void assignment(VParser *p, VAssignment context) {
         }
     }
     VValue values[V_MAX_TUPLE_ITEMS];
-    VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
-                   typed_expression(p, 1, expected[0]);
+    VValue first = {0};
+    if (oper.kind == V_DECLARE && context == V_ASSIGN_STATEMENT && count == 1 && !mutable[0] && !p->unsafe)
+        first = borrow_local_array_element(p);
+    bool element_borrow = first.type != VT_VOID;
+    if (!element_borrow)
+        first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
+                typed_expression(p, 1, expected[0]);
     if (oper.kind == V_DECLARE) first = narrow_option_member(p, first);
     const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
     if (tuple && count != tuple->field_count) cf_die(oper.line, "V: assignment needs %u targets", tuple->field_count);
@@ -7590,6 +7634,8 @@ static void assignment(VParser *p, VAssignment context) {
         if (oper.kind == V_DECLARE) {
             if (has_path) cf_die(name.line, "V: a declaration cannot target a field or array element");
             store_local(p, name, mutable[i] || context == V_FOR_INIT, value);
+            if (element_borrow && !cf_str_eq(name.text, CF_STR_LIT("_")))
+                p->locals[p->local].element_borrow = true;
             continue;
         }
         if (mutable[i]) cf_die(name.line, "V: expected ':=' after mutable variable name");
