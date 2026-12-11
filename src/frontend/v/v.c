@@ -637,7 +637,12 @@ static void enter(VParser *p) {
 
 static uint16_t emit(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
                      uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
-    if (g_cf.node_count >= MAX_NODES) cf_die(line(p), "V: netlist node limit exceeded");
+    if (g_cf.node_count >= MAX_NODES) {
+        CfStr name = functions[p->core - g_cf.cores].name;
+        if (!name.len) name = cf_str_cstr(p->core->name);
+        cf_die(line(p), "V: netlist node limit exceeded in '%.*s' (%u nodes in this function)",
+               CF_STR_FMT(name), g_cf.node_count - p->core->start_node);
+    }
     return cf_ir_append(op, flags, aux, a, b, c, imm);
 }
 
