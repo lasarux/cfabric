@@ -9327,7 +9327,13 @@ static void layout_fields(VParser *p, VRecord *record) {
                     cf_die(field.line, "V: expected a matching channel constructor as a field default");
                 save_field_default(member, start);
                 skip_block(&p->lex);
-            } else if (!defer_named_field_default(p, member, nested != NULL)) {
+            } else if (record_type(single_pointer_target(type)) && kind(p) == '&') {
+                VLexer start = p->lex;
+                if (underlying(parse_type(p)) != underlying(type) || kind(p) != '{')
+                    cf_die(field.line, "V: expected a matching struct reference literal as a field default");
+                save_field_default(member, start);
+                skip_block(&p->lex);
+            } else if (!defer_named_field_default(p, member, nested != NULL || array_type(type))) {
                 if (nested) {
                     if (nested->is_sum || parse_type(p) != type || kind(p) != '{')
                         cf_die(field.line, "V: expected a '%s' literal as a struct field default", nested->name);

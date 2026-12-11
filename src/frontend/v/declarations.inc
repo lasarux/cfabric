@@ -620,6 +620,33 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
         }
         bool reference = parameter.token.kind == '&';
         if (reference) v_advance(&parameter);
+        bool map = parameter.token.kind == V_NAME && cf_str_eq(parameter.token.text, CF_STR_LIT("map"));
+        int key_index = -1;
+        if (map) {
+            VLexer parts = parameter;
+            v_advance(&parts);
+            if (parts.token.kind == '[') {
+                v_advance(&parts);
+                VToken key = parts.token;
+                if (key.kind == V_NAME) {
+                    v_advance(&parts);
+                    if (parts.token.kind == ']') {
+                        v_advance(&parts);
+                        key_index = parameter_index(&bindings->params, key.text);
+                        parameter = parts;
+                    }
+                }
+            }
+        }
+        unsigned arrays = 0;
+        while (parameter.token.kind == '[') {
+            VLexer after = parameter;
+            v_advance(&after);
+            if (after.token.kind != ']') break;
+            v_advance(&after);
+            parameter = after;
+            arrays++;
+        }
         int index = parameter.token.kind == V_NAME ? parameter_index(&bindings->params, parameter.token.text) : -1;
         v_advance(&parameter);
         if (parameter.token.kind != ',' && parameter.token.kind != ')') index = -1;
@@ -630,12 +657,23 @@ static bool infer_call_bindings(VParser *p, const VGenericFunction *generic, VLe
         }
         for (unsigned i = 0; i < count; i++) {
             if (argument.token.kind == V_MUT) v_advance(&argument);
-            if (index >= generic->receiver_params && !bindings->types[index]) {
+            bool infer_value = index >= generic->receiver_params && !bindings->types[index];
+            bool infer_key = key_index >= generic->receiver_params && !bindings->types[key_index];
+            if (infer_value || infer_key) {
                 VNumericOperand actual = infer_argument(p, argument, depth);
-                if (!reference && actual.constant && (actual.type == VT_INT || actual.type == VT_F64)) {
+                if (reference) actual.type = single_pointer_target(actual.type);
+                if (map) {
+                    const VRecord *record = map_type(actual.type) ? record_of(actual.type) : NULL;
+                    if (infer_key && record) bindings->types[key_index] = array_of(record->fields[0].type).element;
+                    actual.type = record ? array_of(record->fields[1].type).element : VT_VOID;
+                }
+                for (unsigned level = 0; level < arrays; level++)
+                    actual.type = array_type(actual.type) ? array_of(actual.type).element : VT_VOID;
+                if (infer_value && !reference && !arrays && !map && actual.constant &&
+                    (actual.type == VT_INT || actual.type == VT_F64)) {
                     if (!literal_types[index] || actual.type == VT_F64) literal_types[index] = actual.type;
-                } else {
-                    bindings->types[index] = reference ? single_pointer_target(actual.type) : actual.type;
+                } else if (infer_value && !bindings->types[index]) {
+                    bindings->types[index] = actual.type;
                 }
             }
             while (argument.token.kind && argument.token.kind != ',' && argument.token.kind != ')') {

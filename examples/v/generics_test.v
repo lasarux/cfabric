@@ -352,6 +352,21 @@ fn test_infer_generic_from_map_subscript() {
 	assert identity(paths[name]) == ['notes.txt']
 }
 
+fn first_item[T](values []T) T {
+	return values[0]
+}
+
+fn pick_item[K, V](values map[K]V, key K) V {
+	return values[key]
+}
+
+fn test_infer_generic_collection_parameter() {
+	paths := {'files': ['notes.txt']}
+	assert first_item(pick_item(paths, 'files')) == 'notes.txt'
+	words := ['report.txt']
+	assert first_item(words) == 'report.txt'
+}
+
 fn match_type[T](value T) string {
 	$match T.typ {
 		int { return 'integer' }

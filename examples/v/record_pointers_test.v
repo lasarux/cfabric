@@ -100,6 +100,17 @@ mut:
 	high u64
 }
 
+struct ReferenceDefaults {
+	ptr &WordPair = &WordPair{low: 11}
+}
+
+fn test_record_reference_defaults_are_independent() {
+	first := ReferenceDefaults{}
+	second := ReferenceDefaults{}
+	assert first.ptr.low == 11 && second.ptr.low == 11
+	assert first.ptr != second.ptr
+}
+
 const words = [u64(0), u64(5), u64(9)]
 
 fn test_record_reference_dereference() {

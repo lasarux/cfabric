@@ -64,3 +64,16 @@ fn test_address_in_nested_array() {
 	unsafe { vmemcpy(&rows[1][0], &source[0], source.len * int(sizeof(int))) }
 	assert rows == [[10, 20], [60, 70]]
 }
+const initial_palette = [12, 34]
+
+struct Palette {
+mut:
+	colors []int = initial_palette
+}
+
+fn test_array_field_from_named_default() {
+	mut changed := Palette{}
+	changed.colors[0] = 90
+	assert Palette{}.colors == [12, 34]
+	assert changed.colors == [90, 34]
+}
