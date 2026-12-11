@@ -36,3 +36,26 @@ fn test_boolean_numeric_casts() {
 	assert u8(count == 4) == u8(1)
 	assert f64(count == 5) == 0.0
 }
+
+fn crc_step(initial u32, polynomial u32, shift int) u32 {
+	mut state := initial
+	if state & u32(0x80000000) != 0 {
+		state = (state << shift) ^ polynomial
+	} else {
+		state <<= shift
+	}
+	return state
+}
+
+fn test_unsigned_word_arithmetic() {
+	assert crc_step(u32(0x80000000), u32(0x814141ab), 1) == u32(0x814141ab)
+	assert crc_step(u32(0x01000000), u32(0x814141ab), 1) == u32(0x02000000)
+	mut bits := ~u32(0)
+	assert bits == u32(0xffffffff) && bits / u32(2) == u32(0x7fffffff)
+	bits >>= 1
+	assert bits == u32(0x7fffffff)
+	bits += u8(1)
+	assert bits == u32(0x80000000)
+	assert bits ^ u8(1) == u32(0x80000001)
+	assert bits + u32(0x80000000) == u32(0)
+}

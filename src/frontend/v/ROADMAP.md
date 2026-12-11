@@ -395,6 +395,8 @@ destination's enum type is known.
 A constant array can use an explicit type on its first element and infer
 that type for the remaining numeric literals.
 Integer constant expressions preserve explicit widths and unsigned arithmetic.
+Runtime `u32` arithmetic keeps the low 32 bits and uses unsigned division
+and right shifts.
 They can refer to other compile-time constants, including forward references
 and constants imported from another module.
 `sizeof(T)` returns a `u32` byte count for native scalars, pointers, and

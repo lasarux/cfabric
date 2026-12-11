@@ -1700,11 +1700,12 @@ static VValue compare(VParser *p, uint8_t cc, VValue a, VValue b) {
 }
 
 static VValue int_op(VParser *p, uint8_t code, VValue a, VValue b) {
-    if (a.type == VT_USIZE) {
+    if (a.type == VT_USIZE || a.type == VT_RUNE) {
         if (code == OP_SDIV) code = OP_UDIV;
         if (code == OP_SMOD) code = OP_UMOD;
         if (code == OP_ASR) code = OP_LSR;
-        return (VValue){.type = VT_USIZE, .wire = op(p, code, a.wire, b.wire)};
+        VValue result = {.type = a.type, .wire = op(p, code, a.wire, b.wire)};
+        return a.type == VT_RUNE ? normalize_register(p, result) : result;
     }
     if (a.type == VT_I64) return (VValue){.type = VT_I64, .wire = op(p, code, a.wire, b.wire)};
     uint16_t input = code == OP_LSR ? op(p, OP_UXTW, a.wire, WIRE_NONE) : a.wire;
@@ -1744,6 +1745,7 @@ static VType numeric_width(VValue a, VValue b) {
     if (a.type == VT_F32 || b.type == VT_F32) return VT_F32;
     if (a.type == VT_USIZE || b.type == VT_USIZE) return VT_USIZE;
     if (a.type == VT_I64 || b.type == VT_I64) return VT_I64;
+    if (a.type == VT_RUNE || b.type == VT_RUNE) return VT_RUNE;
     if (a.type == b.type && narrow_integer(a.type)) return a.type;
     if (narrow_integer(b.type)) {
         VValue swap = a;
@@ -5102,7 +5104,7 @@ static VValue prefix(VParser *p) {
                                                          arg.wire, WIRE_NONE, WIRE_NONE, 0)};
         }
         if (tok.kind == '-' && floating(arg.type)) return float_op(p, OP_FNEG, arg, WIRE_NONE);
-        if (arg.type != VT_I64 && !(tok.kind == '~' && arg.type == array_flags_type))
+        if (arg.type != VT_I64 && !(tok.kind == '~' && (integer_width(arg.type) || arg.type == array_flags_type)))
             require_type(tok.line, VT_INT, arg);
         uint16_t wire = op(p, tok.kind == '-' ? OP_NEG : OP_BITNOT, arg.wire, WIRE_NONE);
         return normalize_register(p, (VValue){.type = arg.type, .wire = wire});
@@ -5281,9 +5283,9 @@ static VValue expression(VParser *p, int min_prec) {
             bool shift = tok.kind == V_SHL || tok.kind == V_SHR || tok.kind == V_USHR;
             VType type = lhs.type == array_flags_type || (shift && integer_width(lhs.type))
                 ? lhs.type : numeric_width(lhs, rhs);
-            lhs = coerce(p, type, lhs, tok.line, false);
+            lhs = coerce(p, type, lhs, tok.line, type == VT_RUNE && integer_width(lhs.type));
             if (!shift || !integer_width(rhs.type))
-                rhs = coerce(p, type, rhs, tok.line, false);
+                rhs = coerce(p, type, rhs, tok.line, type == VT_RUNE && integer_width(rhs.type));
             lhs = numeric_op(p, arith_op(tok.kind), lhs, rhs, tok.line);
         }
     }
@@ -5557,9 +5559,11 @@ static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t ari
         result.type = before.type;
         return result;
     }
-    value = coerce(p, before.type, value, at, false);
-    if (!floating(value.type) && !narrow_integer(value.type) && value.type != VT_I64 &&
-        value.type != VT_USIZE && value.type != array_flags_type)
+    if ((arithmetic == OP_SHL || arithmetic == OP_ASR || arithmetic == OP_LSR) &&
+        integer_width(before.type) && integer_width(value.type))
+        return numeric_op(p, arithmetic, before, value, at);
+    value = coerce(p, before.type, value, at, before.type == VT_RUNE && integer_width(value.type));
+    if (!floating(value.type) && !integer_width(value.type) && value.type != array_flags_type)
         require_type(at, VT_INT, value);
     return numeric_op(p, arithmetic, before, value, at);
 }
