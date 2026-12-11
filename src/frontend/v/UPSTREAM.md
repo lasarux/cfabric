@@ -663,3 +663,27 @@ fn main() {
 Using `-cc clang -gc none`, the default backend prints `9` in both calls.
 Adding `-b fastc` omits both prints. CFabric follows the default backend's
 predicate evaluation order.
+
+## The C backend can leave an option field wrapped on the right of `||`
+
+Reference V 0.5.3 (`3845720`) accepts this option check. On macOS ARM64,
+`v -cc clang -gc none` fails to compile the generated C because it reads
+`meter.reading.level` on the option wrapper, which has no `level` member.
+
+```v
+struct Gauge {
+	level int
+}
+
+struct Meter {
+	reading ?&Gauge
+}
+
+fn main() {
+	meter := Meter{}
+	assert meter.reading == none || meter.reading.level == 42
+}
+```
+
+CFabric applies the presence check to the right operand and skips that
+operand when the option is absent.

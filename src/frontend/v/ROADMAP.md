@@ -69,6 +69,8 @@ Assertions stop a failing run with exit status 1.
   place. Writes through the pointer require `unsafe`.
 - An `if value := call()` guard binds an option or result payload in the
   successful branch. A direct `else` can access the error from a result.
+- Option checks against `none` narrow member access in guarded branches and
+  short-circuit expressions.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 `string` values, plus read-only arrays. Strings use a C-compatible

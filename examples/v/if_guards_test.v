@@ -54,17 +54,44 @@ fn test_result_guard() {
 const guard_values = {'zero': 0, 'answer': 42}
 
 fn test_map_guard() {
-	values := guard_values
-	missing := if value := values['missing'] { value } else { -1 }
+	missing := if value := guard_values['missing'] { value } else { -1 }
 	assert missing == -1
-	if value := values['zero'] {
+	if value := guard_values['zero'] {
 		assert value == 0
 	} else {
 		assert false
 	}
-	if value := values['answer'] {
+	if value := guard_values['answer'] {
 		assert value == 42
 	} else {
 		assert false
 	}
+}
+
+struct Gauge {
+	level int
+}
+
+struct Meter {
+	reading ?&Gauge
+}
+
+fn test_option_member_guards() {
+	meter := Meter{reading: &Gauge{level: 42}}
+	empty := Meter{}
+	assert meter.reading != none && meter.reading.level == 42
+	// This disjunction also covers the reference C backend issue in UPSTREAM.md.
+	assert empty.reading == none || empty.reading.level == 42
+	if empty.reading != none {
+		assert empty.reading.level == 0
+		assert false
+	}
+	other := Meter{reading: &Gauge{level: 42}}
+	if other.reading == none {
+		assert false
+	} else {
+		assert other.reading.level == 42
+	}
+	meters := [&Meter{reading: &Gauge{level: 42}}, &Meter{}]
+	assert meters.any(it.reading != none && it.reading.level == 42)
 }
