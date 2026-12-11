@@ -365,7 +365,7 @@ typedef struct {
 static CF_VEC(VStaticLocal) static_locals;
 static CF_VEC(VEnumMember) enum_members;
 static CF_VEC(VPendingEnum) pending_enums;
-static VType array_flags_type;
+static VType array_flags_type, channel_state_type;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
 static CF_VEC(VStaticValue) array_constants;
@@ -1180,6 +1180,7 @@ static uint16_t array_data(VParser *p, VValue array);
 static void init_array(VParser *p, VValue array, uint16_t data, VValue length);
 static VValue snapshot_array(VParser *p, VValue array);
 static void store_array_binding(VParser *p, VValue binding, VValue array, VValue owner);
+static void replace_array_binding(VParser *p, VValue binding, VValue value);
 static VValue native_call(VParser *p, const char *name, VType result,
                           const VValue *args, uint8_t count, uint8_t fixed);
 
@@ -3008,6 +3009,7 @@ static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
 
 /* A zero-capacity channel has a slot for a handoff to a waiting receiver. */
 enum { V_CHANNEL_HEADER = 32 };
+enum { V_CHANNEL_SUCCESS, V_CHANNEL_NOT_READY, V_CHANNEL_CLOSED };
 static const VField channel_closed = {.type = VT_BOOL, .offset = 4};
 static const VField channel_cap = {.type = VT_INT, .offset = 8};
 static const VField channel_len = {.type = VT_INT, .offset = 12};
@@ -3042,13 +3044,16 @@ static void channel_pause(VParser *p) {
     native_call(p, cf_target_windows() ? "SwitchToThread" : "sched_yield", VT_INT, NULL, 0, 0);
 }
 
+static uint16_t exchange_lock_word(VParser *p, VValue address) {
+    VValue one = constant(p, VT_INT, 1);
+    return emit(p, OP_ATOMIC_RMW, 0, MEM_U32, address.wire, one.wire, WIRE_NONE,
+                ATOMIC_ACQUIRE | (ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS));
+}
+
 static void lock_word(VParser *p, VValue address) {
     uint32_t retry = label(p), acquired = label(p);
-    VValue one = constant(p, VT_INT, 1);
     mark(p, retry);
-    uint16_t busy = emit(p, OP_ATOMIC_RMW, 0, MEM_U32, address.wire, one.wire, WIRE_NONE,
-                         ATOMIC_ACQUIRE | (ATOMIC_RMW_EXCHANGE << ATOMIC_ORDER_BITS));
-    branch(p, OP_BRZ, busy, acquired);
+    branch(p, OP_BRZ, exchange_lock_word(p, address), acquired);
     channel_pause(p);
     jump(p, retry);
     mark(p, acquired);
@@ -3074,27 +3079,35 @@ static VValue channel_element_slot(VParser *p, VValue channel, const VField *cur
     return data;
 }
 
-static void send_channel(VParser *p, VValue channel, VValue item) {
-    uint32_t retry = label(p), ready = label(p);
+static VValue channel_has_space(VParser *p, VValue channel) {
     VValue zero = constant(p, VT_INT, 0);
-    mark(p, retry);
-    lock_word(p, channel);
-    VValue closed = load_field(p, channel, &channel_closed);
-    guard_or_panic(p, compare(p, CC_EQ, closed, constant(p, VT_BOOL, 0)).wire, "send on a closed channel");
     VValue cap = load_field(p, channel, &channel_cap);
     VValue queued = load_field(p, channel, &channel_len);
     VValue space = compare(p, CC_LT, queued, channel_slots(p, cap));
     VValue buffered = compare(p, CC_GT, cap, zero);
     VValue waiting = compare(p, CC_GT, load_field(p, channel, &channel_waiters), zero);
     uint16_t receiver = op(p, OP_OR, buffered.wire, waiting.wire);
-    branch(p, OP_BRNZ, op(p, OP_AND, space.wire, receiver), ready);
+    return (VValue){.type = VT_BOOL, .wire = op(p, OP_AND, space.wire, receiver)};
+}
+
+static void channel_enqueue(VParser *p, VValue channel, VValue item) {
+    VValue dest = channel_element_slot(p, channel, &channel_write, item.type);
+    store_field(p, dest, &(VField){.type = item.type}, item);
+    channel_add(p, channel, &channel_len, 1);
+}
+
+static void send_channel(VParser *p, VValue channel, VValue item) {
+    uint32_t retry = label(p), ready = label(p);
+    mark(p, retry);
+    lock_word(p, channel);
+    VValue closed = load_field(p, channel, &channel_closed);
+    guard_or_panic(p, compare(p, CC_EQ, closed, constant(p, VT_BOOL, 0)).wire, "send on a closed channel");
+    branch(p, OP_BRNZ, channel_has_space(p, channel).wire, ready);
     unlock_word(p, channel);
     channel_pause(p);
     jump(p, retry);
     mark(p, ready);
-    VValue dest = channel_element_slot(p, channel, &channel_write, item.type);
-    store_field(p, dest, &(VField){.type = item.type}, item);
-    channel_add(p, channel, &channel_len, 1);
+    channel_enqueue(p, channel, item);
     unlock_word(p, channel);
 }
 
@@ -3130,21 +3143,36 @@ static VValue receive_channel(VParser *p, VValue channel, bool optional, int at)
     return join_value(p, join);
 }
 
-static VValue poll_channel(VParser *p, VValue channel, uint32_t unavailable, int at) {
-    if (!channel_type(channel.type)) cf_die(at, "V: receive requires a channel");
-    VType element = channel_of(channel.type)->element;
-    uint32_t ready = label(p);
-    lock_word(p, channel);
-    branch(p, OP_BRNZ, load_field(p, channel, &channel_len).wire, ready);
-    unlock_word(p, channel);
-    jump(p, unavailable);
+static VValue try_channel_operation(VParser *p, VValue channel, VValue item, VJoin *receive, bool skip_closed, int at) {
+    bool send = !receive;
+    uint16_t status = typed_slot(p, channel_state_type);
+    uint32_t ready = label(p), closed = label(p), unlock = label(p), done = label(p);
+    write_slot(p, status, constant(p, channel_state_type, V_CHANNEL_NOT_READY));
+    branch(p, OP_BRNZ, exchange_lock_word(p, channel), done);
+    VValue is_closed = load_field(p, channel, &channel_closed);
+    if (send || skip_closed) branch(p, OP_BRNZ, is_closed.wire, closed);
+    VValue available = send ? channel_has_space(p, channel) : load_field(p, channel, &channel_len);
+    branch(p, OP_BRNZ, available.wire, ready);
+    if (!send && !skip_closed) branch(p, OP_BRNZ, is_closed.wire, closed);
+    jump(p, unlock);
+    mark(p, closed);
+    write_slot(p, status, constant(p, channel_state_type, V_CHANNEL_CLOSED));
+    jump(p, unlock);
     mark(p, ready);
-    VValue source = channel_element_slot(p, channel, &channel_read, element);
-    VValue item = load_field(p, source, &(VField){.type = element});
-    if (record_type(element)) item = snapshot_record(p, item);
-    channel_add(p, channel, &channel_len, -1);
+    if (send) {
+        if (borrows_array(item.type)) item = copy_array_value(p, item, application_allocations(p, at), false);
+        channel_enqueue(p, channel, item);
+    } else {
+        VType element = channel_of(channel.type)->element;
+        VValue source = channel_element_slot(p, channel, &channel_read, element);
+        store_join_value(p, receive, load_field(p, source, &(VField){.type = element}), at);
+        channel_add(p, channel, &channel_len, -1);
+    }
+    write_slot(p, status, constant(p, channel_state_type, V_CHANNEL_SUCCESS));
+    mark(p, unlock);
     unlock_word(p, channel);
-    return item;
+    mark(p, done);
+    return read_slot(p, channel_state_type, status);
 }
 
 static int field_index(const VRecord *record, CfStr name) {
@@ -5506,8 +5534,48 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback, b
     return join_value(p, join);
 }
 
+static VValue channel_try_pop(VParser *p, VValue channel, VType element, int at) {
+    expect(p, V_MUT, "'mut' before the try_pop destination");
+    VToken name = expect(p, V_NAME, "a mutable try_pop destination");
+    int index = find_local(p, name.text);
+    const VLocal *local = index < 0 ? NULL : &p->locals[index];
+    if (!local || !local->mutable || local->type != element)
+        cf_die(at, "V: try_pop requires a mutable variable of type '%s'", type_name(element));
+    expect(p, ')', "')' after try_pop destination");
+    VJoin received = {.slot = WIRE_NONE};
+    VValue status = try_channel_operation(p, channel, (VValue){0}, &received, false, at);
+    uint32_t done = label(p);
+    branch(p, OP_BRNZ, status.wire, done);
+    VValue value = join_value(p, received);
+    if (local->array_binding || (local->borrowed_array && array_type(element) && !array_of(element).length)) {
+        VValue binding = read_slot(p, element, index);
+        if (local->borrowed_array) replace_array_binding(p, binding, value);
+        else store_array_binding(p, binding, value, p->array_scope);
+    } else if (record_type(element)) {
+        copy_record(p, local_value(p, index), value);
+    } else if (local->element_ref || local->scalar_offset || underlying(element) == VT_STRING) {
+        VValue address = local->scalar_offset ? scalar_local_address(p, local) : read_slot(p, VT_POINTER, index);
+        store_field(p, address, &(VField){.type = element}, value);
+        if (local->string_size) write_string_size(p, local->string_size, value);
+    } else {
+        if (local->buffer_slot) write_buffer_storage(p, local->buffer_slot, value);
+        write_slot(p, index, value);
+    }
+    mark(p, done);
+    return status;
+}
+
 static VValue channel_member(VParser *p, VValue channel, VToken member) {
     if (cf_str_eq(member.text, CF_STR_LIT("cap"))) return load_field(p, channel, &channel_cap);
+    bool push = cf_str_eq(member.text, CF_STR_LIT("try_push"));
+    if (push || cf_str_eq(member.text, CF_STR_LIT("try_pop"))) {
+        expect(p, '(', "'(' after channel method");
+        VType element = channel_of(channel.type)->element;
+        if (!push) return channel_try_pop(p, channel, element, member.line);
+        VValue item = coerce(p, element, typed_expression(p, 1, element), member.line, false);
+        expect(p, ')', "')' after try_push argument");
+        return try_channel_operation(p, channel, item, NULL, false, member.line);
+    }
     if (cf_str_eq(member.text, CF_STR_LIT("close"))) {
         expect(p, '(', "'(' after channel close");
         expect(p, ')', "')' after channel close");
@@ -8307,7 +8375,11 @@ static bool select_statement(VParser *p) {
     uint32_t start = g_cf.node_count;
     VValue channel = postfix(p, operand(p), start, true);
     uint32_t otherwise = label(p), done = label(p);
-    VValue item = poll_channel(p, channel, otherwise, arrow.line);
+    if (!channel_type(channel.type)) cf_die(arrow.line, "V: receive requires a channel");
+    VJoin received = {.slot = WIRE_NONE};
+    VValue status = try_channel_operation(p, channel, (VValue){0}, &received, true, arrow.line);
+    branch(p, OP_BRNZ, status.wire, otherwise);
+    VValue item = join_value(p, received);
     int locals = p->local;
     if (binding.kind) store_local(p, binding, false, item);
     bool terminates = block(p, NULL);
@@ -9081,12 +9153,13 @@ static void add_enum_member(VEnumMember member, int at) {
 
 static void register_builtin_enums(VParser *p) {
     static const VEnumMember states[] = {
-        {CF_STR_INIT("success"), 0},
-        {CF_STR_INIT("not_ready"), 1},
-        {CF_STR_INIT("closed"), 2},
+        {CF_STR_INIT("success"), V_CHANNEL_SUCCESS},
+        {CF_STR_INIT("not_ready"), V_CHANNEL_NOT_READY},
+        {CF_STR_INIT("closed"), V_CHANNEL_CLOSED},
     };
     VToken name = {.text = CF_STR_LIT("ChanState"), .kind = V_NAME};
     VNamedType *type = register_named_type(p, name, true, V_BUILTIN_NAMESPACE);
+    channel_state_type = VT_ALIAS_BASE + named_types.count - 1;
     type->base = VT_INT;
     type->enum_first = enum_members.count;
     type->enum_count = sizeof(states) / sizeof(*states);

@@ -400,8 +400,10 @@ buffered values after close and can use `or` when no value remains. A send
 copies array storage, including arrays nested in structs, into application
 storage so it can outlive the sender's frame. Reclaiming that storage after
 the receiver is done with it remains open.
-A `select` statement with one receive arm and an `else` arm polls the
-channel without blocking, including buffered values after close.
+A `select` statement with one receive arm and an `else` arm polls open
+channels without blocking. `try_push` and `try_pop` report the operation's
+`ChanState`. A successful `try_pop` assigns the received value, including
+queued values from a closed channel.
 On macOS and Linux, `spawn fn_name(args)` starts a detached worker for a
 named void function. Workers accept channels, strings, scalar values, and
 structs composed of those values. String arguments are copied before launch.

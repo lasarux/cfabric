@@ -67,15 +67,29 @@ fn test_poll_channel() {
 		else {}
 	}
 	push(queue, 17)
-	queue.close()
 	select {
 		tick := <-queue { assert tick.sequence == 17 }
 		else { assert false }
 	}
+	push(queue, 42)
+	queue.close()
 	select {
 		<-queue { assert false }
 		else {}
 	}
+	assert (<-queue).sequence == 42
+}
+
+fn test_try_channel_methods() {
+	queue := chan string{cap: 1}
+	mut received := 'unchanged'
+	assert queue.try_pop(mut received) == .not_ready && received == 'unchanged'
+	assert queue.try_push('first') == .success
+	assert queue.try_push('full') == .not_ready
+	queue.close()
+	assert queue.try_push('closed') == .closed
+	assert queue.try_pop(mut received) == .success && received == 'first'
+	assert queue.try_pop(mut received) == .closed && received == 'first'
 }
 
 fn test_buffered_channel() {
