@@ -39,6 +39,17 @@ fn test_string_reference_arguments() {
 	assert with_optional_borrow(false) == 'after'
 }
 
+fn first_byte(pointer byteptr) u8 {
+	return unsafe { pointer[0] }
+}
+
+fn test_legacy_c_pointer_aliases() {
+	source := c'abc'
+	assert first_byte(byteptr(source)) == 97
+	assert C.strnlen(charptr(byteptr(source)), 4) == 3
+	assert voidptr(byteptr(0)) == voidptr(0)
+}
+
 fn test_string_reference_lifetime() {
 	mut data := 'first'
 	reference := keep_string((data))

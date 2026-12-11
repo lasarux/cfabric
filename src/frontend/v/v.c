@@ -971,7 +971,8 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     } else if ((type == VT_POINTER && c_pointer(value.type)) ||
                ((pointer_type(type) || underlying(type) == VT_C_STRING) && underlying(value.type) == VT_POINTER) ||
-               (c_pointer(type) && (value.type == VT_NIL || (explicit && is_int_zero(value))))) {
+               (c_pointer(type) && (value.type == VT_NIL ||
+                                    (explicit && (c_pointer(value.type) || is_int_zero(value)))))) {
         value.type = type;
         return value;
     }
@@ -3620,7 +3621,8 @@ static VType call_cast_type(VParser *p, VToken name, uint16_t module) {
     VType cast = local ? bound_type(p, name.text) : VT_VOID;
     if (!cast && local) cast = builtin_type(name);
     bool builtin_cast = cast == VT_INT || cast == VT_I64 || narrow_integer(cast) || cast == VT_RUNE || cast == VT_USIZE ||
-                        cast == VT_POINTER || cast == VT_ERROR || floating(cast);
+                        cast == VT_POINTER || cast == VT_C_STRING || byte_pointer(cast) ||
+                        cast == VT_ERROR || floating(cast);
     if (!builtin_cast && !cast)
         cast = local ? unqualified_alias(p, name) : accessible_alias(p, module, name);
     if (!cast) {
@@ -6740,7 +6742,7 @@ static VType builtin_type(VToken name) {
         {CF_STR_INIT("bool"), VT_BOOL}, {CF_STR_INIT("string"), VT_STRING}, {CF_STR_INIT("IError"), VT_ERROR},
         {CF_STR_INIT("array"), VT_ARRAY_VIEW},
         {CF_STR_INIT("u8"), VT_BYTE}, {CF_STR_INIT("i8"), VT_I8},
-        {CF_STR_INIT("char"), CHAR_MIN < 0 ? VT_I8 : VT_BYTE},
+        {CF_STR_INIT("char"), CHAR_MIN < 0 ? VT_I8 : VT_BYTE}, {CF_STR_INIT("charptr"), VT_C_STRING},
         {CF_STR_INIT("i16"), VT_I16}, {CF_STR_INIT("u16"), VT_U16},
         {CF_STR_INIT("i64"), VT_I64}, {CF_STR_INIT("isize"), VT_I64},
         {CF_STR_INIT("rune"), VT_RUNE}, {CF_STR_INIT("u32"), VT_RUNE},
@@ -6750,6 +6752,7 @@ static VType builtin_type(VToken name) {
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
         if (cf_str_eq(name.text, types[i].name)) return types[i].type;
+    if (cf_str_eq(name.text, CF_STR_LIT("byteptr"))) return typed_pointer_tag(VT_BYTE, 1, name.line);
     return VT_VOID;
 }
 
