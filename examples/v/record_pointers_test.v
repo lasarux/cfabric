@@ -78,3 +78,19 @@ fn test_record_reference_literal() {
 	assert generic.value == 7 && generic.next == unsafe { nil }
 	assert (&LinkOf[int]{value: 8}).value == 8
 }
+
+struct Counter {
+mut:
+	value int
+}
+
+fn (mut counter Counter) add(amount int) {
+	counter.value += amount
+}
+
+fn test_mutable_record_reference_method() {
+	mut counter := &Counter{value: 1}
+	alias := counter
+	counter.add(4)
+	assert alias.value == 5
+}

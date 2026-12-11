@@ -4778,7 +4778,6 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
             value = load_field(p, value, &(VField){.type = target});
         } else if (record_type(target)) {
             value.type = target;
-            value.writable = false;
         }
         if (underlying(value.type) == VT_STRING && cf_str_eq(member.text, CF_STR_LIT("str"))) {
             value.type = typed_pointer_tag(VT_BYTE, 1, member.line);
