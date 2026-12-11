@@ -5594,6 +5594,7 @@ static VType assignment_target_type(const VParser *p, VToken name, VLexer *path)
     /* Resolve the type without evaluating any index expressions. */
     while (path->token.kind == '.' || path->token.kind == '[') {
         if (path->token.kind == '[') {
+            if (map_type(type)) break;
             if (!array_type(type) || !skip_group(path, '[', ']')) return VT_VOID;
             type = array_of(type).element;
         } else {
@@ -5706,18 +5707,37 @@ static VValue updated_value(VParser *p, VValue before, VValue value, uint8_t ari
     return numeric_op(p, arithmetic, before, value, at);
 }
 
+static VField mutable_field(VParser *p, VValue base, VToken member);
+
 static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, uint8_t arithmetic) {
-    if (path.token.kind != '[' || oper.kind == V_DECLARE) return false;
+    if ((path.token.kind != '[' && path.token.kind != '.') || oper.kind == V_DECLARE) return false;
     int local = find_local(p, name.text);
-    if (local < 0 || !map_type(p->locals[local].type)) return false;
+    if (local < 0) return false;
+    VLexer index_path = path;
+    VType map_type_tag = assignment_target_type(p, name, &index_path);
+    if (index_path.token.kind != '[' || !map_type(map_type_tag)) return false;
     if (!p->locals[local].mutable)
         cf_die(name.line, "V: cannot assign to immutable '%.*s'", CF_STR_FMT(name.text));
     VValue map = local_value(p, local);
+    VLexer rhs = p->lex;
+    p->lex = path;
+    while (token(p).text.ptr != index_path.token.text.ptr) {
+        int at = line(p);
+        if (take(p, '.')) {
+            VField field = mutable_field(p, map, expect(p, V_NAME, "a field name"));
+            map = load_field(p, map, &field);
+        } else {
+            expect(p, '[', "'[' before array index");
+            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+            expect(p, ']', "']' after array index");
+            check_index_bounds(p, map, index, at);
+            map = load_element(p, map, index);
+        }
+    }
+    if (!map.writable) cf_die(name.line, "V: map assignment requires a mutable map");
     const VRecord *record = record_of(map.type);
     VType key_type = array_of(record->fields[0].type).element;
     VType value_type = array_of(record->fields[1].type).element;
-    VLexer rhs = p->lex;
-    p->lex = path;
     v_advance(&p->lex);
     VValue key = coerce(p, key_type, typed_expression(p, 1, key_type), name.line, false);
     expect(p, ']', "']' after map key");

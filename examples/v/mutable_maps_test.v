@@ -80,6 +80,21 @@ fn change_count(mut counts map[string]int) int {
 	return 3
 }
 
+struct Table {
+mut:
+	columns map[string][]int
+}
+
+fn test_map_field_assignment() {
+	mut table := Table{}
+	table.columns['first'] = [1, 2]
+	assert table.columns['first'] == [1, 2]
+	table.columns['first'] = [3]
+	assert table.columns['first'] == [3]
+	table.columns['second'] = [4, 5]
+	assert table.columns['second'] == [4, 5]
+}
+
 fn test_map_index_updates() {
 	mut counts := map[string]int{}
 	counts['count']++
