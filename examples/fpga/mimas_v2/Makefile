@@ -20,9 +20,11 @@ SILINX_PART  ?= xc6slx9-2csg324
 # A Xilinx .bit (JTAG) or .bin (Numato configuration tool) produced by Silinx
 # or ISE.
 BITSTREAM ?= $(BUILD)/top_mimas_vga.bit
-# Example: xc3sprog -c ftdi   or   openFPGALoader
-PROGRAMMER ?= xc3sprog
-PROGRAMMER_ARGS ?= -c ftdi
+# The board's JTAG is the FT2232H.  openFPGALoader runs on macOS, Linux and
+# Windows; xc3sprog is a Linux/Windows alternative; the Numato GUI tool is
+# Windows-only.
+PROGRAMMER ?= openFPGALoader
+PROGRAMMER_ARGS ?= -c ft2232
 
 VGA_V := $(BUILD)/vga_bars.v
 GCD_V := $(BUILD)/gcd8.v

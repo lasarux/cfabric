@@ -35,9 +35,13 @@ The bitstream comes from one of:
 
 Programming:
 
-1. **Numato configuration tool** (Windows): put the board's slider in
+1. **JTAG** (macOS, Linux, Windows) with `openFPGALoader`, e.g.
+   `openFPGALoader -c ft2232 design.bit`, or `xc3sprog -c ftdi design.bit` on
+   Linux. The board's JTAG is the FT2232H. Writing the SPI flash instead of
+   the FPGA's SRAM needs openFPGALoader's `spiOverJtag` bitstream for the
+   XC6SLX9 CSG324 package and the `-f` option.
+2. **Numato configuration tool** (Windows only): put the board's slider in
    programming mode, load the `.bin`, and program the SPI flash over USB.
-2. **JTAG** with `xc3sprog`/iMPACT, e.g. `xc3sprog -c ftdi design.bit`.
 
 Once a bitstream exists:
 
