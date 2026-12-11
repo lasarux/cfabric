@@ -35,6 +35,18 @@ fn first_named_byte(row &ByteRow) u8 {
     return unsafe { row[0] }
 }
 
+fn dimensions(row &ByteRow) (int, int) {
+    return row.len, row.cap
+}
+
+fn test_array_reference_members() {
+    scratch := Scratch{}
+    ref := &scratch.named
+    len, cap := dimensions(ref)
+    assert len == 4 && cap >= len
+    assert ref.len == len && ref.cap == cap
+}
+
 fn (t Table) cell(row int, column int) string {
     return t.rows[row][column]
 }

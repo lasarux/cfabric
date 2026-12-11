@@ -5354,6 +5354,9 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         VType target = single_pointer_target(value.type);
         if (underlying(target) == VT_STRING) {
             value = read_string_reference(p, value, target);
+        } else if (array_type(target) && kind(p) != '(' && !type_application_followed_by(p->lex, '(')) {
+            guard_or_panic(p, value.wire, "nil array reference");
+            value.type = target;
         } else if (record_type(target)) {
             if (interface_type(target)) {
                 uint16_t valid = compare(p, CC_NE, value, constant(p, VT_POINTER, 0)).wire;
