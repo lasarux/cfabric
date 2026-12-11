@@ -90,7 +90,7 @@ typedef struct {
     int previous;
     VType type;
     uint32_t string_offset, scalar_offset;
-    uint16_t buffer_slot, string_size, scalar_address_slot;
+    uint16_t buffer_slot, string_size, scalar_address_slot, element_owner;
     bool mutable, element_ref, borrowed_array, array_binding, addressable_record;
     bool array_parameter, stable_record, element_borrow;
 } VLocal;
@@ -7487,6 +7487,18 @@ static VValue prepend_array(VParser *p, VValue array, int at) {
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
 
+static void append_array_element(VParser *p, VValue address, VValue array, VValue owner, int at) {
+    if (array_of(array.type).length) cf_die(at, "V: cannot append to a fixed array");
+    VValue item = typed_expression(p, 1, array_of(array.type).element);
+    /* Other values may still hold the old element descriptor. */
+    VValue binding = allocate_linked(p, owner, constant(p, VT_USIZE, V_ARRAY_HEADER),
+                                     "cannot allocate V array header");
+    binding.type = array.type;
+    store_array_binding(p, binding, array, owner);
+    extend_array(p, binding, item, owner, WIRE_NONE, false, at);
+    store_field(p, address, &(VField){.type = array.type}, binding);
+}
+
 static void append_array_path(VParser *p, VValue base, int at) {
     VValue owner_binding = {0};
     for (;;) {
@@ -7502,17 +7514,8 @@ static void append_array_path(VParser *p, VValue base, int at) {
             VField element = {.type = array_of(base.type).element, .mutable = true};
             base = load_field(p, address, &element);
             if (!take(p, V_SHL)) continue;
-            if (array_of(base.type).length) cf_die(at, "V: cannot append to a fixed array");
             if (!owner_binding.type) cf_die(at, "V: cannot append to borrowed array storage");
-            VValue item = typed_expression(p, 1, array_of(base.type).element);
-            VValue owner = array_binding_owner(p, owner_binding);
-            /* Other values may still hold the old element descriptor. */
-            VValue binding = allocate_linked(p, owner, constant(p, VT_USIZE, V_ARRAY_HEADER),
-                                             "cannot allocate V array header");
-            binding.type = base.type;
-            store_array_binding(p, binding, base, owner);
-            extend_array(p, binding, item, owner, WIRE_NONE, false, at);
-            store_field(p, address, &element, binding);
+            append_array_element(p, address, base, array_binding_owner(p, owner_binding), at);
             return;
         }
         if (!take(p, '.')) cf_die(at, "V: cannot append to borrowed array storage");
@@ -7542,8 +7545,13 @@ static void append_array_statement(VParser *p) {
     const VGlobal *global = local ? NULL : find_global(current_module(p), name.text);
     VType type = local ? local->type : global->type;
     if (array_of(type).length) cf_die(name.line, "V: cannot append to a fixed array");
-    if (local && local->element_ref)
-        cf_die(name.line, "V: cannot append to borrowed array storage");
+    if (local && local->element_ref) {
+        if (!local->element_owner) cf_die(name.line, "V: cannot append to borrowed array storage");
+        VValue address = read_slot(p, VT_POINTER, index);
+        VValue owner = {.type = VT_POINTER, .wire = local->element_owner - 1, .shared_owner = true};
+        append_array_element(p, address, load_field(p, address, &(VField){.type = type}), owner, name.line);
+        return;
+    }
     VType element = array_of(type).element;
     VValue item = typed_expression(p, 1, element);
     if (local) {
@@ -8554,12 +8562,13 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     expect(p, V_IN, "'in'");
     int at = line(p);
     VValue source = expression(p, 1);
-    VValue keys = {0};
+    VValue keys = {0}, owner = {0};
     if (map_type(source.type)) {
         if (!index.kind) cf_die(at, "V: map iteration requires a key and a value");
         const VRecord *map = record_of(source.type);
         keys = load_field(p, source, &map->fields[0]);
         VValue values = load_field(p, source, &map->fields[1]);
+        if (mutable && array_type(array_of(values.type).element)) owner = map_allocation_owner(p, source);
         values.writable = source.writable;
         source = values;
     }
@@ -8569,6 +8578,10 @@ static void emit_iteration(VParser *p, VLoop *loop) {
     bool references = array_type(source.type) && record_type(single_pointer_target(array_of(source.type).element));
     if (mutable && (range || !array_type(source.type) || (!source.writable && !(references && source.slice_view))))
         cf_die(at, "V: mutable iteration requires a mutable array or map");
+    if (mutable && source.array_binding && array_type(array_of(source.type).element)) {
+        VValue binding = {.type = source.type, .wire = source.array_binding - 1};
+        owner = array_binding_owner(p, binding);
+    }
     if (!range && record_type(source.type)) {
         emit_iterator_loop(p, loop, source, index, item, at);
         return;
@@ -8615,6 +8628,7 @@ static void emit_iteration(VParser *p, VLoop *loop) {
             uint16_t element = add_local(p, item, VT_POINTER, true);
             p->locals[element].type = array_of(source.type).element;
             p->locals[element].element_ref = true;
+            if (owner.type) p->locals[element].element_owner = owner.wire + 1;
             write_slot(p, element, element_address(p, source, current));
         } else {
             store_local(p, item, mutable, load_element(p, source, current));

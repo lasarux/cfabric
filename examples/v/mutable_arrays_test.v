@@ -1178,3 +1178,17 @@ fn test_append_to_indexed_array() {
 	cube[0][0] << 2
 	assert cube == [[[1, 2]]]
 }
+
+fn test_append_to_mutable_array_iteration_value() {
+	mut rows := [[1], [2, 3]]
+	for mut row in rows {
+		row << 4
+		assert row.last() == 4
+	}
+	assert rows == [[1, 4], [2, 3, 4]]
+	mut table := {'row': [1]}
+	for _, mut row in table {
+		row << 4
+	}
+	assert table['row'] == [1, 4]
+}
