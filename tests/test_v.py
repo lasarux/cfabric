@@ -365,6 +365,7 @@ def test_reachable_imports():
         (helper / "helper.v").write_text("""
 module helper
 const start = start_value()
+pub const enabled = true
 fn start_value() int {
     print('constant ')
     return 5
@@ -381,7 +382,7 @@ import helper
 fn main() {
     assert C.CF_HELPER_TOKEN == 27
     callback := helper.callback()
-    println(callback())
+    if helper.enabled { println(callback()) }
 }
 """)
         assert run(CFABRIC, "--grow-buffers", main).stdout == "constant init 5\n"

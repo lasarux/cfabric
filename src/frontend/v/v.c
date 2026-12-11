@@ -5170,9 +5170,8 @@ static VValue operand(VParser *p) {
                 v_advance(&p->lex);
                 VToken member = expect(p, V_NAME, "a module member");
                 if (take(p, '.')) return parse_type_member(p, (uint16_t)module, member);
-                if (take(p, '{')) {
-                    VType type = record_name_type(p, (uint16_t)module, member);
-                    if (!type) cf_die(member.line, "V: unknown struct '%.*s'", CF_STR_FMT(member.text));
+                VType type = kind(p) == '{' ? record_name_type(p, (uint16_t)module, member) : VT_VOID;
+                if (record_type(type) && take(p, '{')) {
                     VValue value = record_init(p, record_of(type), '}', member.line);
                     value.type = type;
                     return value;
