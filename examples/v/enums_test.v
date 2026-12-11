@@ -112,3 +112,23 @@ fn test_shorthand_enum_branch_values() {
     }
     assert next == .running
 }
+
+fn infer_mode(first bool, second bool, otherwise Mode) Mode {
+    value := if first {
+        .running
+    } else if second {
+        .stopped
+    } else {
+        otherwise
+    }
+    return value
+}
+
+fn test_infer_shorthand_enum_from_later_branch() {
+    assert infer_mode(true, false, .idle) == .running
+    assert infer_mode(false, true, .idle) == .stopped
+    assert infer_mode(false, false, .idle) == .idle
+    select_first := true
+    wide := if select_first { .first } else { WideState.second }
+    assert wide == WideState.first
+}

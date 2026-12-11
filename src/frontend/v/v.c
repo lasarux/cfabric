@@ -148,9 +148,15 @@ typedef struct {
 typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
     VType type, expected;
-    uint32_t offset;
+    uint32_t offset, pending_enum;
     bool has_string_size, discard;
 } VJoin;
+
+typedef struct {
+    VToken member;
+    uint32_t previous;
+    uint16_t wire;
+} VPendingEnum;
 
 typedef struct {
     CfStr message, deadline;
@@ -354,6 +360,7 @@ typedef struct {
 } VStaticLocal;
 static CF_VEC(VStaticLocal) static_locals;
 static CF_VEC(VEnumMember) enum_members;
+static CF_VEC(VPendingEnum) pending_enums;
 static VType array_flags_type;
 static CF_VEC(uint64_t) enum_cases;
 static CF_VEC(VConstant) constants;
@@ -2916,6 +2923,8 @@ static VValue array_literal(VParser *p, VType expected) {
 }
 
 static VValue join_value(VParser *p, VJoin join) {
+    if (join.pending_enum)
+        cf_die(pending_enums.data[join.pending_enum - 1].member.line, "V: shorthand enum member needs a known enum type");
     if (join.type == VT_VOID) cf_die(line(p), "V: expression has no value-producing branch");
     if (record_type(join.type)) return stack_value(p, join.type, join.offset);
     VValue value = read_slot(p, join.type, join.slot);
@@ -2926,13 +2935,24 @@ static VValue join_value(VParser *p, VJoin join) {
 
 static void store_join_value(VParser *p, VJoin *join, VValue value, int at) {
     if (join->type == VT_VOID) {
+        while (join->pending_enum) {
+            VPendingEnum entry = pending_enums.data[join->pending_enum - 1];
+            if (!enum_type(value.type))
+                cf_die(entry.member.line, "V: shorthand enum member needs an enum branch value");
+            int64_t number = find_enum_member(value.type, entry.member);
+            uint32_t immediate = cf_add_const(number);
+            Node *node = &g_cf.nodes[entry.wire];
+            node->imm = immediate;
+            node->flags = FLAG_PURE | (number >= 0 ? FLAG_NONNEG : 0);
+            join->pending_enum = entry.previous;
+        }
         if (option_type(join->expected)) value = coerce(p, join->expected, value, at, false);
         join->type = value.type;
         if (record_type(value.type)) {
             const VRecord *record = record_of(value.type);
             join->offset = reserve_stack(p, record->size, record->alignment);
         } else {
-            join->slot = typed_slot(p, value.type);
+            if (join->slot == WIRE_NONE) join->slot = typed_slot(p, value.type);
             if (byte_buffer_pointer(value.type) && g_cf.main_core_id >= 0)
                 join->buffer_slot = typed_slot(p, VT_POINTER) + 1;
             if (underlying(value.type) == VT_STRING) join->string_size_slot = typed_slot(p, VT_INT) + 1;
@@ -7280,6 +7300,30 @@ static bool takes_value(VParser *p) {
     }
 }
 
+static bool lower_untyped_enum_branch(VParser *p, VJoin *join) {
+    if (join->type || join->expected || p->expected_enum || kind(p) != '.') return false;
+    VLexer after = p->lex;
+    v_advance(&after);
+    VToken member = after.token;
+    if (member.kind != V_NAME) return false;
+    v_advance(&after);
+    if (after.token.kind == ';') v_advance(&after);
+    if (after.token.kind != '}') return false;
+    p->lex = after;
+
+    /* Each enum uses an integer slot. A typed arm supplies the member's value. */
+    if (join->slot == WIRE_NONE) join->slot = slot(p);
+    VValue value = constant(p, VT_I64, 0);
+    write_slot(p, join->slot, value);
+    VPendingEnum *data = cf_vec_reserve(pending_enums.data, &pending_enums.capacity,
+                                       pending_enums.count + 1, sizeof(*data));
+    if (!data) cf_die(member.line, "V: cannot record an inferred enum member");
+    pending_enums.data = data;
+    data[pending_enums.count++] = (VPendingEnum){member, join->pending_enum, value.wire};
+    join->pending_enum = (uint32_t)pending_enums.count;
+    return true;
+}
+
 static bool block(VParser *p, VJoin *join) {
     enter(p);
     p->block_depth++;
@@ -7289,7 +7333,9 @@ static bool block(VParser *p, VJoin *join) {
     bool terminates = false, yielded = false;
     while (kind(p) && kind(p) != '}') {
         if (kind(p) == V_NAME && peek(p) == ':') terminates = false;
-        if (join && takes_value(p)) {
+        if (join && lower_untyped_enum_branch(p, join)) {
+            yielded = true;
+        } else if (join && takes_value(p)) {
             int at = line(p);
             bool call_statement = false;
             if (kind(p) == V_NAME) {
@@ -9864,6 +9910,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     type_bindings.count = 0;
     named_types.count = 0;
     enum_members.count = 0;
+    pending_enums.count = 0;
     register_builtin_enums(&p);
     enum_cases.count = 0;
     constants.count = 0;
