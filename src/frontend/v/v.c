@@ -770,7 +770,10 @@ static VValue float_constant(VParser *p, VType type, double value) {
     return constant(p, type, bits);
 }
 
-static uint32_t label(VParser *p) { return cf_new_label(line(p)); }
+static uint32_t label(VParser *p) {
+    if (!g_cf.lib_mode && g_cf.label_count == STATIC_LABELS) g_cf.allow_buffer_growth = true;
+    return cf_new_label(line(p));
+}
 
 static void branch(VParser *p, uint8_t code, uint16_t cond, uint32_t dest) {
     emit(p, code, 0, 0, cond, WIRE_NONE, WIRE_NONE, (int32_t)dest);
@@ -3897,7 +3900,9 @@ static VType declared_c_record_type(VParser *p, VToken name) {
         fields[i] = (VCLayoutField){.name = field->name, .size = size};
     }
     uint32_t alignment;
-    if (!v_probe_c_record(declaration.file, name.text, declaration.c_typedef, fields, count,
+    uint16_t files[V_MAX_FILES];
+    size_t file_count = c_header_scope(p->program, p->program->files[declaration.file].module, files);
+    if (!v_probe_c_record(files, file_count, name.text, declaration.c_typedef, fields, count,
                           &record->size, &alignment) || alignment > 16)
         cf_die(name.line, "V: cannot resolve host layout for '%s'", record->name);
     for (uint32_t i = 0; i < count; i++) record->fields[i].offset = fields[i].offset;

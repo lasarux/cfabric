@@ -213,7 +213,7 @@ static bool write_insert(FILE *out, const char *path) {
 static void standard_headers(FILE *out) {
     /* V's hosted C preamble exposes these standard declarations. */
     fputs("#include <stdint.h>\n#include <signal.h>\n"
-          "#ifndef _WIN32\n#include <termios.h>\n#include <unistd.h>\n#endif\n", out);
+          "#ifndef _WIN32\n#include <termios.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#endif\n", out);
 }
 
 static bool write_directives(FILE *out, uint16_t file) {
@@ -263,7 +263,8 @@ bool v_write_header_bridges(FILE *out, size_t unit) {
 }
 
 typedef struct {
-    uint16_t file;
+    const uint16_t *files;
+    size_t file_count;
     CfStr name;
     bool c_typedef;
     VCLayoutField *fields;
@@ -274,8 +275,9 @@ typedef struct {
 static bool write_c_layout(FILE *out, void *data) {
     const VCRecordProbe *probe = data;
     standard_headers(out);
-    if (!write_directives(out, probe->file) ||
-        fputs("#include <stddef.h>\n"
+    for (size_t i = 0; i < probe->file_count; i++)
+        if (!write_directives(out, probe->files[i])) return false;
+    if (fputs("#include <stddef.h>\n"
               "#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", out) == EOF ||
         !cf_c_probe_begin(out)) return false;
     fprintf(out, "\nCF_U32(sizeof(%s%.*s)),CF_U32(_Alignof(%s%.*s)),\n",
@@ -305,9 +307,9 @@ static bool read_c_layout(FILE *in, void *data) {
     return true;
 }
 
-bool v_probe_c_record(uint16_t file, CfStr name, bool c_typedef, VCLayoutField *fields, size_t count,
+bool v_probe_c_record(const uint16_t *files, size_t file_count, CfStr name, bool c_typedef, VCLayoutField *fields, size_t count,
                       uint32_t *size, uint32_t *alignment) {
-    VCRecordProbe probe = {file, name, c_typedef, fields, count, size, alignment};
+    VCRecordProbe probe = {files, file_count, name, c_typedef, fields, count, size, alignment};
     return cf_c_probe(&probe, write_c_layout, read_c_layout, v_compile_native_c);
 }
 
