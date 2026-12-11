@@ -321,6 +321,9 @@ Conditional function attributes such as `@[if debug ?]` omit disabled
 direct calls and their argument evaluation while preserving type checks.
 The `arguments()` builtin borrows the hosted process argument vector. Slices
 such as `arguments()[1..]` keep that backing and allocate no heap storage.
+Hosted applications and tests can register `at_exit(fn ())` callbacks.
+Callbacks run in reverse registration order before application storage is
+released on return from the entry point, or before `exit` exits the process.
 Byte methods classify letters, digits, and whitespace independently of the
 host locale. The frontend compiles these predicates from the installed
 vlib when available and uses its native definitions as a fallback.

@@ -972,6 +972,18 @@ def test_interpolation():
     assert run(CFABRIC, "--lang=v", "-e", args).stdout == "arguments: 1\n"
 
 
+def test_exit_callbacks():
+    source = EXAMPLES / "exit_callbacks.v"
+    expected = "main second second first"
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "exit-callbacks"
+        run(CFABRIC, "-o", exe, source)
+        for args in ((CFABRIC, source), (exe,)):
+            assert run(*args).stdout == expected
+            explicit = run(*args, "exit", check=False)
+            assert explicit.returncode == 7 and explicit.stdout == expected, explicit
+
+
 def test_array_sort():
     source = EXAMPLES / "array_sort_test.v"
     for env in (None, {**os.environ, "CF_NO_OPT": "1"}):
@@ -2658,6 +2670,7 @@ def main():
     test_records()
     test_sum_types()
     test_interpolation()
+    test_exit_callbacks()
     test_array_sort()
     test_string_search()
     test_array_fields()

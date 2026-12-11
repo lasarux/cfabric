@@ -129,8 +129,8 @@ typedef struct {
     uint16_t exit_slot, array_owner_slot;
     VType exit_type;
     VValue array_scope;
-    int startup_core;
-    uint32_t arguments_offset, allocations_offset, strings_offset;
+    int startup_core, exit_core;
+    uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
     VType result_type, expected_enum;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used;
@@ -3769,6 +3769,7 @@ static VValue compare_raw_bytes(VParser *p, int at) {
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
 static int register_vlib_function(VParser *p, VType receiver, VToken name);
+#include "process_lowering.inc"
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     if (module == V_MATH_MODULE) return math_call(p, name);
@@ -3807,6 +3808,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         return set_raw_bytes(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("vmemcmp")))
         return compare_raw_bytes(p, name.line);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("at_exit")))
+        return register_exit_callback(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("tos")))
         return tos_string(p, name.line);
     if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("utf32_to_str_no_malloc")))
@@ -6638,7 +6641,7 @@ static void failure_exit(VParser *p, const char *prefix, VValue detail) {
     write_stderr(p, detail);
     write_stderr(p, string_constant(p, "\n"));
     VValue failed = constant(p, VT_INT, 1);
-    native_call(p, "exit", VT_VOID, &failed, 1, 1);
+    exit_program(p, failed);
 }
 
 static void exit_statement(VParser *p) {
@@ -6649,7 +6652,7 @@ static void exit_statement(VParser *p) {
     require_type(callee.line, panic ? VT_STRING : VT_INT, value);
     expect(p, ')', "')'");
     if (panic) failure_exit(p, "V panic: ", value);
-    else native_call(p, "exit", VT_VOID, &value, 1, 1);
+    else exit_program(p, value);
     emit(p, OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
 }
 
@@ -8365,7 +8368,7 @@ static void wrap_entry(VParser *p) {
     bool arguments = p->arguments_offset != UINT32_MAX;
     bool allocations = p->allocations_offset != UINT32_MAX;
     bool strings = p->strings_offset != UINT32_MAX;
-    if (!arguments && !allocations && !strings) return;
+    if (!arguments && !allocations && !strings && p->exit_callbacks_offset == UINT32_MAX) return;
     if (g_cf.core_count == MAX_CORES) cf_die(0, "V: too many functions for the application entry point");
     int user_main = g_cf.main_core_id;
     IPCore *body = &g_cf.cores[user_main];
@@ -8389,6 +8392,7 @@ static void wrap_entry(VParser *p) {
         init_array(p, program_arguments(p), argv.wire, argc);
     }
     VValue result = call(p, OP_CORE_CALL, user_main, VT_INT, NULL, 0, 0);
+    run_exit_callbacks(p);
     if (strings) release_owned_strings(p);
     if (allocations) release_allocations(p, application_allocations(p, 0));
     emit(p, OP_RET, 0, 0, result.wire, WIRE_NONE, WIRE_NONE, 0);
@@ -8429,8 +8433,9 @@ void v_compile_pipeline(const char *source, const char *path) {
     source_cflags.count = 0;
     v_load_program(&program, path, source);
     v_check_output(&program, output_path);
-    VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1,
-                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX};
+    VParser p = {.program = &program, .tests = is_test_file(path), .startup_core = -1, .exit_core = -1,
+                 .arguments_offset = UINT32_MAX, .allocations_offset = UINT32_MAX, .strings_offset = UINT32_MAX,
+                 .exit_callbacks_offset = UINT32_MAX};
     for (VType type = VT_RECORD_BASE; type < VT_RECORD_BASE + record_count; type++) free(record_of(type)->fields);
     record_count = 0;
     *add_record(0) = (VRecord){.name = "Error", .type = VT_RECORD_BASE, .module = V_MAX_MODULES,
@@ -8501,6 +8506,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     p.bindings = 0;
     lower_program_init(&p);
     if (p.tests) lower_test_entry(&p, (uint32_t)g_cf.main_core_id);
+    lower_program_exit(&p);
     wrap_entry(&p);
     v_check_output(&program, output_path);
     collect_c_header_bridges(&program);
