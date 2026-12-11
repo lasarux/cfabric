@@ -5121,7 +5121,7 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
     return value;
 }
 
-static bool record_reference_literal(const VParser *p) {
+static bool reference_type_followed_by(const VParser *p, int end) {
     VLexer after = p->lex;
     if (after.token.kind != V_NAME || find_local(p, after.token.text) >= 0) return false;
     v_advance(&after);
@@ -5130,7 +5130,7 @@ static bool record_reference_literal(const VParser *p) {
         if (after.token.kind != V_NAME) return false;
         v_advance(&after);
     }
-    return after.token.kind == '{' || type_application_followed_by(after, '{');
+    return after.token.kind == end || type_application_followed_by(after, end);
 }
 
 static VValue new_record_reference(VParser *p, int at) {
@@ -5144,6 +5144,24 @@ static VValue new_record_reference(VParser *p, int at) {
     VValue storage = allocate_application(p, constant(p, VT_USIZE, record->size), "struct references", at);
     copy_record(p, record_at(p, storage, type, 0), value);
     storage.type = typed_pointer_tag(type, 1, at);
+    return storage;
+}
+
+static VValue cast_reference(VParser *p, int at) {
+    VType target = parse_type(p);
+    VType reference = typed_pointer_tag(target, 1, at);
+    expect(p, '(', "'(' after reference type");
+    VValue value = expression(p, 1);
+    expect(p, ')', "')' after reference operand");
+    if (!interface_type(target) || value.type == reference || value.type == VT_NIL)
+        return coerce(p, reference, value, at, true);
+
+    VValue boxed = coerce(p, target, value, at, false);
+    /* V can explicitly free this wrapper. Its payload keeps its original owner. */
+    VValue size = constant(p, VT_USIZE, record_of(target)->size);
+    VValue storage = allocate_bytes(p, size, "cannot allocate V interface reference");
+    copy_record(p, record_at(p, storage, target, 0), boxed);
+    storage.type = reference;
     return storage;
 }
 
@@ -5165,17 +5183,8 @@ static VValue prefix(VParser *p) {
         return postfix(p, value, start, false);
     }
     if (take(p, '&')) {
-        if (record_reference_literal(p)) return postfix(p, new_record_reference(p, tok.line), start, false);
-        if (kind(p) == V_NAME && builtin_type(token(p)) == VT_BYTE && peek(p) == '(') {
-            v_advance(&p->lex);
-            expect(p, '(', "'(' after byte pointer type");
-            VValue pointer = expression(p, 1);
-            expect(p, ')', "')' after byte pointer operand");
-            if (!c_pointer(pointer.type)) cf_die(tok.line, "V: byte pointer conversion requires a pointer");
-            pointer.type = typed_pointer_tag(VT_BYTE, 1, tok.line);
-            pointer.writable = false;
-            return postfix(p, pointer, start, false);
-        }
+        if (reference_type_followed_by(p, '{')) return postfix(p, new_record_reference(p, tok.line), start, false);
+        if (reference_type_followed_by(p, '(')) return postfix(p, cast_reference(p, tok.line), start, false);
         return variable_address(p, tok.line);
     }
     if (take(p, '*')) {

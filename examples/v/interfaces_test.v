@@ -59,3 +59,16 @@ fn test_interface_methods() {
 	counter.increase(-1) or { assert err.msg() == 'negative increment' }
 	assert counter.read() == 42
 }
+
+fn make_counter(state &State) &Counter {
+	return &Counter(state)
+}
+
+fn test_interface_reference() {
+	mut state := &State{count: 2}
+	mut counter := make_counter(state)
+	assert counter.read() == 2
+	counter.increase(40) or { panic(err.msg()) }
+	assert state.count == 42
+	unsafe { C.free(counter) }
+}
