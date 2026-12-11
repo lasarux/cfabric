@@ -19,6 +19,12 @@ fn test_result_values() ! {
 	assert signed_magnitude > u64(9_223_372_036_854_775_807)
 }
 
+fn test_discarded_result_fallback() {
+	metadata(false) or {}
+	metadata(false) or { assert err.msg() == 'metadata unavailable' }
+	metadata(true) or { assert false }
+}
+
 struct EndOfInput {
 	Error
 }

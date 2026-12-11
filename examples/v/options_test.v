@@ -65,6 +65,12 @@ fn test_option_propagation() {
 	assert (checked(0) or { 7 }) == 0
 }
 
+fn test_discarded_option_fallback() {
+	checked(-1) or {}
+	checked(-1) or { 42 }
+	checked(7) or { assert false }
+}
+
 fn test_explicit_option_values() {
 	missing := ?bool(none)
 	present := ?bool(false)

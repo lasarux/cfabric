@@ -71,6 +71,8 @@ Assertions stop a failing run with exit status 1.
   successful branch. A direct `else` can access the error from a result.
 - Option checks against `none` narrow member access in guarded branches and
   short-circuit expressions.
+- A standalone call can handle an option or result with an `or` block that
+  performs side effects or is empty.
 
 The frontend supports functions with `int`, `u8`, `bool`, `f32`, `f64`, and
 `string` values, plus read-only arrays. Strings use a C-compatible

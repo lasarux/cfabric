@@ -128,7 +128,7 @@ typedef struct {
     VDefer function_defers[V_MAX_DEPTH], root_defers[V_MAX_DEPTH];
     VLabel labels[MAX_LOCALS];
     unsigned defer_count, function_defer_count, root_defer_count, label_count, depth, block_depth, guard_depth;
-    unsigned pointer_argument_depth;
+    unsigned pointer_argument_depth, discard_expression_depth;
     uint32_t present_options;
     uint32_t return_label, return_targets[V_MAX_DEPTH];
     uint32_t exit_label;
@@ -148,7 +148,7 @@ typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
     VType type;
     uint32_t offset;
-    bool has_string_size;
+    bool has_string_size, discard;
 } VJoin;
 
 typedef struct {
@@ -4890,7 +4890,7 @@ static void bind_error(VParser *p, VValue error) {
     write_slot(p, slot, error);
 }
 
-static VValue checked_option(VParser *p, VValue value, int at, bool fallback) {
+static VValue checked_option(VParser *p, VValue value, int at, bool fallback, bool discard) {
     const VField *payload = &record_of(value.type)->fields[0];
     VValue tag = load_field(p, value, &sum_tag_field);
     uint32_t done = label(p);
@@ -4907,16 +4907,17 @@ static VValue checked_option(VParser *p, VValue value, int at, bool fallback) {
 
     uint32_t missing = label(p);
     branch(p, OP_BRZ, tag.wire, missing);
-    VJoin join = {.slot = WIRE_NONE};
-    store_join_value(p, &join, load_field(p, value, payload), at);
+    VJoin join = {.slot = WIRE_NONE, .discard = discard};
+    if (discard) join.type = payload->type;
+    else store_join_value(p, &join, load_field(p, value, payload), at);
     jump(p, done);
     mark(p, missing);
     block(p, &join);
     mark(p, done);
-    return join_value(p, join);
+    return discard ? (VValue){.type = VT_VOID, .wire = WIRE_NONE} : join_value(p, join);
 }
 
-static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
+static VValue checked_result(VParser *p, VValue result, int at, bool fallback, bool discard) {
     if (!result_type(result.type)) cf_die(at, "V: %s requires a result value", fallback ? "or" : "!");
     VType payload = result_payload_type(result.type);
     VValue error = load_field(p, result, &result_error_field);
@@ -4937,8 +4938,9 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
 
     uint32_t failed = label(p);
     branch(p, OP_BRNZ, error.wire, failed);
-    VJoin join = {.slot = WIRE_NONE};
-    if (payload != VT_VOID) store_join_value(p, &join, load_result_payload(p, result), at);
+    VJoin join = {.slot = WIRE_NONE, .discard = discard};
+    if (discard) join.type = payload;
+    else if (payload != VT_VOID) store_join_value(p, &join, load_result_payload(p, result), at);
     jump(p, done);
     mark(p, failed);
     int locals = p->local;
@@ -4946,7 +4948,7 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback) {
     block(p, payload == VT_VOID ? NULL : &join);
     p->local = locals;
     mark(p, done);
-    if (payload == VT_VOID) return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
+    if (discard || payload == VT_VOID) return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
     return join_value(p, join);
 }
 
@@ -5091,6 +5093,15 @@ static VValue array_flags_member(VParser *p, VValue array) {
 
 #include "option_narrowing.inc"
 
+static bool discard_fallback_value(const VParser *p) {
+    if (p->depth != p->discard_expression_depth || kind(p) != '{') return false;
+    VLexer after = p->lex;
+    skip_block(&after);
+    int next = after.token.kind;
+    return next != '.' && next != '[' && next != '#' && next != '(' && next != '?' && next != '!' &&
+           next != V_AS && next != V_OR_BLOCK && !precedence(next);
+}
+
 static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool receiving) {
     while (kind(p) == '.' || kind(p) == '[' || (kind(p) == '#' && peek(p) == '[') ||
            kind(p) == '(' || kind(p) == V_AS ||
@@ -5099,8 +5110,9 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
         int at = line(p);
         bool fallback = take(p, V_OR_BLOCK);
         if (fallback || take(p, '!') || take(p, '?')) {
-            value = option_type(value.type) ? checked_option(p, value, at, fallback)
-                                            : checked_result(p, value, at, fallback);
+            bool discard = fallback && discard_fallback_value(p);
+            value = option_type(value.type) ? checked_option(p, value, at, fallback, discard)
+                                            : checked_result(p, value, at, fallback, discard);
             continue;
         }
         if (take(p, '(')) {
@@ -6692,7 +6704,8 @@ static bool block(VParser *p, VJoin *join) {
             if (kind(p) != '}' && value.type != VT_VOID && !call_statement)
                 cf_die(at, "V: branch value must be the final expression");
             if (kind(p) == '}' && value.type != VT_VOID) {
-                store_join_value(p, join, value, at);
+                if (join->discard) (void)coerce(p, join->type, value, at, false);
+                else store_join_value(p, join, value, at);
                 yielded = true;
             }
         } else {
@@ -6702,7 +6715,7 @@ static bool block(VParser *p, VJoin *join) {
     }
     expect(p, '}', "'}'");
     if (!terminates) {
-        if (join && !yielded) cf_die(line(p), "V: branch needs a value");
+        if (join && !join->discard && !yielded) cf_die(line(p), "V: branch needs a value");
         emit_defers(p, defer_base);
     }
     p->defer_count = defer_base;
@@ -7388,7 +7401,13 @@ static bool statement(VParser *p) {
     if (tok.kind == V_NAME) v_advance(&after_name);
     if (assignment_start(p)) assignment(p, V_ASSIGN_STATEMENT);
     else if (tok.kind == V_ARROW || (tok.kind == V_NAME && (peek(p) == '(' || peek(p) == '.' || peek(p) == V_ARROW ||
-                                  type_application_followed_by(after_name, '(')))) return expression(p, 1).terminates;
+             type_application_followed_by(after_name, '(')))) {
+        unsigned outer = p->discard_expression_depth;
+        p->discard_expression_depth = p->depth + 1;
+        VValue discarded = expression(p, 1);
+        p->discard_expression_depth = outer;
+        return discarded.terminates;
+    }
     else cf_die(tok.line, "V: unsupported statement near '%.*s'", CF_STR_FMT(tok.text));
     return false;
 }
