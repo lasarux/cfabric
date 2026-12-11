@@ -3389,8 +3389,54 @@ static void emit_one_core_arm64(IPCore *core) {
     s_lbl_off[s_epi_lbl] = s_off;
 
     if (epi_referenced || (last_emitted_op != OP_CORE_TAIL && last_emitted_op != OP_JMP)) {
-        if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-        emit32(!arm_frameless && ARM_PTRAUTH() ? 0xD65F0FFFu : 0xD65F03C0u); /* retab / ret */
+        static struct {
+            uint8_t  gpr_pairs, fp_pairs;
+            uint16_t frame_size;
+            uint32_t off;
+        } s_epi_stubs[128];
+        static uint32_t s_epi_stub_cnt = 0;
+        static uint8_t *s_epi_buf = NULL;
+        static uint32_t s_epi_last_off = 0;
+        if (s_epi_buf != g_cf.jit_buf || s_off < s_epi_last_off) {
+            s_epi_stub_cnt = 0;
+            s_epi_buf = g_cf.jit_buf;
+        }
+        s_epi_last_off = s_off;
+
+        bool can_share_epi = cf_link_active() &&
+                             !(g_cf.cli_flags & (CLI_HOSTED | CLI_BARE_METAL)) &&
+                             !arm_frameless && arm_merged && !s_dynamic_stack &&
+                             !s_win_split && !s_win_va_home && !ARM_PTRAUTH() &&
+                             (s_gpr_pairs + s_fp_pairs) >= 1 &&
+                             s_frame_size <= UINT16_MAX;
+        uint32_t found_off = UINT32_MAX;
+        if (can_share_epi) {
+            for (uint32_t e = 0; e < s_epi_stub_cnt; e++) {
+                if (s_epi_stubs[e].gpr_pairs == (uint8_t)s_gpr_pairs &&
+                    s_epi_stubs[e].fp_pairs == (uint8_t)s_fp_pairs &&
+                    s_epi_stubs[e].frame_size == (uint16_t)s_frame_size &&
+                    s_off > s_epi_stubs[e].off &&
+                    (s_off - s_epi_stubs[e].off) < 0x07ffffffu) {
+                    found_off = s_epi_stubs[e].off;
+                    break;
+                }
+            }
+        }
+        if (found_off != UINT32_MAX) {
+            int32_t rel = (int32_t)found_off - (int32_t)s_off;
+            emit32(0x14000000u | (((uint32_t)(rel >> 2)) & 0x03FFFFFFu)); /* b shared_epilogue */
+        } else {
+            uint32_t stub_off = s_off;
+            if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
+            emit32(!arm_frameless && ARM_PTRAUTH() ? 0xD65F0FFFu : 0xD65F03C0u); /* retab / ret */
+            if (can_share_epi && s_epi_stub_cnt < 128) {
+                s_epi_stubs[s_epi_stub_cnt].gpr_pairs  = (uint8_t)s_gpr_pairs;
+                s_epi_stubs[s_epi_stub_cnt].fp_pairs   = (uint8_t)s_fp_pairs;
+                s_epi_stubs[s_epi_stub_cnt].frame_size = (uint16_t)s_frame_size;
+                s_epi_stubs[s_epi_stub_cnt].off        = stub_off;
+                s_epi_stub_cnt++;
+            }
+        }
     }
 
     /* Flush and locally patch per-core inline FP literal pool in object mode */
