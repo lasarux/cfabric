@@ -1,5 +1,13 @@
 fn C.strnlen(voidptr, uint) uint
 fn C.strlen(&char) uint
+fn C.strtod(&char, &&char) f64
+
+fn test_double_pointer_cast_for_c() {
+	text := '42.5!'
+	mut tail := [voidptr(0)]
+	assert C.strtod(&char(text.str), &&char(tail.data)) == 42.5
+	assert unsafe { (&u8(tail[0]))[0] } == u8(`!`)
+}
 
 fn byte_count(data &u8, length int) int {
 	assert C.strnlen(voidptr(data), uint(length + 1)) == uint(length)

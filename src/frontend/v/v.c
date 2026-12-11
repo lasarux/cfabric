@@ -5799,8 +5799,8 @@ static bool c_record_layout_matches(const VRecord *source, const VRecord *target
     return true;
 }
 
-static VValue cast_reference(VParser *p, int at) {
-    VType reference = parse_pointer_target(p, 1);
+static VValue cast_reference(VParser *p, unsigned depth, int at) {
+    VType reference = parse_pointer_target(p, depth);
     VType target = single_pointer_target(reference);
     expect(p, '(', "'(' after reference type");
     VValue value = cast_operand(p, reference);
@@ -5847,9 +5847,10 @@ static VValue prefix(VParser *p) {
     }
     if (take(p, '&')) {
         if (reference_type_followed_by(p, '{')) return postfix(p, new_record_reference(p, tok.line), start, false);
-        if (reference_type_followed_by(p, '(')) return postfix(p, cast_reference(p, tok.line), start, false);
+        if (reference_type_followed_by(p, '(')) return postfix(p, cast_reference(p, 1, tok.line), start, false);
         return variable_address(p, tok.line);
     }
+    if (take(p, V_AND)) return postfix(p, cast_reference(p, 2, tok.line), start, false);
     if (take(p, '*')) {
         VValue address = prefix(p);
         VType target = single_pointer_target(address.type);
