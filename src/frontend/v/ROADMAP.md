@@ -80,6 +80,8 @@ its pointer cell into application-owned storage. The existing bytes stay in
 place, and later assignments to the binding remain visible through the reference.
 Multiline strings can interpolate scalar values with `${expression}`.
 Structs with a `str() string` method use that method during interpolation.
+Numeric interpolation accepts width and padding such as `${hour:02}` and
+floating-point precision such as `${value:.3f}`.
 Interpolated enums use their member names or a custom `str()` method.
 An enum value without a declared member is formatted as a decimal integer.
 Interpolated `IError` values use their message and append a positive error code.

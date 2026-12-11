@@ -85,3 +85,12 @@ fn test_record_interpolation() {
 	empty := unsafe { &ItemCount(nil) }
 	assert 'item ${empty}' == 'item &nil'
 }
+
+fn test_numeric_interpolation_format() {
+	hours, minutes, seconds := 7, 8, 9
+	assert '${hours:02}:${minutes:02}:${seconds:02}' == '07:08:09'
+	negative := -4
+	assert '[${negative:04}][${negative:-4}]' == '[-004][-4  ]'
+	denominator := 8.0
+	assert '${1.0 / denominator:.3f}' == '0.125'
+}
