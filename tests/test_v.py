@@ -687,6 +687,7 @@ def test_vroot():
                 "module builtin\nfn twice(value int) int { return value * 2 }\n"
                 "pub fn (value int) test_scale(extra int) int { return twice(value) + extra }\n"
                 "pub fn eprintln(value string) { assert value == 'failure' }\n"
+                "pub fn short_buffer() []u8 { mut data := [u8(65), 66]; data.len = 1; return data }\n"
             ),
             "vcheckout/vlib/builtin/cfns.c.v": (
                 "module builtin\nfn C.getcwd(buf &char, size uint) &char\n"
@@ -758,6 +759,7 @@ const total = int_max(12, 30)
 
 fn main() {
     eprintln(error('failure'))
+    assert short_buffer() == [u8(65)]
     minimum := int_min
     assert minimum(50, 8) == 42
     assert int_max(20, 22) == 42 && total == 42

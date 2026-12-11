@@ -6064,7 +6064,8 @@ static void assignment(VParser *p, VAssignment context) {
                 expect(p, '.', "'.' before assigned field");
                 VToken member = expect(p, V_NAME, "an assigned field name");
                 if (array_type(base.type) && cf_str_eq(member.text, CF_STR_LIT("len"))) {
-                    if (!p->unsafe) cf_die(member.line, "V: assigning an array length requires unsafe");
+                    if (!p->unsafe && current_module(p) != V_BUILTIN_NAMESPACE)
+                        cf_die(member.line, "V: assigning an array length requires unsafe");
                     if (array_of(base.type).length) cf_die(member.line, "V: cannot change a fixed array length");
                     if (!base.writable || !base.array_binding)
                         cf_die(member.line, "V: assigning an array length requires a mutable array header");
