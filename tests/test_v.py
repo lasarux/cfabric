@@ -631,6 +631,10 @@ fn main() {
     assert maximum / u64(2) == duration_parse_limit - 1
     assert maximum % u64(2) == 1
     assert wrap_add(maximum, u64(1)) == u64(0)
+    assert wrap_add(0xffff_ffff_ffff_ffff, 1) == 0
+    pattern := u64(2) * 0x0101_0101_0101_0101
+    assert pattern == 0x0202_0202_0202_0202
+    assert (pattern & 0x8080_8080_8080_8080) == 0
     assert select_state_scanning == u32(0xffff_ffff)
     assert select_state_scanning == u32(-1)
     assert i64(select_state_scanning) == i64(4_294_967_295)
@@ -646,6 +650,9 @@ fn main() {
     failed = run(CFABRIC, "--lang=v", "-e",
                  "const overflow = u64(1) << 64\nfn main() {}\n", check=False)
     assert failed.returncode and "shift count out of range in constant expression" in failed.stderr, failed
+    failed = run(CFABRIC, "--lang=v", "-e",
+                 "fn main() { value := 2147483648; println(value) }", check=False)
+    assert failed.returncode and "integer literal does not fit int" in failed.stderr, failed
 
 
 def test_vroot():

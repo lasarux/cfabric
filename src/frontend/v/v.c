@@ -134,7 +134,7 @@ typedef struct {
     VValue array_scope;
     int startup_core, exit_core, failure_core;
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
-    VType result_type, expected_enum;
+    VType result_type, expected_enum, expected_integer;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used;
 } VParser;
@@ -629,6 +629,10 @@ static unsigned integer_width(VType type) {
 
 static bool unsigned_integer(VType type) {
     return type == VT_BYTE || type == VT_U16 || type == VT_RUNE || type == VT_USIZE;
+}
+
+static bool wide_integer(VType type) {
+    return type == VT_I64 || type == VT_USIZE || type == VT_RUNE;
 }
 
 static bool vlib_scalar_receiver(VType type) {
@@ -1883,11 +1887,13 @@ static VValue typed_expression(VParser *p, int min_prec, VType expected) {
         v_advance(&p->lex);
         return constant(p, VT_NIL, 0);
     }
-    VType before = p->expected_enum;
+    VType before = p->expected_enum, integer = p->expected_integer;
     if (kind(p) == '[' && array_type(expected)) expected = array_of(expected).element;
     p->expected_enum = enum_type(expected) ? expected : VT_VOID;
+    p->expected_integer = wide_integer(expected) ? expected : VT_VOID;
     VValue value = expression(p, min_prec);
     p->expected_enum = before;
+    p->expected_integer = integer;
     return value;
 }
 
@@ -4012,8 +4018,17 @@ static int64_t integer_literal(VToken tok, bool negative) {
     return signed_integer_literal(tok, negative, VT_INT);
 }
 
+static VValue runtime_integer_literal(VParser *p, VToken tok, bool negative) {
+    VType type = p->expected_integer;
+    if (!type || (negative && unsigned_integer(type))) type = VT_INT;
+    int64_t value = signed_integer_literal(tok, negative, type);
+    if (value >= INT32_MIN && value <= INT32_MAX && (!unsigned_integer(type) || value >= 0))
+        type = VT_INT;
+    return constant(p, type, value);
+}
+
 static bool take_wide_integer_literal(VParser *p, VType type, int64_t *value) {
-    if (type != VT_I64 && type != VT_USIZE && type != VT_RUNE) return false;
+    if (!wide_integer(type)) return false;
     VLexer after = p->lex;
     bool negative = after.token.kind == '-';
     if (negative || after.token.kind == '+') v_advance(&after);
@@ -4218,7 +4233,7 @@ static VValue operand(VParser *p) {
         return value;
     }
     if (kind(p) == '[') return array_literal(p, VT_VOID);
-    if (take(p, V_INTEGER)) return constant(p, VT_INT, integer_literal(tok, false));
+    if (take(p, V_INTEGER)) return runtime_integer_literal(p, tok, false);
     if (take(p, V_RUNE)) return constant(p, VT_RUNE, v_rune_value(tok));
     if (take(p, V_FLOAT)) return float_constant(p, VT_F64, float_literal(tok));
     if (take(p, V_STRING)) return literal(p, v_store_string(tok));
@@ -5239,7 +5254,7 @@ static VValue prefix(VParser *p) {
     if (take(p, '!') || take(p, '-') || take(p, '~')) {
         if (tok.kind == '-' && kind(p) == V_INTEGER) {
             VToken number = expect(p, V_INTEGER, "an integer");
-            return constant(p, VT_INT, integer_literal(number, true));
+            return runtime_integer_literal(p, number, true);
         }
         if (tok.kind == '-' && kind(p) == V_FLOAT) {
             VToken number = expect(p, V_FLOAT, "a float");
@@ -5354,7 +5369,9 @@ static VValue expression(VParser *p, int min_prec) {
         if (comparison_method >= 0 && !functions[comparison_method].borrow_receiver &&
             record_type(lhs.type) && lhs.writable)
             lhs = snapshot_record(p, lhs);
-        VValue rhs = enum_type(lhs.type) ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
+        bool typed_rhs = enum_type(lhs.type) ||
+            (wide_integer(lhs.type) && tok.kind != V_SHL && tok.kind != V_SHR && tok.kind != V_USHR);
+        VValue rhs = typed_rhs ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
         if (reference_comparison &&
             underlying(method_receiver_type(lhs.type)) == underlying(method_receiver_type(rhs.type)))
             comparison_method = find_comparison_method(p, lhs, tok);
