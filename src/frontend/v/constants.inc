@@ -651,7 +651,9 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     }
     if (p->scanning_static) return (VStaticValue){0};
     VConstant *value = constant_reference(p, qualifier, name);
+    size_t index = (size_t)(value - constants.data);
     resolve_constant(p, value);
+    value = &constants.data[index];
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (!value->type || runtime_constant(value) || value->process_arguments)
         cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
@@ -907,13 +909,16 @@ static void register_constant(VParser *p, bool public, bool markused) {
 }
 
 static void resolve_constant(VParser *p, VConstant *value) {
+    size_t index = (size_t)(value - constants.data);
     if (value->expression.token.kind) {
         uint16_t file = p->file;
         const char *path = g_cf.diagnostic_file;
         p->file = value->file;
         g_cf.diagnostic_file = p->program->files[p->file].path;
         VLexer cast = value->expression;
-        if (constant_alias_cast(p, &cast)) {
+        VType alias = constant_alias_cast(p, &cast);
+        value = &constants.data[index];
+        if (alias) {
             value->static_initializer = value->expression;
             value->expression.token.kind = 0;
         }
@@ -936,12 +941,17 @@ static void resolve_constant(VParser *p, VConstant *value) {
         bool saving = p->saving_static;
         p->saving_static = true;
         p->lex = value->static_initializer;
-        set_static_constant(value, parse_static_value(p, value->name));
+        VStaticValue initial = parse_static_value(p, value->name);
+        value = &constants.data[index];
+        set_static_constant(value, initial);
         value->static_initializer.token.kind = 0;
         p->saving_static = saving;
     } else {
         VConstant *target = constant_reference(p, value->qualifier, value->reference);
+        size_t target_index = (size_t)(target - constants.data);
         resolve_constant(p, target);
+        target = &constants.data[target_index];
+        value = &constants.data[index];
         value->aliased_constant = target->aliased_constant ? target->aliased_constant
                                                           : (size_t)(target - constants.data) + 1;
         if (value->markused) constants.data[value->aliased_constant - 1].markused = true;

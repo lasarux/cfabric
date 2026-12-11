@@ -142,7 +142,7 @@ typedef struct {
     uint32_t arguments_offset, allocations_offset, strings_offset, exit_callbacks_offset;
     VType result_type, expected_enum, expected_integer;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
-    bool scanning_static, saving_static, array_scope_used;
+    bool scanning_static, saving_static, array_scope_used, load_builtin_constants;
 } VParser;
 
 typedef struct {
@@ -1662,10 +1662,16 @@ static const VConstant *accessible_constant(VParser *p, int module, VToken name)
     return value;
 }
 
+static const VConstant *register_vlib_constant(VParser *p, VToken name, bool local);
+
 static const VConstant *unqualified_constant(VParser *p, VToken name, int imported) {
     const VConstant *value = find_constant(current_module(p), name.text);
     if (!value) value = accessible_constant(p, imported, name);
-    return value ? value : find_constant(V_BUILTIN_NAMESPACE, name.text);
+    if (value) return value;
+    bool local = current_module(p) == V_BUILTIN_NAMESPACE;
+    value = find_constant(V_BUILTIN_NAMESPACE, name.text);
+    if (value) return value->public || local ? value : NULL;
+    return p->load_builtin_constants ? register_vlib_constant(p, name, local) : NULL;
 }
 
 static VConstant *constant_reference(VParser *p, CfStr qualifier, VToken name) {
@@ -8960,6 +8966,8 @@ static void prepare_constant_getters(VParser *p) {
 }
 
 static void lower_constant_getter(VParser *p, const VConstant *value) {
+    VConstant entry = *value;
+    value = &entry;
     p->bindings = 0;
     p->noreturn = false;
     p->file = value->file;
@@ -9393,6 +9401,7 @@ void v_compile_pipeline(const char *source, const char *path) {
     if (link_artifacts.count && !(g_cf.cli_flags & CLI_HOSTED)) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int64_t parsed = cf_now_ns();
     uint32_t definitions = g_cf.core_count;
+    p.load_builtin_constants = true;
     for (size_t i = 0; i < constants.count; i++) resolve_constant(&p, &constants.data[i]);
     prepare_constant_getters(&p);
     prepare_globals(&p);

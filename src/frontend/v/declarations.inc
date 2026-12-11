@@ -321,6 +321,38 @@ static VForeign *register_vlib_foreign(VParser *p, VToken symbol) {
     return find_foreign(symbol.text);
 }
 
+static const VConstant *register_vlib_constant(VParser *p, VToken name, bool local) {
+    VLexer declaration;
+    int file = v_find_builtin_constant(p->program, name.text, local, &declaration);
+    if (file < 0) return NULL;
+    VLexer after = p->lex;
+    uint16_t caller = p->file, bindings = p->bindings;
+    const char *path = g_cf.diagnostic_file;
+    VType integer = p->expected_integer;
+    p->file = (uint16_t)file;
+    p->lex = declaration;
+    p->bindings = 0;
+    p->expected_integer = VT_VOID;
+    g_cf.diagnostic_file = p->program->files[file].path;
+    VAttributes attrs = declaration_attributes(p);
+    bool public = take(p, V_PUB);
+    expect(p, V_CONST, "a builtin constant declaration");
+    size_t index = constants.count;
+    p->declaring_records = true;
+    register_constant(p, public, attrs.markused);
+    p->declaring_records = false;
+    resolve_constant(p, &constants.data[index]);
+    const VConstant *value = &constants.data[index];
+    if (runtime_constant(value))
+        cf_die(declaration.token.line, "V: builtin constant '%.*s' requires a runtime initializer", CF_STR_FMT(name.text));
+    p->lex = after;
+    p->file = caller;
+    p->bindings = bindings;
+    p->expected_integer = integer;
+    g_cf.diagnostic_file = path;
+    return value;
+}
+
 static int parameter_index(const VTypeParams *params, CfStr name) {
     for (uint8_t i = 0; i < params->count; i++)
         if (cf_str_eq(params->names[i], name)) return i;

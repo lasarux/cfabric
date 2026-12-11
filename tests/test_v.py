@@ -1077,7 +1077,10 @@ def test_string_search():
         builtin_source.write_text(
             """module builtin
 import unrelated
-pub fn (value u8) is_space() bool { return value == 42 }
+pub const sample_space = internal_space
+const internal_space = 36 + adjustment
+const adjustment = 6
+pub fn (value u8) is_space() bool { return value == internal_space }
 pub fn (value string) to_lower_ascii() string { return value }
 pub fn (value string) to_upper_ascii() string {
     unsafe {
@@ -1104,8 +1107,17 @@ pub fn unrelated_function() { unsupported_statement() }
 """
         )
         env = {**os.environ, "VLIBROOT": tmp}
-        program = "fn main() { assert u8(42).is_space() && !u8(32).is_space() && u8(49).is_digit() }"
+        program = """
+const probe = sample_space
+fn main() {
+    assert probe == 42
+    assert u8(probe).is_space() && !u8(32).is_space() && u8(49).is_digit()
+}
+"""
         run(CFABRIC, "--lang=v", "-e", program, env=env)
+        failed = run(CFABRIC, "--lang=v", "-e", program.replace("probe == 42", "probe == internal_space"),
+                     env=env, check=False)
+        assert failed.returncode and "unknown variable 'internal_space'" in failed.stderr, failed
         failed = run(CFABRIC, "--lang=v", "-o", builtin_source, "-e", program, env=env, check=False)
         assert failed.returncode and "is an input file" in failed.stderr, failed
         cases = Path(tmp) / "vlib_case.v"
