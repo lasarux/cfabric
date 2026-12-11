@@ -88,9 +88,15 @@ fn (mut counter Counter) add(amount int) {
 	counter.value += amount
 }
 
+fn increment(mut counter Counter) {
+	counter.add(1)
+}
+
 fn test_mutable_record_reference_method() {
 	mut counter := &Counter{value: 1}
 	alias := counter
 	counter.add(4)
 	assert alias.value == 5
+	increment(mut counter)
+	assert alias.value == 6
 }

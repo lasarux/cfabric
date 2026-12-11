@@ -869,7 +869,6 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
     }
     if (record_type(type) && underlying(type) == underlying(single_pointer_target(value.type))) {
         value.type = type;
-        value.writable = false;
         return value;
     }
     if (underlying(type) == VT_ARRAY_VIEW && array_type(value.type) && !array_of(value.type).length)
