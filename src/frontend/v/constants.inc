@@ -406,7 +406,7 @@ static VStaticValue parse_static_array(VParser *p, CfStr name) {
 static VStaticValue parse_static_map(VParser *p, CfStr name) {
     int at = expect(p, '{', "'{' in constant map").line;
     size_t base = static_array_items.count;
-    bool save = p->declaring_records || p->saving_static, pending = false;
+    bool save = p->declaring_records || p->saving_static, pending = false, runtime = false;
     VType key = VT_VOID, value = VT_VOID;
     uint32_t count = 0;
     enter(p);
@@ -415,7 +415,10 @@ static VStaticValue parse_static_map(VParser *p, CfStr name) {
         VStaticValue items[2];
         items[0] = parse_static_value(p, name);
         expect(p, ':', "':' after map key");
+        unsigned value_depth = p->constant_map_value_depth;
+        p->constant_map_value_depth = p->resolving_constant_map ? p->depth : 0;
         items[1] = parse_static_value(p, name);
+        p->constant_map_value_depth = value_depth;
         if (!count) {
             key = items[0].type;
             value = items[1].type;
@@ -424,7 +427,9 @@ static VStaticValue parse_static_map(VParser *p, CfStr name) {
             (value && items[1].type && value != items[1].type))
             cf_die(entry_line, "V: constant map keys and values must have consistent types");
         pending |= !items[0].type || !items[1].type;
-        if (save && !pending) {
+        if (items[0].runtime) cf_die(entry_line, "V: a constant map key must be known at compile time");
+        runtime |= items[1].runtime;
+        if (save && !pending && !runtime) {
             VType base_key = underlying(key);
             if (!integer_width(base_key) && base_key != VT_STRING)
                 cf_die(entry_line, "V: unsupported map key type '%s'", type_name(key));
@@ -442,9 +447,9 @@ static VStaticValue parse_static_map(VParser *p, CfStr name) {
         take(p, ',');
     } while (!take(p, '}'));
     p->depth--;
-    uint32_t first = finish_static_items(base, save && !pending, at);
+    uint32_t first = finish_static_items(base, save && !pending && !runtime, at);
     if (pending) return (VStaticValue){0};
-    return (VStaticValue){.type = map_tag(key, value, at), .first = first, .count = count};
+    return (VStaticValue){.type = map_tag(key, value, at), .first = first, .count = count, .runtime = runtime};
 }
 
 static bool static_record_literal(VLexer lex, VLexer *body) {
@@ -657,9 +662,15 @@ static VStaticValue static_constant_reference(VParser *p, VToken name) {
     if (p->scanning_static) return (VStaticValue){0};
     VConstant *value = constant_reference(p, qualifier, name);
     size_t index = (size_t)(value - constants.data);
+    unsigned value_depth = p->constant_map_value_depth;
+    bool inferring = value_depth && p->depth == value_depth;
+    p->constant_map_value_depth = 0;
     resolve_constant(p, value);
+    p->constant_map_value_depth = value_depth;
     value = &constants.data[index];
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
+    if (runtime_constant(value) && inferring)
+        return (VStaticValue){.type = infer_constant_type(p, value), .runtime = true};
     if (!value->type || runtime_constant(value) || value->process_arguments)
         cf_die(name.line, "V: '%.*s' is not a compile-time constant", CF_STR_FMT(name.text));
     return (VStaticValue){.type = value->type, .untyped_float = value->untyped_float, .repeated = value->array_repeated,
@@ -789,6 +800,8 @@ static VStaticValue parse_static_expression(VParser *p, CfStr name, int min_prec
         enter(p);
         VStaticValue right = parse_static_expression(p, name, prec + 1);
         p->depth--;
+        if (value.runtime || right.runtime)
+            cf_die(op.line, "V: runtime map entries must be direct constant references");
         if (!enum_type(value.type)) value.type = underlying(value.type);
         if (!enum_type(right.type)) right.type = underlying(right.type);
         if (!value.type || !right.type) value = (VStaticValue){0};
@@ -946,14 +959,21 @@ static void resolve_constant(VParser *p, VConstant *value) {
     p->file = value->file;
     g_cf.diagnostic_file = p->program->files[p->file].path;
     if (pending) {
-        bool saving = p->saving_static;
+        bool saving = p->saving_static, resolving_map = p->resolving_constant_map;
         p->saving_static = true;
         p->lex = value->static_initializer;
+        p->resolving_constant_map = kind(p) == '{';
         VStaticValue initial = parse_static_value(p, value->name);
         value = &constants.data[index];
-        set_static_constant(value, initial);
+        if (initial.runtime) {
+            value->expression = value->static_initializer;
+            value->type = initial.type;
+        } else {
+            set_static_constant(value, initial);
+        }
         value->static_initializer.token.kind = 0;
         p->saving_static = saving;
+        p->resolving_constant_map = resolving_map;
     } else {
         VConstant *target = constant_reference(p, value->qualifier, value->reference);
         size_t target_index = (size_t)(target - constants.data);

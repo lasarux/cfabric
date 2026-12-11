@@ -145,6 +145,8 @@ typedef struct {
     VType result_type, expected_enum, expected_integer, expected_record_reference, expected_branch;
     bool in_defer, in_constant, unsafe, tests, declaring_records, direct_array_access, noreturn;
     bool scanning_static, saving_static, array_scope_used, load_builtin_declarations, short_record_argument;
+    unsigned constant_map_value_depth;
+    bool resolving_constant_map;
 } VParser;
 
 typedef struct {
@@ -299,7 +301,7 @@ typedef struct {
 
 typedef struct {
     VType type;
-    bool untyped_float, untyped_integer, repeated;
+    bool untyped_float, untyped_integer, repeated, runtime;
     VScalar value;
     uint32_t first, count;
 } VStaticValue;
@@ -1778,6 +1780,7 @@ static VValue default_value(VParser *p, VType type);
 static bool runtime_constant(const VConstant *value) {
     return value->initializer.kind || value->expression.token.kind;
 }
+static VType infer_constant_type(VParser *p, VConstant *value);
 
 static VValue constant_array_data(VParser *p, const VConstant *value, int at);
 
@@ -5518,7 +5521,7 @@ static VValue channel_member(VParser *p, VValue channel, VToken member) {
     return value;
 }
 
-static VValue sort_array(VParser *p, VValue array, int at);
+static VValue sort_array(VParser *p, VValue array, bool with_compare, int at);
 typedef enum {
     V_ARRAY_OP_NONE, V_ARRAY_OP_FILTER, V_ARRAY_OP_COUNT, V_ARRAY_OP_ANY, V_ARRAY_OP_ALL, V_ARRAY_OP_MAP
 } VArrayOperation;
@@ -5774,10 +5777,12 @@ static VValue postfix(VParser *p, VValue value, uint32_t first_operand, bool rec
                     continue;
                 }
             }
-            if (method < 0 && array_type(value.type) && cf_str_eq(member.text, CF_STR_LIT("sort"))) {
+            bool sort_compare = cf_str_eq(member.text, CF_STR_LIT("sort_with_compare"));
+            if (method < 0 && array_type(value.type) &&
+                (sort_compare || cf_str_eq(member.text, CF_STR_LIT("sort")))) {
                 method = find_method(p, value, member, false);
                 if (method < 0) {
-                    value = sort_array(p, value, member.line);
+                    value = sort_array(p, value, sort_compare, member.line);
                     continue;
                 }
             }
@@ -6465,9 +6470,26 @@ static VValue sort_run_end(VParser *p, VValue start, VValue width, VValue count)
     return end;
 }
 
-static VValue sort_array(VParser *p, VValue array, int at) {
+static VValue sort_array(VParser *p, VValue array, bool with_compare, int at) {
     if (!array.writable) cf_die(at, "V: sort requires a mutable array");
     VType element = array_of(array.type).element;
+    VValue callback = {0};
+    VType parameters[2];
+    if (with_compare) {
+        callback = expression(p, 1);
+        expect(p, ')', "')' after the array comparator");
+        if (!callback_type(callback.type)) cf_die(at, "V: sort_with_compare requires a function");
+        const VCallback *signature = callback_of(callback.type);
+        if (signature->count != 2 || signature->result != VT_INT || signature->variadic ||
+            has_mutable_parameters(signature->mutable_params))
+            cf_die(at, "V: sort_with_compare requires two element references and an int result");
+        for (unsigned i = 0; i < 2; i++) {
+            parameters[i] = signature->params[i];
+            if (underlying(parameters[i]) != VT_POINTER &&
+                underlying(single_pointer_target(parameters[i])) != underlying(element))
+                cf_die(at, "V: sort_with_compare requires references to '%s'", type_name(element));
+        }
+    }
     VValue length = array_length(p, array), count = length;
     count.type = VT_I64;
     VValue one = constant(p, VT_I64, 1), zero = constant(p, VT_I64, 0);
@@ -6498,8 +6520,18 @@ static VValue sort_array(VParser *p, VValue array, int at) {
     uint32_t use_left = label(p), use_right = label(p), store = label(p);
     branch(p, OP_BRNZ, compare(p, CC_EQ, left, middle).wire, use_right);
     branch(p, OP_BRNZ, compare(p, CC_EQ, right, end).wire, use_left);
-    VValue a = load_element(p, array, right), b = load_element(p, array, left);
-    VValue before = sort_before(p, a, b, at);
+    VValue before;
+    if (with_compare) {
+        VValue a = element_address(p, array, right), b = element_address(p, array, left);
+        a.type = parameters[0];
+        b.type = parameters[1];
+        VValue arguments[] = {a, b};
+        VValue order = invoke_v_callback(p, callback, VT_INT, arguments, 2);
+        before = compare(p, CC_LT, order, constant(p, VT_INT, 0));
+    } else {
+        VValue a = load_element(p, array, right), b = load_element(p, array, left);
+        before = sort_before(p, a, b, at);
+    }
     branch(p, OP_BRNZ, before.wire, use_right);
     mark(p, use_left);
     write_slot(p, selected, left);
@@ -9645,6 +9677,12 @@ static VValue program_arguments(VParser *p) {
 static VType infer_constant_type(VParser *p, VConstant *value) {
     if (value->aliased_constant) value = &constants.data[value->aliased_constant - 1];
     if (value->type) return value->type;
+    if (value->initializer.kind) {
+        int id = find_function(p, value->module, value->initializer.text, VT_VOID);
+        if (id < 0 || id == g_cf.main_core_id || functions[id].param_count || functions[id].result == VT_VOID)
+            cf_die(value->initializer.line, "V: constant initializer must be a parameterless function returning a value");
+        return functions[id].result;
+    }
     if (value->resolving)
         cf_die(value->expression.token.line, "V: circular reference in constant '%.*s'", CF_STR_FMT(value->name));
     value->resolving = true;

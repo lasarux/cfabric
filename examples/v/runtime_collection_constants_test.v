@@ -29,10 +29,13 @@ const invalid_manifest = decode_manifest(false) or { Manifest{dependencies: ['fa
 const version = manifest.version
 const dependencies = manifest.dependencies
 const info = AppInfo{version: version}
+const bundled_info = {'default': info, 'legacy': AppInfo{version: '1.0'}}
 
 fn test_runtime_collection_constants() {
 	assert loads == 2
 	assert info.version == '1.2.3'
+	assert bundled_info['default'].version == '1.2.3'
+	assert bundled_info['legacy'].version == '1.0'
 	assert dependencies.len == 1 && dependencies[0] == 'toolkit'
 	assert manifest.unknown['tag'][0] == 'desktop'
 	assert invalid_manifest.dependencies[0] == 'fallback'

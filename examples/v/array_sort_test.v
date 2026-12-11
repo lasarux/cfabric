@@ -18,6 +18,16 @@ fn test_sort_stability() {
 	assert scores[4].name == 'last'
 }
 
+fn test_sort_with_compare() {
+	mut scores := [MatchScore{'second', 50}, MatchScore{'top', 100}, MatchScore{'third', 50}]
+	scores.sort_with_compare(fn (a &MatchScore, b &MatchScore) int {
+		return int(b.score - a.score)
+	})
+	assert scores[0].name == 'top'
+	assert scores[1].name == 'second'
+	assert scores[2].name == 'third'
+}
+
 fn test_default_sort() {
 	mut names := ['z', '', 'á', 'a', 'hello']
 	names.sort()
