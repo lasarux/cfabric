@@ -132,3 +132,26 @@ fn test_infer_shorthand_enum_from_later_branch() {
     wide := if select_first { .first } else { WideState.second }
     assert wide == WideState.first
 }
+@[flag]
+enum Capabilities {
+    read
+    write = 3
+    execute
+    high = 31
+}
+
+@[deprecated: 'test legacy options']
+struct LegacyOptions {
+    capabilities Capabilities
+}
+
+fn test_flag_enum_masks() {
+    assert u32(Capabilities.read) == u32(1)
+    assert u32(Capabilities.write) == u32(8)
+    assert u32(Capabilities.execute) == u32(16)
+    assert u32(Capabilities.high) == u32(0x80000000)
+    assert u32(LegacyOptions{}.capabilities) == 0
+    selected := Capabilities.read | .write
+    assert u32(selected) == 9
+    assert selected & .write == .write
+}

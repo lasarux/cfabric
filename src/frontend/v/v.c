@@ -288,7 +288,7 @@ typedef struct {
     VType base, aliased;
     uint16_t module, file;
     size_t enum_first, enum_count;
-    bool public, resolving;
+    bool public, resolving, flag_enum;
 } VNamedType;
 
 typedef struct {
@@ -2141,6 +2141,10 @@ static int64_t find_enum_member(VType type, VToken name) {
     if (!member) cf_die(name.line, "V: unknown enum member '%.*s' of '%s'", CF_STR_FMT(name.text), alias_of(type)->name);
     return member->value;
 }
+static int64_t enum_default_value(VType type) {
+    const VNamedType *enumeration = alias_of(type);
+    return enumeration->flag_enum ? 0 : enum_members.data[enumeration->enum_first].value;
+}
 static bool block(VParser *p, VJoin *join);
 static VValue comptime_field_value(VParser *p, VToken name);
 static VValue raw_string_literal(VParser *p, int at);
@@ -3256,7 +3260,7 @@ static VValue default_value(VParser *p, VType type) {
         return result;
     }
     if (enum_type(type))
-        return constant(p, type, enum_members.data[alias_of(type)->enum_first].value);
+        return constant(p, type, enum_default_value(type));
     return constant(p, type, 0);
 }
 
@@ -6161,6 +6165,12 @@ static VValue expression(VParser *p, int min_prec) {
         bool typed_rhs = enum_type(lhs.type) ||
             (wide_integer(numeric_base(lhs.type)) && tok.kind != V_SHL && tok.kind != V_SHR && tok.kind != V_USHR);
         VValue rhs = typed_rhs ? typed_expression(p, prec + 1, lhs.type) : expression(p, prec + 1);
+        if (enum_type(lhs.type) && alias_of(lhs.type)->flag_enum &&
+            (tok.kind == '|' || tok.kind == '&' || tok.kind == '^')) {
+            require_type(tok.line, lhs.type, rhs);
+            lhs.wire = op(p, arith_op(tok.kind), lhs.wire, rhs.wire);
+            continue;
+        }
         if (reference_comparison &&
             underlying(method_receiver_type(lhs.type)) == underlying(method_receiver_type(rhs.type)))
             comparison_method = find_comparison_method(p, lhs, tok);
@@ -6432,7 +6442,12 @@ static VType path_value_type(const VParser *p, VType type, VLexer *path, bool re
     /* Resolve the type without evaluating any index expressions. */
     while (path->token.kind == '.' || path->token.kind == '[') {
         if (path->token.kind == '[') {
-            if (map_type(type)) break;
+            if (map_type(type)) {
+                if (!read) break;
+                type = array_of(record_of(type)->fields[1].type).element;
+                if (!skip_group(path, '[', ']')) return VT_VOID;
+                continue;
+            }
             VType element = array_type(type) ? array_of(type).element :
                             scalar_pointer_target(type) ? single_pointer_target(type) : VT_VOID;
             if (!element || !skip_group(path, '[', ']')) return VT_VOID;
@@ -8040,7 +8055,7 @@ static void initialize_static_record(VType type, uint32_t offset, VStaticValue i
         } else if (c_abi_scalar(base) || c_pointer(base)) {
             VScalar value = member.type ? member.value : field->initial;
             if (!member.type && !field->has_default && enum_type(field->type))
-                value.integer = enum_members.data[alias_of(field->type)->enum_first].value;
+                value.integer = enum_default_value(field->type);
             initialize_scalar_storage(base, address, value);
         } else {
             cf_die(at, "V: unsupported static struct field type '%s'", type_name(field->type));
@@ -8864,9 +8879,9 @@ static void register_builtin_enums(VParser *p) {
     for (size_t i = 0; i < type->enum_count; i++) add_enum_member(flags[i], 0);
 }
 
-static void register_enum(VParser *p, bool public) {
+static void register_enum(VParser *p, bool public, bool flag) {
     VToken name = expect(p, V_NAME, "an enum name");
-    VType base = VT_INT;
+    VType base = flag ? VT_RUNE : VT_INT;
     if (take(p, V_AS)) {
         VToken backing = expect(p, V_NAME, "an enum backing type");
         base = builtin_type(backing);
@@ -8879,6 +8894,7 @@ static void register_enum(VParser *p, bool public) {
     }
     VNamedType *type = register_named_type(p, name, public, current_module(p));
     type->base = base;
+    type->flag_enum = flag;
     type->enum_first = enum_members.count;
     v_advance(&p->lex);
     unsigned width = integer_width(base);
@@ -8896,8 +8912,9 @@ static void register_enum(VParser *p, bool public) {
             bool nonnegative = unsigned_integer(initial.type) || initial.value.integer >= 0;
             overflow = nonnegative ? next > max : initial.value.integer < min;
         }
-        if (overflow) cf_die(member.line, "V: enum value overflows %s", type_name(base));
-        int64_t value = integer_bits(base, next).value.integer;
+        if (overflow || (flag && next >= width))
+            cf_die(member.line, "V: enum value overflows %s", type_name(base));
+        int64_t value = integer_bits(base, flag ? UINT64_C(1) << next : next).value.integer;
         for (size_t i = type->enum_first; i < enum_members.count; i++) {
             if (cf_str_eq(member.text, enum_members.data[i].name))
                 cf_die(member.line, "V: duplicate enum member '%.*s'", CF_STR_FMT(member.text));
@@ -9444,7 +9461,7 @@ static void prepare_globals(VParser *p) {
             initial = cast_static_value(initial, base, global->line);
         }
         if (!initial.type && enum_type(global->type))
-            initial.value.integer = enum_members.data[alias_of(global->type)->enum_first].value;
+            initial.value.integer = enum_default_value(global->type);
         initialize_scalar_storage(base, global->offset, initial.value);
     }
 }

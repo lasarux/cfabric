@@ -346,6 +346,12 @@ fn test_infer_generic_from_typed_argument_after_literal() {
 	assert lower_value(1.25, short_fraction) == f32(1.25)
 }
 
+fn test_infer_generic_from_map_subscript() {
+	paths := {'files': ['notes.txt']}
+	name := 'files'
+	assert identity(paths[name]) == ['notes.txt']
+}
+
 fn match_type[T](value T) string {
 	$match T.typ {
 		int { return 'integer' }

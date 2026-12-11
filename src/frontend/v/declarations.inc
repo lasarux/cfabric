@@ -3,7 +3,7 @@ typedef struct {
     uint8_t pack;
     bool inline_hint, no_inline, direct_array_access, unsafe_call, manualfree, params, heap, c_typedef;
     bool markused, noinit, c_extern, no_profile, no_trace, conditional, inactive, noreturn, trusted, ignore_overflow;
-    bool cinit, noalloc;
+    bool cinit, noalloc, flag;
     VDeprecation deprecated;
 } VAttributes;
 
@@ -87,6 +87,8 @@ static VAttributes declaration_attributes(VParser *p) {
                 attrs.params = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("heap"))) {
                 attrs.heap = true;
+            } else if (cf_str_eq(attribute.text, CF_STR_LIT("flag"))) {
+                attrs.flag = true;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("packed")) || cf_str_eq(attribute.text, CF_STR_LIT("_packed"))) {
                 attrs.pack = 1;
             } else if (cf_str_eq(attribute.text, CF_STR_LIT("_pack"))) {
@@ -290,7 +292,7 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     else if (take(p, V_ENUM)) {
         bool declaring = p->declaring_records;
         p->declaring_records = true;
-        register_enum(p, public);
+        register_enum(p, public, attrs.flag);
         p->declaring_records = declaring;
     }
     else function = register_function(p, public, attrs, 0);
@@ -852,6 +854,8 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: pack attribute requires a struct or union");
         if (attrs.heap && kind(p) != V_STRUCT)
             cf_die(line(p), "V: heap attribute requires a struct");
+        if (attrs.flag && kind(p) != V_ENUM)
+            cf_die(line(p), "V: flag attribute requires an enum");
         if (attrs.c_typedef && !foreign_record)
             cf_die(line(p), "V: typedef attribute requires a foreign C struct");
         if (attrs.cinit && !global)
@@ -869,13 +873,14 @@ static void register_declarations(VParser *p) {
         if ((foreign || kind(p) != V_FN) &&
             (attrs.export_name.len || attrs.inline_hint || attrs.no_inline || attrs.direct_array_access ||
              attrs.unsafe_call || attrs.manualfree || attrs.no_profile || attrs.no_trace ||
-             attrs.conditional || attrs.ignore_overflow || (kind(p) != V_INTERFACE &&
+             attrs.conditional || attrs.ignore_overflow || (kind(p) != V_INTERFACE && kind(p) != V_ENUM &&
+             kind(p) != V_STRUCT &&
              (attrs.deprecated.present || attrs.deprecated.deadline.len))))
             cf_die(line(p), "V: function attributes require a V function");
         if (foreign) register_foreign(p, attrs.c_extern, attrs.noreturn);
         else if (foreign_record) register_foreign_record(p, attrs.c_typedef);
         else if (take(p, V_TYPE)) register_alias(p, public);
-        else if (take(p, V_ENUM)) register_enum(p, public);
+        else if (take(p, V_ENUM)) register_enum(p, public, attrs.flag);
         else if (take(p, V_INTERFACE)) register_interface(p, public);
         else if (take(p, V_CONST)) register_constant(p, public, attrs.markused);
         else if (global) {

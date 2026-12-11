@@ -988,7 +988,7 @@ static VValue constant_array_data(VParser *p, const VConstant *value, int at) {
             VStaticValue item = array_constants.data[value->array_first + (value->array_repeated ? 0 : i)];
             VScalar initial = item.value;
             if (!item.type && enum_type(element))
-                initial.integer = enum_members.data[alias_of(element)->enum_first].value;
+                initial.integer = enum_default_value(element);
             initialize_scalar_storage(base, offset + i * stride, initial);
         }
         constants.data[value - constants.data].array_storage_plus_one = offset + 1;
