@@ -244,20 +244,10 @@ void cf_reset_core(IPCore *core) {
     *core = (IPCore){.slots = core->slots, .slot_capacity = core->slot_capacity};
 }
 
-typedef struct {
-    uint32_t line;
-    uint8_t  kind;
-    uint16_t value;
-    uint8_t  used;
-} CfHlsPragmaEntry;
-
-static CfHlsPragmaEntry s_hls_pragmas[256];
-static uint32_t         s_hls_pragma_count;
-
 void cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value) {
     if (kind == CF_HLS_PRAGMA_NONE) return;
-    if (s_hls_pragma_count < 256) {
-        s_hls_pragmas[s_hls_pragma_count++] = (CfHlsPragmaEntry){
+    if (g_cf.hls_pragma_count < 256) {
+        g_cf.hls_pragmas[g_cf.hls_pragma_count++] = (CfHlsPragmaEntry){
             .line = line, .kind = kind, .value = value, .used = 0
         };
     }
@@ -265,11 +255,11 @@ void cf_hls_pragma_add(uint32_t line, uint8_t kind, uint16_t value) {
 
 bool cf_hls_pragma_take(uint32_t max_line, uint8_t kind, uint16_t *out_value) {
     if (kind == CF_HLS_PRAGMA_NONE) {
-        s_hls_pragma_count = 0;
+        g_cf.hls_pragma_count = 0;
         return false;
     }
-    for (uint32_t i = 0; i < s_hls_pragma_count; i++) {
-        CfHlsPragmaEntry *e = &s_hls_pragmas[i];
+    for (uint32_t i = 0; i < g_cf.hls_pragma_count; i++) {
+        CfHlsPragmaEntry *e = &g_cf.hls_pragmas[i];
         if (!e->used && e->kind == kind && e->line <= max_line && (max_line - e->line) <= 4u) {
             e->used = 1;
             if (out_value) *out_value = e->value;

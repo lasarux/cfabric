@@ -890,6 +890,13 @@ static inline void cf_flop_count(IPCore *core, int is_fp) {
  * Master Static Compiler State
  * ============================================================================ */
 typedef struct {
+    uint32_t line;
+    uint8_t  kind;
+    uint16_t value;
+    uint8_t  used;
+} CfHlsPragmaEntry;
+
+typedef struct {
     char    *pp_buf; /* Stable while tokens and the parser borrow its text. */
 
     /* Tokens */
@@ -1007,6 +1014,8 @@ typedef struct {
     /* Bulk storage, touched as entries are used. */
     Node      nodes[MAX_NODES];
     uint8_t   node_bits[MAX_NODES];      /* Packed HLS width (bits[6:0] | CF_BITS_UNSIGNED) */
+    CfHlsPragmaEntry hls_pragmas[256];
+    uint32_t  hls_pragma_count;
     StructDef structs[MAX_STRUCTS];
     GlobalVar globals[MAX_GLOBALS];
     ExternFn  externs[MAX_EXTERNS];
