@@ -122,6 +122,8 @@ and variadic declarations call separately linked C symbols.
 Missing C function declarations can resolve from the installed
 `vlib/builtin/cfns.c.v`. An explicit declaration takes precedence.
 `@[noalloc]` on a C declaration is accepted as metadata.
+A direct C call can pass a local C struct's address to a parameter of the
+matching pointer type.
 When the project has no local `math` module, CFabric uses its native
 implementations of `sqrtf`, `sqrt`, `abs`, `min`, `max`, and `is_finite`.
 Structs support scalar fields, nested structs stored by value, and read-only

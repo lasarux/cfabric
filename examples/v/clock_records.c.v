@@ -17,10 +17,8 @@ fn C.clock_gettime(i32, &C.timespec) i32
 fn C.timegm(&C.tm) i64
 
 fn read_clock(clock_id i32) C.timespec {
-	mut stamp := C.timespec{}
-	unsafe {
-		assert C.clock_gettime(clock_id, &stamp) == 0
-	}
+	stamp := C.timespec{}
+	assert C.clock_gettime(clock_id, &stamp) == 0
 	return stamp
 }
 
@@ -45,10 +43,8 @@ $if macos {
 	fn C.mach_timebase_info(&C.mach_timebase_info_data_t) i32
 
 	fn read_timebase() C.mach_timebase_info_data_t {
-		mut base := C.mach_timebase_info_data_t{}
-		unsafe {
-			assert C.mach_timebase_info(&base) == 0
-		}
+		base := C.mach_timebase_info_data_t{}
+		assert C.mach_timebase_info(&base) == 0
 		return base
 	}
 }

@@ -3843,6 +3843,29 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
     return parse_function_args(p, id, NULL);
 }
 
+static VValue foreign_argument(VParser *p, VType type, int at) {
+    if (kind(p) == '&' && pointer_type(type)) {
+        VLexer after = p->lex;
+        v_advance(&after);
+        VToken name = after.token;
+        if (name.kind == V_NAME) {
+            v_advance(&after);
+            int local = find_local(p, name.text);
+            VType record = local < 0 ? VT_VOID : underlying(p->locals[local].type);
+            if ((after.token.kind == ',' || after.token.kind == ')') && record_type(record) &&
+                record_of(record)->module == V_C_NAMESPACE && typed_pointer_tag(record, 1, at) == underlying(type)) {
+                p->lex = after;
+                VValue argument = local_value(p, local);
+                argument.type = type;
+                return argument;
+            }
+        }
+    }
+    VValue arg = typed_expression(p, 1, type);
+    if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
+    return coerce(p, type, arg, at, false);
+}
+
 static VValue foreign_call(VParser *p, VToken symbol) {
     VForeign *function = resolve_foreign_call(p, symbol);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
@@ -3851,10 +3874,7 @@ static VValue foreign_call(VParser *p, VToken symbol) {
     for (uint8_t i = 0; i < function->count; i++) {
         if (i) expect(p, ',', "',' between C arguments");
         int at = line(p);
-        VType type = foreign_params.data[function->param_offset + i];
-        VValue arg = typed_expression(p, 1, type);
-        if (c_pointer(type) && is_int_zero(arg)) arg.type = VT_NIL;
-        args[i] = coerce(p, type, arg, at, false);
+        args[i] = foreign_argument(p, foreign_params.data[function->param_offset + i], at);
     }
     uint8_t count = function->count;
     if (function->variadic && kind(p) != ')') {
