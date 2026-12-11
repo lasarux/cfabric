@@ -6417,6 +6417,7 @@ static void assignment(VParser *p, VAssignment context) {
     VValue values[V_MAX_TUPLE_ITEMS];
     VValue first = oper.kind == V_INC || oper.kind == V_DEC ? constant(p, VT_INT, 1) :
                    typed_expression(p, 1, expected[0]);
+    if (oper.kind == V_DECLARE) first = narrow_option_member(p, first);
     const VRecord *tuple = tuple_type(first.type) && kind(p) != ',' ? record_of(first.type) : NULL;
     if (tuple && count != tuple->field_count) cf_die(oper.line, "V: assignment needs %u targets", tuple->field_count);
     for (unsigned i = 0; i < count; i++) {
@@ -6425,6 +6426,7 @@ static void assignment(VParser *p, VAssignment context) {
         else {
             expect(p, ',', "',' between assignment values");
             values[i] = typed_expression(p, 1, expected[i]);
+            if (oper.kind == V_DECLARE) values[i] = narrow_option_member(p, values[i]);
         }
         if (count > 1 && record_type(values[i].type)) values[i] = snapshot_record(p, values[i]);
     }

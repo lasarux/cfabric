@@ -117,3 +117,15 @@ fn test_mutable_option_member_guard() {
 	assert panel.reading != none && panel.reading.value == 42
 	assert !update_reading(mut empty, 19)
 }
+
+fn test_bind_checked_option_values() {
+	panel := Panel{reading: &Reading{value: 42}}
+	reading := panel.reading
+	other := option(true)
+	if reading != none && other != none {
+		first, second := reading, other
+		assert first.value == 42 && second.value == 7
+	} else {
+		assert false
+	}
+}
