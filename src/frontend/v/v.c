@@ -4506,6 +4506,38 @@ static VValue foreign_argument(VParser *p, VType type, int at) {
     return coerce(p, type, arg, at, integer_conversion);
 }
 
+static VValue foreign_intrinsic(VParser *p, const VForeign *function, const VValue *args) {
+    if (function->c_extern || function->variadic || function->noreturn) return (VValue){0};
+    if (function->count == 2 && function->result == VT_USIZE &&
+        underlying(args[0].type) == VT_USIZE && underlying(args[1].type) == VT_USIZE &&
+        cf_str_eq(function->name, CF_STR_LIT("_wymix"))) {
+        uint16_t a = args[0].wire, b = args[1].wire, shift = constant(p, VT_INT, 63).wire;
+        uint16_t high = op(p, OP_SMULH, a, b);
+        /* Correct the signed high half for each input with its top bit set. */
+        high = op(p, OP_ADD, high, op(p, OP_AND, op(p, OP_ASR, a, shift), b));
+        high = op(p, OP_ADD, high, op(p, OP_AND, op(p, OP_ASR, b, shift), a));
+        return (VValue){.type = VT_USIZE, .wire = op(p, OP_XOR, high, op(p, OP_MUL, a, b))};
+    }
+    if (function->count != 1 || function->result != VT_INT) return (VValue){0};
+    static const struct { CfStr name; uint8_t operation; VType input; } builtins[] = {
+        {CF_STR_INIT("__builtin_clz"), OP_CLZ, VT_RUNE},
+        {CF_STR_INIT("__builtin_clzll"), OP_CLZ, VT_USIZE},
+        {CF_STR_INIT("__builtin_ctz"), OP_CTZ, VT_RUNE},
+        {CF_STR_INIT("__builtin_ctzll"), OP_CTZ, VT_USIZE},
+        {CF_STR_INIT("__builtin_popcount"), OP_POPCNT, VT_RUNE},
+        {CF_STR_INIT("__builtin_popcountll"), OP_POPCNT, VT_USIZE},
+    };
+    for (size_t i = 0; i < sizeof(builtins) / sizeof(*builtins); i++) {
+        if (underlying(args[0].type) != builtins[i].input || !cf_str_eq(function->name, builtins[i].name))
+            continue;
+        uint16_t count = op(p, builtins[i].operation, args[0].wire, WIRE_NONE);
+        if (builtins[i].operation == OP_CLZ && builtins[i].input == VT_RUNE)
+            count = op(p, OP_SUB, count, constant(p, VT_INT, 32).wire);
+        return (VValue){.type = VT_INT, .wire = count};
+    }
+    return (VValue){0};
+}
+
 static VValue foreign_call(VParser *p, VToken symbol) {
     VForeign *function = resolve_foreign_call(p, symbol);
     if (!function) cf_die(symbol.line, "V: undeclared C function '%.*s'", CF_STR_FMT(symbol.text));
@@ -4535,6 +4567,8 @@ static VValue foreign_call(VParser *p, VToken symbol) {
         } while (take(p, ',') && kind(p) != ')');
     }
     expect(p, ')', "')' after C arguments");
+    VValue intrinsic = foreign_intrinsic(p, function, args);
+    if (intrinsic.type) return intrinsic;
     VValue value = call(p, OP_EXTERN_CALL, function->id, function->result, args, count, function->count);
     if (callback_type(value.type)) value = foreign_callback_value(p, value);
     return function->noreturn ? terminating_call(p, value) : value;
