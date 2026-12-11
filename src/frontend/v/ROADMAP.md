@@ -686,6 +686,11 @@ with the installed V standard library on macOS ARM64. Its
 `cfabric app/clock.v --app-info` output matches reference V. A terminal
 smoke test renders the clock face and date and exits on Ctrl-Q.
 
+On the same host, `cfabric app/manpages.v` builds and runs with the installed
+standard library. A terminal test indexes a manual page from a temporary
+`MANPATH`, renders the catalog entry received from a worker, and exits
+on Ctrl-C. `cfabric app/word.v` builds and renders the Untitled document.
+
 From the VTK checkout, use `cfabric app/desktop.v` for the native integration
 check. With `v` on PATH, CFabric discovers the standard library and loads the
 desktop's dependencies and resolves the source-provided C helper path.
@@ -698,7 +703,7 @@ eleven-argument `@[c_extern]` binding for `v_os_posix_spawn`, and the
 instrumentation and conditional function attributes on the process and race
 helpers. Compilation accepts the signal macro and callback in
 `vlib/os/signal.c.v`, the `-lpthread` linker flag, and the scalar global
-initializer in `vlib/os/signal_darwin.c.v`. It now reaches the
+initializer in `vlib/os/signal_darwin.c.v`. It accepts the
 `project_manifest` declaration in VTK's `lib/app_info.v`. A fixture covers
 its call-and-fallback form. Compilation also accepts the unsigned shift in
 `duration_parse_limit` in `vlib/time/duration_parse.v` and the generic
@@ -740,9 +745,9 @@ the packed structures and union used by the Darwin socket address declarations.
 It also parses the socket-option enum tables in `vlib/net/socket_options.c.v`.
 It accepts the mbedTLS `$d` defaults and VTK's `title_prefix` initializer,
 which concatenates a field from an app metadata constant with a suffix.
-The plain desktop build reaches the SHA-256 constant table in
-`vlib/crypto/sha256/sha256block_generic.v`. Its inferred `int` elements include
-values outside the frontend's signed 32-bit `int` range.
+The SHA-256 constant table in `vlib/crypto/sha256/sha256block_generic.v`
+infers 64-bit elements when its untyped literals exceed the frontend's
+signed 32-bit `int` range.
 Upstream V 0.5.3 uses platform-width `int` on 64-bit targets. CFabric
 still uses 32-bit `int` there and needs to model C `int` independently
 when it adopts the wider V type.

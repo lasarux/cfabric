@@ -3348,7 +3348,7 @@ static VValue record_init(VParser *p, VRecord *record, int end, int opening_line
         const VField *field = &record->fields[index];
         check_field_access(p, record, field, at);
         store_field(p, value, field, coerce(p, field->type, typed_expression(p, 1, field->type), at, false));
-        if (!take(p, ',') && kind(p) != end && (end == ')' || !named || line(p) == at))
+        if (!take(p, ',') && kind(p) != end && (!named || line(p) == at))
             cf_die(line(p), "V: expected ',' or '%c' after field value", end);
         if (record->is_union && kind(p) != end)
             cf_die(line(p), "V: a union literal can initialize only one field");

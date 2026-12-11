@@ -30,6 +30,14 @@ fn delimiter(options LineOptions) u8 {
 	return options.delim
 }
 
+fn test_multiline_named_options() {
+	actual := delimiter(
+		delim: u8(42)
+		separator: u8(0)
+	)
+	assert actual == 42
+}
+
 fn checked(value int) ?int {
 	if value < 0 {
 		return none
