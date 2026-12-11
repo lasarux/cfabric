@@ -286,7 +286,7 @@ static int register_builtin_declaration(VParser *p, int file, VLexer declaration
     if (attrs.noalloc && !foreign) cf_die(line(p), "V: noalloc is currently supported on C declarations");
     int function = -1;
     if (foreign) register_foreign(p, true, attrs.noreturn);
-    else if (kind(p) == V_STRUCT) register_record(p, public, attrs.params, attrs.noinit, attrs.pack);
+    else if (kind(p) == V_STRUCT) register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.pack);
     else function = register_function(p, public, attrs, 0);
     p->lex = saved;
     p->file = saved_file;
@@ -682,7 +682,6 @@ static void register_declarations(VParser *p) {
             cf_die(line(p), "V: noinit attribute requires a struct");
         if (attrs.pack && kind(p) != V_STRUCT && kind(p) != V_UNION)
             cf_die(line(p), "V: pack attribute requires a struct or union");
-        /* Explicit reference literals allocate independently of by-value structs. */
         if (attrs.heap && kind(p) != V_STRUCT)
             cf_die(line(p), "V: heap attribute requires a struct");
         if (attrs.c_typedef && !foreign_record)
@@ -720,7 +719,7 @@ static void register_declarations(VParser *p) {
             }
         }
         else if ((kind(p) == V_STRUCT || kind(p) == V_UNION) && p->declaring_records)
-            register_record(p, public, attrs.params, attrs.noinit, attrs.pack);
+            register_record(p, public, attrs.params, attrs.noinit, attrs.heap, attrs.pack);
         else if (kind(p) == V_FN && !p->declaring_records) {
             if (!register_generic_function(p, public, attrs)) register_function(p, public, attrs, 0);
         }

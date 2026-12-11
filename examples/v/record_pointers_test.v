@@ -137,3 +137,30 @@ fn test_write_through_scalar_reference() {
 	unsafe { *reference = 42 }
 	assert value.value == 42
 }
+
+@[heap]
+struct ParentRecord {
+mut:
+	count int
+}
+
+struct ChildRecord {
+	parent &ParentRecord
+}
+
+fn (mut parent ParentRecord) child() ChildRecord {
+	assert &parent == ChildRecord{parent: parent}.parent
+	return ChildRecord{parent: parent}
+}
+
+fn build_child() ChildRecord {
+	mut parent := ParentRecord{count: 2}
+	child := parent.child()
+	parent.count = 42
+	return child
+}
+
+fn test_heap_receiver_reference() {
+	child := build_child()
+	assert child.parent.count == 42
+}

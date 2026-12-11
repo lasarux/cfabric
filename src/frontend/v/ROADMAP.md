@@ -251,6 +251,8 @@ References to V structs support field reads and read-only method calls.
 Explicit reference literals such as `&Item{value: 1}` allocate
 application-owned storage. Nested arrays transfer to the same owner so
 references returned from a function keep their contents.
+Local `@[heap]` structs use application-owned storage and can coerce to a
+matching reference while keeping the original receiver.
 Type-qualified static methods such as `Time.new(t)` take no receiver
 argument. Calls can use the declaring module qualifier or a selective type
 import. Generic static methods accept explicit type arguments.

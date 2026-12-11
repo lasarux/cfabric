@@ -77,7 +77,7 @@ typedef struct {
     uint16_t array_binding; /* Wire to a writable array header, plus one. */
     uint16_t buffer_storage; /* Optional wire to the allocating frame's buffer metadata, plus one. */
     uint16_t buffer_capacity; /* Remaining capacity of a byte array address, plus one. */
-    bool writable, terminates, shared_owner, borrowed_array;
+    bool writable, terminates, shared_owner, borrowed_array, addressable_record;
 } VValue;
 
 typedef struct {
@@ -252,7 +252,7 @@ typedef struct {
     VType type;
     uint16_t module, file, generic, bindings;
     uint8_t pack;
-    bool public, has_array, params, noinit, laid_out, laying_out;
+    bool public, has_array, params, noinit, heap, laid_out, laying_out;
     bool is_union, is_sum, is_option, is_interface, is_map, is_tuple, opaque_c;
 } VRecord;
 
@@ -262,7 +262,7 @@ typedef struct {
     VLexer body;
     uint16_t module, file;
     uint8_t pack;
-    bool public, params, noinit;
+    bool public, params, noinit, heap;
 } VGenericRecord;
 
 typedef struct {
@@ -895,6 +895,7 @@ static VValue pack_interface(VParser *p, VType type, VValue value, int at);
 static VValue pack_record_error(VParser *p, VValue value, int at);
 static VValue foreign_callback_value(VParser *p, VValue value);
 static VValue borrow_array_view(VParser *p, VType type, VValue array);
+static VValue retain_record_storage(VParser *p, VValue value, int at);
 
 static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit) {
     if (value.type == type) return value;
@@ -910,6 +911,13 @@ static VValue coerce(VParser *p, VType type, VValue value, int at, bool explicit
         return value;
     }
     if (record_type(type) && underlying(type) == underlying(single_pointer_target(value.type))) {
+        value.type = type;
+        value.addressable_record = true;
+        return value;
+    }
+    if (record_type(value.type) && record_of(value.type)->heap &&
+        underlying(single_pointer_target(type)) == underlying(value.type)) {
+        if (!value.addressable_record) value = retain_record_storage(p, value, at);
         value.type = type;
         return value;
     }
@@ -1277,8 +1285,6 @@ static VValue project_interface(VParser *p, VType type, VValue source, int at) {
     return value;
 }
 
-static VValue retain_record_storage(VParser *p, VValue value, int at);
-
 static VValue pack_interface(VParser *p, VType type, VValue payload, int at) {
     if (interface_type(payload.type)) return project_interface(p, type, payload, at);
     if (record_type(payload.type)) {
@@ -1458,6 +1464,7 @@ static VValue local_value(VParser *p, int index) {
         value.array_binding = binding + 1;
     }
     value.borrowed_array = local->borrowed_array;
+    value.addressable_record = local->addressable_record;
     if (underlying(local->type) == VT_STRING) {
         value.string_binding = (uint16_t)index + 1;
         if (local->string_size)
@@ -1509,7 +1516,7 @@ static void store_local(VParser *p, VToken name, bool mutable, VValue value) {
         p->array_scope_used = true;
         value = binding;
     } else if (record_type(value.type)) {
-        bool retain = addressed && addressed->field && g_cf.main_core_id >= 0;
+        bool retain = g_cf.main_core_id >= 0 && (record_of(value.type)->heap || (addressed && addressed->field));
         if (retain) value = retain_record_storage(p, value, name.line);
         else value = snapshot_record(p, value);
         p->locals[index].addressable_record = p->locals[index].retained_record = retain;
@@ -3250,6 +3257,7 @@ static VRecord *specialize_record(VParser *p, int id, VToken name, bool layout) 
     VRecord *record = add_record(name.line);
     *record = (VRecord){.type = record->type, .module = generic->module, .file = generic->file,
                         .public = generic->public, .params = generic->params, .noinit = generic->noinit,
+                        .heap = generic->heap,
                         .pack = generic->pack,
                         .alignment = 1, .body = generic->body, .generic = (uint16_t)(id + 1),
                         .bindings = binding_id};
@@ -4920,7 +4928,8 @@ static VValue variable_address(VParser *p, int at) {
             return value;
         }
         bool indexed = kind(p) == '[';
-        bool existing_reference = indexed ? p->locals[local].array_parameter : value.borrowed_array;
+        bool existing_reference = indexed ? p->locals[local].array_parameter
+                                          : value.borrowed_array || value.addressable_record;
         if ((!p->unsafe && !existing_reference) || (!record_type(value.type) && !array_type(value.type)))
             cf_die(at, "V: taking a local struct or array address requires unsafe");
         if (take(p, '[')) {
@@ -8167,7 +8176,7 @@ static VTypeParams type_parameter_names(VParser *p) {
     return params;
 }
 
-static void register_record(VParser *p, bool public, bool params, bool noinit, uint8_t pack) {
+static void register_record(VParser *p, bool public, bool params, bool noinit, bool heap, uint8_t pack) {
     bool is_union = take(p, V_UNION);
     if (!is_union) expect(p, V_STRUCT, "'struct'");
     VToken name = expect(p, V_NAME, is_union ? "a union name" : "a struct name");
@@ -8186,11 +8195,12 @@ static void register_record(VParser *p, bool public, bool params, bool noinit, u
         generic_records.data = data;
         data[generic_records.count++] = (VGenericRecord){.name = name.text, .type_params = type_params,
             .body = p->lex, .module = module, .file = p->file, .pack = pack,
-            .public = public, .params = params, .noinit = noinit};
+            .public = public, .params = params, .noinit = noinit, .heap = heap};
     } else {
         VRecord *record = register_concrete_record(p, name, p->lex, public);
         record->params = params;
         record->noinit = noinit;
+        record->heap = heap;
         record->is_union = is_union;
         record->pack = pack;
     }
@@ -9017,7 +9027,8 @@ static void lower_function(VParser *p, uint32_t id) {
         }
         if (record_type(type)) {
             VAddressedName *addressed = addressed_name(name);
-            bool retain = !borrowed && addressed && addressed->field && g_cf.main_core_id >= 0;
+            bool retain = !borrowed && g_cf.main_core_id >= 0 &&
+                (record_of(type)->heap || (addressed && addressed->field));
             if (!borrowed) {
                 value = retain ? retain_record_storage(p, value, line(p)) : snapshot_record(p, value);
                 write_slot(p, index, value);
