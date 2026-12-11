@@ -1033,3 +1033,13 @@ fn test_mutable_array_field_growth() {
 	assert collector.rows.len == 1 && collector.rows[0][0] == 'new'
 	assert before.len == 2 && before[0][0] == 'initial'
 }
+
+fn test_array_copy() {
+	mut values := [1, 2, 3, 4]!
+	assert copy(mut values[1..], values[..3]) == 3
+	assert values == [1, 1, 2, 3]!
+	assert copy(mut values, []int{}) == 0
+	mut bytes := []u8{len: 3}
+	assert copy(mut bytes, 'abcde') == 3
+	assert bytes.bytestr() == 'abc'
+}

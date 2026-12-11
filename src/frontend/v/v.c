@@ -4070,6 +4070,7 @@ static VValue compare_raw_bytes(VParser *p, int at) {
 
 static VValue encode_utf32_buffer(VParser *p, VToken name, bool terminate);
 static VValue tos_string(VParser *p, int at);
+static VValue copy_array_elements(VParser *p, int at);
 #include "process_lowering.inc"
 
 static VValue parse_call(VParser *p, VToken name, uint16_t module) {
@@ -4097,6 +4098,8 @@ static VValue parse_call(VParser *p, VToken name, uint16_t module) {
         }
     }
     if (id < 0) id = specialize_function(p, module, name, VT_VOID, false);
+    if (id < 0 && local && cf_str_eq(name.text, CF_STR_LIT("copy")))
+        return copy_array_elements(p, name.line);
     bool string_buffer = module == V_BUILTIN_NAMESPACE && cf_str_eq(name.text, CF_STR_LIT("malloc_string_buffer"));
     if (id < 0 && local && (string_buffer || cf_str_eq(name.text, CF_STR_LIT("malloc_noscan"))))
         return parse_malloc_noscan(p, name.line);

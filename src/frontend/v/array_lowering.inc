@@ -324,3 +324,36 @@ static VValue push_array_items(VParser *p, VValue array, int at) {
     mark(p, done);
     return (VValue){.type = VT_VOID, .wire = WIRE_NONE};
 }
+
+static VValue copy_array_elements(VParser *p, int at) {
+    expect(p, V_MUT, "'mut' before the copy destination");
+    VValue destination = expression(p, 1);
+    if (!array_type(destination.type) || !destination.writable)
+        cf_die(at, "V: copy requires a mutable destination array");
+    VType element = array_of(destination.type).element;
+    if (borrows_array(element))
+        cf_die(at, "V: copy does not yet support elements with borrowed arrays");
+    expect(p, ',', "',' before the copy source");
+    VValue source = expression(p, 1);
+    expect(p, ')', "')' after copy arguments");
+    bool string = underlying(source.type) == VT_STRING && element == VT_BYTE;
+    if (!string && (!array_type(source.type) || array_of(source.type).element != element))
+        cf_die(at, "V: copy source must match the destination element type '%s'", type_name(element));
+
+    VValue available = collection_length(p, source, at);
+    VValue capacity = array_length(p, destination);
+    VValue shorter = compare(p, CC_LT, available, capacity);
+    VValue count = {.type = VT_INT,
+        .wire = emit(p, OP_MUX, FLAG_PURE, 0, available.wire, capacity.wire, shorter.wire, 0)};
+    uint32_t done = label(p);
+    branch(p, OP_BRZ, count.wire, done);
+    VValue stride = constant(p, VT_USIZE, element_stride(element));
+    VValue args[] = {
+        {.type = VT_POINTER, .wire = array_data(p, destination)},
+        {.type = VT_POINTER, .wire = string ? source.wire : array_data(p, source)},
+        {.type = VT_USIZE, .wire = op(p, OP_MUL, count.wire, stride.wire)},
+    };
+    native_call(p, "memmove", VT_POINTER, args, 3, 3);
+    mark(p, done);
+    return count;
+}
