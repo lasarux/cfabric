@@ -5000,11 +5000,21 @@ static VValue slice_collection(VParser *p, VValue array, VValue start, bool gate
     return result;
 }
 
-static uint16_t index_in_bounds(VParser *p, VValue collection, VValue index, int at) {
-    VValue length = collection_length(p, collection, at);
-    VValue nonnegative = compare(p, CC_GE, index, constant(p, VT_INT, 0));
-    VValue in_range = compare(p, CC_LT, index, length);
+static VValue subscript_expression(VParser *p, int at) {
+    VValue index = expression(p, 1);
+    if (!integer_width(numeric_base(index.type))) cf_die(at, "V: an index must be an integer");
+    index.type = numeric_base(index.type);
+    return index;
+}
+
+static uint16_t subscript_in_bounds(VParser *p, VValue index, VValue length) {
+    VValue nonnegative = compare_integers(p, CC_GE, index, constant(p, VT_INT, 0));
+    VValue in_range = compare_integers(p, CC_LT, index, length);
     return op(p, OP_AND, nonnegative.wire, in_range.wire);
+}
+
+static uint16_t index_in_bounds(VParser *p, VValue collection, VValue index, int at) {
+    return subscript_in_bounds(p, index, collection_length(p, collection, at));
 }
 
 static void check_index_bounds(VParser *p, VValue collection, VValue index, int at) {
@@ -5082,10 +5092,10 @@ static VValue indexed_value(VParser *p, VValue collection, bool gated, int at) {
     if (!array_type(collection.type) && underlying(collection.type) != VT_STRING)
         cf_die(at, "V: indexing requires an array or a string");
     if (take(p, V_RANGE)) return slice_collection(p, collection, constant(p, VT_INT, 0), gated, at);
-    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
-    if (take(p, V_RANGE)) return slice_collection(p, collection, index, gated, at);
+    VValue index = subscript_expression(p, at);
+    if (take(p, V_RANGE)) return slice_collection(p, collection, coerce(p, VT_INT, index, at, false), gated, at);
     expect(p, ']', "']' after index");
-    if (gated) index = relative_index(p, index, collection_length(p, collection, at));
+    if (gated) index = relative_index(p, coerce(p, VT_INT, index, at, false), collection_length(p, collection, at));
     if (kind(p) == V_OR_BLOCK || (kind(p) == '{' && p->depth == p->guard_depth))
         return optional_index(p, collection, index, at);
     check_index_bounds(p, collection, index, at);
@@ -5098,7 +5108,7 @@ static VValue array_element_reference(VParser *p, VValue array, int at) {
     for (;;) {
         if (!array_type(array.type)) cf_die(at, "V: taking an indexed address requires an array");
         VType element = array_of(array.type).element;
-        VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+        VValue index = subscript_expression(p, at);
         expect(p, ']', "']' after array index");
         check_index_bounds(p, array, index, at);
         VValue address = element_address(p, array, index);
@@ -5219,11 +5229,9 @@ static VValue variable_address(VParser *p, int at) {
             VValue length = constant(p, VT_INT, value->array_count);
             VValue data = constant_array_data(p, value, at);
             expect(p, '[', "'[' after constant array");
-            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+            VValue index = subscript_expression(p, at);
             expect(p, ']', "']' after constant array index");
-            uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
-            uint16_t upper = compare(p, CC_LT, index, length).wire;
-            guard_or_panic(p, op(p, OP_AND, lower, upper), "constant array index out of range");
+            guard_or_panic(p, subscript_in_bounds(p, index, length), "constant array index out of range");
             return (VValue){.type = typed_pointer_tag(element, 1, at),
                             .wire = offset_elements(p, data.wire, index, element)};
         }
@@ -5236,13 +5244,11 @@ static VValue variable_address(VParser *p, int at) {
     }
     if (!global || !array_type(global->type)) cf_die(at, "V: address-taking currently requires a global array");
     expect(p, '[', "'[' after global array");
-    VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+    VValue index = subscript_expression(p, at);
     expect(p, ']', "']' after global array index");
     VValue array = global_value(p, global);
     VValue length = array_length(p, array);
-    uint16_t lower = compare(p, CC_GE, index, constant(p, VT_INT, 0)).wire;
-    uint16_t upper = compare(p, CC_LT, index, length).wire;
-    guard_or_panic(p, op(p, OP_AND, lower, upper), "global array index out of range");
+    guard_or_panic(p, subscript_in_bounds(p, index, length), "global array index out of range");
     VArrayType type = array_of(global->type);
     const char *target = type.element == VT_USIZE ? "u64" : type_name(type.element);
     VType pointer = type.element == VT_BYTE ? typed_pointer_tag(VT_BYTE, 1, at)
@@ -6641,7 +6647,7 @@ static bool assign_map_index(VParser *p, VToken name, VLexer path, VToken oper, 
             map = load_field(p, map, &field);
         } else {
             expect(p, '[', "'[' before array index");
-            VValue index = coerce(p, VT_INT, expression(p, 1), at, false);
+            VValue index = subscript_expression(p, at);
             expect(p, ']', "']' after array index");
             check_index_bounds(p, map, index, at);
             map = load_element(p, map, index);
@@ -7001,7 +7007,7 @@ static void assignment(VParser *p, VAssignment context) {
                     }
                     if (!array_type(base.type) || !base.writable)
                         cf_die(name.line, "V: indexed assignment requires a mutable array");
-                    VValue subscript = coerce(p, VT_INT, expression(p, 1), name.line, false);
+                    VValue subscript = subscript_expression(p, name.line);
                     expect(p, ']', "']' after array index");
                     check_index_bounds(p, base, subscript, name.line);
                     VType element = array_of(base.type).element;

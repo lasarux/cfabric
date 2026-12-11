@@ -1092,3 +1092,15 @@ fn test_unsafe_scalar_pointer_indexing() {
 	}
 	assert values == [i64(12), i64(20), i64(45)]
 }
+
+const indexed_numbers = [10, 20, 30]
+
+fn test_wide_array_subscripts() {
+	index := u32(1)
+	assert unsafe { *(&indexed_numbers[index]) } == 20
+	mut values := indexed_numbers.clone()
+	values[u64(2)] = 80
+	assert values[i64(2)] == 80
+	assert (values[u64(0x100000000)] or { -1 }) == -1
+	assert (values[i64(-0x100000000)] or { -1 }) == -1
+}
