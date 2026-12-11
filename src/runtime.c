@@ -928,6 +928,11 @@ int cf_link_resolving(void) { return s_link_resolving; }
 int cf_link_finalize(void) {
     int64_t fin_t0 = cf_now_ns();
     int unresolved = 0;
+    struct { uint64_t addr; uint32_t off; } veneers[512];
+    uint32_t veneer_cnt = 0;
+    if (g_cf.target_arch == ARCH_ARM64 && s_link.reloc_count > 0) {
+        cf_fabric_write_enable();
+    }
     s_link_resolving = 1;   /* allow the host fallback for libc symbols */
     for (uint32_t i = 0; i < s_link.reloc_count; i++) {
         CfLinkReloc *r = &s_link.relocs[i];
@@ -944,7 +949,43 @@ int cf_link_finalize(void) {
              * absolute imm64 for x86-64, the literal loaded by auipc+ld on RV64. */
             memcpy(g_cf.jit_buf + r->patch_off, &value, sizeof(value));
         } else {
-            link_patch_mov64(r->patch_off, value);
+            uint32_t insn0 = 0;
+            memcpy(&insn0, g_cf.jit_buf + r->patch_off, 4);
+            if ((insn0 & 0xFC000000u) == 0x94000000u) {
+                intptr_t delta = (intptr_t)value - (intptr_t)(g_cf.jit_buf + r->patch_off);
+                if (delta < -0x08000000LL || delta >= 0x08000000LL || (delta & 3) != 0) {
+                    uint32_t voff = UINT32_MAX;
+                    for (uint32_t v = 0; v < veneer_cnt; v++) {
+                        if (veneers[v].addr == value) { voff = veneers[v].off; break; }
+                    }
+                    if (voff == UINT32_MAX) {
+                        if (g_cf.jit_len + 20u > cf_jit_capacity()) {
+                            cf_die(0, "ARM64 link veneer overflow");
+                        }
+                        voff = g_cf.jit_len;
+                        for (int k = 0; k < 4; k++) {
+                            uint32_t mov = (k == 0 ? 0xD2800010u : 0xF2800010u) |
+                                           ((uint32_t)k << 21) |
+                                           (((uint32_t)(value >> (k * 16)) & 0xFFFFu) << 5);
+                            memcpy(g_cf.jit_buf + g_cf.jit_len, &mov, 4);
+                            g_cf.jit_len += 4;
+                        }
+                        uint32_t br = 0xD61F0200u; /* br x16 */
+                        memcpy(g_cf.jit_buf + g_cf.jit_len, &br, 4);
+                        g_cf.jit_len += 4;
+                        if (veneer_cnt < 512) {
+                            veneers[veneer_cnt].addr = value;
+                            veneers[veneer_cnt].off  = voff;
+                            veneer_cnt++;
+                        }
+                    }
+                    delta = (intptr_t)(g_cf.jit_buf + voff) - (intptr_t)(g_cf.jit_buf + r->patch_off);
+                }
+                uint32_t bl = 0x94000000u | (((uint32_t)delta >> 2) & 0x03FFFFFFu);
+                memcpy(g_cf.jit_buf + r->patch_off, &bl, 4);
+            } else {
+                link_patch_mov64(r->patch_off, value);
+            }
         }
     }
     s_link_resolving = 0;

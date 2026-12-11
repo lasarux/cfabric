@@ -1219,6 +1219,23 @@ static CF_SCRATCH(uint8_t, s_cmp_flags_only, MAX_NODES);
 static CF_SCRATCH(uint8_t, s_arm_frame_fold, MAX_NODES);
 static CF_SCRATCH(int32_t, s_arm_frame_off, MAX_NODES);
 
+static void a_jit_addr(uint32_t rd, uint64_t addr) {
+#ifndef CF_EMBED
+    uint64_t pc = (uint64_t)(uintptr_t)(g_cf.jit_buf + s_off);
+    int64_t page_delta = (int64_t)(addr & ~4095ULL) - (int64_t)(pc & ~4095ULL);
+    if (page_delta >= -0x80000000LL && page_delta <= 0x7FFFF000LL) {
+        int64_t imm_pages = page_delta >> 12;
+        uint32_t immlo = (uint32_t)(imm_pages & 3LL);
+        uint32_t immhi = (uint32_t)((imm_pages >> 2) & 0x7FFFFLL);
+        emit32(0x90000000u | (immlo << 29) | (immhi << 5) | rd); /* adrp rd, #page */
+        uint32_t po = (uint32_t)(addr & 4095ULL);
+        if (po) emit32(0x91000000u | (po << 10) | (rd << 5) | rd); /* add rd, rd, #off */
+        return;
+    }
+#endif
+    a_mov_imm64(rd, addr);
+}
+
 static void arm64_emit_link_call(ExternFn *ef) {
     if (!ef->resolved_addr) {
         ef->resolved_addr = cf_link_lookup(ef->name);
@@ -1232,12 +1249,9 @@ static void arm64_emit_link_call(ExternFn *ef) {
             return;
         }
 #endif
-        a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
-    } else {
-        cf_link_record_reloc(s_off, ef->name);
-        a_mov64_placeholder(16);
     }
-    emit32(0xD63F0200u); /* blr x16 */
+    cf_link_record_reloc(s_off, ef->name);
+    emit32(0x94000000u); /* bl rel26 (patched by cf_link_finalize or via veneer) */
 }
 
 static void emit_one_core_arm64(IPCore *core) {
@@ -2370,10 +2384,11 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_reloc(rd, RELOC_GLOBAL, global_id_at_offset((uint32_t)n->imm));
             } else if (g_cf.cli_flags & CLI_HOSTED_EXE) {
                 a_reloc(rd, RELOC_DATA, (uint32_t)n->imm);
+            } else if (is_bm) {
+                a_mov_imm64(rd, 0x41000000ULL + (uint32_t)n->imm);
             } else {
-                uint64_t base = is_bm ? 0x41000000ULL
-                                      : (uint64_t)(uintptr_t)cf_jit_data_ptr();
-                a_mov_imm64(rd, base + (uint32_t)n->imm);
+                uint64_t base = (uint64_t)(uintptr_t)cf_jit_data_ptr();
+                a_jit_addr(rd, base + (uint32_t)n->imm);
             }
             store_int_dst(n, rd);
             break;
@@ -2390,7 +2405,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_reloc(rd, RELOC_STRING, (uint32_t)n->imm);
             } else {
                 uint64_t addr = (uint64_t)(uintptr_t)cf_jit_strings_ptr() + (uint64_t)(uint32_t)n->imm;
-                a_mov_imm64(rd, addr);
+                a_jit_addr(rd, addr);
             }
             store_int_dst(n, rd);
             break;
@@ -2427,7 +2442,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     cf_die(0, "unresolved external symbol '%s' (not available for this target)",
                            ef->name);
                 }
-                a_mov_imm64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+                a_jit_addr(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
             } else {
                 add_fixup(AFIX_CORE_MOV64, (uint32_t)n->imm);
                 a_mov64_placeholder(rd);
