@@ -19,6 +19,23 @@ fn test_result_values() ! {
 	assert signed_magnitude > u64(9_223_372_036_854_775_807)
 }
 
+fn optional_metadata(available bool) ?Metadata {
+	return metadata(available) or {
+		assert err.msg() == 'metadata unavailable'
+		none
+	}
+}
+
+fn optional_version(available bool) ?string {
+	return (metadata(available) or { Metadata{ version: 'unknown' } }).version
+}
+
+fn test_result_fallback_in_option_context() {
+	assert optional_metadata(false) == none
+	assert (optional_metadata(true) or { panic('missing metadata') }).version == '1.2.3'
+	assert (optional_version(false) or { panic('missing version') }) == 'unknown'
+}
+
 fn test_discarded_result_fallback() {
 	metadata(false) or {}
 	metadata(false) or { assert err.msg() == 'metadata unavailable' }

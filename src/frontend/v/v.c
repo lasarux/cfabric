@@ -153,7 +153,7 @@ typedef struct {
 
 typedef struct {
     uint16_t slot, buffer_slot, string_size_slot;
-    VType type, expected;
+    VType type, expected, fallback_payload;
     uint32_t offset, pending_enum;
     bool has_string_size, discard;
 } VJoin;
@@ -2215,6 +2215,11 @@ static VType tuple_tag(VParser *p, const VType *items, uint8_t count, int at);
 static VValue map_literal(VParser *p, VType expected);
 static VValue empty_array(VParser *p, VType type);
 static bool type_starts(int k);
+
+static bool ends_expression(int next) {
+    return next != '.' && next != '[' && next != '#' && next != '(' && next != '?' && next != '!' &&
+           next != V_AS && next != V_OR_BLOCK && !precedence(next);
+}
 
 static VValue typed_expression(VParser *p, int min_prec, VType expected) {
     if (map_type(expected) && kind(p) == '{') return map_literal(p, expected);
@@ -5118,9 +5123,14 @@ static VValue operand(VParser *p) {
         VToken member = expect_member_name(p, "an enum member");
         return constant(p, p->expected_enum, find_enum_member(p->expected_enum, member));
     }
-    if (take(p, '(')) {
-        VValue value = p->expected_branch && p->expected_branch_depth == p->depth
-            ? typed_expression(p, 1, p->expected_branch) : expression(p, 1);
+    if (kind(p) == '(') {
+        VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
+        if (option_type(expected)) {
+            VLexer after = p->lex;
+            if (skip_group(&after, '(', ')') && !ends_expression(after.token.kind)) expected = VT_VOID;
+        }
+        v_advance(&p->lex);
+        VValue value = expected ? typed_expression(p, 1, expected) : expression(p, 1);
         expect(p, ')', "')'");
         return value;
     }
@@ -5785,9 +5795,15 @@ static void bind_error(VParser *p, VValue error) {
 
 static bool terminal_fallback(VLexer lex) {
     skip_block(&lex);
-    int next = lex.token.kind;
-    return next != '.' && next != '[' && next != '#' && next != '(' && next != '?' && next != '!' &&
-           next != V_AS && next != V_OR_BLOCK && !precedence(next);
+    return ends_expression(lex.token.kind);
+}
+
+static VJoin fallback_join(VParser *p, VType payload, bool discard) {
+    VJoin join = {.slot = WIRE_NONE, .discard = discard};
+    if (discard) join.type = payload;
+    else if (p->expected_branch_depth == p->depth && option_type(p->expected_branch) &&
+             terminal_fallback(p->lex)) join.expected = p->expected_branch;
+    return join;
 }
 
 static VValue checked_option(VParser *p, VValue value, int at, bool fallback, bool discard) {
@@ -5807,13 +5823,8 @@ static VValue checked_option(VParser *p, VValue value, int at, bool fallback, bo
 
     uint32_t missing = label(p);
     branch(p, OP_BRZ, tag.wire, missing);
-    VType expected = p->expected_branch_depth == p->depth ? p->expected_branch : VT_VOID;
-    VJoin join = {.slot = WIRE_NONE, .discard = discard};
-    if (discard) join.type = payload->type;
-    else {
-        if (option_type(expected) && terminal_fallback(p->lex)) join.expected = expected;
-        store_join_value(p, &join, load_field(p, value, payload), at);
-    }
+    VJoin join = fallback_join(p, payload->type, discard);
+    if (!discard) store_join_value(p, &join, load_field(p, value, payload), at);
     jump(p, done);
     mark(p, missing);
     block(p, &join);
@@ -5842,9 +5853,9 @@ static VValue checked_result(VParser *p, VValue result, int at, bool fallback, b
 
     uint32_t failed = label(p);
     branch(p, OP_BRNZ, error.wire, failed);
-    VJoin join = {.slot = WIRE_NONE, .discard = discard};
-    if (discard) join.type = payload;
-    else if (payload != VT_VOID) store_join_value(p, &join, load_result_payload(p, result), at);
+    VJoin join = fallback_join(p, payload, discard);
+    if (join.expected) join.fallback_payload = payload;
+    if (!discard && payload != VT_VOID) store_join_value(p, &join, load_result_payload(p, result), at);
     jump(p, done);
     mark(p, failed);
     int locals = p->local;
@@ -8092,6 +8103,7 @@ static VValue tuple_expression(VParser *p, VType type, int at) {
 }
 
 static VValue branch_expression(VParser *p, const VJoin *join, int at) {
+    if (join->fallback_payload) return tuple_expression(p, join->fallback_payload, at);
     VType expected = tuple_type(join->type) ? join->type : join->expected;
     if (tuple_type(expected)) return tuple_expression(p, expected, at);
     if (option_type(expected)) return typed_expression(p, 1, expected);
@@ -8259,6 +8271,9 @@ static bool block(VParser *p, VJoin *join) {
             if (kind(p) != '}' && value.type != VT_VOID && !call_statement)
                 cf_die(at, "V: branch value must be the final expression");
             if (kind(p) == '}' && value.type != VT_VOID) {
+                /* An option context permits none but ordinary defaults still match the payload. */
+                if (join->fallback_payload && value.type != VT_NONE && value.type != join->expected)
+                    value = coerce(p, join->fallback_payload, value, at, false);
                 if (join->discard) (void)coerce(p, join->type, value, at, false);
                 else store_join_value(p, join, value, at);
                 yielded = true;
