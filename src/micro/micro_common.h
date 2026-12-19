@@ -68,7 +68,6 @@ void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
 
 /* Individual frontend entry points (each emits C99 into out and returns) */
 void micro_python_to_c(const char *src, MicroBuf *out);
-void micro_rust_to_c(const char *src, MicroBuf *out);
 void micro_go_to_c(const char *src, MicroBuf *out);
 void micro_js_to_c(const char *src, MicroBuf *out);
 void micro_java_to_c(const char *src, const char *path, MicroBuf *out);

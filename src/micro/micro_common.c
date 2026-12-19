@@ -197,7 +197,6 @@ void micro_compile(CfLanguage lang, const char *src, const char *path) {
     }
     switch (lang) {
         case CF_LANG_PYTHON:  micro_python_to_c(src, &out); break;
-        case CF_LANG_RUST:    micro_rust_to_c(src, &out); break;
         case CF_LANG_GO:      micro_go_to_c(src, &out); break;
         case CF_LANG_JS:      micro_js_to_c(src, &out); break;
         case CF_LANG_JAVA:    micro_java_to_c(src, path, &out); break;

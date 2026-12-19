@@ -11,7 +11,7 @@ Its defining design choice is a **zero-`malloc` compiler**: the pipeline runs in
 ## 1. Compiler Core
 
 ### Pipeline
-A 6-stage HLS-style pipeline: preprocessor/lexer → C99 type & HLS synthesiser → logic optimiser → dual-bank place-and-route → target bitstream → execute/link. Frontends other than C (Fab through C; Vala, V, TypeScript, Lisp, Swift and the legacy micro-languages) lower into the netlist.
+A 6-stage HLS-style pipeline: preprocessor/lexer → C99 type & HLS synthesiser → logic optimiser → dual-bank place-and-route → target bitstream → execute/link. Frontends other than C (Fab through C; Rust, Vala, V, TypeScript, Lisp, Swift and the legacy micro-languages) lower into the netlist.
 
 ### IR
 - Flat **16-byte `Node` netlist IR** with `uint16_t` wires.
@@ -48,7 +48,7 @@ Copy bypass, constant folding, unsigned power-of-two and odd-multiplier strength
 | **C99 + libc FFI** | Mature / primary | Full compiler, JIT, HLS frontend |
 | **Fab** (`.fab`) | Stable | Indentation-based systems/HLS language: slices, `\|` pipelines, `Result[T,E]`, pattern matching, enums, closures, modules, inline tests |
 | **HolyC** (`.HC`, `.hc`) | Experimental | TempleOS-style core and `holyc-lang` extensions with direct IR generation, host-JIT `#exe` and native assembly (see [`holyc.md`](holyc.md)) |
-| **Rust** (`.rs`) | Experimental | Modular `src/frontend/rust/` Tiers 1–22: generics, `struct<T, const N>`, tagged enums, `match` guards/tuple patterns, `trait`/`Self`/`where`/assoc consts, `&[T]`/`&mut [T]` sub-slices, raw pointers, software `i128`/`u128`, endian/wrapping/saturating methods, move-aware `Drop`, multi-arm `macro_rules!`, `const fn`, `static`, `unsafe`, `#[hw]`/`--verilog`, self-contained `-o` executables (see [`rust.md`](rust.md)) |
+| **Rust** (`.rs`) | Experimental | Direct IR lowering after type and borrow checking. Tiers 1–22 cover generics, `struct<T, const N>`, tagged enums, `match` guards/tuple patterns, `trait`/`Self`/`where`/assoc consts, `&[T]`/`&mut [T]` sub-slices, raw pointers, software `i128`/`u128`, endian/wrapping/saturating methods, move-aware `Drop`, multi-arm `macro_rules!`, `const fn`, `static`, `unsafe`, `#[hw]`/`--verilog`, self-contained `-o` executables (see [`rust.md`](rust.md)) |
 | **Vala** (`.vala`) | Experimental | Direct netlist frontend: typed inference, structs/classes, native ABI, `--verilog` |
 | **V** (`.v`) | Experimental | Direct netlist frontend: modules, cross-file C headers, joinable threads/`spawn`, collections/maps/moves/checked indexing, embedded-zero strings, sum-type reflection, narrowed generic inference, heap record array-field init, typedef pointers/pthreads, Darwin 64-bit inode ABI, JIT/objects, `--verilog` |
 | **TypeScript** (`.ts`) | Experimental | Native functions plus `JSON.parse`/`JSON.stringify` |
@@ -213,7 +213,7 @@ Across 20 C99 benchmarks on Apple Silicon ARM64:
 - **~6.4× faster compile** than `clang -O3` and **1.7× faster than TinyCC**.
 - Pipelined compile of the 20 sources: **0.288 ms**; wall time **3.55 ms**.
 
-Across 15 unmodified `no_std` Rust benchmarks vs. `rustc 1.100.1 -O` (5-run median, 15/15 byte-for-byte match, [`rust.md`](rust.md)):
+Historical results for the former C99 emitter across 15 unmodified `no_std` Rust benchmarks vs. `rustc 1.100.1 -O` (5-run median, 15/15 byte-for-byte match, [`rust.md`](rust.md)):
 - **5.3–6.9 ms** `-o` compile time (**15–20× faster** than `rustc -O` `102–118 ms`), **48 KB** binaries vs. **426 KB**.
 - **10/15 beat `rustc -O`**, **12/15 ≤ 1.11×** (`le_codec` 1.34×, `crc32` 1.49×, `chacha20` 1.82×).
 - Local dead-`OP_FFLOP_WR` elimination also cuts generated FPGA Verilog by **27%** on `sum_sq` (`3987B` → `2904B`).

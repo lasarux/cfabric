@@ -5,11 +5,12 @@ CFabric lowers its flat 16-byte Circuit Netlist IR directly into Verilator- and 
 ## First-Class & Tier-1 Frontends
 
 - **First-class Verilog frontends**: **C99**, **Fab**, **Vala**, **V**, and **Lisp**. C, Fab and Lisp share the C frontend (`c_lexer.c` / `c_synth.c`) — Lisp compiles its source to `cfrt_lisp_vm` words at compile time and emits C — while Vala and V lower directly to `cf_ir_append()` and populate parameter/return types and narrow integer ops.
-- **Tier-1 FPGA Micro-Languages** (`src/micro/`): **MicroRust** (`.rs`), **MicroZig** (`.zig`), **MicroMATLAB** (`.m`), and **MicroPython** (`.py`) preserve explicit `i8`–`u64` widths and translate hardware attributes into `#pragma cf hls` directives.
+- **Rust** (`.rs`, including `--lang=microrust`) lowers checked types and hardware attributes directly into the netlist. The Rust frontend records port widths, signedness, and pipeline settings on each core and expands fixed-point helpers into IR operations.
+- **Tier-1 FPGA Micro-Languages** (`src/micro/`): **MicroZig** (`.zig`), **MicroMATLAB** (`.m`), and **MicroPython** (`.py`) preserve explicit `i8`–`u64` widths and translate hardware attributes into `#pragma cf hls` directives.
 
 ## HLS Pragmas & Frontend Attributes
 
-| Intent | C / Fab | MicroRust | MicroPython | MicroZig / MicroMATLAB |
+| Intent | C / Fab | Rust | MicroPython | MicroZig / MicroMATLAB |
 | :--- | :--- | :--- | :--- | :--- |
 | Mark top-level HW kernel | `#pragma cf hls kernel` | `#[hw]` / `#[kernel]` | `@hw` / `@kernel` | `// @hls kernel` / `% @hls kernel` |
 | Pipeline initiation interval | `#pragma cf hls pipeline 1` | `#[pipeline(1)]` | `@pipeline(1)` | `// @hls pipeline 1` / `% @hls pipeline 1` |

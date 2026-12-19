@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused Tier 1 test suite for the modular MicroRust (src/micro/rust/) compiler."""
+"""Language and direct IR regression tests for src/frontend/rust/."""
 
 import os
 import shutil
@@ -1213,7 +1213,7 @@ def test_tier21_core_methods():
 
 
 def test_tier22_i128_u128():
-    # Software i128/u128 arithmetic, shifts, and casts (pure C99, HLS-safe)
+    # Two-word i128/u128 arithmetic, shifts, and casts
     run_rs(
         """
         fn main() -> i32 {
@@ -1241,6 +1241,116 @@ def test_tier22_i128_u128():
     )
 
 
+def test_direct_ir():
+    # C keywords are ordinary Rust identifiers. Neither the C lexer nor
+    # the C synthesizer should run for any of the Rust language aliases.
+    src = """
+        fn switch(typedef: i32) -> i32 { typedef + 2 }
+        fn main() { let auto = 40; println!("{}%", switch(auto)); }
+    """
+    for lang in ("rust", "rs", "microrust"):
+        res = subprocess.run(
+            [CF, "--lang=" + lang, "-"], input=src, text=True, capture_output=True,
+            env={**os.environ, "CF_JIT_TRACE": "1"},
+        )
+        assert res.returncode == 0 and res.stdout == "42%\n", res
+        assert "[step] lex" not in res.stderr and "[step] synth" not in res.stderr, res.stderr
+
+    # A moved return value must outlive the callee. Each exit drops only
+    # the objects that are still live, including a failed '?' and continue.
+    run_rs("""
+        struct Guard { id: i32 }
+        impl Drop for Guard {
+            fn drop(&mut self) { println!("drop {}", self.id); }
+        }
+        fn make(id: i32) -> Guard { let g = Guard { id }; g }
+        fn consume(g: Guard) { println!("take {}", g.id); }
+        fn maybe(take: bool) {
+            let g = make(1);
+            if take { consume(g); }
+        }
+        fn early(o: Option<i32>) -> Option<i32> {
+            let g = make(2);
+            let x = o?;
+            Option::<i32>::Some(x + g.id)
+        }
+        fn main() {
+            maybe(true);
+            maybe(false);
+            let x = early(Option::<i32>::None);
+            for i in 3..6 {
+                let g = make(i);
+                if i == 3 { continue; }
+                break;
+            }
+        }
+    """, expect_out="take 1\ndrop 1\ndrop 1\ndrop 2\ndrop 3\ndrop 4")
+
+    # Recursive aggregate returns use caller-owned storage. Branches with
+    # early returns do not contribute a value to the join.
+    run_rs("""
+        fn pair(n: i32) -> (i32, i32) {
+            if n == 0 { return (0, 1); } else {
+                let p = pair(n - 1);
+                (p.1, p.0 + p.1)
+            }
+        }
+        fn f(n: i32) -> i32 { if n > 0 { return 7; } else { 6 } }
+        fn side() -> bool { println!("unexpected"); true }
+        fn main() {
+            let p = pair(10);
+            let a = false && side();
+            let b = true || side();
+            println!("{} {} {} {}", p.0, p.1, f(1), f(0));
+        }
+    """, expect_out="55 89 7 6")
+
+    # Packed loads must snapshot the array before the source is modified.
+    # A returned u32 also exercises ARM64 byte reversal followed by UXTW.
+    run_rs("""
+        fn read(s: &mut [u8], i: usize) -> u32 {
+            let b: [u8; 4] = [s[i], s[i+1], s[i+2], s[i+3]];
+            s[i] = 0;
+            u32::from_be_bytes(b)
+        }
+        fn main() {
+            let mut bytes: [u8; 5] = [9, 1, 2, 3, 4];
+            let x = read(&mut bytes, 1);
+            let a = [1, 2];
+            let mut b: [i64; 2] = a;
+            b[0] = 3;
+            println!("{} {} {} {}", x, bytes[1], a[0], b[0]);
+        }
+    """, expect_out="16909060 0 1 3")
+
+    run_rs("""
+        struct Point { x: i32, y: i32 }
+        fn mixed(x: f32, y: i32, z: f64) -> f64 {
+            let mut a: f32 = x;
+            a += 1.25f32;
+            (a as f64) + (y as f64) + z
+        }
+        fn main() {
+            let mut p = Point { x: 1, y: 2 };
+            p = Point { x: p.y, y: p.x };
+            println!("{} {} {}", p.x, p.y, mixed(2.5f32, 4, 0.5));
+            println!("{} {}", 0xffffffffffffffffu64 / 4u64, 0xffffffffffffffffu64 > 1u64);
+            let a: u128 = (1u128 << 80) + 1u128;
+            println!("{} {}", (a >> 80) as u64, size_of::<[u32; 3]>());
+        }
+    """, expect_out="2 1 8.25\n4611686018427387903 1\n1 12")
+
+    err = run_rs("""
+        fn set(s: &mut [i32]) { s[0] = 9; }
+        fn main() {
+            let a: [i32; 2] = [1, 2];
+            let s: &[i32] = &a;
+            set(s);
+        }
+    """, expect_fail=True)
+    assert "mutable slice" in err, err
+
+
 def main():
     test_examples()
     test_core_language()
@@ -1263,6 +1373,7 @@ def main():
     test_tier21_core_methods()
     test_tier22_i128_u128()
     test_diagnostics()
+    test_direct_ir()
     test_verilog()
     print("microrust/rust Tiers 1-22: all tests passed")
 

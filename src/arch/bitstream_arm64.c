@@ -757,6 +757,8 @@ static bool arm64_and_mask_eq(uint16_t w, uint64_t val, uint16_t *out_in0) {
     return false;
 }
 
+/* Keep the actual input wire shared by the four terms. An earlier
+ * UXTW or COPY can own the only live register for that value. */
 static bool arm64_match_bswap32_term(uint16_t w, uint16_t *out_src, unsigned *out_mask) {
     w = arm64_unwrap_u32(w);
     if (w == WIRE_NONE) return false;
@@ -765,7 +767,7 @@ static bool arm64_match_bswap32_term(uint16_t w, uint16_t *out_src, unsigned *ou
     /* Term 0: (x & 0xff) << 24 */
     if (n->op == OP_SHL_IMM && (n->aux & 63u) == 24u) {
         if (arm64_and_mask_eq(arm64_unwrap_u32(n->in0), 0xFFULL, &src)) {
-            *out_src = arm64_unwrap_u32(src);
+            *out_src = src;
             *out_mask |= 1u;
             return true;
         }
@@ -773,7 +775,7 @@ static bool arm64_match_bswap32_term(uint16_t w, uint16_t *out_src, unsigned *ou
     /* Term 1: (x & 0xff00) << 8 */
     if (n->op == OP_SHL_IMM && (n->aux & 63u) == 8u) {
         if (arm64_and_mask_eq(arm64_unwrap_u32(n->in0), 0xFF00ULL, &src)) {
-            *out_src = arm64_unwrap_u32(src);
+            *out_src = src;
             *out_mask |= 2u;
             return true;
         }
@@ -782,14 +784,14 @@ static bool arm64_match_bswap32_term(uint16_t w, uint16_t *out_src, unsigned *ou
     if (arm64_and_mask_eq(w, 0xFF00ULL, &src)) {
         uint16_t s = arm64_unwrap_u32(src);
         if (s != WIRE_NONE && g_cf.nodes[s].op == OP_LSR_IMM && (g_cf.nodes[s].aux & 63u) == 8u) {
-            *out_src = arm64_unwrap_u32(g_cf.nodes[s].in0);
+            *out_src = g_cf.nodes[s].in0;
             *out_mask |= 4u;
             return true;
         }
     }
     /* Term 3: x >> 24 */
     if (n->op == OP_LSR_IMM && (n->aux & 63u) == 24u) {
-        *out_src = arm64_unwrap_u32(n->in0);
+        *out_src = n->in0;
         *out_mask |= 8u;
         return true;
     }
@@ -2094,6 +2096,9 @@ static void emit_one_core_arm64(IPCore *core) {
                  ((sn->op == OP_ADD || sn->op == OP_SUB || sn->op == OP_MUL ||
                    sn->op == OP_AND || sn->op == OP_OR || sn->op == OP_XOR) &&
                   sn->in0 != WIRE_NONE && sn->in1 != WIRE_NONE &&
+                  /* A prior fusion (e.g. REV) may own these operands.
+                   * The 32-bit binary instruction needs both registers. */
+                  !s_arm_skip_emit[sn->in0] && !s_arm_skip_emit[sn->in1] &&
                   !arm64_is_ror32_node(sn)))) {
                 bool safe_fuse = true;
                 for (uint32_t m = (uint32_t)kn->in0 + 1; m < k; m++) {

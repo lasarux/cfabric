@@ -269,8 +269,7 @@ static RsTypeKind parse_type_full(RsParser *p, int *out_struct_id,
             expect(p, RS_TOK_RBRACKET);
             if (out_elem_type) *out_elem_type = ety;
             if (out_elem_sid) *out_elem_sid = esid;
-            int sl_id = rs_intern_slice(p->mod, ety, esid);
-            if (is_mut_slice) p->mod->slices[sl_id].is_mut = true;
+            int sl_id = rs_intern_slice(p->mod, ety, esid, is_mut_slice);
             if (out_struct_id) *out_struct_id = sl_id;
             return RS_TY_SLICE;
         }
@@ -666,7 +665,7 @@ static RsExpr *parse_primary(RsParser *p) {
         e->type = RS_TY_SLICE;
         e->elem_type = RS_TY_U8;
         e->elem_struct_id = -1;
-        e->struct_id = rs_intern_slice(p->mod, RS_TY_U8, -1);
+        e->struct_id = rs_intern_slice(p->mod, RS_TY_U8, -1, false);
         return e;
     }
     if (tok.kind == RS_TOK_STR) {
@@ -827,6 +826,7 @@ static RsExpr *parse_primary(RsParser *p) {
             RsExpr *sz = rs_new_expr(&p->mod->arena, RS_EXPR_SIZEOF, tok.span);
             sz->type = RS_TY_USIZE;
             sz->struct_id = tsid;
+            sz->u.sizeof_elem = tety;
             sz->elem_type = tty;
             sz->elem_struct_id = tesid;
             sz->array_len = talen;
@@ -1836,7 +1836,6 @@ static RsAttr *parse_attrs(RsParser *p) {
     RsAttr **tail = &head;
     while (match(p, RS_TOK_HASH)) {
         expect(p, RS_TOK_LBRACKET);
-        const char *raw_start = cur(p)->text;
         RsTok id = expect(p, RS_TOK_ID);
     if (s_impl_self_name && id.text_len == 4 && memcmp(id.text, "Self", 4) == 0) {
         id.text = s_impl_self_name;
@@ -1879,9 +1878,6 @@ static RsAttr *parse_attrs(RsParser *p) {
             attr->has_arg = true;
             attr->arg = (int)arg.int_val;
         }
-        const char *raw_end = cur(p)->text;
-        attr->raw = raw_start;
-        attr->raw_len = (size_t)(raw_end - raw_start);
         expect(p, RS_TOK_RBRACKET);
         *tail = attr;
         tail = &attr->next;
@@ -2118,7 +2114,7 @@ static void parse_enum(RsParser *p) {
     push_enum(p->mod, ed);
 }
 
-static void parse_fn_with_prefix(RsParser *p, RsAttr *attrs,
+static void parse_fn_with_prefix(RsParser *p, RsAttr *attrs, bool is_public,
                                  const char *prefix, size_t prefix_len);
 
 static void push_trait(RsModule *mod, RsTraitDef td) {
@@ -2243,14 +2239,12 @@ static void parse_impl(RsParser *p) {
     expect(p, RS_TOK_LBRACE);
     while (cur(p)->kind != RS_TOK_RBRACE && cur(p)->kind != RS_TOK_EOF) {
         RsAttr *attrs = parse_attrs(p);
-        (void)match(p, RS_TOK_PUB);
+        bool is_public = match(p, RS_TOK_PUB);
         if (cur(p)->kind == RS_TOK_CONST) {
             RsTok ctok = *cur(p);
-            RsParser save = *p;
             advance(p);
             if (cur(p)->kind == RS_TOK_FN) {
-                *p = save;
-                parse_fn_with_prefix(p, attrs, tname_ptr, tname_len);
+                parse_fn_with_prefix(p, attrs, is_public, tname_ptr, tname_len);
                 continue;
             }
             RsTok cname = expect(p, RS_TOK_ID);
@@ -2277,7 +2271,7 @@ static void parse_impl(RsParser *p) {
             });
             continue;
         }
-        parse_fn_with_prefix(p, attrs, tname_ptr, tname_len);
+        parse_fn_with_prefix(p, attrs, is_public, tname_ptr, tname_len);
     }
     expect(p, RS_TOK_RBRACE);
     s_impl_self_name = saved_self_name;
@@ -2300,7 +2294,7 @@ static int find_type_param(const RsTypeParam *tps, size_t count, const char *s, 
     return -1;
 }
 
-static void parse_fn_with_prefix(RsParser *p, RsAttr *attrs,
+static void parse_fn_with_prefix(RsParser *p, RsAttr *attrs, bool is_public,
                                  const char *prefix, size_t prefix_len) {
     RsTok fn_tok = expect(p, RS_TOK_FN);
     RsTok name = expect(p, RS_TOK_ID);
@@ -2442,6 +2436,7 @@ static void parse_fn_with_prefix(RsParser *p, RsAttr *attrs,
     fn.ret_struct_id = ret_struct_id;
     fn.ret_type_param = ret_tp;
     fn.ret_type_param_len = ret_tp_len;
+    fn.is_public = is_public;
     fn.attrs = attrs;
     fn.span = fn_tok.span;
     size_t saved_locals = s_parse_local_count;
@@ -2490,7 +2485,7 @@ static char *read_mod_file(RsArena *arena, const char *base_path,
 static void parse_top_items_until(RsParser *p, RsTokKind stop) {
     while (cur(p)->kind != stop && cur(p)->kind != RS_TOK_EOF) {
         RsAttr *attrs = parse_attrs(p);
-        (void)match(p, RS_TOK_PUB);
+        bool is_public = match(p, RS_TOK_PUB);
         if (cur(p)->kind == RS_TOK_USE) {
             while (cur(p)->kind != RS_TOK_SEMI && cur(p)->kind != RS_TOK_EOF) advance(p);
             expect(p, RS_TOK_SEMI);
@@ -2526,7 +2521,7 @@ static void parse_top_items_until(RsParser *p, RsTokKind stop) {
         if (cur(p)->kind == RS_TOK_CONST) {
             advance(p);
             if (cur(p)->kind == RS_TOK_FN) {
-                parse_fn_with_prefix(p, attrs, NULL, 0);
+                parse_fn_with_prefix(p, attrs, is_public, NULL, 0);
                 continue;
             }
             RsTok cname = expect(p, RS_TOK_ID);
@@ -2599,7 +2594,7 @@ static void parse_top_items_until(RsParser *p, RsTokKind stop) {
             }
             break;
         }
-        parse_fn_with_prefix(p, attrs, NULL, 0);
+        parse_fn_with_prefix(p, attrs, is_public, NULL, 0);
     }
 }
 

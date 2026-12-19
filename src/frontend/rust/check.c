@@ -15,7 +15,7 @@ typedef struct {
 } RsSym;
 
 typedef struct {
-    const RsModule *mod;
+    RsModule *mod;
     RsSym syms[256];
     size_t sym_count;
 } RsCheckCtx;
@@ -67,10 +67,20 @@ static int find_field(const RsModule *mod, int struct_id,
 }
 
 static bool is_hls_helper(const char *name, size_t len) {
-    return len >= 4 && memcmp(name, "cf_q", 4) == 0;
+    return (len == 11 && !memcmp(name, "cf_q8_8_mul", 11)) ||
+           (len == 13 && !memcmp(name, "cf_q16_16_mul", 13)) ||
+           (len == 14 && !memcmp(name, "cf_q15_sat_add", 14));
 }
 
 static void check_block(RsCheckCtx *ctx, RsBlock *blk);
+static void check_expr(RsCheckCtx *ctx, RsExpr *e);
+
+static void check_index(RsCheckCtx *ctx, RsExpr *e) {
+    if (!e) return;
+    check_expr(ctx, e);
+    if (e->type < RS_TY_I8 || e->type > RS_TY_USIZE)
+        cf_micro_diag_error_at(e->span.line, e->span.col, "expected integer index");
+}
 
 static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
     if (!e) return;
@@ -93,6 +103,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         if (!s) {
             int cid = rs_find_const(ctx->mod, e->u.var.name, e->u.var.len);
             if (cid >= 0) {
+                e->constant = cid + 1;
                 e->type = ctx->mod->consts[cid].type;
                 e->struct_id = ctx->mod->consts[cid].struct_id;
                 break;
@@ -101,6 +112,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                                    "undefined variable '%.*s'",
                                    (int)e->u.var.len, e->u.var.name);
         }
+        e->binding = s - ctx->syms;
         e->type = s->type;
         e->struct_id = s->struct_id;
         e->elem_type = s->elem_type;
@@ -162,6 +174,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                     arg->struct_id = fn->params[i].struct_id;
                 }
             }
+            e->callee = fn;
             e->type = fn->ret_type;
             e->struct_id = fn->ret_struct_id;
         } else if (!is_hls_helper(e->u.call.name, e->u.call.name_len)) {
@@ -169,7 +182,9 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                                    "undefined function '%.*s'",
                                    (int)e->u.call.name_len, e->u.call.name);
         } else {
-            e->type = RS_TY_I64;
+            if (e->u.call.args.count != 2)
+                cf_micro_diag_error_at(e->span.line, e->span.col, "fixed-point helper expects 2 arguments");
+            e->type = e->u.call.name_len == 13 ? RS_TY_I32 : RS_TY_I16;
         }
         break;
     }
@@ -179,29 +194,35 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         }
         e->type = RS_TY_VOID;
         break;
-    case RS_EXPR_IF:
+    case RS_EXPR_IF: {
         check_expr(ctx, e->u.if_expr.cond);
         check_block(ctx, &e->u.if_expr.then_blk);
         if (e->u.if_expr.has_else) {
             check_block(ctx, &e->u.if_expr.else_blk);
         }
-        if (e->u.if_expr.then_blk.tail) {
-            e->type = e->u.if_expr.then_blk.tail->type;
-            e->struct_id = e->u.if_expr.then_blk.tail->struct_id;
-        } else {
-            e->type = RS_TY_VOID;
+        const RsExpr *tail = e->u.if_expr.then_blk.tail;
+        if (!tail) tail = e->u.if_expr.else_blk.tail;
+        e->type = tail ? tail->type : RS_TY_VOID;
+        if (tail) {
+            e->struct_id = tail->struct_id;
+            e->elem_type = tail->elem_type;
+            e->elem_struct_id = tail->elem_struct_id;
+            e->array_len = tail->array_len;
         }
         break;
+    }
     case RS_EXPR_STRUCT_LIT: {
         int sid = e->u.struct_lit.struct_id;
         for (size_t i = 0; i < e->u.struct_lit.field_count; i++) {
             RsFieldInit *fi = &e->u.struct_lit.fields[i];
-            if (find_field(ctx->mod, sid, fi->name, fi->name_len) < 0) {
+            int fid = find_field(ctx->mod, sid, fi->name, fi->name_len);
+            if (fid < 0) {
                 cf_micro_diag_error_at(fi->span.line, fi->span.col,
                                        "struct '%.*s' has no field '%.*s'",
                                        (int)e->u.struct_lit.name_len, e->u.struct_lit.name,
                                        (int)fi->name_len, fi->name);
             }
+            fi->index = fid;
             check_expr(ctx, fi->value);
         }
         e->type = RS_TY_STRUCT;
@@ -223,6 +244,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                                    (int)sd->name_len, sd->name,
                                    (int)e->u.field.name_len, e->u.field.name);
         }
+        e->u.field.index = fid;
         const RsStructField *sf = &ctx->mod->structs[sid].fields[fid];
         e->type = sf->type;
         e->struct_id = sf->struct_id;
@@ -254,8 +276,8 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         break;
     case RS_EXPR_INDEX:
         check_expr(ctx, e->u.index.base);
-        if (e->u.index.index) check_expr(ctx, e->u.index.index);
-        if (e->u.index.hi) check_expr(ctx, e->u.index.hi);
+        check_index(ctx, e->u.index.index);
+        check_index(ctx, e->u.index.hi);
         if (e->u.index.base->type != RS_TY_ARRAY && e->u.index.base->type != RS_TY_SLICE) {
             cf_micro_diag_error_at(e->span.line, e->span.col,
                                    "indexing non-array/slice value");
@@ -264,7 +286,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
             e->type = RS_TY_SLICE;
             e->elem_type = e->u.index.base->elem_type;
             e->elem_struct_id = e->u.index.base->elem_struct_id;
-            e->struct_id = rs_intern_slice((RsModule *)ctx->mod, e->elem_type, e->elem_struct_id);
+            e->struct_id = rs_intern_slice(ctx->mod, e->elem_type, e->elem_struct_id, false);
         } else {
             e->type = e->u.index.base->elem_type;
             e->struct_id = e->u.index.base->elem_struct_id;
@@ -335,6 +357,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                                        (int)e->u.path.member_len, e->u.path.member,
                                        fn->param_count, e->u.path.args.count);
             }
+            e->callee = fn;
             e->type = fn->ret_type;
             e->struct_id = fn->ret_struct_id;
         } else {
@@ -344,6 +367,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                               (int)e->u.path.member_len, e->u.path.member);
             int cid = (cn > 0) ? rs_find_const(ctx->mod, cbuf, (size_t)cn) : -1;
             if (cid >= 0) {
+                e->constant = cid + 1;
                 e->type = ctx->mod->consts[cid].type;
                 e->struct_id = ctx->mod->consts[cid].struct_id;
                 break;
@@ -489,6 +513,10 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         const char *tname = NULL;
         size_t tlen = 0;
         RsExpr *recv = e->u.method_call.receiver;
+        if (recv->type == RS_TY_SLICE && !ctx->mod->slices[recv->struct_id].is_mut &&
+            ((e->u.method_call.name_len == 4 && !memcmp(e->u.method_call.name, "swap", 4)) ||
+             (e->u.method_call.name_len == 10 && !memcmp(e->u.method_call.name, "as_mut_ptr", 10))))
+            cf_micro_diag_error_at(e->span.line, e->span.col, "expected mutable slice");
         if (recv->type == RS_TY_SLICE &&
             e->u.method_call.args.count == 0 &&
             recv->struct_id >= 0 && (size_t)recv->struct_id < ctx->mod->slice_count) {
@@ -523,7 +551,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
                 (ml == 10 && memcmp(mn, "as_mut_ptr", 10) == 0)) {
                 const RsSliceDef *sl = &ctx->mod->slices[recv->struct_id];
                 e->type = RS_TY_PTR;
-                e->struct_id = rs_intern_ptr((RsModule *)ctx->mod, sl->elem_type, sl->elem_struct_id, ml == 10);
+                e->struct_id = rs_intern_ptr(ctx->mod, sl->elem_type, sl->elem_struct_id, ml == 10);
                 break;
             }
         }
@@ -675,6 +703,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         }
         e->u.method_call.recv_struct_id = recv->struct_id;
         e->u.method_call.recv_is_ref = fn->params[0].is_ref;
+        e->callee = fn;
         e->type = fn->ret_type;
         e->struct_id = fn->ret_struct_id;
         break;
@@ -693,7 +722,7 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
             sids[i] = e->u.tuple_lit.elems.items[i]->struct_id;
         }
         e->type = RS_TY_TUPLE;
-        e->struct_id = rs_intern_tuple((RsModule *)ctx->mod, types, sids, n);
+        e->struct_id = rs_intern_tuple(ctx->mod, types, sids, n);
         break;
     }
     case RS_EXPR_TUPLE_INDEX: {
@@ -715,30 +744,21 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
     }
     case RS_EXPR_BORROW: {
         check_expr(ctx, e->u.borrow.expr);
-        if (e->u.borrow.expr->type == RS_TY_ARRAY) {
-            e->type = RS_TY_SLICE;
-            e->elem_type = e->u.borrow.expr->elem_type;
-            e->elem_struct_id = e->u.borrow.expr->elem_struct_id;
-            e->array_len = e->u.borrow.expr->array_len;
-            e->struct_id = rs_intern_slice((RsModule *)ctx->mod, e->elem_type, e->elem_struct_id);
-            if (e->u.borrow.is_mut) ((RsModule *)ctx->mod)->slices[e->struct_id].is_mut = true;
-        } else if (e->u.borrow.expr->type == RS_TY_SLICE) {
-            e->type = RS_TY_SLICE;
-            e->elem_type = e->u.borrow.expr->elem_type;
-            e->elem_struct_id = e->u.borrow.expr->elem_struct_id;
-            e->struct_id = e->u.borrow.expr->struct_id;
-            if (e->u.borrow.is_mut) ((RsModule *)ctx->mod)->slices[e->struct_id].is_mut = true;
-        } else {
-            cf_micro_diag_error_at(e->span.line, e->span.col,
-                                   "borrow '&' is currently supported for arrays/slices");
-        }
+        const RsExpr *v = e->u.borrow.expr;
+        if (v->type != RS_TY_ARRAY && v->type != RS_TY_SLICE)
+            cf_micro_diag_error_at(e->span.line, e->span.col, "borrow '&' is currently supported for arrays/slices");
+        e->type = RS_TY_SLICE;
+        e->elem_type = v->elem_type;
+        e->elem_struct_id = v->elem_struct_id;
+        e->array_len = v->array_len;
+        e->struct_id = rs_intern_slice(ctx->mod, e->elem_type, e->elem_struct_id, e->u.borrow.is_mut);
         break;
     }
     case RS_EXPR_BSTR:
         e->type = RS_TY_SLICE;
         e->elem_type = RS_TY_U8;
         e->elem_struct_id = -1;
-        e->struct_id = rs_intern_slice((RsModule *)ctx->mod, RS_TY_U8, -1);
+        e->struct_id = rs_intern_slice(ctx->mod, RS_TY_U8, -1, false);
         break;
     case RS_EXPR_ASSERT:
         check_expr(ctx, e->u.assert_expr.cond);
@@ -781,6 +801,11 @@ static void check_expr(RsCheckCtx *ctx, RsExpr *e) {
         break;
     }
     }
+    if (e->type == RS_TY_SLICE) {
+        const RsSliceDef *sd = &ctx->mod->slices[e->struct_id];
+        e->elem_type = sd->elem_type;
+        e->elem_struct_id = sd->elem_struct_id;
+    }
 }
 
 static void check_stmt(RsCheckCtx *ctx, RsStmt *s) {
@@ -813,7 +838,10 @@ static void check_stmt(RsCheckCtx *ctx, RsStmt *s) {
     }
     case RS_STMT_ASSIGN: {
         if (s->u.assign_s.is_deref) {
-            check_expr(ctx, s->u.assign_s.deref_target);
+            RsExpr *ptr = s->u.assign_s.deref_target;
+            check_expr(ctx, ptr);
+            if (ptr->type != RS_TY_PTR || !ctx->mod->ptrs[ptr->struct_id].is_mut)
+                cf_micro_diag_error_at(s->span.line, s->span.col, "expected mutable pointer");
             check_expr(ctx, s->u.assign_s.value);
             break;
         }
@@ -823,12 +851,13 @@ static void check_stmt(RsCheckCtx *ctx, RsStmt *s) {
                                    "undefined variable '%.*s'",
                                    (int)s->u.assign_s.name_len, s->u.assign_s.name);
         }
+        s->binding = sym - ctx->syms;
         if (s->u.assign_s.field || s->u.assign_s.index || s->u.assign_s.op != RS_ASSIGN_EQ) {
             bool is_mut_slice_idx = (s->u.assign_s.index && !s->u.assign_s.field &&
                                      sym->type == RS_TY_SLICE && sym->struct_id >= 0 &&
                                      (size_t)sym->struct_id < ctx->mod->slice_count &&
                                      ctx->mod->slices[sym->struct_id].is_mut);
-            if (!sym->is_mut && !is_mut_slice_idx) {
+            if (!is_mut_slice_idx && (!sym->is_mut || (s->u.assign_s.index && sym->type == RS_TY_SLICE))) {
                 cf_micro_diag_error_at(s->span.line, s->span.col,
                                        "cannot assign to immutable variable '%.*s'",
                                        (int)s->u.assign_s.name_len, s->u.assign_s.name);
@@ -840,20 +869,20 @@ static void check_stmt(RsCheckCtx *ctx, RsStmt *s) {
                                        "field assignment on non-struct variable '%.*s'",
                                        (int)s->u.assign_s.name_len, s->u.assign_s.name);
             }
-            if (find_field(ctx->mod, sym->struct_id,
-                           s->u.assign_s.field, s->u.assign_s.field_len) < 0) {
+            int fid = find_field(ctx->mod, sym->struct_id, s->u.assign_s.field, s->u.assign_s.field_len);
+            if (fid < 0) {
                 const RsStructDef *sd = &ctx->mod->structs[sym->struct_id];
                 cf_micro_diag_error_at(s->span.line, s->span.col,
                                        "struct '%.*s' has no field '%.*s'",
                                        (int)sd->name_len, sd->name,
                                        (int)s->u.assign_s.field_len, s->u.assign_s.field);
             }
+            s->u.assign_s.field_index = fid;
         }
         if (s->u.assign_s.index) {
             if (s->u.assign_s.field) {
-                int fid = find_field(ctx->mod, sym->struct_id,
-                                     s->u.assign_s.field, s->u.assign_s.field_len);
-                if (fid < 0 || ctx->mod->structs[sym->struct_id].fields[fid].type != RS_TY_ARRAY) {
+                unsigned fid = s->u.assign_s.field_index;
+                if (ctx->mod->structs[sym->struct_id].fields[fid].type != RS_TY_ARRAY) {
                     cf_micro_diag_error_at(s->span.line, s->span.col,
                                            "index assignment on non-array field '%.*s'",
                                            (int)s->u.assign_s.field_len, s->u.assign_s.field);
@@ -863,7 +892,7 @@ static void check_stmt(RsCheckCtx *ctx, RsStmt *s) {
                                        "index assignment on non-array/slice variable '%.*s'",
                                        (int)s->u.assign_s.name_len, s->u.assign_s.name);
             }
-            check_expr(ctx, s->u.assign_s.index);
+            check_index(ctx, s->u.assign_s.index);
         }
         check_expr(ctx, s->u.assign_s.value);
         break;

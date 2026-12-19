@@ -1,23 +1,10 @@
 #include "internal.h"
 #include "diag.h"
 #include "cfabric_ir.h"
-#include <string.h>
 
-/* First-class Rust frontend entry point (CF_FRONTEND_RUST).
- * Reuses the Jenga rs_ blocks (lex -> parse -> check -> fold -> emit_c)
- * and hands the exact-width C99 to cf_compile_pipeline() so native JIT,
- * object output, and --verilog HLS all share the same verified pipeline.
- * Phase B2 can swap rs_emit_c() for a direct netlist IR lowerer (rs_lower.c).
- */
 void rust_compile_pipeline(const char *source, const char *path) {
+    int64_t start = cf_now_ns();
     cf_micro_diag_set_source("rust", path, source);
-
-    MicroBuf out;
-    mb_init(&out);
-    if (strstr(source, "cf_q") != NULL) {
-        mb_emit_hls_fixedpoint_helpers(&out);
-    }
-
     RsModule mod;
     rs_module_init(&mod);
     rs_set_parse_path(path);
@@ -26,10 +13,13 @@ void rust_compile_pipeline(const char *source, const char *path) {
     rs_check_module(&mod);
     rs_borrow_check_module(&mod);
     rs_fold_module(&mod);
-    rs_emit_c(&mod, &out);
-    rs_module_free(&mod);
+    int64_t checked = cf_now_ns();
 
+    cf_reset_ir();
+    g_cf.str_used = 0;
+    g_cf.diagnostic_file = path;
+    rs_lower_module(&mod, path);
+    rs_module_free(&mod);
     cf_micro_diag_clear_source();
-    cf_compile_pipeline(out.data);
-    mb_free(&out);
+    cf_codegen(start, checked, cf_now_ns());
 }

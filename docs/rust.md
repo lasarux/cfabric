@@ -1,6 +1,6 @@
 # Rust Frontend (`src/frontend/rust/`)
 
-CFabric includes a modular, zero-dependency C99 Rust frontend (`CF_FRONTEND_RUST`) built in Jenga tiers that lowers through CFabric's exact-width C99 pipeline — preserving full JIT, native executable, and `--verilog` FPGA HLS compatibility. `src/micro/micro_rust.c` delegates directly to the same `rs_` frontend blocks.
+The Rust frontend (`CF_FRONTEND_RUST`) lowers the checked Rust AST directly into CFabric's netlist IR. Files ending in `.rs` and the language names `rust`, `rs`, and `microrust` all use this pipeline. It skips C source generation, preprocessing, and C parsing.
 
 ## Quick Start
 
@@ -13,7 +13,13 @@ make test-rust
 python3 bench/bench_rust_vs_rustc.py
 ```
 
+To build and test just the Rust frontend, run `make FRONTENDS=rust test-rust` in a clean checkout. This build excludes the C frontend and legacy micro-language translators.
+
 ## Architecture
+
+The type checker resolves each variable to a lexical binding, each field to an index, and each user call to a concrete function. The borrow checker tracks initialization and moves by binding. Lowering uses these annotations to keep immutable scalars on wires, allocate slots for mutable values, and run `Drop` only for live owners at scope exits.
+
+The lowerer declares all function signatures before emitting bodies, so forward calls and recursion share the same calling convention. Slices use an address and length. Multiword results use caller-owned storage. The shared optimizer and backends consume the resulting netlist directly.
 
 | File | Role |
 | :--- | :--- |
@@ -23,22 +29,27 @@ python3 bench/bench_rust_vs_rustc.py
 | `src/frontend/rust/parse.c` | Recursive-descent parser with precedence climbing and HLS attributes |
 | `src/frontend/rust/mono.c` | Generic function monomorphization (`fn max_of<T>(...)` → `max_of__i32`) |
 | `src/frontend/rust/check.c` | Scopes, shadowing, type inference, arity, trait impl completeness, field/index checks |
-| `src/frontend/rust/borrow.c` | Branch-sensitive init analysis, delayed immutable init, move-after-use, `&mut self` checks |
+| `src/frontend/rust/borrow.c` | Branch-sensitive init analysis, delayed immutable init, use after move, `&mut self` checks |
 | `src/frontend/rust/fold.c` | Shadow-aware `const` propagation and constant folding |
-| `src/frontend/rust/emit_c.c` | Exact-width C99 emitter (shadowing-safe names, direct struct-literal stores, `static inline`) |
-| `src/frontend/rust/rust.c` | `rust_compile_pipeline()` entry point behind `CF_FRONTEND_RUST` + `cf_q*` HLS helpers |
+| `src/frontend/rust/lower.c` | Data layout, bindings, statements, control flow, and netlist construction |
+| `src/frontend/rust/lower_expr.inc` | Expressions, matches, aggregate literals, and slice operations |
+| `src/frontend/rust/lower_numeric.inc` | Width conversions, arithmetic, and integer methods |
+| `src/frontend/rust/lower_calls.inc` | Signatures, calls, HLS attributes and helpers, returns, and cleanup |
+| `src/frontend/rust/rust.c` | `rust_compile_pipeline()` runs frontend passes and hands the IR to `cf_codegen()` |
 
 ## Supported Subset
 
-- **Types**: `i8`–`i64`, `u8`–`u64`, `isize`, `usize`, software C99 `i128` / `u128` (HLS-safe `{ uint64_t lo, hi; }`), `f32`, `f64`, `bool`, `()`, `type` aliases, `char` literals (`'a'`, `'\n'`, `'\x41'`), fixed arrays `[T; N]` (with `static const` promotion for immutable constant arrays), immutable & mutable slices `&[T]` / `&mut [T]` (with sub-slicing `&arr[lo..hi]`, `&mut arr[lo..hi]`, `.len()`, `.is_empty()`, `.swap(i, j)`, `.first()`, `.last()`, `.as_ptr()`, `.as_mut_ptr()`), raw pointers `*const T` / `*mut T` (deref read/write, `.add(n)`, `.offset(n)`, `size_of::<T>()`), tuples `(T0, T1, ...)`, structs (with shorthand `Point { x, y }` and update `..p`), C-style enums, and single-payload tagged enums.
+- **Types**: `i8`–`i64`, `u8`–`u64`, `isize`, `usize`, `i128` / `u128` (two 64-bit wires), `f32`, `f64`, `bool`, `()`, `type` aliases, `char` literals (`'a'`, `'\n'`, `'\x41'`), fixed arrays `[T; N]` (with literal pool storage for immutable integer tables), immutable & mutable slices `&[T]` / `&mut [T]` (with sub-slicing `&arr[lo..hi]`, `&mut arr[lo..hi]`, `.len()`, `.is_empty()`, `.swap(i, j)`, `.first()`, `.last()`, `.as_ptr()`, `.as_mut_ptr()`), raw pointers `*const T` / `*mut T` (deref read/write, `.add(n)`, `.offset(n)`, `size_of::<T>()`), tuples `(T0, T1, ...)`, structs (with shorthand `Point { x, y }` and update `..p`), C-style enums, and single-payload tagged enums.
 - **Control flow**: `if`/`else if`/`else` (statement & value), `if let`, `while`, `while let`, `for i in a..b` / `a..=b`, `for x in slice`, `loop` (including `let x = loop { break v; };`), labeled loops (`'outer:`), `break`/`continue`, `return`, `unsafe { }`, implicit tail expressions, tuple destructuring `let (a, mut b) = ...;`, and exhaustive `match` (literals, `|`, `..=`, `_`, payload destructuring, tuple patterns `(a, b)`, and `if` match guards).
 - **Items & abstractions**: `fn`, `const fn`, generic `fn<T>` / `fn<T: Trait>` (with instantiation-time trait-bound checking and `where T: Trait` clauses), generic `struct<T>` / `struct<T, const N: usize>` / `enum<T>` (with turbofish `Opt::<i32>::Some(x)` and concrete `impl Opt<i32>`), `Self` type inside `impl`, associated constants (`impl T { const C: i32 = ...; }`), built-in `Option<T>` / `Result<T, E>` prelude (with `.is_some()` / `.is_none()` / `.is_ok()` / `.is_err()` / `.unwrap()` / `.unwrap_or(d)`), endian conversions (`u32`/`u64::from_le_bytes`, `from_be_bytes`, `.to_le_bytes()`, `.to_be_bytes()`, with single-use `[u8; 4/8]` SROA forwarding), integer methods (`.wrapping_add` / `.wrapping_sub` / `.wrapping_mul` / `.wrapping_neg` / `.saturating_add` / `.saturating_sub` / `.rotate_left` / `.rotate_right` / `.swap_bytes` / `.abs` / `.clamp` / `.count_ones` / `.leading_zeros` / `.trailing_zeros` / `.min` / `.max`), `const`, `static`, `struct`, `enum`, `trait`, `impl` / `impl Trait for Type` (`self`, `&self`, `&mut self`), `pub`, inline `mod` / multi-file `mod foo;` / `use`, capturing & non-capturing closures (`let f = |a: i32| a + bias;`), `?` early-return propagation on tagged enums, `print!`, `println!`, `matches!`, `assert!`, `assert_eq!`, `assert_ne!`, byte literals `b'a'`, and byte-string literals `b"..."`.
-- **Ownership / safety**: Lexical scoping & shadowing, `mut` tracking, delayed single-assignment immutable `let`, branch-sensitive uninitialized-read checks, move-after-use for non-Copy structs, `&mut self` mutability enforcement, `&mut self` receiver/argument aliasing checks, and deterministic move-aware LIFO `Drop` / RAII destructors.
+- **Ownership / safety**: Lexical scoping & shadowing, `mut` tracking, delayed single-assignment immutable `let`, branch-sensitive uninitialized-read checks, use after move for non-Copy structs, `&mut self` mutability enforcement, `&mut self` receiver/argument aliasing checks, and deterministic move-aware LIFO `Drop` / RAII destructors.
 - **HLS directives**: `#[hw]`, `#[pipeline]`, `#[unroll]`, `#[stream]`, and `cf_q8_8_mul` / `cf_q16_16_mul` / `cf_q15_sat_add`.
 
-## Benchmark vs. `rustc 1.100.1`
+## Historical benchmark vs. `rustc 1.100.1`
 
-All 15 unmodified zero-crate workloads in `bench/rust/` produce byte-for-byte identical stdout across `cfabric` JIT, `cfabric -o`, `rustc -C opt-level=0`, and `rustc -O` (`-C overflow-checks=no`) on Apple Silicon (warmed-up median of 5 runs):
+The following measurements and optimization notes describe the former C99 emitter. Run `python3 bench/bench_rust_vs_rustc.py` to measure the current pipeline.
+
+All 15 unmodified zero-crate workloads in `bench/rust/` produced byte-for-byte identical stdout across `cfabric` JIT, `cfabric -o`, `rustc -C opt-level=0`, and `rustc -O` (`-C overflow-checks=no`) on Apple Silicon (warmed-up median of 5 runs):
 
 | Workload | Output | `cfabric` compile | `rustc -O` compile | `cfabric` run | `rustc -O` run | Ratio (`cf/rsO`) | `cf` / `rsO` bin |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |

@@ -126,7 +126,7 @@ void rs_lex_init(RsLexer *lex, const char *src) {
     rs_lex_next(lex);
 }
 
-static int rs_hex_val(char c) {
+int rs_hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
     if (c >= 'A' && c <= 'F') return 10 + (c - 'A');

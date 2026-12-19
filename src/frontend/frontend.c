@@ -123,7 +123,7 @@ bool cf_frontend_enabled(CfLanguage language) {
     case CF_LANG_LISP: return CF_FRONTEND_LISP;
     case CF_LANG_HOLYC: return CF_FRONTEND_HOLYC;
     case CF_LANG_SWIFT: return CF_FRONTEND_SWIFT;
-    case CF_LANG_RUST: return CF_FRONTEND_RUST || CF_LEGACY_MICRO;
+    case CF_LANG_RUST: return CF_FRONTEND_RUST;
     default: return CF_LEGACY_MICRO && (unsigned)language < LANGUAGE_COUNT;
     }
 }

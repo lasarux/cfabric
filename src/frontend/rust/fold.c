@@ -1,55 +1,26 @@
 #include "internal.h"
 #include <stdint.h>
-#include <string.h>
 
-typedef struct {
-    const RsModule *mod;
-    const char *locals[256];
-    size_t local_lens[256];
-    size_t local_count;
-} RsFoldCtx;
+/* The checker has already distinguished module constants from lexical
+ * bindings, including names shadowed by patterns. */
+static void fold_block(RsModule *ctx, RsBlock *blk);
 
-static bool is_local_shadowed(const RsFoldCtx *ctx, const char *name, size_t len) {
-    for (size_t i = ctx->local_count; i > 0; i--) {
-        if (ctx->local_lens[i - 1] == len &&
-            memcmp(ctx->locals[i - 1], name, len) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void push_fold_local(RsFoldCtx *ctx, const char *name, size_t len) {
-    if (ctx->local_count < 256) {
-        ctx->locals[ctx->local_count] = name;
-        ctx->local_lens[ctx->local_count] = len;
-        ctx->local_count++;
-    }
-}
-
-static void fold_block(RsFoldCtx *ctx, RsBlock *blk);
-
-static RsExpr *fold_expr(RsFoldCtx *ctx, RsExpr *e) {
+static RsExpr *fold_expr(RsModule *ctx, RsExpr *e) {
     if (!e) return NULL;
     switch (e->kind) {
     case RS_EXPR_VAR:
-        if (ctx && !is_local_shadowed(ctx, e->u.var.name, e->u.var.len)) {
-            int cid = rs_find_const(ctx->mod, e->u.var.name, e->u.var.len);
-            if (cid >= 0) {
-                const RsConstDef *cd = &ctx->mod->consts[cid];
-                const RsExpr *v = cd->value;
-                if (v && (v->kind == RS_EXPR_INT ||
-                          v->kind == RS_EXPR_FLOAT ||
-                          v->kind == RS_EXPR_BOOL)) {
-                    RsExpr *c = (RsExpr *)rs_alloc((RsArena *)&ctx->mod->arena, sizeof(RsExpr));
-                    *c = *v;
-                    c->span = e->span;
-                    if (v->kind == RS_EXPR_INT && cd->type != RS_TY_INFER) {
-                        c->type = cd->type;
-                        c->u.int_lit.suffix = cd->type;
-                    }
-                    return c;
+        if (e->constant) {
+            const RsConstDef *cd = &ctx->consts[e->constant - 1];
+            const RsExpr *v = cd->value;
+            if (v && (v->kind == RS_EXPR_INT || v->kind == RS_EXPR_FLOAT || v->kind == RS_EXPR_BOOL)) {
+                RsExpr *c = rs_alloc(&ctx->arena, sizeof(*c));
+                *c = *v;
+                c->span = e->span;
+                if (v->kind == RS_EXPR_INT && cd->type != RS_TY_INFER) {
+                    c->type = cd->type;
+                    c->u.int_lit.suffix = cd->type;
                 }
+                return c;
             }
         }
         return e;
@@ -60,12 +31,12 @@ static RsExpr *fold_expr(RsFoldCtx *ctx, RsExpr *e) {
             e->kind = RS_EXPR_BOOL;
             e->u.bool_val = !op->u.bool_val;
             e->type = RS_TY_BOOL;
-        } else if (op->kind == RS_EXPR_INT && e->u.unary.op == RS_UN_NEG) {
+        } else if (op->kind == RS_EXPR_INT && op->type == RS_TY_I64 && e->u.unary.op == RS_UN_NEG) {
             e->kind = RS_EXPR_INT;
-            e->u.int_lit.val = (uint64_t)(-(int64_t)op->u.int_lit.val);
+            e->u.int_lit.val = 0 - op->u.int_lit.val;
             e->u.int_lit.suffix = op->u.int_lit.suffix;
             e->type = op->type;
-        } else if (op->kind == RS_EXPR_INT && (e->u.unary.op == RS_UN_BITNOT || e->u.unary.op == RS_UN_NOT)) {
+        } else if (op->kind == RS_EXPR_INT && op->type == RS_TY_I64 && (e->u.unary.op == RS_UN_BITNOT || e->u.unary.op == RS_UN_NOT)) {
             e->kind = RS_EXPR_INT;
             e->u.int_lit.val = ~op->u.int_lit.val;
             e->u.int_lit.suffix = op->u.int_lit.suffix;
@@ -93,19 +64,21 @@ static RsExpr *fold_expr(RsFoldCtx *ctx, RsExpr *e) {
                 e->u.bool_val = res;
                 e->type = RS_TY_BOOL;
             }
-        } else if (l->kind == RS_EXPR_INT && r->kind == RS_EXPR_INT) {
+        } else if (l->kind == RS_EXPR_INT && r->kind == RS_EXPR_INT &&
+                   l->type == RS_TY_I64 && r->type == RS_TY_I64) {
+            /* Leave other widths and signedness to the typed IR operations. */
             int64_t lv = (int64_t)l->u.int_lit.val;
             int64_t rv = (int64_t)r->u.int_lit.val;
             bool is_cmp = false;
             bool cmp_val = false;
-            int64_t iv = 0;
+            uint64_t iv = 0;
             bool ok = true;
             switch (e->u.binary.op) {
-            case RS_BIN_ADD: iv = lv + rv; break;
-            case RS_BIN_SUB: iv = lv - rv; break;
-            case RS_BIN_MUL: iv = lv * rv; break;
-            case RS_BIN_DIV: if (rv == 0) ok = false; else iv = lv / rv; break;
-            case RS_BIN_MOD: if (rv == 0) ok = false; else iv = lv % rv; break;
+            case RS_BIN_ADD: iv = (uint64_t)lv + rv; break;
+            case RS_BIN_SUB: iv = (uint64_t)lv - rv; break;
+            case RS_BIN_MUL: iv = (uint64_t)lv * rv; break;
+            case RS_BIN_DIV: if (!rv || (lv == INT64_MIN && rv == -1)) ok = false; else iv = lv / rv; break;
+            case RS_BIN_MOD: if (!rv || (lv == INT64_MIN && rv == -1)) ok = false; else iv = lv % rv; break;
             case RS_BIN_BITAND: iv = lv & rv; break;
             case RS_BIN_BITOR:  iv = lv | rv; break;
             case RS_BIN_BITXOR: iv = lv ^ rv; break;
@@ -230,11 +203,10 @@ static RsExpr *fold_expr(RsFoldCtx *ctx, RsExpr *e) {
     }
 }
 
-static void fold_stmt(RsFoldCtx *ctx, RsStmt *s) {
+static void fold_stmt(RsModule *ctx, RsStmt *s) {
     switch (s->kind) {
     case RS_STMT_LET:
         if (s->u.let_s.init) s->u.let_s.init = fold_expr(ctx, s->u.let_s.init);
-        push_fold_local(ctx, s->u.let_s.name, s->u.let_s.name_len);
         break;
     case RS_STMT_ASSIGN:
         if (s->u.assign_s.is_deref)
@@ -260,10 +232,7 @@ static void fold_stmt(RsFoldCtx *ctx, RsStmt *s) {
     case RS_STMT_FOR: {
         s->u.for_s.start = fold_expr(ctx, s->u.for_s.start);
         s->u.for_s.end = fold_expr(ctx, s->u.for_s.end);
-        size_t saved = ctx->local_count;
-        push_fold_local(ctx, s->u.for_s.var, s->u.for_s.var_len);
         fold_block(ctx, &s->u.for_s.body);
-        ctx->local_count = saved;
         break;
     }
     case RS_STMT_LOOP:
@@ -278,27 +247,16 @@ static void fold_stmt(RsFoldCtx *ctx, RsStmt *s) {
     }
 }
 
-static void fold_block(RsFoldCtx *ctx, RsBlock *blk) {
-    size_t saved = ctx->local_count;
+static void fold_block(RsModule *ctx, RsBlock *blk) {
     for (size_t i = 0; i < blk->count; i++) {
         fold_stmt(ctx, blk->items[i]);
     }
     if (blk->tail) blk->tail = fold_expr(ctx, blk->tail);
-    ctx->local_count = saved;
 }
 
 void rs_fold_module(RsModule *mod) {
-    RsFoldCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.mod = mod;
-    for (size_t i = 0; i < mod->const_count; i++) {
-        mod->consts[i].value = fold_expr(&ctx, mod->consts[i].value);
-    }
-    for (size_t i = 0; i < mod->fn_count; i++) {
-        ctx.local_count = 0;
-        for (size_t j = 0; j < mod->fns[i].param_count; j++) {
-            push_fold_local(&ctx, mod->fns[i].params[j].name, mod->fns[i].params[j].name_len);
-        }
-        fold_block(&ctx, &mod->fns[i].body);
-    }
+    for (size_t i = 0; i < mod->const_count; i++)
+        mod->consts[i].value = fold_expr(mod, mod->consts[i].value);
+    for (size_t i = 0; i < mod->fn_count; i++)
+        fold_block(mod, &mod->fns[i].body);
 }

@@ -1,7 +1,7 @@
 #ifndef CF_MICRO_RUST_INTERNAL_H
 #define CF_MICRO_RUST_INTERNAL_H
 
-#include "micro_common.h"
+#include <stdio.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -153,8 +153,6 @@ typedef struct RsAttr {
     RsAttrKind kind;
     bool has_arg;
     int arg;
-    const char *raw;
-    size_t raw_len;
     struct RsAttr *next;
 } RsAttr;
 
@@ -236,6 +234,7 @@ typedef struct {
     size_t name_len;
     RsExpr *value;
     RsSpan span;
+    unsigned index;
 } RsFieldInit;
 
 typedef struct {
@@ -256,6 +255,11 @@ typedef struct {
 } RsMatchArm;
 
 struct RsExpr {
+    /* Resolved after monomorphization. Bindings index the lexical scope. */
+    const struct RsFn *callee;
+    unsigned binding;
+    unsigned constant; /* module index + 1, zero for non-constants */
+    bool moves;
     RsExprKind kind;
     RsSpan span;
     RsTypeKind type;
@@ -267,6 +271,7 @@ struct RsExpr {
         struct { uint64_t val; RsTypeKind suffix; } int_lit;
         struct { double val; RsTypeKind suffix; } float_lit;
         bool bool_val;
+        RsTypeKind sizeof_elem;
         struct { const char *ptr; size_t len; } str_lit;
         struct {
             const char *ptr;
@@ -289,6 +294,7 @@ struct RsExpr {
         } struct_lit;
         struct {
             RsExpr *base;
+            unsigned index;
             const char *name;
             size_t name_len;
         } field;
@@ -376,6 +382,7 @@ typedef enum {
 } RsAssignOp;
 
 struct RsStmt {
+    unsigned binding; /* assignment target */
     RsStmtKind kind;
     RsSpan span;
     const char *label;
@@ -397,6 +404,7 @@ struct RsStmt {
             size_t name_len;
             const char *field;
             size_t field_len;
+            unsigned field_index;
             RsExpr *index;
             RsExpr *deref_target;
             bool is_deref;
@@ -459,7 +467,7 @@ typedef struct {
     RsSpan span;
 } RsConstDef;
 
-typedef struct {
+typedef struct RsFn {
     const char *name;
     size_t name_len;
     RsTypeParam type_params[4];
@@ -470,6 +478,7 @@ typedef struct {
     int ret_struct_id;
     const char *ret_type_param;
     size_t ret_type_param_len;
+    bool is_public;
     RsAttr *attrs;
     RsBlock body;
     RsSpan span;
@@ -620,7 +629,6 @@ void rs_expr_list_push(RsArena *arena, RsExprList *list, RsExpr *expr);
 void rs_block_push(RsArena *arena, RsBlock *blk, RsStmt *stmt);
 void rs_module_init(RsModule *mod);
 void rs_module_free(RsModule *mod);
-const char *rs_type_to_c(RsTypeKind kind);
 const char *rs_type_name(RsTypeKind kind);
 RsTypeKind rs_parse_type_name(const char *s, size_t len);
 int rs_find_struct(const RsModule *mod, const char *name, size_t len);
@@ -629,11 +637,12 @@ int rs_find_enum_variant(const RsEnumDef *ed, const char *name, size_t len);
 int rs_find_const(const RsModule *mod, const char *name, size_t len);
 int rs_find_trait(const RsModule *mod, const char *name, size_t len);
 int rs_intern_tuple(RsModule *mod, const RsTypeKind *types, const int *struct_ids, size_t count);
-int rs_intern_slice(RsModule *mod, RsTypeKind elem_type, int elem_struct_id);
+int rs_intern_slice(RsModule *mod, RsTypeKind elem_type, int elem_struct_id, bool is_mut);
 int rs_intern_ptr(RsModule *mod, RsTypeKind elem_type, int elem_struct_id, bool is_mut);
-void rs_ast_dump(const RsModule *mod, MicroBuf *out);
+void rs_ast_dump(const RsModule *mod, FILE *out);
 
 /* Lexer (lex.c) */
+int rs_hex_val(char c);
 void rs_lex_init(RsLexer *lex, const char *src);
 void rs_lex_next(RsLexer *lex);
 const char *rs_tok_name(RsTokKind kind);
@@ -654,7 +663,7 @@ void rs_borrow_check_module(RsModule *mod);
 /* Constant folding pass (fold.c) */
 void rs_fold_module(RsModule *mod);
 
-/* C99 emitter (emit_c.c) */
-void rs_emit_c(const RsModule *mod, MicroBuf *out);
+/* Direct netlist lowering (lower.c) */
+void rs_lower_module(RsModule *mod, const char *path);
 
 #endif /* CF_MICRO_RUST_INTERNAL_H */

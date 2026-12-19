@@ -9,12 +9,9 @@ typedef enum {
 } RsInitState;
 
 typedef struct {
-    const char *name;
-    size_t len;
     bool is_mut;
     bool is_copy;
     RsInitState state;
-    RsSpan moved_at;
 } RsBorrowSlot;
 
 typedef struct {
@@ -23,43 +20,17 @@ typedef struct {
     size_t count;
 } RsBorrowCtx;
 
-static bool is_copy_type(RsTypeKind ty) {
-    /* Structs are move-only in our subset; all scalars, enums, and fixed arrays are Copy. */
-    return ty != RS_TY_STRUCT;
-}
-
-static RsBorrowSlot *find_slot(RsBorrowCtx *ctx, const char *name, size_t len) {
-    for (size_t i = ctx->count; i > 0; i--) {
-        RsBorrowSlot *s = &ctx->slots[i - 1];
-        if (s->len == len && memcmp(s->name, name, len) == 0) return s;
-    }
-    return NULL;
-}
-
-static void push_slot(RsBorrowCtx *ctx, const char *name, size_t len,
-                      bool is_mut, RsTypeKind ty, RsInitState state) {
-    if (ctx->count >= 256) return;
+/* Use the checker's binding indices for both the live-state table and
+ * alias checks. Only the small state table is copied at branch points. */
+static void push_slot(RsBorrowCtx *ctx, bool is_mut, RsTypeKind ty, RsInitState state) {
+    if (ctx->count >= sizeof(ctx->slots) / sizeof(ctx->slots[0]))
+        cf_micro_diag_error_at(0, 0, "too many local bindings in scope");
     ctx->slots[ctx->count++] = (RsBorrowSlot){
-        .name = name,
-        .len = len,
-        .is_mut = is_mut,
-        .is_copy = is_copy_type(ty),
-        .state = state,
-        .moved_at = {0}
+        .is_mut = is_mut, .is_copy = ty != RS_TY_STRUCT, .state = state
     };
 }
 
-static const RsFn *find_fn(const RsModule *mod, const char *name, size_t len) {
-    for (size_t i = 0; i < mod->fn_count; i++) {
-        const RsFn *fn = &mod->fns[i];
-        if (fn->name_len == len && memcmp(fn->name, name, len) == 0) return fn;
-    }
-    return NULL;
-}
-
-static void check_live(RsBorrowCtx *ctx, const char *name, size_t len, RsSpan span) {
-    RsBorrowSlot *s = find_slot(ctx, name, len);
-    if (!s) return; /* top-level const */
+static void check_live(const RsBorrowSlot *s, const char *name, size_t len, RsSpan span) {
     if (s->state == RS_STATE_UNINIT) {
         cf_micro_diag_error_at(span.line, span.col,
                                "use of possibly uninitialized variable '%.*s'",
@@ -72,46 +43,39 @@ static void check_live(RsBorrowCtx *ctx, const char *name, size_t len, RsSpan sp
     }
 }
 
-static void maybe_move(RsBorrowCtx *ctx, const RsExpr *e) {
-    if (!e || e->kind != RS_EXPR_VAR) return;
-    RsBorrowSlot *s = find_slot(ctx, e->u.var.name, e->u.var.len);
-    if (!s || s->is_copy) return;
-    s->state = RS_STATE_MOVED;
-    s->moved_at = e->span;
-}
-
-static bool expr_mentions_var(const RsExpr *e, const char *name, size_t len) {
+static bool expr_mentions_var(const RsExpr *e, unsigned binding) {
     if (!e) return false;
     switch (e->kind) {
     case RS_EXPR_VAR:
-        return e->u.var.len == len && memcmp(e->u.var.name, name, len) == 0;
+        return !e->constant && e->binding == binding;
     case RS_EXPR_UNARY:
-        return expr_mentions_var(e->u.unary.operand, name, len);
+        return expr_mentions_var(e->u.unary.operand, binding);
     case RS_EXPR_BINARY:
-        return expr_mentions_var(e->u.binary.lhs, name, len) ||
-               expr_mentions_var(e->u.binary.rhs, name, len);
+        return expr_mentions_var(e->u.binary.lhs, binding) ||
+               expr_mentions_var(e->u.binary.rhs, binding);
     case RS_EXPR_CAST:
-        return expr_mentions_var(e->u.cast.expr, name, len);
+        return expr_mentions_var(e->u.cast.expr, binding);
     case RS_EXPR_FIELD:
-        return expr_mentions_var(e->u.field.base, name, len);
+        return expr_mentions_var(e->u.field.base, binding);
     case RS_EXPR_TUPLE_INDEX:
-        return expr_mentions_var(e->u.tuple_index.base, name, len);
+        return expr_mentions_var(e->u.tuple_index.base, binding);
     case RS_EXPR_INDEX:
-        return expr_mentions_var(e->u.index.base, name, len) ||
-               expr_mentions_var(e->u.index.index, name, len);
+        return expr_mentions_var(e->u.index.base, binding) ||
+               expr_mentions_var(e->u.index.index, binding) ||
+               expr_mentions_var(e->u.index.hi, binding);
     case RS_EXPR_BORROW:
-        return expr_mentions_var(e->u.borrow.expr, name, len);
+        return expr_mentions_var(e->u.borrow.expr, binding);
     case RS_EXPR_TRY:
-        return expr_mentions_var(e->u.try_expr.expr, name, len);
+        return expr_mentions_var(e->u.try_expr.expr, binding);
     case RS_EXPR_METHOD_CALL:
-        if (expr_mentions_var(e->u.method_call.receiver, name, len)) return true;
+        if (expr_mentions_var(e->u.method_call.receiver, binding)) return true;
         for (size_t i = 0; i < e->u.method_call.args.count; i++) {
-            if (expr_mentions_var(e->u.method_call.args.items[i], name, len)) return true;
+            if (expr_mentions_var(e->u.method_call.args.items[i], binding)) return true;
         }
         return false;
     case RS_EXPR_CALL:
         for (size_t i = 0; i < e->u.call.args.count; i++) {
-            if (expr_mentions_var(e->u.call.args.items[i], name, len)) return true;
+            if (expr_mentions_var(e->u.call.args.items[i], binding)) return true;
         }
         return false;
     default:
@@ -119,7 +83,7 @@ static bool expr_mentions_var(const RsExpr *e, const char *name, size_t len) {
     }
 }
 
-static void borrow_block(RsBorrowCtx *ctx, const RsBlock *blk);
+static void borrow_block(RsBorrowCtx *ctx, const RsBlock *blk, bool consume);
 
 static void join_states(RsBorrowCtx *dst, const RsBorrowCtx *a, const RsBorrowCtx *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -127,15 +91,13 @@ static void join_states(RsBorrowCtx *dst, const RsBorrowCtx *a, const RsBorrowCt
             dst->slots[i].state = RS_STATE_INIT;
         } else if (a->slots[i].state == RS_STATE_MOVED || b->slots[i].state == RS_STATE_MOVED) {
             dst->slots[i].state = RS_STATE_MOVED;
-            dst->slots[i].moved_at = a->slots[i].state == RS_STATE_MOVED
-                ? a->slots[i].moved_at : b->slots[i].moved_at;
         } else {
             dst->slots[i].state = RS_STATE_UNINIT;
         }
     }
 }
 
-static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
+static void borrow_expr(RsBorrowCtx *ctx, RsExpr *e, bool consume) {
     if (!e) return;
     switch (e->kind) {
     case RS_EXPR_INT:
@@ -144,10 +106,16 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
     case RS_EXPR_STR:
     case RS_EXPR_BSTR:
         break;
-    case RS_EXPR_VAR:
-        check_live(ctx, e->u.var.name, e->u.var.len, e->span);
-        if (consume) maybe_move(ctx, e);
+    case RS_EXPR_VAR: {
+        if (e->constant) break;
+        RsBorrowSlot *slot = &ctx->slots[e->binding];
+        check_live(slot, e->u.var.name, e->u.var.len, e->span);
+        if (consume && !slot->is_copy) {
+            e->moves = true;
+            slot->state = RS_STATE_MOVED;
+        }
         break;
+    }
     case RS_EXPR_UNARY:
         borrow_expr(ctx, e->u.unary.operand, false);
         break;
@@ -172,10 +140,10 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
         borrow_expr(ctx, e->u.if_expr.cond, false);
         size_t base = ctx->count;
         RsBorrowCtx then_ctx = *ctx;
-        borrow_block(&then_ctx, &e->u.if_expr.then_blk);
+        borrow_block(&then_ctx, &e->u.if_expr.then_blk, consume);
         RsBorrowCtx else_ctx = *ctx;
         if (e->u.if_expr.has_else) {
-            borrow_block(&else_ctx, &e->u.if_expr.else_blk);
+            borrow_block(&else_ctx, &e->u.if_expr.else_blk, consume);
         }
         join_states(ctx, &then_ctx, &else_ctx, base);
         break;
@@ -216,6 +184,20 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
         for (size_t i = 0; i < e->u.match_expr.arm_count; i++) {
             const RsMatchArm *arm = &e->u.match_expr.arms[i];
             RsBorrowCtx arm_ctx = *ctx;
+            /* Pattern bindings shadow outer names for the guard and body. */
+            for (size_t j = 0; j < arm->pat_count; j++) {
+                const RsMatchPat *pat = &arm->pats[j];
+                if (pat->bind_name)
+                    push_slot(&arm_ctx, false, RS_TY_INFER, RS_STATE_INIT);
+                if (pat->lo && pat->lo->kind == RS_EXPR_TUPLE_LIT) {
+                    const RsExprList *items = &pat->lo->u.tuple_lit.elems;
+                    for (size_t k = 0; k < items->count; k++) {
+                        const RsExpr *el = items->items[k];
+                        if (el->kind == RS_EXPR_VAR && !(el->u.var.len == 1 && el->u.var.name[0] == '_'))
+                            push_slot(&arm_ctx, false, RS_TY_INFER, RS_STATE_INIT);
+                    }
+                }
+            }
             if (arm->guard) borrow_expr(&arm_ctx, arm->guard, false);
             borrow_expr(&arm_ctx, arm->body, consume);
             if (i == 0) merged = arm_ctx;
@@ -227,44 +209,18 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
         break;
     }
     case RS_EXPR_METHOD_CALL: {
-        const RsExpr *recv = e->u.method_call.receiver;
-        const char *tname = NULL;
-        size_t tlen = 0;
-        if (recv->type == RS_TY_STRUCT && recv->struct_id >= 0 &&
-            (size_t)recv->struct_id < ctx->mod->struct_count) {
-            tname = ctx->mod->structs[recv->struct_id].name;
-            tlen = ctx->mod->structs[recv->struct_id].name_len;
-        } else if (recv->type == RS_TY_ENUM && recv->struct_id >= 0 &&
-                   (size_t)recv->struct_id < ctx->mod->enum_count) {
-            tname = ctx->mod->enums[recv->struct_id].name;
-            tlen = ctx->mod->enums[recv->struct_id].name_len;
-        }
-        bool need_mut = false;
+        RsExpr *recv = e->u.method_call.receiver;
         bool is_ref = e->u.method_call.recv_is_ref;
-        if (tname) {
-            char mangled[192];
-            size_t ctlen = tlen < 80 ? tlen : 80;
-            size_t mlen = e->u.method_call.name_len < 80 ? e->u.method_call.name_len : 80;
-            memcpy(mangled, tname, ctlen);
-            mangled[ctlen] = '_';
-            mangled[ctlen + 1] = '_';
-            memcpy(mangled + ctlen + 2, e->u.method_call.name, mlen);
-            const RsFn *fn = find_fn(ctx->mod, mangled, ctlen + 2 + mlen);
-            if (fn && fn->param_count > 0) {
-                is_ref = fn->params[0].is_ref;
-                need_mut = fn->params[0].is_ref && fn->params[0].is_mut;
-            }
-        }
+        bool need_mut = is_ref && e->callee && e->callee->params[0].is_mut;
         if (need_mut && recv->kind == RS_EXPR_VAR) {
-            RsBorrowSlot *s = find_slot(ctx, recv->u.var.name, recv->u.var.len);
-            if (s && !s->is_mut) {
+            if (recv->constant || !ctx->slots[recv->binding].is_mut) {
                 cf_micro_diag_error_at(e->span.line, e->span.col,
                                        "cannot borrow immutable variable '%.*s' as mutable",
                                        (int)recv->u.var.len, recv->u.var.name);
             }
             for (size_t i = 0; i < e->u.method_call.args.count; i++) {
                 const RsExpr *arg = e->u.method_call.args.items[i];
-                if (expr_mentions_var(arg, recv->u.var.name, recv->u.var.len)) {
+                if (expr_mentions_var(arg, recv->binding)) {
                     cf_micro_diag_error_at(arg->span.line, arg->span.col,
                                            "cannot borrow '%.*s' as mutable because it is also borrowed in argument",
                                            (int)recv->u.var.len, recv->u.var.name);
@@ -285,9 +241,19 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
     case RS_EXPR_TUPLE_INDEX:
         borrow_expr(ctx, e->u.tuple_index.base, false);
         break;
-    case RS_EXPR_BORROW:
+    case RS_EXPR_BORROW: {
+        const RsExpr *base = e->u.borrow.expr;
+        while (base->kind == RS_EXPR_INDEX || base->kind == RS_EXPR_FIELD)
+            base = base->kind == RS_EXPR_INDEX ? base->u.index.base : base->u.field.base;
+        if (e->u.borrow.is_mut && base->kind == RS_EXPR_VAR) {
+            bool mutable = base->type == RS_TY_SLICE ? ctx->mod->slices[base->struct_id].is_mut :
+                           !base->constant && ctx->slots[base->binding].is_mut;
+            if (!mutable)
+                cf_micro_diag_error_at(e->span.line, e->span.col, "cannot borrow immutable variable as mutable");
+        }
         borrow_expr(ctx, e->u.borrow.expr, false);
         break;
+    }
     case RS_EXPR_TRY:
         borrow_expr(ctx, e->u.try_expr.expr, true);
         break;
@@ -302,14 +268,9 @@ static void borrow_expr(RsBorrowCtx *ctx, const RsExpr *e, bool consume) {
 static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
     switch (s->kind) {
     case RS_STMT_LET:
-        if (s->u.let_s.init) {
-            borrow_expr(ctx, s->u.let_s.init, true);
-            push_slot(ctx, s->u.let_s.name, s->u.let_s.name_len,
-                      s->u.let_s.is_mut, s->u.let_s.type, RS_STATE_INIT);
-        } else {
-            push_slot(ctx, s->u.let_s.name, s->u.let_s.name_len,
-                      s->u.let_s.is_mut, s->u.let_s.type, RS_STATE_UNINIT);
-        }
+        borrow_expr(ctx, s->u.let_s.init, true);
+        push_slot(ctx, s->u.let_s.is_mut, s->u.let_s.type,
+                  s->u.let_s.init ? RS_STATE_INIT : RS_STATE_UNINIT);
         break;
     case RS_STMT_ASSIGN: {
         borrow_expr(ctx, s->u.assign_s.value, true);
@@ -318,10 +279,9 @@ static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
             break;
         }
         if (s->u.assign_s.index) borrow_expr(ctx, s->u.assign_s.index, false);
-        RsBorrowSlot *slot = find_slot(ctx, s->u.assign_s.name, s->u.assign_s.name_len);
-        if (!slot) break;
+        RsBorrowSlot *slot = &ctx->slots[s->binding];
         if (s->u.assign_s.field || s->u.assign_s.index || s->u.assign_s.op != RS_ASSIGN_EQ) {
-            check_live(ctx, s->u.assign_s.name, s->u.assign_s.name_len, s->span);
+            check_live(slot, s->u.assign_s.name, s->u.assign_s.name_len, s->span);
         } else {
             if (!slot->is_mut && slot->state != RS_STATE_UNINIT) {
                 cf_micro_diag_error_at(s->span.line, s->span.col,
@@ -343,10 +303,10 @@ static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
         borrow_expr(ctx, s->u.if_s.cond, false);
         size_t base = ctx->count;
         RsBorrowCtx then_ctx = *ctx;
-        borrow_block(&then_ctx, &s->u.if_s.then_blk);
+        borrow_block(&then_ctx, &s->u.if_s.then_blk, false);
         RsBorrowCtx else_ctx = *ctx;
         if (s->u.if_s.has_else) {
-            borrow_block(&else_ctx, &s->u.if_s.else_blk);
+            borrow_block(&else_ctx, &s->u.if_s.else_blk, false);
         }
         join_states(ctx, &then_ctx, &else_ctx, base);
         break;
@@ -355,7 +315,7 @@ static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
         borrow_expr(ctx, s->u.while_s.cond, false);
         size_t base = ctx->count;
         RsBorrowCtx body_ctx = *ctx;
-        borrow_block(&body_ctx, &s->u.while_s.body);
+        borrow_block(&body_ctx, &s->u.while_s.body, false);
         join_states(ctx, ctx, &body_ctx, base);
         break;
     }
@@ -364,20 +324,20 @@ static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
         borrow_expr(ctx, s->u.for_s.end, false);
         size_t base = ctx->count;
         RsBorrowCtx body_ctx = *ctx;
-        push_slot(&body_ctx, s->u.for_s.var, s->u.for_s.var_len, false, RS_TY_I64, RS_STATE_INIT);
-        borrow_block(&body_ctx, &s->u.for_s.body);
+        push_slot(&body_ctx, false, RS_TY_I64, RS_STATE_INIT);
+        borrow_block(&body_ctx, &s->u.for_s.body, false);
         join_states(ctx, ctx, &body_ctx, base);
         break;
     }
     case RS_STMT_LOOP: {
         size_t base = ctx->count;
         RsBorrowCtx body_ctx = *ctx;
-        borrow_block(&body_ctx, &s->u.loop_s.body);
+        borrow_block(&body_ctx, &s->u.loop_s.body, false);
         join_states(ctx, ctx, &body_ctx, base);
         break;
     }
     case RS_STMT_BLOCK:
-        borrow_block(ctx, &s->u.block_s);
+        borrow_block(ctx, &s->u.block_s, false);
         break;
     case RS_STMT_BREAK:
     case RS_STMT_CONTINUE:
@@ -385,13 +345,13 @@ static void borrow_stmt(RsBorrowCtx *ctx, const RsStmt *s) {
     }
 }
 
-static void borrow_block(RsBorrowCtx *ctx, const RsBlock *blk) {
+static void borrow_block(RsBorrowCtx *ctx, const RsBlock *blk, bool consume) {
     size_t saved = ctx->count;
     for (size_t i = 0; i < blk->count; i++) {
         borrow_stmt(ctx, blk->items[i]);
     }
     if (blk->tail) {
-        borrow_expr(ctx, blk->tail, false);
+        borrow_expr(ctx, blk->tail, consume);
     }
     ctx->count = saved;
 }
@@ -404,8 +364,8 @@ void rs_borrow_check_module(RsModule *mod) {
         ctx.mod = mod;
         for (size_t j = 0; j < fn->param_count; j++) {
             const RsParam *p = &fn->params[j];
-            push_slot(&ctx, p->name, p->name_len, p->is_mut, p->type, RS_STATE_INIT);
+            push_slot(&ctx, p->is_mut, p->type, RS_STATE_INIT);
         }
-        borrow_block(&ctx, &fn->body);
+        borrow_block(&ctx, &fn->body, true);
     }
 }
